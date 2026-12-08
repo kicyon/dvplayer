@@ -8,6 +8,7 @@ pub mod emby;
 pub mod fnos;
 pub mod jellyfin;
 pub mod local;
+pub mod plex;
 
 pub use emby::EmbySource;
 pub use fnos::FnOsSource;
@@ -72,7 +73,7 @@ impl SourceConfig {
     /// 只有走 HTTP 的服务器支持多线路；本地目录和 SMB / NFS / WebDAV 挂载
     /// 永远只用 `base`，路径不能被当成线路去连。
     pub fn line_candidates(&self) -> Vec<String> {
-        if !matches!(self.kind.as_str(), "fnos" | "feiniu" | "emby" | "jellyfin") {
+        if !matches!(self.kind.as_str(), "fnos" | "feiniu" | "emby" | "jellyfin" | "plex") {
             return vec![self.base.clone()];
         }
 
@@ -96,7 +97,7 @@ impl SourceConfig {
 }
 
 /// 当前实现的适配器类型。界面的「添加源」下拉框直接用它。
-pub const SUPPORTED_KINDS: &[&str] = &["fnos", "emby", "jellyfin", "local"];
+pub const SUPPORTED_KINDS: &[&str] = &["fnos", "emby", "jellyfin", "local", "plex"];
 
 /// 媒体源的最小接口。
 ///
@@ -252,6 +253,7 @@ pub fn create(config: &SourceConfig) -> Option<Box<dyn MediaSource>> {
             config.password.clone(),
             config.proxy.clone(),
         ))),
+        "plex" => Some(Box::new(plex::mapping::create(config))),
         "local" | "folder" => {
             let roots = if config.paths.is_empty() {
                 vec![config.base.clone()]

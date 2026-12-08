@@ -57,12 +57,13 @@ object SourceAddress {
      * `base`，路径不能被当成线路去连。
      */
     fun supportsLines(kind: String): Boolean =
-        kind.lowercase() in setOf("fnos", "feiniu", "emby", "jellyfin")
+        kind.lowercase() in setOf("fnos", "feiniu", "emby", "jellyfin", "plex")
 
     /** 各类型的默认端口（用户没填端口时提示用）。 */
     fun defaultPort(kind: String): Int? = when (kind) {
         "emby" -> 8096
         "jellyfin" -> 8096
+        "plex" -> 32400
         "fnos", "feiniu" -> 8005
         else -> null
     }

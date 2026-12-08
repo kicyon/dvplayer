@@ -8,6 +8,7 @@
 | fnos（飞牛）        | 品牌蓝底 + 飞牛官方牛头（从官方 logo 抠出来的白色剪影） |
 | emby                | Emby 官方 app 图标（绿菱形 + 白三角），直接用官方位图 |
 | jellyfin            | Jellyfin 官方标志（紫 → 青三角），从官方 SVG 渲染 |
+| plex                | Plex 品牌橙 | 播放三角 |
 | local               | 石板灰 | 文件夹 |
 | smb / cifs          | 深蓝 | 共享（三点连线） |
 | nfs                 | 琥珀橙 | 硬盘 |
@@ -266,6 +267,9 @@ def build() -> list[Path]:
         ("fnos", "#2F6BF6", None, None),               # 飞牛：品牌蓝 + 官方牛头
         ("emby", "#52B54B", None, "triangle"),
         ("jellyfin", "#8B5CF6", "#00A4DC", "triangle"),
+        # Plex 官方标识是金黄色的双尖角；这里用同色系的品牌橙 + 播放三角，
+        # 不引入外部位图（脚本其余几种都是本地画的，保持一致）。
+        ("plex", "#E5A00D", None, "triangle"),
         ("local", "#4A5568", None, "folder"),
         ("smb", "#2B6CB0", None, "share"),
         ("nfs", "#C05621", None, "disk"),

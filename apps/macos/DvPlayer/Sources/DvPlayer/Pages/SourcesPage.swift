@@ -75,12 +75,12 @@ struct SourcesPage: View {
 
     /// 需要「用户名 / 密码」的类型（飞牛影视也要，别只把文件协议算进来）。
     private var needsCredentials: Bool {
-        ["fnos", "feiniu", "emby", "jellyfin", "smb", "cifs", "webdav"].contains(kind)
+        ["fnos", "feiniu", "emby", "jellyfin", "plex", "smb", "cifs", "webdav"].contains(kind)
     }
 
     /// 走 HTTP 的服务器才有代理；本地目录、SMB / NFS / WebDAV 是系统挂载。
     private var needsProxy: Bool {
-        ["fnos", "feiniu", "emby", "jellyfin"].contains(kind)
+        ["fnos", "feiniu", "emby", "jellyfin", "plex"].contains(kind)
     }
 
     private static func typeNoun(_ kind: String) -> String {
@@ -89,6 +89,7 @@ struct SourcesPage: View {
         case "smb", "cifs": return "SMB"
         case "nfs": return "NFS"
         case "webdav": return "WebDAV"
+        case "plex": return "Plex"
         default: return "服务器"
         }
     }
@@ -442,6 +443,7 @@ struct SourcesPage: View {
         (id: "emby", label: "Emby"),
         (id: "jellyfin", label: "Jellyfin"),
         (id: "local", label: "本地文件夹"),
+        (id: "plex", label: "Plex"),
         (id: "smb", label: "SMB"),
         (id: "nfs", label: "NFS"),
         (id: "webdav", label: "WebDAV"),

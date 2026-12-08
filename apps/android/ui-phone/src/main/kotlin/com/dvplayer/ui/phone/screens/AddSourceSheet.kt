@@ -74,6 +74,7 @@ import java.util.UUID
 private val SourceKinds = listOf(
     "emby" to "Emby",
     "jellyfin" to "Jellyfin",
+    "plex" to "Plex",
     "fnos" to "FnOS",
     "local" to "本地目录",
 )
@@ -495,9 +496,11 @@ fun AddSourceSheet(
                         )
                     }
                     if (!isLocal) {
-                        Field("用户名", userName, { userName = it }, "可留空")
+                        // Plex 只用 X-Plex-Token（放在密码框里），账号可以留空。
+                        val plex = kind.lowercase() == "plex"
+                        Field(if (plex) "账号" else "用户名", userName, { userName = it }, "可留空")
                         Field(
-                            "密码",
+                            if (plex) "X-Plex-Token" else "密码",
                             pass,
                             { pass = it },
                             if (editing) "留空表示不修改" else "",

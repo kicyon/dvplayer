@@ -151,6 +151,8 @@
                                Style="{StaticResource SegmentItem}" Margin="2,0,0,0" />
                   <RadioButton x:Name="KindJellyfin" Content="Jellyfin" GroupName="Kind" Checked="OnKindChanged"
                                Style="{StaticResource SegmentItem}" Margin="2,0,0,0" />
+                  <RadioButton x:Name="KindPlex" Content="Plex" GroupName="Kind" Checked="OnKindChanged"
+                               Style="{StaticResource SegmentItem}" Margin="2,0,0,0" />
                   <RadioButton x:Name="KindLocal" Content="本地文件夹" GroupName="Kind"
                                Style="{StaticResource SegmentItem}" Margin="2,0,0,0"
                                Checked="OnKindChanged" />

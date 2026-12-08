@@ -82,6 +82,7 @@ public partial class SourcesPage : Page
     private string SelectedKind() =>
         KindEmby.IsChecked == true ? "emby"
         : KindJellyfin.IsChecked == true ? "jellyfin"
+        : KindPlex.IsChecked == true ? "plex"
         : KindSmb.IsChecked == true ? "smb"
         : KindNfs.IsChecked == true ? "nfs"
         : KindWebdav.IsChecked == true ? "webdav"
@@ -93,6 +94,7 @@ public partial class SourcesPage : Page
         KindFnos.IsChecked = kind == "fnos";
         KindEmby.IsChecked = kind == "emby";
         KindJellyfin.IsChecked = kind == "jellyfin";
+        KindPlex.IsChecked = kind == "plex";
         KindSmb.IsChecked = kind is "smb" or "cifs";
         KindNfs.IsChecked = kind == "nfs";
         KindWebdav.IsChecked = kind == "webdav";
@@ -109,6 +111,7 @@ public partial class SourcesPage : Page
         "webdav" => "WebDAV",
         "emby" => "Emby",
         "jellyfin" => "Jellyfin",
+        "plex" => "Plex",
         _ => "服务器",
     };
 
@@ -129,13 +132,14 @@ public partial class SourcesPage : Page
         var kind = SelectedKind();
         var local = kind == "local";
         // 飞牛影视也要账号密码（原来漏了，加文件协议源时把凭据面板一起藏掉了）。
+        // Plex 也要 token（登录后写进密码框），所以凭据面板同样显示。
         var needsCredentials =
-            kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "smb" or "cifs" or "webdav";
+            kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "plex" or "smb" or "cifs" or "webdav";
 
         CredentialPanel.Visibility = needsCredentials ? Visibility.Visible : Visibility.Collapsed;
         Services.Trace.Write($"source form kind={kind} credentials={CredentialPanel.Visibility}");
         // 只有走 HTTP 的服务器才有代理 / 多线路：本地目录、SMB / NFS / WebDAV 是系统挂载。
-        var http = kind is "fnos" or "feiniu" or "emby" or "jellyfin";
+        var http = kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "plex";
         ProxyPanel.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
         LinePanel.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
         AddressPanel.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
@@ -161,13 +165,22 @@ public partial class SourcesPage : Page
             "webdav" => "Windows 需要启用「WebClient」服务（默认关闭），服务器要支持 WebDAV。",
             "emby" => "Emby 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。",
             "jellyfin" => "Jellyfin 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。",
+            "plex" => "Plex 填服务器地址，密码框里放 X-Plex-Token（Plex 网页版「账户 → 授权设备」可查）。",
             _ => "飞牛影视用账号密码登录。",
         };
 
-        UserLabel.Text = kind is "emby" or "jellyfin"
-            ? "用户名（可留空，只用 API Key）"
-            : "用户名";
-        PassLabel.Text = kind is "emby" or "jellyfin" ? "密码 / API Key" : "密码";
+        UserLabel.Text = kind switch
+        {
+            "emby" or "jellyfin" => "用户名（可留空，只用 API Key）",
+            "plex" => "账号（可留空）",
+            _ => "用户名",
+        };
+        PassLabel.Text = kind switch
+        {
+            "emby" or "jellyfin" => "密码 / API Key",
+            "plex" => "X-Plex-Token",
+            _ => "密码",
+        };
 
         AddTitle.Text = (_editingId is null ? "添加" : "编辑") + TypeNoun(kind);
         AddSubmitButton.Content = _editingId is null ? "添加并连接" : "保存并连接";
@@ -1139,16 +1152,20 @@ public partial class SourcesPage : Page
         }
 
         // Emby / Jellyfin 支持只填 API Key：用户名留空，密码框里放 Key。
+        // Plex 只要 X-Plex-Token（密码框），用户名可留空。
         // 编辑时允许两项都留空（表示沿用原凭据）；NFS 匿名挂载不需要账号。
-        var apiKeyOnly = kind is "emby" or "jellyfin";
+        var apiKeyOnly = kind is "emby" or "jellyfin" or "plex";
         var anonymous = kind == "nfs";
         var editingExisting = _editingId is not null;
         if (!anonymous && !editingExisting &&
             string.IsNullOrEmpty(user) && (!apiKeyOnly || string.IsNullOrEmpty(pass)))
         {
-            AddStatus.Text = apiKeyOnly
-                ? "请填写用户名，或只填 API Key（密码框）。"
-                : "请填写用户名。";
+            AddStatus.Text = kind switch
+            {
+                "plex" => "请填写 X-Plex-Token（Plex 网页版「账户 → 授权设备」可查）。",
+                "emby" or "jellyfin" => "请填写用户名，或只填 API Key（密码框）。",
+                _ => "请填写用户名。",
+            };
             return;
         }
 
@@ -1164,7 +1181,7 @@ public partial class SourcesPage : Page
 
         if (!anonymous && editing is null && string.IsNullOrEmpty(effectivePass))
         {
-            AddStatus.Text = "请填写密码或 API Key。";
+            AddStatus.Text = kind == "plex" ? "请填写 X-Plex-Token。" : "请填写密码或 API Key。";
             return;
         }
 

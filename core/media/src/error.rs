@@ -12,6 +12,15 @@ pub enum MediaError {
     #[error("api error {code}: {msg}")]
     Api { code: i64, msg: String },
 
+    /// 适配器回报的结构化失败：带机器可读的 code 与是否可重试。
+    /// 界面按 code 决定提示，不靠解析 message 文本。
+    #[error("{message}")]
+    Provider {
+        code: &'static str,
+        message: &'static str,
+        retryable: bool,
+    },
+
     #[error("{0}")]
     Other(String),
 }

@@ -395,7 +395,8 @@ public sealed class AppServices
         }
 
         return (source.Kind == "emby" && name.Equals("Emby", StringComparison.OrdinalIgnoreCase))
-            || (source.Kind == "jellyfin" && name.Equals("Jellyfin", StringComparison.OrdinalIgnoreCase));
+            || (source.Kind == "jellyfin" && name.Equals("Jellyfin", StringComparison.OrdinalIgnoreCase))
+            || (source.Kind == "plex" && name.Equals("Plex", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>核心回报了实际连上的线路时，把它写回设置（下次启动优先试它）。</summary>
@@ -420,7 +421,7 @@ public sealed class AppServices
             var current = settings.Sources[index];
             // 只有 HTTP 服务器源有线路：挂载类源的 Base 在连接时已经换成
             // 本地挂载点，绝不能把那个路径写回设置。
-            if (current.Kind is not ("fnos" or "feiniu" or "emby" or "jellyfin"))
+            if (current.Kind is not ("fnos" or "feiniu" or "emby" or "jellyfin" or "plex"))
             {
                 continue;
             }
@@ -465,7 +466,7 @@ public sealed class AppServices
         var source = settings.Sources[index];
         if (string.Equals(source.Base, line, StringComparison.Ordinal) ||
             !source.AllLines.Contains(line) ||
-            source.Kind is not ("fnos" or "feiniu" or "emby" or "jellyfin"))
+            source.Kind is not ("fnos" or "feiniu" or "emby" or "jellyfin" or "plex"))
         {
             return false;
         }
