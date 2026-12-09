@@ -18,6 +18,10 @@ const ACCOUNT: &str = "https://plex.tv/api/v2/user";
 const MAX_JSON: u64 = 256 * 1024;
 
 // https://developer.plex.tv/pms/#section/Authenticating-with-Plex
+//
+// Clone：登录会话在锁内只复制凭据、锁外做网络 I/O（见 login 的锁纪律），
+// 复制出来的临时密钥只活在一次轮询里。
+#[derive(Clone)]
 pub(crate) struct DeviceKey {
     client_id: String,
     key_id: String,
@@ -116,11 +120,16 @@ impl From<ApiError> for AuthError {
     fn from(value: ApiError) -> Self { Self::Failure(value) }
 }
 
+/// 登录链路的传输边界。`Http` 是唯一实现；测试注入假实现跑完整流程
+/// （见 login 的测试）。`resources` 单独返回 [`ApiError`]：资源发现的错误
+/// （超时 / 鉴权过期）要原样给界面，不参与 [`AuthError`] 的分类。
 pub(crate) trait Transport: Send + Sync {
     fn pin(&self, device: &DeviceKey, name: &str) -> Result<Pin, AuthError>;
     fn poll(&self, device: &DeviceKey, id: u64) -> Result<Option<String>, AuthError>;
     fn account(&self, device: &DeviceKey, token: &str) -> Result<Account, AuthError>;
     fn refresh(&self, device: &DeviceKey) -> Result<String, AuthError>;
+    /// 授权成功后列出该账号可见的服务器（资源发现）。
+    fn resources(&self, client_id: &str, token: &str) -> Result<super::discovery::Resources, ApiError>;
 }
 
 pub(crate) struct Http(Client);
@@ -209,6 +218,10 @@ impl Transport for Http {
         let reply: Reply = fetch(Self::headers(self.0.post(format!("{CLIENTS}/api/v2/auth/token")), device)
             .json(&json!({"jwt":jwt})))?;
         check_token(reply.auth_token)
+    }
+
+    fn resources(&self, client_id: &str, token: &str) -> Result<super::discovery::Resources, ApiError> {
+        super::discovery::load(client_id, token)
     }
 }
 

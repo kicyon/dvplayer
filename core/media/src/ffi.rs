@@ -1174,4 +1174,43 @@ mod tests {
 
         assert!(blocked, "超过上限的请求不该直接放进去");
     }
+
+    /// Plex 登录 FFI 往返：这三条接口的错误码是字符串、外壳单独（见 plex_reply），
+    /// 验证三端解码依赖的结构真的能从 C ABI 出来。全部不碰真实网络：
+    /// start 只走参数校验分支（空设备名在发请求前就被拒），poll / cancel 无网络。
+    #[test]
+    fn plex_login_ffi_round_trip() {
+        let read = |text: *mut c_char| -> serde_json::Value {
+            assert!(!text.is_null(), "FFI 必须返回 JSON 而不是空指针");
+            let parsed = unsafe { CStr::from_ptr(text) }.to_str().expect("UTF-8").to_owned();
+            dv_string_free(text);
+            serde_json::from_str(&parsed).expect("返回值必须是合法 JSON")
+        };
+
+        // 空设备名：核心在发起任何请求之前就拒绝。
+        let empty = CString::new("").unwrap();
+        let value = read(dv_plex_login_start(empty.as_ptr()));
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["code"], "INVALID_ARGUMENT");
+        assert_eq!(value["retryable"], false);
+
+        // 轮询不存在的会话：具名错误码 SESSION_UNKNOWN（三端按它结束登录）。
+        let missing = CString::new("plex-missing").unwrap();
+        let value = read(dv_plex_login_poll(missing.as_ptr()));
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["code"], "SESSION_UNKNOWN");
+
+        // cancel 幂等：不存在的会话、连调两次，都是 ok。
+        for _ in 0..2 {
+            let value = read(dv_plex_login_cancel(missing.as_ptr()));
+            assert_eq!(value["ok"], true);
+            assert_eq!(value["data"], true);
+        }
+
+        // 空指针参数走统一外壳，不崩溃。
+        let value = read(dv_plex_login_poll(ptr::null()));
+        assert_eq!(value["ok"], false);
+        let value = read(dv_plex_login_cancel(ptr::null()));
+        assert_eq!(value["ok"], true);
+    }
 }
