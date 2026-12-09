@@ -149,7 +149,11 @@ object PlaybackHolder {
 
         // 通知栏 / 锁屏控制 + 前台服务。
         runCatching {
-            val controller = MediaSessionController(appContext, created.engine, source.title)
+            val controller = MediaSessionController(
+                appContext, created.engine, source.title,
+                positionMs = { created.state.value.positionMs },
+                onSeekTo = created::seekTo,
+            )
             mediaSession = controller
             PlaybackForegroundService.start(appContext, controller.notification())
             startTicker(appContext, created, controller)
@@ -243,6 +247,8 @@ object PlaybackHolder {
                 AppContextHolder.get(),
                 old.engine,
                 old.sourceTitle,
+                positionMs = { old.state.value.positionMs },
+                onSeekTo = old::seekTo,
             )
             mediaSession = controller
             PlaybackForegroundService.start(AppContextHolder.get(), controller.notification())
