@@ -642,6 +642,19 @@ impl LocalSource {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut progress = self.load_progress();
+        self.write_progress(&mut progress, item_id, position, duration);
+        self.save_progress(&progress);
+    }
+
+    /// 在已加载的进度表上改一条（调用方负责 `progress_gate` 与落盘）。
+    /// `put_progress` 与 `set_watched` 的整剧批量写共用，语义保持一致。
+    fn write_progress(
+        &self,
+        progress: &mut ProgressFile,
+        item_id: &str,
+        position: u64,
+        duration: u64,
+    ) {
         let meta = self.meta_of(item_id);
         let at = now();
         let entry = progress.items.entry(item_id.to_string()).or_default();
@@ -656,7 +669,6 @@ impl LocalSource {
             entry.episode = meta.episode;
             entry.poster = meta.poster;
         }
-        self.save_progress(&progress);
     }
 
     /// 条目的展示信息（进度表里冗余一份，读记录时不用再扫盘）。
@@ -770,7 +782,8 @@ impl LocalSource {
                 (position as f64 / duration as f64).clamp(0.0, 1.0)
             },
             is_favorite: false,
-            is_watched: None,
+            // 看完 → Some(true)，否则 None（不发 Some(false)）；进度已读过，不再加 IO。
+            is_watched: finished_entry(&progress, &film.rel).then_some(true),
             overview: film.meta.overview.clone(),
             resolution: resolution_label(&film.rel),
             last_played,
@@ -826,7 +839,8 @@ impl LocalSource {
             runtime_seconds: None,
             progress: progress_ratio,
             is_favorite: false,
-            is_watched: None,
+            // 整部剧看完（每集 ≥95%）且至少有一集才标已看；复用上面的计数。
+            is_watched: (!episodes.is_empty() && watched == episodes.len()).then_some(true),
             overview: show.meta.overview.clone(),
             resolution: None,
             last_played,
@@ -869,7 +883,9 @@ impl LocalSource {
                 watched as f64 / season.episodes.len() as f64
             },
             is_favorite: false,
-            is_watched: None,
+            // 整季看完才标已看，口径与剧集一致；复用上面的计数。
+            is_watched: (!season.episodes.is_empty() && watched == season.episodes.len())
+                .then_some(true),
             overview: None,
             resolution: None,
             last_played: None,
@@ -915,7 +931,8 @@ impl LocalSource {
                 (position as f64 / duration as f64).clamp(0.0, 1.0)
             },
             is_favorite: false,
-            is_watched: None,
+            // 单集与电影同口径：看完 → Some(true)，否则 None。
+            is_watched: finished_entry(&progress, &episode.rel).then_some(true),
             overview: episode
                 .meta
                 .overview
@@ -1345,6 +1362,12 @@ impl MediaSource for LocalSource {
                 .find(|e| !finished_entry(&progress, &e.rel))
                 .or_else(|| season.episodes.first())
                 .map(|e| format!("f/{}", encode_id(&e.rel)));
+            // 整季看完（每集 ≥95%）且至少有一集：与列表项同口径，进度只读这一次。
+            let all_watched = !season.episodes.is_empty()
+                && season
+                    .episodes
+                    .iter()
+                    .all(|e| finished_entry(&progress, &e.rel));
             return Ok(MediaDetail {
                 id: item_id.to_string(),
                 title: format!("{} · 第 {} 季", show.title, season.number),
@@ -1369,7 +1392,7 @@ impl MediaSource for LocalSource {
                 single_child_id: None,
                 parent_id: Some(format!("d/{}", encode_id(&show.rel))),
                 is_favorite: None,
-                is_watched: None,
+                is_watched: all_watched.then_some(true),
                 tmdb_id: show.meta.tmdb_id.clone(),
                 imdb_id: show.meta.imdb_id.clone(),
             });
@@ -1380,6 +1403,13 @@ impl MediaSource for LocalSource {
             let play = self
                 .next_episode(show)
                 .map(|e| format!("f/{}", encode_id(&e.rel)));
+            // 整部剧看完（每集 ≥95%）且至少有一集：与列表项同口径，进度只读一次。
+            let progress = self.load_progress();
+            let all_watched = show
+                .seasons
+                .iter()
+                .flat_map(|s| s.episodes.iter())
+                .all(|e| finished_entry(&progress, &e.rel));
             return Ok(MediaDetail {
                 id: item_id.to_string(),
                 title: show.title.clone(),
@@ -1405,7 +1435,7 @@ impl MediaSource for LocalSource {
                     .then(|| format!("d/{}@{}", encode_id(&show.rel), show.seasons[0].number)),
                 parent_id: None,
                 is_favorite: None,
-                is_watched: None,
+                is_watched: (episodes > 0 && all_watched).then_some(true),
                 tmdb_id: show.meta.tmdb_id.clone(),
                 imdb_id: show.meta.imdb_id.clone(),
             });
@@ -1454,13 +1484,43 @@ impl MediaSource for LocalSource {
     }
 
     fn set_watched(&self, item_id: &str, watched: bool) -> Result<()> {
-        let (_, duration) = self.position_of(item_id);
-        if watched {
-            // 还不知道时长（没播过）就记个 1 秒，至少能进「看过」。
-            self.put_progress(item_id, duration.max(1), duration.max(1));
+        // 剧 / 季（d/…）：标记要落到每一集的进度上——「已看」推导只看集级
+        // f/… 条目，只写 d/… 自身的话标了也不亮。电影 / 单集仍写条目自身。
+        let episodes: Vec<&Episode> = if let Some((_show, season)) = self.season_by_id(item_id) {
+            season.episodes.iter().collect()
+        } else if let Some(show) = self.show_by_id(item_id) {
+            show.seasons
+                .iter()
+                .flat_map(|s| s.episodes.iter())
+                .collect()
         } else {
-            self.put_progress(item_id, 0, duration.max(1));
+            let (_, duration) = self.position_of(item_id);
+            if watched {
+                // 还不知道时长（没播过）就记个 1 秒，至少能进「看过」。
+                self.put_progress(item_id, duration.max(1), duration.max(1));
+            } else {
+                self.put_progress(item_id, 0, duration.max(1));
+            }
+            return Ok(());
+        };
+
+        // 整剧 / 整季只读一次、写回一次进度文件；与上报共用 progress_gate。
+        let _guard = self
+            .progress_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut progress = self.load_progress();
+        for episode in episodes {
+            let key = format!("f/{}", encode_id(&episode.rel));
+            // 已知时长就保留（取消标记也不清）；没播过的记 1 秒，1/1 即 100%。
+            let duration = progress.items.get(&key).map(|e| e.duration).unwrap_or(0);
+            if watched {
+                self.write_progress(&mut progress, &key, duration.max(1), duration.max(1));
+            } else {
+                self.write_progress(&mut progress, &key, 0, duration.max(1));
+            }
         }
+        self.save_progress(&progress);
         Ok(())
     }
 
@@ -3198,8 +3258,9 @@ mod tests {
             .unwrap();
         let episode_id = episodes.items[0].id.clone();
         single.report_progress(&episode_id, 90, 600).unwrap();
-        // 详情页给剧点「已观看」写的是 d/<剧>，没有 @集号。
-        single.set_watched(&show.id, true).unwrap();
+        // 旧版本的剧级「已观看」标记（d/<剧>，没有 @集号）：现在 set_watched
+        // 写集层级，但老进度文件里可能还有这种条目，迁移要保住并补前缀。
+        single.put_progress("d/某剧", 1, 1);
         // 一条文件早已删掉的老记录，迁移后不该继续留在记录里。
         single.put_progress("f/已经删掉.mkv", 10, 20);
 
@@ -3472,8 +3533,9 @@ mod tests {
         multi
             .report_progress(&episodes.items[0].id, 120, 600)
             .unwrap();
-        // 剧级「已观看」：d/<剧>，没有 @集号。
-        multi.set_watched(&show.id, true).unwrap();
+        // 旧版本的剧级「已观看」标记（d/<剧>，没有 @集号）：现在 set_watched
+        // 写集层级，但老进度文件里可能还有这种条目，迁移要保住并剥前缀。
+        multi.put_progress("d/剧一", 1, 1);
         let other = page
             .items
             .iter()
@@ -3769,6 +3831,373 @@ mod tests {
             error.to_string().contains("文件不存在"),
             "删掉的 ISO 不能继续返回原盘地址：{error}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // —— 本地库「已观看」推导与标记 ——
+
+    /// 直接读源自己的进度文件（测试断言写入内容用）。
+    fn read_progress(source: &LocalSource) -> ProgressFile {
+        let path = source.progress_file().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// 在列表结果里按 id 查 `is_watched`（UI 消费角标同款：重拉列表再查）。
+    fn watched_of(items: &[MediaItem], id: &str) -> Option<bool> {
+        items.iter().find(|i| i.id == id).and_then(|i| i.is_watched)
+    }
+
+    /// 从进度文件读某集条目的 (position, duration)。
+    fn episode_progress(source: &LocalSource, rel: &str) -> (u64, u64) {
+        let progress = read_progress(source);
+        let key = format!("f/{}", encode_id(rel));
+        let entry = &progress.items[&key];
+        (entry.position, entry.duration)
+    }
+
+    #[test]
+    fn film_and_episode_list_items_report_watched() {
+        let root = temp_root("watched-film-episode");
+        touch(&root.join("电影甲.mkv"));
+        touch(&root.join("电影乙.mkv"));
+        touch(&root.join("一部剧/Season 01/S01E01.mkv"));
+        touch(&root.join("一部剧/Season 01/S01E02.mkv"));
+
+        let source = make_source(&root);
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        let film_a = page
+            .items
+            .iter()
+            .find(|i| i.title == "电影甲")
+            .unwrap()
+            .id
+            .clone();
+        let film_b = page
+            .items
+            .iter()
+            .find(|i| i.title == "电影乙")
+            .unwrap()
+            .id
+            .clone();
+
+        // 无进度 → None（不发 Some(false)）。
+        assert_eq!(watched_of(&page.items, &film_a), None);
+        assert_eq!(watched_of(&page.items, &film_b), None);
+
+        // 恰好 95% 算看完；94% 不算。
+        source.report_progress(&film_a, 95, 100).unwrap();
+        source.report_progress(&film_b, 94, 100).unwrap();
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&page.items, &film_a), Some(true));
+        assert_eq!(watched_of(&page.items, &film_b), None);
+
+        // 单集与电影同口径。
+        let show = page
+            .items
+            .iter()
+            .find(|i| i.kind == MediaKind::Series)
+            .unwrap();
+        let episodes = source
+            .children(&show.id, 1, 60, &ListQuery::default())
+            .unwrap();
+        let ep1 = episodes.items[0].id.clone();
+        let ep2 = episodes.items[1].id.clone();
+        assert!(episodes.items.iter().all(|i| i.is_watched.is_none()));
+        source.report_progress(&ep1, 100, 100).unwrap();
+        source.report_progress(&ep2, 50, 100).unwrap();
+        let episodes = source
+            .children(&show.id, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&episodes.items, &ep1), Some(true));
+        assert_eq!(watched_of(&episodes.items, &ep2), None);
+
+        // 回归：detail() 电影 / 单集的行为与之前一致。
+        assert_eq!(source.detail(&film_a).unwrap().is_watched, Some(true));
+        assert_eq!(source.detail(&film_b).unwrap().is_watched, None);
+        assert_eq!(source.detail(&ep1).unwrap().is_watched, Some(true));
+        assert_eq!(source.detail(&ep2).unwrap().is_watched, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn show_and_season_items_report_watched() {
+        let root = temp_root("watched-show-season");
+        touch(&root.join("两季剧/Season 01/S01E01.mkv"));
+        touch(&root.join("两季剧/Season 01/S01E02.mkv"));
+        touch(&root.join("两季剧/Season 02/S02E01.mkv"));
+
+        let source = make_source(&root);
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        let show = page
+            .items
+            .iter()
+            .find(|i| i.kind == MediaKind::Series)
+            .unwrap();
+        let show_id = show.id.clone();
+        // 什么都没看 → None。
+        assert_eq!(show.is_watched, None);
+
+        let seasons = source
+            .children(&show_id, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(seasons.total, 2);
+        let s1 = seasons
+            .items
+            .iter()
+            .find(|i| i.season_number == Some(1))
+            .unwrap()
+            .id
+            .clone();
+        let s2 = seasons
+            .items
+            .iter()
+            .find(|i| i.season_number == Some(2))
+            .unwrap()
+            .id
+            .clone();
+        assert!(seasons.items.iter().all(|i| i.is_watched.is_none()));
+
+        let eps1 = source.children(&s1, 1, 60, &ListQuery::default()).unwrap();
+        let e11 = eps1.items[0].id.clone();
+        let e12 = eps1.items[1].id.clone();
+
+        // 差一集：第 1 季没看完 → 季 None；剧更没有。
+        source.report_progress(&e11, 100, 100).unwrap();
+        source.report_progress(&e12, 50, 100).unwrap();
+        let seasons = source
+            .children(&show_id, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&seasons.items, &s1), None);
+
+        // 第 1 季全看完 → 季 Some(true)；剧还差第 2 季一集，仍 None。
+        source.report_progress(&e12, 100, 100).unwrap();
+        let seasons = source
+            .children(&show_id, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&seasons.items, &s1), Some(true));
+        assert_eq!(watched_of(&seasons.items, &s2), None);
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&page.items, &show_id), None);
+
+        // 第 2 季也看完 → 季与剧都 Some(true)。
+        let eps2 = source.children(&s2, 1, 60, &ListQuery::default()).unwrap();
+        source.report_progress(&eps2.items[0].id, 95, 100).unwrap();
+        let seasons = source
+            .children(&show_id, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&seasons.items, &s2), Some(true));
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&page.items, &show_id), Some(true));
+
+        // detail() 的季 / 剧与列表同口径。
+        assert_eq!(source.detail(&s1).unwrap().is_watched, Some(true));
+        assert_eq!(source.detail(&s2).unwrap().is_watched, Some(true));
+        assert_eq!(source.detail(&show_id).unwrap().is_watched, Some(true));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn show_without_episodes_is_never_watched() {
+        let root = temp_root("watched-empty");
+        touch(&root.join("一部电影.mkv"));
+
+        let mut source = make_source(&root);
+        // 扫描不会产出没有集的剧，但推导不能把它们误判成已看（空集 all 为 true）。
+        source.index.shows.push(Show {
+            rel: "空剧".into(),
+            title: "空剧".into(),
+            year: None,
+            seasons: Vec::new(),
+            meta: Scrape::default(),
+        });
+        source.index.shows.push(Show {
+            rel: "两季空剧".into(),
+            title: "两季空剧".into(),
+            year: None,
+            seasons: vec![
+                Season {
+                    number: 1,
+                    episodes: Vec::new(),
+                },
+                Season {
+                    number: 2,
+                    episodes: Vec::new(),
+                },
+            ],
+            meta: Scrape::default(),
+        });
+
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        let empty_show = page.items.iter().find(|i| i.title == "空剧").unwrap();
+        assert_eq!(empty_show.is_watched, None);
+        let two_empty = page
+            .items
+            .iter()
+            .find(|i| i.title == "两季空剧")
+            .unwrap()
+            .id
+            .clone();
+
+        // 多季全空 → 季条目也是 None。
+        let seasons = source
+            .children(&two_empty, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(seasons.total, 2);
+        assert!(seasons.items.iter().all(|i| i.is_watched.is_none()));
+
+        // detail() 同样给 None。
+        assert_eq!(source.detail(&empty_show.id).unwrap().is_watched, None);
+        assert_eq!(source.detail(&two_empty).unwrap().is_watched, None);
+        for season in &seasons.items {
+            assert_eq!(source.detail(&season.id).unwrap().is_watched, None);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_watched_marks_and_unmarks_every_episode() {
+        let root = temp_root("watched-set");
+        touch(&root.join("一部电影.mkv"));
+        touch(&root.join("两季剧/Season 01/S01E01.mkv"));
+        touch(&root.join("两季剧/Season 01/S01E02.mkv"));
+        touch(&root.join("两季剧/Season 02/S02E01.mkv"));
+
+        let source = make_source(&root);
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        let film = page
+            .items
+            .iter()
+            .find(|i| i.kind == MediaKind::Movie)
+            .unwrap()
+            .id
+            .clone();
+        let show_id = page
+            .items
+            .iter()
+            .find(|i| i.kind == MediaKind::Series)
+            .unwrap()
+            .id
+            .clone();
+        let seasons = source
+            .children(&show_id, 1, 60, &ListQuery::default())
+            .unwrap();
+        let s1 = seasons
+            .items
+            .iter()
+            .find(|i| i.season_number == Some(1))
+            .unwrap()
+            .id
+            .clone();
+        let s2 = seasons
+            .items
+            .iter()
+            .find(|i| i.season_number == Some(2))
+            .unwrap()
+            .id
+            .clone();
+
+        // 第 1 季第 1 集先有点进度：验证取消标记保留时长、只清位置。
+        let eps1 = source.children(&s1, 1, 60, &ListQuery::default()).unwrap();
+        let e11 = eps1.items[0].id.clone();
+        source.report_progress(&e11, 120, 600).unwrap();
+
+        // 标记整部剧：每一集都写满（没播过的记 1 秒），写的是集级 f/ 条目。
+        source.set_watched(&show_id, true).unwrap();
+        assert_eq!(
+            episode_progress(&source, "两季剧/Season 01/S01E01.mkv"),
+            (600, 600),
+            "已知时长的集应写满原时长"
+        );
+        assert_eq!(
+            episode_progress(&source, "两季剧/Season 01/S01E02.mkv"),
+            (1, 1),
+            "没播过的集应记 1 秒即 100%"
+        );
+        assert_eq!(
+            episode_progress(&source, "两季剧/Season 02/S02E01.mkv"),
+            (1, 1)
+        );
+
+        // 列表项随之已看：剧、两季、每一集。
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&page.items, &show_id), Some(true));
+        let seasons = source
+            .children(&show_id, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert!(seasons.items.iter().all(|i| i.is_watched == Some(true)));
+        for season_id in [&s1, &s2] {
+            let episodes = source
+                .children(season_id, 1, 60, &ListQuery::default())
+                .unwrap();
+            assert!(episodes.items.iter().all(|i| i.is_watched == Some(true)));
+        }
+        assert_eq!(source.detail(&show_id).unwrap().is_watched, Some(true));
+
+        // 取消标记：各集进度清零、时长保留，全部回到 None。
+        source.set_watched(&show_id, false).unwrap();
+        assert_eq!(
+            episode_progress(&source, "两季剧/Season 01/S01E01.mkv"),
+            (0, 600),
+            "取消标记只清位置，时长要保留"
+        );
+        assert_eq!(
+            episode_progress(&source, "两季剧/Season 01/S01E02.mkv"),
+            (0, 1)
+        );
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&page.items, &show_id), None);
+        let episodes = source.children(&s1, 1, 60, &ListQuery::default()).unwrap();
+        assert!(episodes.items.iter().all(|i| i.is_watched.is_none()));
+
+        // 只标记第 2 季：不碰第 1 季，剧仍差第 1 季 → None。
+        source.set_watched(&s2, true).unwrap();
+        let episodes = source.children(&s1, 1, 60, &ListQuery::default()).unwrap();
+        assert!(episodes.items.iter().all(|i| i.is_watched.is_none()));
+        let episodes = source.children(&s2, 1, 60, &ListQuery::default()).unwrap();
+        assert!(episodes.items.iter().all(|i| i.is_watched == Some(true)));
+        let page = source
+            .items(LIBRARY_ID, 1, 60, &ListQuery::default())
+            .unwrap();
+        assert_eq!(watched_of(&page.items, &show_id), None);
+        // 取消第 2 季标记 → 复位。
+        source.set_watched(&s2, false).unwrap();
+        assert_eq!(
+            episode_progress(&source, "两季剧/Season 02/S02E01.mkv"),
+            (0, 1)
+        );
+
+        // 回归：电影 / 单集仍写条目自身，行为不变。
+        source.set_watched(&film, true).unwrap();
+        assert_eq!(source.detail(&film).unwrap().is_watched, Some(true));
+        source.set_watched(&film, false).unwrap();
+        assert_eq!(source.detail(&film).unwrap().is_watched, None);
+        source.set_watched(&e11, true).unwrap();
+        assert_eq!(source.detail(&e11).unwrap().is_watched, Some(true));
+        source.set_watched(&e11, false).unwrap();
+        assert_eq!(source.detail(&e11).unwrap().is_watched, None);
 
         let _ = fs::remove_dir_all(&root);
     }
