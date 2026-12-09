@@ -114,6 +114,10 @@ struct LibrariesPage: View {
     @State private var detailId: String?
     /// 详情关掉后 +1：让库网格重拉已加载页（进度 / 收藏会变），筛选和滚动不动。
     @State private var browseRefresh = 0
+    /// 详情关掉后 +1（与 browseRefresh 同处）：重拉各库第一页、只替换首页行的
+    /// items，让首页行角标跟着标记 / 取消更新（技术方案 §4.4-4 / D7）；
+    /// hero / 滚动位置 / 继续观看不动。
+    @State private var sectionsRefresh = 0
     /// 截图巡检：`DVPLAYER_HERO_HOVER=1` 强制显示横幅左右箭头（平时只在悬停时出现）。
     @State private var heroHovering =
         ProcessInfo.processInfo.environment["DVPLAYER_HERO_HOVER"] == "1"
@@ -212,6 +216,7 @@ struct LibrariesPage: View {
                 DetailPage(itemId: detailId, onBack: {
                     self.detailId = nil
                     self.browseRefresh &+= 1
+                    self.sectionsRefresh &+= 1
                 })
                 // 换片时重建：否则会沿用上一部上溯后的 resolvedId。
                 .id(detailId)
@@ -223,6 +228,13 @@ struct LibrariesPage: View {
         // 只按 core 是否为空重载，会先画出一个空首页，之后 libraries 到了也不再拉。
         .task(id: "\(state.scope)|\(state.core == nil)|\(state.libraries.count)|\(state.homeRefreshSerial)|\(state.homeLibraryRevision)") {
             await load()
+        }
+        // 从详情页返回（sectionsRefresh 递增）：重拉各库第一页、只替换首页行的
+        // items，角标跟着标记 / 取消更新（技术方案 §4.4-4 / D7）。
+        // 首次出现（token 0）跳过——初次加载归上面的 load() 管。
+        .task(id: sectionsRefresh) {
+            guard sectionsRefresh > 0 else { return }
+            await refreshSections()
         }
         .sheet(isPresented: $managingLibraries) {
             MyMediaSheet(scope: state.scope, isAll: isAll) { library, title in
@@ -1126,7 +1138,8 @@ struct LibrariesPage: View {
                 Caption(text: "这个库里还没有条目。", size: 12.5)
             } else {
                 HorizontalRow(items: section.items, itemWidth: 176) { item in
-                    PosterCard(item: item, width: 160) {
+                    // 首页每库行开「已看」角标（技术方案 §4.4-2 / D6）。
+                    PosterCard(item: item, width: 160, showsWatchedBadge: true) {
                         open(item)
                     }
                 }
@@ -1268,6 +1281,45 @@ struct LibrariesPage: View {
                                             title: section.title,
                                             isLibrary: true)
             }
+        }
+    }
+
+    /// 从详情页返回：重拉各库第一页，只替换首页行的 items（hero / 滚动位置 /
+    /// 继续观看不动；技术方案 §4.4-4 / D7）。取法与 load() 同款：addedQuery +
+    /// 各库并发（核心列表闸门限 2 路）；单库失败保留该库旧数据。
+    private func refreshSections() async {
+        guard let core = state.core, !sections.isEmpty else { return }
+        let scopeKey = isAll ? "all" : state.scope
+        let generation = state.connectionSerial
+        let targets = sections
+        // 首页每行默认按「添加时间」倒序，与 load() 一致。
+        let addedQuery = ListQuery(sort: "added", descending: true)
+
+        let pages = await withTaskGroup(of: (Int, Paged<MediaItem>?).self) { group in
+            for (index, section) in targets.enumerated() {
+                group.addTask {
+                    (index, try? await core.items(section.library.id, pageSize: 12,
+                                                  query: addedQuery))
+                }
+            }
+            var result = [Paged<MediaItem>?](repeating: nil, count: targets.count)
+            for await (index, page) in group {
+                result[index] = page
+            }
+            return result
+        }
+
+        // 等待期间换了范围 / 重连 / 行结构变了（顶栏刷新会整包重建 sections）：
+        // 这批结果是旧的，直接丢掉。
+        guard !Task.isCancelled, loadedScopeKey == scopeKey,
+              state.connectionSerial == generation,
+              sections.count == targets.count else { return }
+
+        for index in targets.indices {
+            // 取成功就替换（空页也替换，与 BrowsePage.refreshLoadedPages 的
+            // 容错一致）；try? 失败的库保留旧数据。
+            guard index < pages.count, let page = pages[index] else { continue }
+            sections[index].items = page.items
         }
     }
 

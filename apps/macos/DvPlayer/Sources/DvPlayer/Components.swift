@@ -84,6 +84,9 @@ struct PosterCard: View {
 
     let item: MediaItem
     var width: CGFloat
+    /// 是否显示「已看」角标：只有首页每库行与库内 Grid 打开（技术方案 §4.4 / D6）；
+    /// 搜索页 / 观看记录页 / 详情页相关推荐等调用点不传。
+    var showsWatchedBadge: Bool = false
     var onTap: () -> Void
 
     // v3：分辨率角标撤了——海报墙的主角是画面，参数留给详情页。
@@ -112,6 +115,24 @@ struct PosterCard: View {
                             .background(Color.black.opacity(0.45),
                                         in: RoundedRectangle(cornerRadius: 5))
                             .padding(8)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    // 「已看」角标：样式照抄详情页选集卡（技术方案 §4.4 / §4.6），
+                    // 只在首页每库行与库内 Grid 打开；isWatched 为 nil 一律不显示。
+                    if showsWatchedBadge, item.isWatched == true {
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("已看")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.successOnImage)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Theme.onImageBadgeBg,
+                                    in: RoundedRectangle(cornerRadius: Theme.radiusBadge))
+                        .padding(6)
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
