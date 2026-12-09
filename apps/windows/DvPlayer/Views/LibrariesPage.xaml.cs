@@ -839,22 +839,37 @@ public partial class LibrariesPage : Page
                     {
                         var items = pages.FirstOrDefault(page => page.Library.Id == card.Id)?.Items
                                     ?? new List<MediaItemDto>();
-                        var paths = LibraryCollagePolicy.SelectArtwork(items.Select(item =>
-                            ((string?)item.Kind, item.PosterPath, item.BackdropPath)));
+                        var needs = LibraryCollageOptions.ArtworkNeeds(options.Style);
+                        var candidates = items.Select(item =>
+                            ((string?)item.Kind, item.PosterPath, item.BackdropPath)).ToList();
+                        var posters = LibraryCollagePolicy.SelectPosters(candidates,
+                            Math.Max(1, needs.Posters));
+                        var backdrops = LibraryCollagePolicy.SelectBackdrops(candidates,
+                            Math.Max(1, needs.Backdrops));
                         var title = BaseLibraryTitle(card.Title, card.SourceId);
-                        var key = LibraryCollagePolicy.Fingerprint("wall-v2-630x330", fingerprint,
-                            card.Id, title, options.Style, System.Text.Json.JsonSerializer.Serialize(paths));
+                        var key = LibraryCollagePolicy.Fingerprint("wall-v3-600x300", fingerprint,
+                            card.Id, title, options.Style,
+                            System.Text.Json.JsonSerializer.Serialize(posters),
+                            System.Text.Json.JsonSerializer.Serialize(backdrops));
                         var collage = Services.LibraryCollage.Cached(key);
-                        if (collage is null && paths.Count > 0)
+                        if (collage is null && (posters.Count > 0 || backdrops.Count > 0))
                         {
-                            var images = await Task.WhenAll(paths.Select(path =>
-                                    PosterLoader.LoadScopedAsync(path, 240, core, fingerprint)))
+                            var posterTask = Task.WhenAll(posters.Select(path =>
+                                PosterLoader.LoadScopedAsync(path, 240, core, fingerprint)));
+                            var backdropTask = Task.WhenAll(backdrops.Select(path =>
+                                PosterLoader.LoadScopedAsync(path, 240, core, fingerprint)));
+                            await Task.WhenAll(posterTask, backdropTask)
                                 .WaitAsync(cancellation).ConfigureAwait(true);
                             if (!Current()) return;
-                            var valid = images.OfType<BitmapSource>().ToList();
-                            collage = Services.LibraryCollage.Compose(valid, title, options.Style);
-                            if (collage is not null && valid.Count == paths.Count)
+                            var validPosters = posterTask.Result.OfType<BitmapSource>().ToList();
+                            var validBackdrops = backdropTask.Result.OfType<BitmapSource>().ToList();
+                            collage = Services.LibraryCollage.Compose(validPosters, validBackdrops,
+                                title, options.Style);
+                            if (collage is not null && validPosters.Count == posters.Count &&
+                                validBackdrops.Count == backdrops.Count)
+                            {
                                 Services.LibraryCollage.Remember(key, collage);
+                            }
                         }
                         if (collage is not null && Current())
                         {

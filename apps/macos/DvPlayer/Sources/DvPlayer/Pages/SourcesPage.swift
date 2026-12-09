@@ -768,7 +768,7 @@ struct SourcesPage: View {
                         Text("海报墙风格")
                             .font(.system(size: 13))
                             .foregroundStyle(Theme.text)
-                        Text("斜切是横条斜切；斜铺是整屏倾斜铺排")
+                        Text("17 款构图，按服务器分别保存")
                             .font(.system(size: 11.5))
                             .foregroundStyle(Theme.faint)
                     }

@@ -1189,7 +1189,10 @@ public partial class SourcesPage : Page
     {
         var options = AppServices.Instance.Settings.CollageFor(sourceId);
         LibraryCollageSwitch.IsChecked = options.Enabled;
-        LibraryCollageStyleBox.SelectedIndex = options.Style == LibraryCollageOptions.Tilt ? 1 : 0;
+        var selected = LibraryCollageStyleBox.Items.OfType<ComboBoxItem>()
+            .FirstOrDefault(item => string.Equals(item.Tag as string, options.Style,
+                StringComparison.Ordinal));
+        LibraryCollageStyleBox.SelectedItem = selected ?? LibraryCollageStyleBox.Items[0];
     }
 
     private void SaveCollageOptions(AppSettings settings, string sourceId)

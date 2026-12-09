@@ -40,8 +40,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                .split(separator: ",").map(String.init) {
             let style = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST_STYLE"] ?? "slice"
             let title = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST_TITLE"] ?? "电影"
-            _ = LibraryCoverStore.renderTest(imagePaths: paths, title: title,
-                                             style: style, to: out)
+            let backdropPaths = ProcessInfo.processInfo
+                .environment["DVPLAYER_COVER_TEST_BACKDROPS"]?
+                .split(separator: ",").map(String.init) ?? []
+            _ = LibraryCoverStore.renderTest(imagePaths: paths, backdropPaths: backdropPaths,
+                                             title: title, style: style, to: out)
             NSApp.terminate(nil)
             return
         }

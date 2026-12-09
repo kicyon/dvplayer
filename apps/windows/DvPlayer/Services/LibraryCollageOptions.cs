@@ -10,6 +10,31 @@ public sealed record LibraryCollageOptions
 {
     public const string Slice = "slice";
     public const string Tilt = "tilt";
+    public const string CinemaGallery = "cinemaGallery";
+    public const string DiagonalHero = "diagonalHero";
+    public const string AuroraFan = "auroraFan";
+    public const string CinemaSlash = "cinemaSlash";
+    public const string EditorialCinema = "editorialCinema";
+    public const string InfinityWall = "infinityWall";
+    public const string VintageFilm = "vintageFilm";
+    public const string MirrorCinema = "mirrorCinema";
+    public const string TripleScreen = "tripleScreen";
+    public const string MemoryAlbum = "memoryAlbum";
+    public const string ComicPanels = "comicPanels";
+    public const string CollectorStack = "collectorStack";
+    public const string HexaMosaic = "hexaMosaic";
+    public const string OrbitCinema = "orbitCinema";
+    public const string IsometricGrid = "isometricGrid";
+
+    public static readonly IReadOnlyList<(string Id, string Label)> Styles = new[]
+    {
+        (Slice, "斜切色幕"), (Tilt, "经典斜影"), (CinemaGallery, "光影长廊"),
+        (DiagonalHero, "锋芒"), (AuroraFan, "流光叠影"), (CinemaSlash, "银幕裂变"),
+        (EditorialCinema, "电影杂志"), (InfinityWall, "无限长廊"), (VintageFilm, "胶片时代"),
+        (MirrorCinema, "镜面影院"), (TripleScreen, "三联巨幕"), (MemoryAlbum, "时光相册"),
+        (ComicPanels, "漫画分镜"), (CollectorStack, "典藏书架"), (HexaMosaic, "蜂巢万象"),
+        (OrbitCinema, "星环影院"), (IsometricGrid, "等距画廊"),
+    };
 
     /// <summary>默认开启：参考图就是「左侧色块 + 库名 + 右侧斜切海报拼贴」，
     /// 关掉只能退回三格海报。用户显式设过 false 仍然生效。</summary>
@@ -19,8 +44,37 @@ public sealed record LibraryCollageOptions
     public string Style
     {
         get => _style;
-        init => _style = string.Equals(value, Tilt, StringComparison.OrdinalIgnoreCase) ? Tilt : Slice;
+        init => _style = NormalizeStyle(value);
     }
+
+    public static string NormalizeStyle(string? value)
+    {
+        var match = Styles.FirstOrDefault(item =>
+            string.Equals(item.Id, value, StringComparison.OrdinalIgnoreCase));
+        return match.Id ?? Slice;
+    }
+
+    public static (int Posters, int Backdrops) ArtworkNeeds(string? style) =>
+        NormalizeStyle(style) switch
+        {
+            Tilt or Slice => (9, 0),
+            CinemaGallery => (6, 2),
+            DiagonalHero => (1, 1),
+            AuroraFan => (0, 4),
+            CinemaSlash => (6, 0),
+            EditorialCinema => (6, 2),
+            InfinityWall => (8, 0),
+            VintageFilm => (5, 3),
+            MirrorCinema => (6, 0),
+            TripleScreen => (3, 1),
+            MemoryAlbum => (0, 7),
+            ComicPanels => (1, 6),
+            CollectorStack => (8, 2),
+            HexaMosaic => (21, 3),
+            OrbitCinema => (7, 6),
+            IsometricGrid => (0, 20),
+            _ => (9, 0),
+        };
 }
 
 internal static class LibraryCollagePolicy
@@ -40,14 +94,24 @@ internal static class LibraryCollagePolicy
         }
     }
 
-    public static IReadOnlyList<string> SelectArtwork(
-        IEnumerable<(string? Kind, string? Poster, string? Backdrop)> items) =>
+    public static IReadOnlyList<string> SelectPosters(
+        IEnumerable<(string? Kind, string? Poster, string? Backdrop)> items, int limit) =>
         items.OrderByDescending(item => string.Equals(item.Kind, "movie", StringComparison.OrdinalIgnoreCase))
-            .Select(item => string.IsNullOrWhiteSpace(item.Poster) ? item.Backdrop : item.Poster)
+            .Select(item => item.Poster)
             .Where(path => !string.IsNullOrWhiteSpace(path))
             .Cast<string>()
             .Distinct(StringComparer.Ordinal)
-            .Take(8)
+            .Take(limit)
+            .ToArray();
+
+    public static IReadOnlyList<string> SelectBackdrops(
+        IEnumerable<(string? Kind, string? Poster, string? Backdrop)> items, int limit) =>
+        items.OrderByDescending(item => string.Equals(item.Kind, "movie", StringComparison.OrdinalIgnoreCase))
+            .Select(item => item.Backdrop)
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Cast<string>()
+            .Distinct(StringComparer.Ordinal)
+            .Take(limit)
             .ToArray();
 
     public static string Fingerprint(params string?[] parts) =>

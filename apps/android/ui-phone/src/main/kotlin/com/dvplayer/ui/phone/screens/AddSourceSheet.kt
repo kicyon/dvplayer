@@ -753,7 +753,7 @@ fun AddSourceSheet(
                             Column(Modifier.weight(1f)) {
                                 Text("海报墙风格", style = DvType.Caption, color = p.text)
                                 Text(
-                                    "斜切是横条斜切；斜铺是整屏倾斜铺排",
+                                    "17 款构图，按服务器分别保存",
                                     style = DvType.Micro,
                                     color = p.faint,
                                 )

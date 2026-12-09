@@ -3,9 +3,29 @@ package com.dvplayer.ui.phone.data
 import java.text.BreakIterator
 import java.util.Locale
 
-enum class LibraryCollageStyle(val storedValue: String, val label: String) {
-    Slice("slice", "斜切海报墙"),
-    Tilt("tilt", "斜铺海报墙");
+enum class LibraryCollageStyle(
+    val storedValue: String,
+    val label: String,
+    val posterCount: Int,
+    val backdropCount: Int,
+) {
+    Slice("slice", "斜切色幕", 9, 0),
+    Tilt("tilt", "经典斜影", 9, 0),
+    CinemaGallery("cinemaGallery", "光影长廊", 6, 2),
+    DiagonalHero("diagonalHero", "锋芒", 1, 1),
+    AuroraFan("auroraFan", "流光叠影", 0, 4),
+    CinemaSlash("cinemaSlash", "银幕裂变", 6, 0),
+    EditorialCinema("editorialCinema", "电影杂志", 6, 2),
+    InfinityWall("infinityWall", "无限长廊", 8, 0),
+    VintageFilm("vintageFilm", "胶片时代", 5, 3),
+    MirrorCinema("mirrorCinema", "镜面影院", 6, 0),
+    TripleScreen("tripleScreen", "三联巨幕", 3, 1),
+    MemoryAlbum("memoryAlbum", "时光相册", 0, 7),
+    ComicPanels("comicPanels", "漫画分镜", 1, 6),
+    CollectorStack("collectorStack", "典藏书架", 8, 2),
+    HexaMosaic("hexaMosaic", "蜂巢万象", 21, 3),
+    OrbitCinema("orbitCinema", "星环影院", 7, 6),
+    IsometricGrid("isometricGrid", "等距画廊", 0, 20);
 
     companion object {
         fun fromStored(value: String?): LibraryCollageStyle =
@@ -29,13 +49,15 @@ internal data class LibraryCoverKey(
     val libraryId: String,
     val title: String,
     val style: LibraryCollageStyle,
-    val arts: List<String>,
+    val posters: List<String>,
+    val backdrops: List<String>,
     val revision: Int,
     val refreshGeneration: Int,
+    val templateVersion: Int = 3,
 )
 
-internal fun collageArtPaths(paths: List<String>): List<String> =
-    paths.asSequence().filter(String::isNotBlank).distinct().take(8).toList()
+internal fun collageArtPaths(paths: List<String>, limit: Int): List<String> =
+    paths.asSequence().filter(String::isNotBlank).distinct().take(limit).toList()
 
 /**
  * Plex 统一回退图判据（三端同一口径）：「拼贴未启用 + plex」才显示品牌回退图。
