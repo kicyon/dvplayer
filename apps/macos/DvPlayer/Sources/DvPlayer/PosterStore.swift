@@ -58,9 +58,10 @@ actor PosterStore {
     /// `width` 是显示宽度（像素，0 = 按用途默认）。缓存键带宽度：
     /// 同一张海报的网格缩略图和详情大图各存一份，不会互相顶掉。
     func image(path: String?, core: Core?, proxy: String? = nil,
-               width: Int = 0) async -> NSImage? {
+               width: Int = 0, cacheNamespace: String = "", persist: Bool = true) async -> NSImage? {
         guard let path, !path.isEmpty else { return nil }
-        let key = width > 0 ? "\(width):\(path)" : path
+        let imageKey = width > 0 ? "\(width):\(path)" : path
+        let key = cacheNamespace.isEmpty ? imageKey : "\(cacheNamespace)|\(imageKey)"
 
         if let cached = memory.object(forKey: key as NSString) {
             return cached
@@ -71,7 +72,7 @@ actor PosterStore {
         }
 
         let task = Task<NSImage?, Never> { [directory] in
-            if let disk = NSImage(contentsOf: directory.appendingPathComponent(Self.fileName(key))) {
+            if persist, let disk = NSImage(contentsOf: directory.appendingPathComponent(Self.fileName(key))) {
                 return disk
             }
 
@@ -118,8 +119,10 @@ actor PosterStore {
                         continue
                     }
                     // 先写临时文件再改名：下载中断不会留下半张坏图（一直空白）。
-                    try? data.write(to: directory.appendingPathComponent(Self.fileName(key)),
-                                    options: .atomic)
+                    if persist {
+                        try? data.write(to: directory.appendingPathComponent(Self.fileName(key)),
+                                        options: .atomic)
+                    }
                     return image
                 } catch {
                     NSLog("[DvPlayer] 海报加载失败 \(path)：\(error.localizedDescription)")

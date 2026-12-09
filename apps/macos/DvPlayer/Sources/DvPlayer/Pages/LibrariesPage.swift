@@ -48,6 +48,38 @@ private struct HeroArtwork {
     var backdrop: NSImage?
 }
 
+/// Hero 视差层：只观察滚动偏移（不读页面其它状态）。
+///
+/// 横幅「钉」在视口顶部（偏移抵消滚动），下面那块不透明内容滚上来盖住它——
+/// 背景相对内容的速度是 0（比内容慢），加一点点放大让画面不至于死板。
+private struct ParallaxStage<Content: View>: View {
+    @ObservedObject var scroll: ScrollMetrics
+    /// 横幅高度：放大进度按它算，不写死像素。
+    let span: CGFloat
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let offset = max(0, min(scroll.offset, span))
+        content
+            // 抵消页面滚动：横幅留在视口顶部，内容从它上面滚过去。
+            .offset(y: scroll.offset)
+            // 轻微放大（1 → 1.06），锚在顶部，放大只会往内容下面长。
+            .scaleEffect(1 + offset / span * 0.06, anchor: .top)
+    }
+}
+
+/// 随滚动淡出的子树：只用在横幅文字块上，图片本身由内容盖住、不淡。
+private struct ScrollFade<Content: View>: View {
+    @ObservedObject var scroll: ScrollMetrics
+    let span: CGFloat
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let offset = max(0, min(scroll.offset, span))
+        content.opacity(1 - min(1, offset / (span * 0.55)))
+    }
+}
+
 struct LibrariesPage: View {
     @EnvironmentObject private var state: AppState
 
@@ -93,6 +125,8 @@ struct LibrariesPage: View {
     @State private var refreshSalt = ""
     /// Hero 详情补齐任务：换源 / 重新加载时取消上一个。
     @State private var heroUpgradeTask: Task<Void, Never>?
+    /// 页面滚动偏移。只喂 hero 视差那个子树，别让整页跟着每帧重建。
+    @StateObject private var heroScroll = ScrollMetrics()
 
     // MARK: - 当前范围
 
@@ -173,39 +207,52 @@ struct LibrariesPage: View {
 
     private var home: some View {
         GeometryReader { geo in
-            PageScroll {
-                LazyVStack(alignment: .leading, spacing: Theme.sectionGap) {
+            let bannerHeight = heroHeight(geo.size.height)
+            PageScroll(observer: heroScroll) {
+                VStack(alignment: .leading, spacing: 0) {
                     if !heroes.isEmpty, let hero = currentHero {
                         // 切帧时文字和图片由同一份 `heroArt` 驱动，整块直接换，
                         // 不做半截动画：不会出现文字先到、图后到。
-                        heroBanner(hero, height: heroHeight(geo.size.height), art: heroArt)
+                        //
+                        // 视差（§6.4）：横幅留在滚动流里（箭头 / 按钮的命中区不动），
+                        // 但比内容慢 0.35 倍往下移——相对内容就是「被往上推」，
+                        // 下面那块不透明底滚上来时自然把横幅盖住。
+                        ParallaxStage(scroll: heroScroll, span: bannerHeight) {
+                            heroBanner(hero, height: bannerHeight, art: heroArt)
+                        }
                     }
 
-                    // 「我的媒体」拼图卡：和 Windows 一样排在横幅和继续观看之间。
-                    if !sections.isEmpty {
-                        librariesBlock
-                    }
+                    // 内容块：不透明页面底色，向上滚时盖住横幅，不是把横幅一起推走。
+                    LazyVStack(alignment: .leading, spacing: Theme.sectionGap) {
+                        // 参考图：hero 下面第一块就是「继续观看」，再是「我的媒体」。
+                        if !continueRecords.isEmpty {
+                            continueBlock
+                        }
 
-                    if !continueRecords.isEmpty {
-                        continueBlock
-                    }
+                        if !sections.isEmpty {
+                            librariesBlock
+                        }
 
-                    ForEach(sections) { section in
-                        sectionBlock(section)
-                    }
+                        ForEach(sections) { section in
+                            sectionBlock(section)
+                        }
 
-                    // 首屏还没内容：连接中 / 正在读库时只留中间的加载动画，
-                    // 不要同时压一张「接入第一个媒体库」的引导卡。
-                    if continueRecords.isEmpty, heroes.isEmpty, sections.isEmpty,
-                       !loading, emptyHint == nil, !awaitingLibraries {
-                        emptyArea
-                            .padding(.top, 24)
+                        // 首屏还没内容：连接中 / 正在读库时只留中间的加载动画，
+                        // 不要同时压一张「接入第一个媒体库」的引导卡。
+                        if continueRecords.isEmpty, heroes.isEmpty, sections.isEmpty,
+                           !loading, emptyHint == nil, !awaitingLibraries {
+                            emptyArea
+                                .padding(.top, 24)
+                        }
                     }
+                    .padding(.top, Theme.sectionGap)
+                    .padding(.leading, state.contentLeading)
+                    .padding(.trailing, Theme.pageMargin)
+                    .padding(.bottom, 48)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // 盖住横幅的那一层：页面底色（和 ShellView 的一致）。
+                    .background(contentBackdrop)
                 }
-                .padding(.leading, state.contentLeading)
-                .padding(.trailing, Theme.pageMargin)
-                .padding(.top, 12)
-                .padding(.bottom, 48)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .overlay(alignment: .center) {
@@ -305,9 +352,22 @@ struct LibrariesPage: View {
         heroArt = finalArt
     }
 
-    /// 横幅高度 ≈ 视口 52%，夹在 320–520（§6.4）。
+    /// 横幅高度 ≈ 视口 58%，夹在 360–560（参考图：hero 占窗口高度一半以上）。
     private func heroHeight(_ viewport: CGFloat) -> CGFloat {
-        min(520, max(320, viewport * 0.52))
+        min(560, max(360, viewport * 0.58))
+    }
+
+    /// 盖住横幅的那层底：页面底色 + 整页氛围渐变（和 ShellView 同一份），
+    /// 滚上来时像一张压上去的卡，同时不丢 v3 的「颜色跟着画面走」。
+    private var contentBackdrop: some View {
+        ZStack {
+            Theme.bg
+            AmbientTint.pageGradient(state.heroTint)
+                .animation(.easeInOut(duration: 0.6), value: state.heroTint)
+        }
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18, topTrailingRadius: 18,
+                                          style: .continuous))
+        .ignoresSafeArea(edges: .bottom)
     }
 
     /// 源已连上、核心就绪，但这一轮的库列表还没读回来（`refresh()` 尚未结束）。
@@ -401,156 +461,57 @@ struct LibrariesPage: View {
     /// 横图铺满要上下裁一截；没有横版图时只有竖海报，被裁成一条竖直窄图，
     /// 每帧都显得怪。海报卡露出来之后，竖图有地方好好显示，横图只管氛围。
     private func heroBanner(_ item: HeroItem, height: CGFloat, art: HeroArtwork) -> some View {
-        // 海报卡高度跟着横幅走，留出上下边距。
-        let posterH = min(height - 56, 300)
-        let posterW = (posterH / 1.5).rounded()
+        // 参考图的版式：没有左侧竖版海报卡，全宽大图 + 左下角文字块。
+        // 标题字号只跟横幅高度走（一个显示层级，不随字数变化）。
+        let titleSize = min(64, max(40, height * 0.125))
+        let englishSize = (titleSize * 0.34).rounded()
 
         return GeometryReader { geo in
             ZStack(alignment: .bottomLeading) {
-            bannerBackdrop(item, backdrop: art.backdrop, poster: art.poster)
-                // 换片 / 同片换了横版图路径时重建取图层：取图失败（override 为 nil）
-                // 宁可显示渐变，也不要回退到上一部片留在 @State 里的图。
-                .id("\(item.id)|\(item.backdrop ?? "")|\(item.poster ?? "")")
+                bannerBackdrop(item, backdrop: art.backdrop, poster: art.poster)
+                    // 换片 / 同片换了横版图路径时重建取图层：取图失败（override 为 nil）
+                    // 宁可显示渐变，也不要回退到上一部片留在 @State 里的图。
+                    .id("\(item.id)|\(item.backdrop ?? "")|\(item.poster ?? "")")
 
-            // 文字压在左半边：海报卡占住左边，文字整体右移。
-            HStack(alignment: .center, spacing: 24) {
-                heroPosterCard(item, width: posterW, height: posterH, image: art.poster)
-                    .id("\(item.id)|\(item.poster ?? "")")
-
-                VStack(alignment: .leading, spacing: 9) {
-                    // kicker：跨源轮播时标注这一帧来自哪台服务器。单源不标（同 Windows）。
-                    if isAll, !item.sourceName.isEmpty {
-                        Text(item.sourceName)
-                            .font(.system(size: 11, weight: .semibold))
-                            .tracking(0.8)
-                            .foregroundStyle(Theme.onAccent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: 5))
-                    }
-
-                    Text(item.title)
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(Theme.onImageText)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-
-                    if let original = item.originalTitle,
-                       !original.isEmpty,
-                       original.caseInsensitiveCompare(item.title) != .orderedSame {
-                        Text(original)
-                            .font(.system(size: 15))
-                            .foregroundStyle(Theme.onImageSecondary)
-                            .lineLimit(1)
-                    }
-
-                    if !item.meta.isEmpty {
-                        Text(item.meta)
-                            .font(.system(size: 14))
-                            .foregroundStyle(Theme.onImageSecondary)
-                    }
-
-                    if !item.chips.isEmpty {
-                        HStack(spacing: 8) {
-                            ForEach(item.chips, id: \.self) { chip in
-                                bannerChip(chip)
-                            }
-                        }
-                    }
-
-                    if let overview = item.overview, !overview.isEmpty {
-                        Text(overview)
-                            .font(.system(size: 13))
-                            .foregroundStyle(Theme.onImageSecondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: 560, alignment: .leading)
-                    }
-
-                    HStack(spacing: 10) {
-                        heroPrimaryButton(item)
-
-                        Button {
-                            openHero()
-                        } label: {
-                            Text("详情")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(Theme.onImageText)
-                                .padding(.horizontal, 16)
-                                .frame(height: 38)
-                                .background(Theme.onImagePillBg, in: Capsule())
-                                .overlay(Capsule().stroke(Theme.onImageStroke, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.top, 6)
+                ScrollFade(scroll: heroScroll, span: max(height, 1)) {
+                    heroCopy(item, titleSize: titleSize, englishSize: englishSize)
                 }
-                .frame(maxWidth: 640, alignment: .leading)
+                    // 和区块标题同一条左缘：导航展开时文字不能钻到侧栏底下。
+                    .padding(.leading, state.contentLeading)
+                    .padding(.trailing, 64)
+                    .padding(.bottom, 56)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    // 文字区不抢横幅的点击：整块横幅可点进详情，按钮子视图优先。
+                    .allowsHitTesting(true)
 
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 32)
-            .padding(.vertical, 28)
-            // 海报 / 文字之间的空白也属于横幅：把点击挂在内容行上，
-            // 内部播放 / 详情 / 箭头按钮优先，其余位置进详情。
-            .contentShape(Rectangle())
-            .onTapGesture { openHero() }
+                heroDots
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.bottom, 14)
 
-            if heroes.count > 1 {
-                HStack(spacing: 0) {
-                    ForEach(heroes.indices, id: \.self) { index in
-                        Circle()
-                            .fill(index == heroIndex ? Color.white.opacity(0.92)
-                                                     : Color.white.opacity(0.35))
-                            .frame(width: 6, height: 6)
-                            // 命中区撑到 12×18（视觉大小、点间距都不变）。
-                            .frame(width: 12, height: 18)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                heroStepped = true
-                                Task { await showHero(index) }
-                            }
-                    }
+                // 箭头常驻在视图树里，只用 opacity / 命中开关控制显隐（见下）。
+                if heroes.count > 1 {
+                    bannerArrow("chevron.left") { stepHero(-1) }
+                        .onHover { hovering in
+                            heroLeftArrowHovering = hovering
+                            hovering ? showHeroArrows() : scheduleHeroArrowsHide()
+                        }
+                        .position(x: 36, y: geo.size.height / 2)
+                        .opacity(heroArrowsVisible ? 1 : 0)
+                        .allowsHitTesting(heroArrowsVisible)
+                        .accessibilityHidden(!heroArrowsVisible)
+                    bannerArrow("chevron.right") { stepHero(1) }
+                        .onHover { hovering in
+                            heroRightArrowHovering = hovering
+                            hovering ? showHeroArrows() : scheduleHeroArrowsHide()
+                        }
+                        .position(x: geo.size.width - 36, y: geo.size.height / 2)
+                        .opacity(heroArrowsVisible ? 1 : 0)
+                        .allowsHitTesting(heroArrowsVisible)
+                        .accessibilityHidden(!heroArrowsVisible)
                 }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.trailing, 22)
-                .padding(.bottom, 14)
-            }
-
-            // 箭头常驻在视图树里，只用 opacity / 命中开关控制显隐。
-            // 以前是 `if 悬停 { 插入 Button }`：鼠标靠近时插入视图会重建
-            // tracking area，父级 onHover 随即收到 false，箭头刚出现就消失，
-            // 左侧那颗根本够不到。常驻后视图身份稳定，悬停不再被打断。
-            //
-            // 常驻必须配三条约束，否则会吃掉横幅点击 / 留下不可见焦点：
-            // 1. 标签用 `.contentShape(Circle())`，命中区只留 40×40 圆钮；
-            // 2. 隐藏时 `.allowsHitTesting(false)`，彻底退出鼠标命中；
-            // 3. 隐藏时 `.accessibilityHidden(true)`，别让 VoiceOver /
-            //    全键盘聚焦到看不见的按钮（条件渲染时本来不在树里）。
-            if heroes.count > 1 {
-                bannerArrow("chevron.left") { stepHero(-1) }
-                    .onHover { hovering in
-                        heroLeftArrowHovering = hovering
-                        hovering ? showHeroArrows() : scheduleHeroArrowsHide()
-                    }
-                    .position(x: 36, y: geo.size.height / 2)
-                    .opacity(heroArrowsVisible ? 1 : 0)
-                    .allowsHitTesting(heroArrowsVisible)
-                    .accessibilityHidden(!heroArrowsVisible)
-                bannerArrow("chevron.right") { stepHero(1) }
-                    .onHover { hovering in
-                        heroRightArrowHovering = hovering
-                        hovering ? showHeroArrows() : scheduleHeroArrowsHide()
-                    }
-                    .position(x: geo.size.width - 36, y: geo.size.height / 2)
-                    .opacity(heroArrowsVisible ? 1 : 0)
-                    .allowsHitTesting(heroArrowsVisible)
-                    .accessibilityHidden(!heroArrowsVisible)
-            }
             }
         }
         .frame(height: height)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.radiusCard))
         .contentShape(Rectangle())
         // 整块横幅都能点进详情；箭头 / 圆点 / 按钮是 Button，子视图手势优先。
         .onTapGesture {
@@ -573,6 +534,120 @@ struct LibrariesPage: View {
             heroLeftArrowHovering = false
             heroRightArrowHovering = false
         }
+    }
+
+    /// 左下角文字块：中文大标题 → 英文原名 → 元信息 → 两行简介 → 评分 / 规格徽章 → 按钮。
+    @ViewBuilder
+    private func heroCopy(_ item: HeroItem, titleSize: CGFloat, englishSize: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if isAll, !item.sourceName.isEmpty {
+                Text(item.sourceName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(0.8)
+                    .foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: 5))
+            }
+
+            Text(item.title)
+                .font(.system(size: titleSize, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .shadow(color: .black.opacity(0.35), radius: 18, y: 2)
+
+            if let original = item.originalTitle,
+               !original.isEmpty,
+               original.caseInsensitiveCompare(item.title) != .orderedSame {
+                // 参考图：英文名全大写、字重比中文轻一档、字距略开。
+                Text(original.uppercased())
+                    .font(.system(size: englishSize, weight: .semibold))
+                    .tracking(englishSize * 0.055)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+            }
+
+            if !item.meta.isEmpty {
+                Text(item.meta)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(Theme.onImageSecondary)
+                    .lineLimit(1)
+            }
+
+            if let overview = item.overview, !overview.isEmpty {
+                Text(overview)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.onImageSecondary.opacity(0.92))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: 620, alignment: .leading)
+            }
+
+            if !item.chips.isEmpty || item.rating > 0 {
+                HStack(spacing: 8) {
+                    if item.rating > 0 {
+                        HStack(spacing: 4) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(String(format: "%.1f", item.rating))
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.38), in: Capsule())
+                        .overlay(Capsule().stroke(Theme.onImageStroke, lineWidth: 1))
+                    }
+                    ForEach(item.chips, id: \.self) { chip in
+                        bannerChip(chip)
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                heroPrimaryButton(item)
+
+                Button {
+                    openHero()
+                } label: {
+                    Text("详情")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(Theme.onImageText)
+                        .padding(.horizontal, 16)
+                        .frame(height: 38)
+                        .background(Theme.onImagePillBg, in: Capsule())
+                        .overlay(Capsule().stroke(Theme.onImageStroke, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 6)
+        }
+        .frame(maxWidth: 720, alignment: .leading)
+    }
+
+    /// 底部分页圆点：参考图是水平居中（不是靠右）。
+    private var heroDots: some View {
+        HStack(spacing: 0) {
+            ForEach(heroes.indices, id: \.self) { index in
+                Circle()
+                    .fill(index == heroIndex ? Color.white.opacity(0.92)
+                                             : Color.white.opacity(0.35))
+                    .frame(width: 6, height: 6)
+                    // 命中区撑到 12×18（视觉大小、点间距都不变）。
+                    .frame(width: 12, height: 18)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        heroStepped = true
+                        Task { await showHero(index) }
+                    }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.22), in: Capsule())
+        .opacity(heroes.count > 1 ? 1 : 0)
+        .allowsHitTesting(heroes.count > 1)
     }
 
     /// 箭头立刻显示（鼠标进横幅 / 进箭头）。
@@ -600,28 +675,6 @@ struct LibrariesPage: View {
         }
     }
 
-    /// 左侧竖版海报卡：整张海报等比装进，不裁切（参考图的做法）。
-    private func heroPosterCard(_ item: HeroItem, width: CGFloat, height: CGFloat,
-                                image: NSImage?) -> some View {
-        ZStack {
-            if let poster = item.poster, !poster.isEmpty {
-                AmbientArtwork(url: poster, corner: 10, fallbackText: item.title,
-                               overrideImage: image)
-            } else {
-                Palette.gradient(for: item.title)
-                Text(Palette.initial(for: item.title))
-                    .font(.system(size: 40, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.18))
-            }
-        }
-        .frame(width: width, height: height)
-        // 海报卡整块都算命中：等比缩放留白时，空白也交给横幅的点击。
-        .contentShape(Rectangle())
-        .onTapGesture { openHero() }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
-    }
-
     /// 横幅底：有横版图就整张清晰铺满（用户 2026-12-02：有大图不能糊）；
     /// 只有竖海报时才虚化当氛围——竖图铺满会被裁成一条窄图，
     /// 完整海报已经在左侧卡片里露出来了。
@@ -641,15 +694,23 @@ struct LibrariesPage: View {
                                overrideImage: poster)
             }
 
-            // 左侧压暗：文字区从 78% 降到中间 30%，右边留出画面。
+            // 左侧压暗：文字区从 82% 降到中间 42%，右半边留出画面（参考图）。
             LinearGradient(stops: [
-                .init(color: Color(hex: 0x0A0A0E, alpha: 0.86), location: 0),
-                .init(color: Color(hex: 0x0A0A0E, alpha: 0.55), location: 0.42),
-                .init(color: Color(hex: 0x0A0A0E, alpha: 0.12), location: 0.75),
+                .init(color: Color(hex: 0x0A0A0E, alpha: 0.82), location: 0),
+                .init(color: Color(hex: 0x0A0A0E, alpha: 0.52), location: 0.40),
+                .init(color: Color(hex: 0x0A0A0E, alpha: 0.10), location: 0.78),
             ], startPoint: .leading, endPoint: .trailing)
 
-            LinearGradient(colors: [.clear, Color(hex: 0x0A0A0E, alpha: 0.35)],
-                           startPoint: .top, endPoint: .bottom)
+            // 向下渐隐到页面底色：横幅底和下面的内容之间不要一条硬边。
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: Theme.bg.opacity(0.55), location: 0.55),
+                .init(color: Theme.bg, location: 1),
+            ], startPoint: .top, endPoint: .bottom)
+
+            // 左下角再压一点：大号白字压在亮画面上也要读得清。
+            LinearGradient(colors: [Color.black.opacity(0.42), .clear],
+                           startPoint: .bottomLeading, endPoint: .center)
         }
     }
 
@@ -800,27 +861,24 @@ struct LibrariesPage: View {
     private var librariesBlock: some View {
         VStack(alignment: .leading, spacing: 11) {
             SectionTitle(text: "我的媒体",
-                         trailing: sections.isEmpty ? nil : "\(sections.count)")
+                         trailing: sections.isEmpty ? nil : "\(sections.count) 个")
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 420, maximum: 420),
-                                         spacing: 16, alignment: .leading)],
-                      alignment: .leading, spacing: 16) {
-                ForEach(sections) { section in
-                    // 和 Windows 一样只用有海报的前三张：不过滤的话，
-                    // 缺海报的那一格会画成一块渐变占位，拼图看起来是断的。
-                    LibraryCard(library: section.library,
-                                arts: section.items.prefix(3)
-                                    .compactMap(\.posterPath)
-                                    .filter { !$0.isEmpty }
-                                    .map { Optional($0) },
-                                onShuffle: state.settings.libraryShuffle ? {
-                                    shufflePlay(section.library.id)
-                                } : nil,
-                                isShuffling: shufflingLibrary == section.library.id) {
-                        browseTarget = BrowseTarget(id: section.library.id,
-                                                    title: MediaText.clean(section.library.title),
-                                                    isLibrary: true)
-                    }
+            // 一行横排、超出横向滚动（参考图）：不再用会换行的 LazyVGrid。
+            HorizontalRow(items: sections, itemWidth: 316, spacing: 16) { section in
+                // 和 Windows 一样只用有海报的前三张：不过滤的话，
+                // 缺海报的那一格会画成一块渐变占位，拼图看起来是断的。
+                LibraryCard(library: section.library,
+                            arts: section.items.prefix(3)
+                                .compactMap(\.posterPath)
+                                .filter { !$0.isEmpty }
+                                .map { Optional($0) },
+                            onShuffle: state.settings.libraryShuffle ? {
+                                shufflePlay(section.library.id)
+                            } : nil,
+                            isShuffling: shufflingLibrary == section.library.id) {
+                    browseTarget = BrowseTarget(id: section.library.id,
+                                                title: MediaText.clean(section.library.title),
+                                                isLibrary: true)
                 }
             }
         }
@@ -851,12 +909,16 @@ struct LibrariesPage: View {
 
     private var continueBlock: some View {
         VStack(alignment: .leading, spacing: 11) {
+            // 计数文案三端一致：「全部 N 个」/「N 个」（Windows ContinueCount、
+            // Android SectionHeader 用同一串）。
             SectionTitle(text: "继续观看",
-                         trailing: continueRecords.isEmpty ? nil : "\(continueRecords.count)")
+                         trailing: continueRecords.isEmpty ? nil : "全部 \(continueRecords.count) 个")
 
             HorizontalRow(items: continueRecords, itemWidth: 316) { record in
                 ContinueCard(record: record,
-                             sourceName: sourceName(for: record.sourceId),
+                             // 源名只在跨源轮播里标（和 Windows `HeroSourceName` /
+                             // Android 一致）：单源首页每张卡都挂同一个名字是噪音。
+                             sourceName: isAll ? sourceName(for: record.sourceId) : nil,
                              width: 300,
                              onPlay: { PlayerLauncher.shared.play(record: record) },
                              onOpenDetail: { openDetail(record) },
@@ -1164,15 +1226,13 @@ struct LibrariesPage: View {
     }()
 
     private func heroMeta(_ item: MediaItem) -> String {
+        // 评分不进这一行：横幅左下角有独立的星级徽章（参考图的版式）。
         var parts: [String] = []
         if let year = item.year { parts.append("\(year)") }
         if let count = item.episodeCount ?? item.localEpisodeCount, count > 0 {
             parts.append("\(count) 集")
         } else if let runtime = MediaText.runtime(item.runtimeSeconds) {
             parts.append(runtime)
-        }
-        if let rating = item.rating, rating > 0 {
-            parts.append(String(format: "%.1f 分", rating))
         }
         return parts.joined(separator: " · ")
     }
@@ -1218,9 +1278,6 @@ struct LibrariesPage: View {
     /// 详情接口回来后的合并：换横版图 / 简介 / 评分，源与进度信息保留。
     private func mergeHero(_ base: HeroItem, _ detail: MediaDetail) -> HeroItem {
         var meta: [String] = []
-        if let rating = detail.rating, rating > 0 {
-            meta.append(String(format: "%.1f 分", rating))
-        }
         if let date = detail.releaseDate, date.count >= 4 {
             meta.append(String(date.prefix(4)))
         }

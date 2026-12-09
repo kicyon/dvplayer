@@ -65,6 +65,8 @@
   <!-- 选中块（分段 / 下拉项）、发丝描边 -->
   <SolidColorBrush x:Key="ChipBrush" Color="#2EFFFFFF" />
   <SolidColorBrush x:Key="HairlineBrush" Color="#0FFFFFFF" />
+  <!-- 线路选择器标题分隔线：和 mac 的 hairline（8% / 9%）同档。 -->
+  <SolidColorBrush x:Key="PickerDividerBrush" Color="#1AFFFFFF" />
   <!-- hover 提亮描边（顶栏胶囊 / 圆钮）：比 Hairline 更亮一档 -->
   <SolidColorBrush x:Key="HairlineStrongBrush" Color="#33FFFFFF" />
 

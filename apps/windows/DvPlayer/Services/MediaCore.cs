@@ -120,6 +120,39 @@ public sealed class MediaCore : IDisposable
         }
     }
 
+    // —— 线路（多地址） ——
+    //
+    // 线路类型 / 协议 / 主机 / 端口 / 测速都在共享核心（core/media/src/lines.rs）
+    // 里算，这里只转发。Inspect 不联网；Probe 发一次请求，最长 ~4s。
+
+    /// <summary>一个源的全部线路（类型 / 地址 / 当前），不联网。</summary>
+    public static ApiResult<LineInfoListDto> InspectLines(SourceConfig source)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<LineInfoListDto>(dv_lines_inspect(json));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<LineInfoListDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>逐条测速：可达性、延迟、最快线路。阻塞调用，调用方放后台线程。</summary>
+    public static ApiResult<LineProbeReportDto> ProbeLines(SourceConfig source, int timeoutMs = 4000)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<LineProbeReportDto>(dv_lines_probe(json, timeoutMs));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<LineProbeReportDto>.Fail(ex.Message);
+        }
+    }
+
     /// <summary>
     /// 读 Plex 登录返回的 JSON 外壳。这三条接口的错误里带机器可读的 code，
     /// 界面要按 code 区分「等授权」和「失败」，所以不走忽略错误的 ReadEnvelope。
@@ -672,6 +705,15 @@ public sealed class MediaCore : IDisposable
     [DllImport(Lib, EntryPoint = "dv_version", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_version();
 
+    [DllImport(Lib, EntryPoint = "dv_lines_inspect", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_lines_inspect(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config);
+
+    [DllImport(Lib, EntryPoint = "dv_lines_probe", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_lines_probe(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
+        int timeoutMs);
+
     [DllImport(Lib, EntryPoint = "dv_plex_login_start", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_plex_login_start(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? config);
@@ -977,6 +1019,8 @@ public sealed record PlayRecordDto(
     int? SeasonNumber,
     int? EpisodeNumber,
     string? PosterPath,
+    /// <summary>横版剧照：继续观看卡铺满画面用（与 macOS 同图源）。</summary>
+    string? BackdropPath,
     long PositionSeconds,
     long DurationSeconds,
     long? LastPlayed);
@@ -1039,6 +1083,35 @@ public sealed record PlaySourceDto(
 public sealed record PlexLoginStartDto(string Session, string AuthUrl, int PollAfterMs = 2000);
 
 /// <summary>该 Plex 账号可见的一台服务器。Base 与 Token 可直接拼成源配置。</summary>
+/// <summary>一条线路。字段与核心 `lines::LineInfo` 一致（camelCase）。</summary>
+public sealed record LineInfoDto(
+    string Url,
+    string Kind,
+    string KindLabel,
+    string Scheme,
+    string Host,
+    int Port,
+    string Address,
+    bool Current);
+
+public sealed record LineInfoListDto(List<LineInfoDto> Lines);
+
+/// <summary>测速后的线路。</summary>
+public sealed record ProbedLineDto(
+    string Url,
+    string Kind,
+    string KindLabel,
+    string Scheme,
+    string Host,
+    int Port,
+    string Address,
+    bool Current,
+    bool Reachable,
+    int? LatencyMs,
+    string LatencyTone);
+
+public sealed record LineProbeReportDto(List<ProbedLineDto> Lines, string? Best);
+
 public sealed record PlexServerDto(
     string MachineId,
     string Name,

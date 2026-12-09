@@ -256,15 +256,17 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
                     val initial = editingSource
                     AddSourceSheet(
                         initial = initial,
+                        initialCollage = initial?.let { repo.libraryCollagePrefs[it.id] }
+                            ?: com.dvplayer.ui.phone.data.LibraryCollageOptions(),
                         onDismiss = {
                             addingSource = false
                             editingSource = null
                         },
-                        onConfirm = { config ->
+                        onConfirm = { config, collage ->
                             val wasEditing = initial != null
                             addingSource = false
                             editingSource = null
-                            repo.addSource(config)
+                            repo.addSource(config, collage)
                             // 编辑就只重连这一条（顺带把新密码 / 新地址用上），
                             // 新增才整体重连——都是一次登录，差别只是别把别的源也重来一遍。
                             scope.launch {

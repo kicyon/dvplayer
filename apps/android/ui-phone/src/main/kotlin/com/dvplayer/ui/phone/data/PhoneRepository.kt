@@ -22,6 +22,9 @@ import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.SourceConnection
 import com.dvplayer.core.config.SourceStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -49,6 +52,8 @@ class PhoneRepository(context: Context) {
 
     private val appContext = context.applicationContext
     private val store = SourceStore(appContext)
+    internal val androidContext: Context get() = appContext
+    val libraryCollagePrefs = LibraryCollagePrefs(appContext)
 
     /** 配置里有哪些源（含连不上的）。 */
     var configs by mutableStateOf<List<SourceConfig>>(emptyList())
@@ -94,6 +99,61 @@ class PhoneRepository(context: Context) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val imageLock = Mutex()
+    private val coverRevisions = mutableStateMapOf<String, Int>()
+    private val covers = object : LruCache<LibraryCoverKey, Bitmap>(12 * 1024 * 1024) {
+        override fun sizeOf(key: LibraryCoverKey, value: Bitmap): Int = value.byteCount
+    }
+    private val coverLock = Mutex()
+
+    fun sourceContentRevision(sourceId: String): Int = coverRevisions[sourceId] ?: 0
+
+    private fun invalidateLibraryCovers(sourceId: String) {
+        coverRevisions[sourceId] = sourceContentRevision(sourceId) + 1
+        covers.snapshot().keys.filter { it.sourceId == sourceId }.forEach(covers::remove)
+    }
+
+    internal fun libraryCoverKey(
+        library: MediaLibrary, arts: List<String>, refreshGeneration: Int,
+    ): LibraryCoverKey? {
+        val options = libraryCollagePrefs[library.sourceId]
+        if (!options.enabled || connecting || library.sourceId in reconnecting) return null
+        if (connections[library.sourceId]?.ok != true) return null
+        if (configs.none { it.id == library.sourceId }) return null
+        return LibraryCoverKey(
+            sourceId = library.sourceId,
+            libraryId = library.id,
+            title = libraryCoverTitle(library.title, connections.values.map { it.name }),
+            style = options.style,
+            arts = collageArtPaths(arts),
+            revision = sourceContentRevision(library.sourceId),
+            refreshGeneration = refreshGeneration,
+        )
+    }
+
+    internal suspend fun libraryCover(key: LibraryCoverKey): Bitmap? = coverLock.withLock {
+        fun current(): Boolean = sourceContentRevision(key.sourceId) == key.revision &&
+            !connecting && key.sourceId !in reconnecting &&
+            libraryCollagePrefs[key.sourceId] == LibraryCollageOptions(true, key.style) &&
+            configs.any { it.id == key.sourceId }
+
+        if (!current()) return@withLock null
+        covers.get(key)?.let { return@withLock it }
+        try {
+            val cover = LibraryCollage.compose(
+                this, key.arts, key.title, key.style,
+                "${key.sourceId}:${key.revision}:${key.refreshGeneration}",
+            ) ?: return@withLock null
+            currentCoroutineContext().ensureActive()
+            if (!current()) return@withLock null
+            covers.put(key, cover)
+            cover
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A failed image request must not poison the cache; the next visit/refresh retries.
+            null
+        }
+    }
 
     // ---------------------------------------------------------------- 连接
 
@@ -146,6 +206,7 @@ class PhoneRepository(context: Context) {
         } finally {
             connecting = false
             ready = true
+            loaded.forEach { invalidateLibraryCovers(it.id) }
         }
     }
 
@@ -185,6 +246,7 @@ class PhoneRepository(context: Context) {
             connections[sourceId]?.let { adoptActiveLines(listOf(it), attemptedBase) }
         } finally {
             reconnecting = reconnecting - sourceId
+            invalidateLibraryCovers(sourceId)
         }
     }
 
@@ -285,8 +347,10 @@ class PhoneRepository(context: Context) {
 
     // ---------------------------------------------------------------- 配置
 
-    fun addSource(config: SourceConfig) {
+    fun addSource(config: SourceConfig, coverOptions: LibraryCollageOptions? = null) {
         store.upsert(config)
+        if (coverOptions != null) libraryCollagePrefs.save(config.id, coverOptions)
+        invalidateLibraryCovers(config.id)
         configs = store.load().sortedBy { it.name }
     }
 
@@ -301,12 +365,15 @@ class PhoneRepository(context: Context) {
         if (!SourceAddress.supportsLines(config.kind)) return false
         if (line.trim() == config.base || line.trim() !in config.allLines) return false
         store.upsert(config.withActiveLine(line))
+        invalidateLibraryCovers(id)
         configs = store.load().sortedBy { it.name }
         return true
     }
 
     fun removeSource(id: String) {
         store.remove(id)
+        libraryCollagePrefs.remove(id)
+        invalidateLibraryCovers(id)
         configs = store.load().sortedBy { it.name }
         connections.remove(id)
         libraries = libraries.filterNot { it.sourceId == id }
@@ -429,9 +496,11 @@ class PhoneRepository(context: Context) {
      * 缓存键带上目标宽度：同一张图在 hero（大）和卡片（小）各留一份，
      * 避免小图被大图挤掉。
      */
-    suspend fun bitmap(path: String?, targetWidth: Int = 0): Bitmap? {
+    suspend fun bitmap(path: String?, targetWidth: Int = 0, cacheNamespace: String = ""): Bitmap? {
         val trimmed = path?.takeIf { it.isNotBlank() } ?: return null
-        val key = imageCacheKey(trimmed, targetWidth)
+        val key = imageCacheKey(trimmed, targetWidth).let {
+            if (cacheNamespace.isEmpty()) it else "$cacheNamespace|$it"
+        }
         images.get(key)?.let { return it }
         return imageLock.withLock {
             images.get(key)?.let { return@withLock it }
@@ -489,7 +558,10 @@ class PhoneRepository(context: Context) {
         }
     }
 
-    fun clearImages() = images.evictAll()
+    fun clearImages() {
+        images.evictAll()
+        configs.forEach { invalidateLibraryCovers(it.id) }
+    }
 
     /**
      * 源的代理地址 → [Proxy]。

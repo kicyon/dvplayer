@@ -83,12 +83,6 @@
 
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top">
                       <Button Style="{StaticResource ToolButton}" Tag="{Binding Id}"
-                              Click="OnLineClick" ToolTip="切换线路"
-                              Visibility="{Binding LineVisibility}">
-                        <TextBlock Text="&#xE774;" FontFamily="{StaticResource IconFont}"
-                                   FontSize="14" />
-                      </Button>
-                      <Button Style="{StaticResource ToolButton}" Tag="{Binding Id}"
                               Click="OnEditClick" ToolTip="编辑这个源">
                         <TextBlock Text="&#xE70F;" FontFamily="{StaticResource IconFont}"
                                    FontSize="14" />
@@ -101,9 +95,41 @@
                     </StackPanel>
                   </Grid>
 
+                  <!-- 多线路：当前线路做成可点的胶囊，点开线路选择器；单线路仍是纯文本。 -->
+                  <Button Tag="{Binding Id}" Click="OnLineClick" Cursor="Hand"
+                          HorizontalAlignment="Left" Margin="0,12,0,0" Padding="9,4"
+                          Background="{DynamicResource SurfaceHoverBrush}"
+                          BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1"
+                          ToolTip="切换线路"
+                          Visibility="{Binding LineChipVisibility}">
+                    <Button.Template>
+                      <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="7" Padding="{TemplateBinding Padding}">
+                          <ContentPresenter />
+                        </Border>
+                      </ControlTemplate>
+                    </Button.Template>
+                    <StackPanel Orientation="Horizontal">
+                      <TextBlock Text="&#xE774;" FontFamily="{StaticResource IconFont}"
+                                 FontSize="10" Foreground="{DynamicResource MutedBrush}"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding LineChipText}" FontSize="12.5"
+                                 Foreground="{DynamicResource MutedBrush}" Margin="5,0,0,0" />
+                      <TextBlock Text="{Binding LineCountText}" FontSize="11.5"
+                                 Foreground="{DynamicResource FaintBrush}" Margin="5,0,0,0" />
+                      <TextBlock Text="&#xE70D;" FontFamily="{StaticResource IconFont}"
+                                 FontSize="8" Foreground="{DynamicResource FaintBrush}"
+                                 Margin="5,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+
                   <TextBlock Text="{Binding Base}" FontSize="12.5"
                              Foreground="{DynamicResource MutedBrush}" Margin="0,14,0,0"
-                             TextTrimming="CharacterEllipsis" ToolTip="{Binding Base}" />
+                             TextTrimming="CharacterEllipsis" ToolTip="{Binding Base}"
+                             Visibility="{Binding BaseVisibility}" />
 
                   <TextBlock Text="{Binding StatusText}" FontSize="12.5"
                              Foreground="{DynamicResource MutedBrush}" Margin="0,6,0,0"
@@ -243,6 +269,45 @@
                          Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
             </StackPanel>
 
+            <!-- 海报墙：和设置页的开关行同一套版式（主文案 + 说明 + 右侧控件），
+                 不再用裸 CheckBox + 未套 Select 样式的下拉框。 -->
+            <Grid Margin="0,20,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <StackPanel>
+                <TextBlock Text="为此媒体库生成海报墙" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" />
+                <TextBlock Text="用库里的海报拼成一张合成封面，替换服务器自带的封面图"
+                           FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
+                           Margin="0,4,0,0" TextWrapping="Wrap" />
+              </StackPanel>
+              <ToggleButton x:Name="LibraryCollageSwitch" Grid.Column="1"
+                            Style="{StaticResource Switch}" VerticalAlignment="Center"
+                            Checked="OnCollageEnabledChanged" Unchecked="OnCollageEnabledChanged" />
+            </Grid>
+
+            <Grid x:Name="LibraryCollageStylePanel" Visibility="Collapsed" Margin="0,18,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <StackPanel>
+                <TextBlock Text="海报墙风格" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" />
+                <TextBlock Text="斜切是横条斜切；斜铺是整屏倾斜铺排"
+                           FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
+                           Margin="0,4,0,0" TextWrapping="Wrap" />
+              </StackPanel>
+              <ComboBox x:Name="LibraryCollageStyleBox" Grid.Column="1" Width="150" Height="34"
+                        Style="{StaticResource Select}" VerticalAlignment="Center"
+                        SelectedIndex="0">
+                <ComboBoxItem Content="斜切海报墙" Tag="slice" />
+                <ComboBoxItem Content="斜铺海报墙" Tag="tilt" />
+              </ComboBox>
+            </Grid>
+
             <StackPanel Orientation="Horizontal" Margin="0,20,0,0">
               <Button x:Name="AddSubmitButton" Content="添加并连接" Click="OnAddClick"
                       Style="{StaticResource AccentButton}" />
@@ -256,5 +321,165 @@
         </Border>
       </StackPanel>
     </ScrollViewer>
+
+    <!-- 线路选择器：卡片上的线路胶囊打开。毛玻璃深色卡片 + 每条线路的
+         类型 / 地址 / 协议端口 / 延迟，当前一条打勾；底部测速与自动择优。 -->
+    <Popup x:Name="LinePopup" AllowsTransparency="True" StaysOpen="False"
+           Placement="Bottom" PopupAnimation="Fade" VerticalOffset="6"
+           Closed="OnLinePopupClosed">
+      <Border Width="384" CornerRadius="14" Background="{DynamicResource SurfaceBrush}"
+              BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1"
+              Padding="16" Margin="10">
+        <Border.Effect>
+          <DropShadowEffect BlurRadius="26" ShadowDepth="7" Opacity="0.35" Direction="270" />
+        </Border.Effect>
+        <StackPanel>
+          <!-- 标题 + 服务器名同一行，和 mac / Android 一致；右侧只放测速状态。 -->
+          <Grid>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <TextBlock Text="线路" FontSize="16" FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextBrush}" />
+              <TextBlock x:Name="LinePopupName" FontSize="12.5" Margin="8,0,0,0"
+                         Foreground="{DynamicResource FaintBrush}"
+                         TextTrimming="CharacterEllipsis" MaxWidth="220"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+            <TextBlock x:Name="LinePopupStatus" FontSize="11.5"
+                       HorizontalAlignment="Right" VerticalAlignment="Center"
+                       Foreground="{DynamicResource FaintBrush}" />
+          </Grid>
+          <!-- 标题分隔线：和 mac / Android 同色同间距。 -->
+          <Border Height="1" Background="{DynamicResource PickerDividerBrush}"
+                  Margin="0,12,0,12" />
+
+          <Grid>
+          <ScrollViewer MaxHeight="400" VerticalScrollBarVisibility="Hidden"
+                        HorizontalScrollBarVisibility="Disabled">
+          <ItemsControl x:Name="LineItems" Margin="0,0,0,20">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Button Tag="{Binding Url}" Click="OnLineRowClick" Cursor="Hand"
+                        HorizontalContentAlignment="Stretch" Background="{Binding RowBrush}"
+                        Padding="0" BorderThickness="0">
+                  <Button.Template>
+                    <ControlTemplate TargetType="Button">
+                      <Border x:Name="Row" Background="{TemplateBinding Background}"
+                              CornerRadius="9" Padding="10,9">
+                        <ContentPresenter />
+                      </Border>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                          <Setter TargetName="Row" Property="Background"
+                                  Value="{DynamicResource SurfaceHoverBrush}" />
+                        </Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </Button.Template>
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Width="26" Height="26" CornerRadius="8"
+                            Background="{Binding KindSoftBrush}" VerticalAlignment="Center">
+                      <Path Data="{Binding GlyphGeometry}" Stroke="{Binding KindBrush}"
+                            StrokeThickness="1.4" Fill="Transparent"
+                            StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                            StrokeLineJoin="Round" Width="14" Height="14"
+                            Stretch="Uniform" HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+                    </Border>
+
+                    <StackPanel Grid.Column="1" Margin="10,0,12,0" VerticalAlignment="Center">
+                      <Grid>
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="Auto" />
+                          <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Border Background="{Binding KindSoftBrush}" CornerRadius="4"
+                                Padding="6,1" Margin="0,0,6,0" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding KindLabel}" FontSize="11.5"
+                                     FontWeight="SemiBold" Foreground="{Binding KindBrush}" />
+                        </Border>
+                        <!-- 主机名中间省略，端口固定后缀；和 mac / Android 一致。 -->
+                        <controls:MiddleEllipsisTextBlock Grid.Column="1"
+                                   Text="{Binding Host}" Suffix="{Binding PortSuffix}"
+                                   FontFamily="{StaticResource AppFont}" FontSize="14"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextBrush}"
+                                   VerticalAlignment="Center" />
+                      </Grid>
+                      <TextBlock Text="{Binding Detail}" FontSize="11.5"
+                                 Foreground="{DynamicResource FaintBrush}" Margin="0,2,0,0" />
+                    </StackPanel>
+
+                    <TextBlock Grid.Column="2" Text="{Binding LatencyText}" FontSize="11.5"
+                               Foreground="{Binding LatencyBrush}" VerticalAlignment="Center"
+                               TextAlignment="Right" Width="64" Margin="0,0,10,0" />
+
+                    <!-- 选中：实心琥珀圆 + 深色勾；未选中：空心圆圈。
+                         两种状态在三端用同一套尺寸与颜色。 -->
+                    <Grid Grid.Column="3" Width="15" Height="15"
+                          VerticalAlignment="Center"
+                          Visibility="{Binding CheckVisibility}">
+                      <Ellipse Fill="#FFB020" />
+                      <TextBlock Text="&#xE73E;" FontFamily="{StaticResource IconFont}"
+                                 FontSize="9" Foreground="#1A1200"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Grid>
+                    <Ellipse Grid.Column="3" Width="15" Height="15"
+                             Stroke="{Binding CircleBrush}" StrokeThickness="1.5"
+                             VerticalAlignment="Center"
+                             Visibility="{Binding EmptyCircleVisibility}" />
+                  </Grid>
+                </Button>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          </ScrollViewer>
+          <Grid x:Name="LineFade" Height="20" VerticalAlignment="Bottom"
+                IsHitTestVisible="False" Visibility="Collapsed">
+            <Rectangle Fill="{DynamicResource SurfaceBrush}">
+              <Rectangle.OpacityMask>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                  <GradientStop Color="#00FFFFFF" Offset="0" />
+                  <GradientStop Color="#FFFFFFFF" Offset="1" />
+                </LinearGradientBrush>
+              </Rectangle.OpacityMask>
+            </Rectangle>
+          </Grid>
+          </Grid>
+
+          <Path x:Name="LineScrollHint" Data="M1,1 L6,5 L11,1"
+                Stroke="{DynamicResource FaintBrush}" StrokeThickness="1.4"
+                StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                Width="12" Height="6" Stretch="Uniform"
+                HorizontalAlignment="Center" Margin="0,4,0,0" Visibility="Collapsed" />
+
+          <Grid Margin="0,14,0,0">
+            <Button x:Name="LineMeasureButton" Click="OnLineMeasureClick"
+                    Style="{StaticResource GhostButton}" Height="36" Padding="12,0"
+                    HorizontalAlignment="Left">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock Text="&#xE72C;" FontFamily="{StaticResource IconFont}"
+                           FontSize="12" Foreground="{DynamicResource TextBrush}"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="一键测速" FontSize="12.5" Margin="5,0,0,0"
+                           Foreground="{DynamicResource TextBrush}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+            <Button x:Name="LineAutoButton" Content="自动选择最快"
+                    Click="OnLineAutoClick" Style="{StaticResource AccentButton}"
+                    Height="36" Padding="12,0" FontSize="12.5"
+                    Background="#FFB020" Foreground="#1A1200"
+                    HorizontalAlignment="Right" />
+          </Grid>
+        </StackPanel>
+      </Border>
+    </Popup>
   </Grid>
 </Page>

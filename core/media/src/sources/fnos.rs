@@ -464,6 +464,7 @@ impl FnOsSource {
                         .filter(|v| *v > 0)
                         .or_else(|| parse_episode_number(&d.title)),
                     poster_path: d.poster.or_else(|| d.poster_list.and_then(|p| p.into_iter().next())),
+                    backdrop_path: None,
                     // 飞牛把「看到第几秒」放在 ts，watched 只表示是否看完。
                     position_seconds: d.ts.unwrap_or(0).max(0) as u64,
                     duration_seconds: duration,

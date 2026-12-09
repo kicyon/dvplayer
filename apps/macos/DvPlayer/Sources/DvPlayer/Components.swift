@@ -119,8 +119,10 @@ struct PosterCard: View {
             }
             .buttonStyle(.plain)
 
+            // 卡片标题一律 14（core TypeScale.card），与 Windows FontSize=14、
+            // Android DvType.CardTitle 同一档，不随字数变化。
             Text(item.title)
-                .font(.system(size: 13.5))
+                .font(.system(size: 14))
                 .foregroundStyle(Theme.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -173,7 +175,9 @@ struct ContinueCard: View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .bottom) {
                 // 画面：点这里进详情。v3：海报居中 + 同源模糊铺底（消灭裁切和灰底）。
-                AmbientArtwork(url: record.posterPath,
+                // 横版剧照优先（继续观看是 16:9 卡，横图不用裁切和模糊垫底）；
+                // 源没给 backdrop 才退回海报。
+                AmbientArtwork(url: record.backdropPath ?? record.posterPath,
                                fallbackText: record.seriesTitle ?? record.title)
                     .frame(width: width, height: imageHeight)
                     .contentShape(Rectangle())
@@ -308,9 +312,12 @@ struct ContinueCard: View {
     }
 }
 
-/// 「我的媒体」卡片：420×220。库自己的封面优先（和 Windows 一致），
-/// 没封面时横向拼最近入库的 1–3 张海报。
+/// 「我的媒体」卡片：服务器可选择生成海报墙，其余保留原封面。
 struct LibraryCard: View {
+    @EnvironmentObject private var state: AppState
+    @State private var generated: NSImage?
+    @State private var generatedKey: LibraryCoverStore.Key?
+
     let library: MediaLibrary
     let arts: [String?]
     /// 随机播放按钮（设置开关开了才传）；放在卡片主 Button 外面，不跟它抢点击。
@@ -319,7 +326,24 @@ struct LibraryCard: View {
     var isShuffling: Bool = false
     var onTap: () -> Void
 
-    private var columns: Int { max(1, min(3, arts.count)) }
+    private var collage: LibraryCollageOptions {
+        state.settings.libraryCollages[library.sourceId] ?? LibraryCollageOptions()
+    }
+    private var collageKey: LibraryCoverStore.Key? {
+        guard collage.enabled,
+              !state.pendingConnections.contains(library.sourceId),
+              state.connections.contains(where: { $0.id == library.sourceId && $0.ok })
+        else { return nil }
+        let title = LibraryCoverStore.baseTitle(MediaText.clean(library.title),
+            servers: state.settings.sources.map(\.name))
+        return LibraryCoverStore.Key(sourceID: library.sourceId, libraryID: library.id,
+            title: title, style: collage.style, connection: state.connectionSerial,
+            refresh: state.homeRefreshSerial)
+    }
+    private var generatedCover: NSImage? {
+        guard collage.enabled, generatedKey == collageKey else { return nil }
+        return generated
+    }
     private var cover: String? {
         guard let poster = library.posterPath, !poster.isEmpty else { return nil }
         return poster
@@ -329,36 +353,48 @@ struct LibraryCard: View {
         ZStack(alignment: .bottomTrailing) {
             Button(action: onTap) {
                 ZStack(alignment: .bottomLeading) {
-                    HStack(spacing: 0) {
-                        if let cover {
-                            PosterImage(path: cover, title: library.title)
-                        } else if arts.isEmpty {
-                            Palette.gradient(for: library.id)
-                        } else {
-                            ForEach(Array(arts.enumerated()), id: \.offset) { _, art in
-                                PosterImage(path: art, title: library.title)
+                    if let generatedCover {
+                        Image(nsImage: generatedCover).resizable().scaledToFill()
+                    } else {
+                        HStack(spacing: 0) {
+                            if let cover {
+                                PosterImage(path: cover, title: library.title)
+                            } else if arts.isEmpty {
+                                Palette.gradient(for: library.id)
+                            } else {
+                                ForEach(Array(arts.enumerated()), id: \.offset) { _, art in
+                                    PosterImage(path: art, title: library.title)
+                                }
                             }
                         }
+
+                        LinearGradient(colors: [.clear, Color.black.opacity(0.85)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(height: 96)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .allowsHitTesting(false)
+
+                        // 兜底封面（合集没生成出来）的库名：字号只跟卡高走（0.19×H，
+                        // 与 LibraryCoverStore 画进图里的标题、Windows
+                        // LibraryCardTitleSize=28.5、Android LibraryCollage 同一比例），
+                        // 不随字数变化。
+                        Text(library.title)
+                            .font(.system(size: 150 * 0.19, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.95))
+                            .lineLimit(1)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 13)
                     }
 
-                    LinearGradient(colors: [.clear, Color.black.opacity(0.85)],
-                                   startPoint: .top, endPoint: .bottom)
-                        .frame(height: 96)
-                        .frame(maxHeight: .infinity, alignment: .bottom)
-                        .allowsHitTesting(false)
-
-                    Text(library.title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.95))
-                        .lineLimit(1)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 13)
                 }
-                .frame(width: 420, height: 220)
+                // 2:1，宽度和「继续观看」卡一致（300）；合集自己渲的封面也是这个比例。
+                .frame(width: 300, height: 150)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(library.title)
+            .help(library.title)
 
             if let onShuffle {
                 Button(action: onShuffle) {
@@ -381,9 +417,30 @@ struct LibraryCard: View {
                 .padding(12)
             }
         }
+        .task(id: collageKey) { await loadCollage() }
+    }
+
+    private func loadCollage() async {
+        generated = nil
+        generatedKey = nil
+        guard let key = collageKey, let core = state.core else { return }
+        // Failed requests are not cached. Retry once, then retain the original art.
+        for attempt in 0..<2 {
+            guard !Task.isCancelled, collageKey == key else { return }
+            let image = await LibraryCoverStore.shared.cover(key: key, core: core)
+            guard !Task.isCancelled, collageKey == key else { return }
+            if let image {
+                generatedKey = key
+                generated = image
+                return
+            }
+            if attempt == 0 {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+            }
+        }
     }
 }
-
 // MARK: - 小零件
 
 struct ProgressBar: View {
@@ -446,7 +503,7 @@ struct HorizontalRow<Item: Identifiable, Content: View>: View {
     @ViewBuilder var content: (Item) -> Content
 
     @State private var index = 0
-    @State private var hovering = false
+    @State private var hovering = ProcessInfo.processInfo.environment["DVPLAYER_ARROWS"] == "1"
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -460,25 +517,18 @@ struct HorizontalRow<Item: Identifiable, Content: View>: View {
                 .padding(.vertical, 2)
             }
             .background(RowWheelBridge())
-            .background(RowOffsetBridge { x, _ in
-                // move() 翻页仍以 index 为锚：从真实偏移同步，触控板滚之后
-                // 再点箭头就从当前位置接着翻。
-                let step = max(itemWidth, 1)
-                index = min(max(0, Int((x + step / 2) / step)), max(0, items.count - 1))
-            })
             .overlay {
                 GeometryReader { geo in
                     let perPage = max(1, Int(geo.size.width / max(itemWidth, 1)))
                     let scrollable = CGFloat(items.count) * itemWidth > geo.size.width + 1
 
                     // 内容一屏放得下就不出箭头；箭头和整行垂直居中。
-                    // 鼠标放上去左右箭头始终显示（端点处点了也不动，move() 有边界保护）。
                     HStack {
-                        if hovering && scrollable {
+                        if hovering && scrollable && index > 0 {
                             arrow("chevron.left") { move(proxy, by: -perPage) }
                         }
                         Spacer()
-                        if hovering && scrollable {
+                        if hovering && scrollable && index < items.count - 1 {
                             arrow("chevron.right") { move(proxy, by: perPage) }
                         }
                     }
@@ -531,6 +581,9 @@ struct HorizontalRow<Item: Identifiable, Content: View>: View {
 /// 不用系统的 `.switch`：它的开启色跟着系统强调色走。系统强调色设成石墨色时，
 /// 开着的开关也是灰的，看着像禁用；而且和整体的琥珀强调色不一致。
 struct DvSwitchStyle: ToggleStyle {
+    /// 火车开 / 关的轨道色。IPTV 页传固定琥珀，其它页面默认跟主题强调色。
+    var accent: Color = Theme.accent
+
     @Environment(\.controlSize) private var controlSize
     @Environment(\.isEnabled) private var isEnabled
 
@@ -544,7 +597,7 @@ struct DvSwitchStyle: ToggleStyle {
             Spacer(minLength: 12)
             ZStack(alignment: configuration.isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(configuration.isOn ? Theme.accent : Theme.switchTrack)
+                    .fill(configuration.isOn ? accent : Theme.switchTrack)
                     .frame(width: trackWidth, height: trackHeight)
                 // 旋钮一律白色：开关的「头」在彩色轨道上要用白点，
                 // 深色圆点压在琥珀上太硬，和系统的开关观感也对不上。

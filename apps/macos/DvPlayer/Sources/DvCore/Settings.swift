@@ -12,6 +12,7 @@ public struct AppSettings: Codable, Sendable {
     /// 搜索页的最近搜索记录：最新在前，最多 `SearchPage.historyLimit` 条。
     public var searchHistory: [String] = []
     public var pageSize: Int = 60
+    public var libraryCollages: [String: LibraryCollageOptions] = [:]
     public var showResolution: Bool = true
     public var resumePlayback: Bool = true
     /// 剧集快播完时预加载下一集（提前取地址 + 预热连接）。
@@ -121,6 +122,8 @@ public struct AppSettings: Codable, Sendable {
         searchKeyword = try c.decodeIfPresent(String.self, forKey: .searchKeyword)
         searchHistory = try c.decodeIfPresent([String].self, forKey: .searchHistory) ?? []
         pageSize = try c.decodeIfPresent(Int.self, forKey: .pageSize) ?? 60
+        libraryCollages = (try? c.decode([String: LibraryCollageOptions].self,
+                                        forKey: .libraryCollages)) ?? [:]
         showResolution = try c.decodeIfPresent(Bool.self, forKey: .showResolution) ?? true
         resumePlayback = try c.decodeIfPresent(Bool.self, forKey: .resumePlayback) ?? true
         prefetchNextEpisode = try c.decodeIfPresent(Bool.self, forKey: .prefetchNextEpisode) ?? true

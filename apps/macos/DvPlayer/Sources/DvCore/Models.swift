@@ -79,6 +79,55 @@ public struct SourceInfo: Codable, Identifiable, Hashable, Sendable {
     public let kind: String
 }
 
+/// 一条线路（核心 `lines::LineInfo`，serde camelCase）。
+///
+/// 类型、协议、主机、端口都由核心解析，界面不自己拆地址。
+public struct LineInfo: Codable, Identifiable, Hashable, Sendable {
+    public let url: String
+    /// `local` / `remote` / `relay`。
+    public let kind: String
+    /// 本地 / 远程 / 中继。
+    public let kindLabel: String
+    public let scheme: String
+    public let host: String
+    public let port: Int
+    /// `host:port`，IPv6 带方括号，直接显示。
+    public let address: String
+    /// 是不是当前正在用的那条。
+    public let current: Bool
+
+    public var id: String { url }
+}
+
+/// 测速后的线路：线路信息 + 可达性与延迟。
+public struct ProbedLine: Codable, Identifiable, Hashable, Sendable {
+    public let url: String
+    public let kind: String
+    public let kindLabel: String
+    public let scheme: String
+    public let host: String
+    public let port: Int
+    public let address: String
+    public let current: Bool
+    public let reachable: Bool
+    public let latencyMs: Int?
+    /// `good` / `slow` / `unreachable`，阈值由核心统一给出。
+    public let latencyTone: String
+
+    public var id: String { url }
+}
+
+/// 一次测速的结果；`best` 是延迟最低且可达的线路。
+public struct LineProbeReport: Codable, Sendable {
+    public let lines: [ProbedLine]
+    public let best: String?
+}
+
+/// 线路列表的返回外壳。
+public struct LineInfoList: Codable, Sendable {
+    public let lines: [LineInfo]
+}
+
 /// 一个源连没连上。设置页和侧栏都用它。
 public struct SourceConnection: Identifiable, Codable, Hashable, Sendable {
     public let id: String
@@ -211,6 +260,8 @@ public struct PlayRecord: Codable, Identifiable, Hashable, Sendable {
     public let seasonNumber: Int?
     public let episodeNumber: Int?
     public let posterPath: String?
+    /// 横版剧照：继续观看卡铺满画面用（与 Windows / Android 同图源）。
+    public let backdropPath: String?
     public let positionSeconds: Int
     public let durationSeconds: Int
     public let lastPlayed: Int?

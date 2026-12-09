@@ -108,6 +108,9 @@ fun SourceListScreen(
     val trouble = repo.connections.count { !it.value.ok } +
         (repo.configs.size - repo.connections.size).coerceAtLeast(0)
 
+    // 线路上下文：卡片上的线路胶囊和 ⋯ 菜单都打开同一个弹层。
+    var lineSheetConfig by remember { mutableStateOf<SourceConfig?>(null) }
+
     // 排序只在「连接状态 / 打开记录 / 配置」变了之后重算，滚动不重排。
     val ordered = remember(repo.configs, prefs.sort, prefs.openedRevision) {
         when (prefs.sort) {
@@ -148,6 +151,7 @@ fun SourceListScreen(
                 onEditSource = onEditSource,
                 onDeleteSource = onDeleteSource,
                 onSwitchLine = onSwitchLine,
+                onOpenLines = { lineSheetConfig = it },
                 modifier = Modifier.weight(1f),
             )
 
@@ -160,9 +164,21 @@ fun SourceListScreen(
                 onEditSource = onEditSource,
                 onDeleteSource = onDeleteSource,
                 onSwitchLine = onSwitchLine,
+                onOpenLines = { lineSheetConfig = it },
                 modifier = Modifier.weight(1f),
             )
         }
+    }
+
+    lineSheetConfig?.let { config ->
+        LineSheet(
+            config = config,
+            onDismiss = { lineSheetConfig = null },
+            onSwitch = { url ->
+                onSwitchLine?.invoke(config, url)
+                lineSheetConfig = null
+            },
+        )
     }
 }
 
@@ -384,6 +400,7 @@ private fun LibraryGrid(
     onEditSource: (SourceConfig) -> Unit,
     onDeleteSource: (SourceConfig) -> Unit,
     onSwitchLine: ((SourceConfig, String) -> Unit)? = null,
+    onOpenLines: (SourceConfig) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val window = LocalDvWindow.current
@@ -419,10 +436,9 @@ private fun LibraryGrid(
                 onReconnect = { onReconnect(config.id) },
                 onEdit = { onEditSource(config) },
                 onDelete = { onDeleteSource(config) },
-                lines = if (SourceAddress.supportsLines(config.kind)) config.allLines else emptyList(),
-                onSwitchLine = onSwitchLine?.let { cb ->
-                    { line: String -> cb(config, line) }
-                },
+                hasLines = onSwitchLine != null &&
+                    SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
+                onOpenLines = { onOpenLines(config) },
             )
         }
     }
@@ -438,6 +454,7 @@ private fun LibraryList(
     onEditSource: (SourceConfig) -> Unit,
     onDeleteSource: (SourceConfig) -> Unit,
     onSwitchLine: ((SourceConfig, String) -> Unit)? = null,
+    onOpenLines: (SourceConfig) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -464,10 +481,9 @@ private fun LibraryList(
                 onReconnect = { onReconnect(config.id) },
                 onEdit = { onEditSource(config) },
                 onDelete = { onDeleteSource(config) },
-                lines = if (SourceAddress.supportsLines(config.kind)) config.allLines else emptyList(),
-                onSwitchLine = onSwitchLine?.let { cb ->
-                    { line: String -> cb(config, line) }
-                },
+                hasLines = onSwitchLine != null &&
+                    SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
+                onOpenLines = { onOpenLines(config) },
             )
         }
     }
@@ -490,8 +506,8 @@ private fun SourceGridCard(
     onReconnect: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
-    lines: List<String> = emptyList(),
-    onSwitchLine: ((String) -> Unit)? = null,
+    hasLines: Boolean = false,
+    onOpenLines: () -> Unit = {},
 ) {
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
@@ -531,14 +547,25 @@ private fun SourceGridCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    sourceSubtitle(config.kind, config.base, config.paths),
-                    fontSize = 9.5.sp,
-                    color = p.faint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
+                if (hasLines) {
+                    // 多线路：当前地址做成可点的线路胶囊，点开线路选择器。
+                    LineChip(
+                        base = config.base,
+                        count = config.allLines.size,
+                        fontSize = 9.5.sp,
+                        onClick = onOpenLines,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                } else {
+                    Text(
+                        sourceSubtitle(config.kind, config.base, config.paths),
+                        fontSize = 9.5.sp,
+                        color = p.faint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
             }
             SourceMenu(
                 state = state,
@@ -547,8 +574,8 @@ private fun SourceGridCard(
                 onReconnect = onReconnect,
                 onEdit = onEdit,
                 onDelete = onDelete,
-                lines = lines,
-                onSwitchLine = onSwitchLine,
+                hasLines = hasLines,
+                onOpenLines = if (hasLines) onOpenLines else null,
             )
         }
 
@@ -588,8 +615,8 @@ private fun SourceListRow(
     onReconnect: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
-    lines: List<String> = emptyList(),
-    onSwitchLine: ((String) -> Unit)? = null,
+    hasLines: Boolean = false,
+    onOpenLines: () -> Unit = {},
 ) {
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
@@ -628,21 +655,42 @@ private fun SourceListRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                buildString {
-                    append(sourceSubtitle(config.kind, config.base, config.paths))
-                    val ago = relativeTime(lastOpened)
-                    if (ago.isNotEmpty()) {
-                        append(" · ")
-                        append(ago)
+            if (hasLines) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 3.dp),
+                ) {
+                    LineChip(
+                        base = config.base,
+                        count = config.allLines.size,
+                        fontSize = 10.sp,
+                        onClick = onOpenLines,
+                    )
+                    relativeTime(lastOpened).takeIf { it.isNotEmpty() }?.let { ago ->
+                        Text(
+                            " · $ago",
+                            fontSize = 10.sp,
+                            color = p.faint,
+                        )
                     }
-                },
-                fontSize = 10.sp,
-                color = p.faint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 3.dp),
-            )
+                }
+            } else {
+                Text(
+                    buildString {
+                        append(sourceSubtitle(config.kind, config.base, config.paths))
+                        val ago = relativeTime(lastOpened)
+                        if (ago.isNotEmpty()) {
+                            append(" · ")
+                            append(ago)
+                        }
+                    },
+                    fontSize = 10.sp,
+                    color = p.faint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 3.dp),
+                )
+            }
             if (state == SourceState.Failed) {
                 Text(
                     "连接失败 · 点一下重试",
@@ -669,8 +717,8 @@ private fun SourceListRow(
             onReconnect = onReconnect,
             onEdit = onEdit,
             onDelete = onDelete,
-            lines = lines,
-            onSwitchLine = onSwitchLine,
+            hasLines = hasLines,
+            onOpenLines = if (hasLines) onOpenLines else null,
         )
     }
 }
@@ -822,6 +870,46 @@ private fun MetricsLine(
     )
 }
 
+/** 卡片上的当前线路胶囊：`host:port · N 条 · ⌄`，点开线路选择器。 */
+@Composable
+private fun LineChip(
+    base: String,
+    count: Int,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = DvTheme.palette
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickableNoRipple(onClick),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            shortAddress(base),
+            fontSize = fontSize,
+            color = p.muted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Text(
+            " · $count 条",
+            fontSize = fontSize,
+            color = p.faint,
+        )
+        Spacer(Modifier.width(2.dp))
+        DvGlyph(DvGlyph.ChevronDown, tint = p.faint, sizeDp = 8)
+    }
+}
+
+/** 去掉协议，只留 host:port；卡片上不重复写 https://。 */
+private fun shortAddress(raw: String): String = raw.trim()
+    .removePrefix("https://")
+    .removePrefix("http://")
+    .trimEnd('/')
+
 /** 卡片右上角的 ⋯：打开 / 重连 / 编辑 / 删除。 */
 @Composable
 private fun SourceMenu(
@@ -831,9 +919,9 @@ private fun SourceMenu(
     onReconnect: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
-    /** 所有线路（含当前那条）；多于一条时才显示「切换线路」。 */
-    lines: List<String> = emptyList(),
-    onSwitchLine: ((String) -> Unit)? = null,
+    /** 多于一条线路时才显示「切换线路」。 */
+    hasLines: Boolean = false,
+    onOpenLines: (() -> Unit)? = null,
 ) {
     val p = DvTheme.palette
     var expanded by remember { mutableStateOf(false) }
@@ -856,24 +944,13 @@ private fun SourceMenu(
                 expanded = false
                 onReconnect()
             }
-            // 多线路：和桌面一样，手动挑一条当主线路，选完重新连接。
-            if (onSwitchLine != null && lines.size > 1) {
+            // 多线路：不再在菜单里平铺地址（主副标题会重复），直接开同一个
+            // 线路选择器，类型 / 延迟 / 当前线路都在那边看清。
+            if (hasLines && onOpenLines != null) {
                 MenuDivider()
-                Text(
-                    "切换线路",
-                    style = DvType.Micro,
-                    color = p.faint,
-                    modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 4.dp),
-                )
-                // `lines` 里第一个是当前线路，其余是备用。
-                lines.forEachIndexed { index, line ->
-                    MenuRow(
-                        label = if (index == 0) "$line（当前）" else line,
-                        checked = false,
-                    ) {
-                        expanded = false
-                        onSwitchLine(line)
-                    }
+                MenuRow("切换线路…", checked = false) {
+                    expanded = false
+                    onOpenLines()
                 }
             }
             MenuDivider()

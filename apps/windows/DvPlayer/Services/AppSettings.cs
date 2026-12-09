@@ -28,6 +28,12 @@ public sealed class AppSettings
 
     public string? LastSourceId { get; set; }
 
+    public Dictionary<string, LibraryCollageOptions> LibraryCollages { get; set; } = new();
+
+    public LibraryCollageOptions CollageFor(string? sourceId) =>
+        sourceId is not null && LibraryCollages.TryGetValue(sourceId, out var value) && value is not null
+            ? value : new LibraryCollageOptions();
+
     /// <summary>启动时自动连接所有源。</summary>
     public bool AutoConnect { get; set; } = true;
 
@@ -214,6 +220,11 @@ public sealed class AppSettings
                 var settings =
                     JsonSerializer.Deserialize<AppSettings>(text, Json) ?? new AppSettings();
                 settings.Unseal();
+                settings.LibraryCollages ??= new();
+                var sourceIds = settings.Sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
+                settings.LibraryCollages = settings.LibraryCollages
+                    .Where(entry => sourceIds.Contains(entry.Key) && entry.Value is not null)
+                    .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
                 return settings;
             }
         }

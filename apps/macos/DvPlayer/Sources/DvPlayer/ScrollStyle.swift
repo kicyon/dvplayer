@@ -139,6 +139,9 @@ private struct PageScrollMetricsKey: PreferenceKey {
 /// 页面级滚动容器：原生 `ScrollView` + 透明底 + 自绘滚动条。
 struct PageScroll<Content: View>: View {
     var showsScroller = false
+    /// 只关心滚动偏移、不画自绘条的页面（首页 hero 视差）把它传进来。
+    /// 和 `showsScroller` 分开：不画条时不动本地 `metrics`，本页 body 不重建。
+    var observer: ScrollMetrics? = nil
     @ViewBuilder var content: Content
 
     // 用 @State 而不是 @StateObject：滚动只该让右侧那条重算，
@@ -159,7 +162,7 @@ struct PageScroll<Content: View>: View {
                         // 只有要画右侧自绘条时才量：详情页这类 `showsScroller == false`
                         // 的页面以前也挂着一整套 GeometryReader + PreferenceKey，
                         // 每次滚动都刷新 @Published 度量，白白拖慢滚动。
-                        if showsScroller {
+                        if showsScroller || observer != nil {
                             GeometryReader { inner in
                                 Color.clear.preference(
                                     key: PageScrollMetricsKey.self,
@@ -175,10 +178,16 @@ struct PageScroll<Content: View>: View {
             }
             .coordinateSpace(name: space)
             .onPreferenceChange(PageScrollMetricsKey.self) { report in
-                guard showsScroller else { return }
-                metrics.update(offset: report.offset,
-                               content: report.content,
-                               viewport: outer.size.height)
+                // 自绘条只在 showsScroller 时更新；视差页面只喂外部观察者，
+                // 别用本地 @State 把整个 ScrollView 的 body 拖进每帧重建。
+                if showsScroller {
+                    metrics.update(offset: report.offset,
+                                   content: report.content,
+                                   viewport: outer.size.height)
+                }
+                observer?.update(offset: report.offset,
+                                 content: report.content,
+                                 viewport: outer.size.height)
             }
         }
         .overlay(alignment: .trailing) {

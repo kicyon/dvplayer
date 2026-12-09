@@ -78,6 +78,49 @@ data class SourceConfig(
     }
 }
 
+/** 一条线路。字段与核心 `lines::LineInfo` 一致。 */
+@Serializable
+data class LineInfo(
+    val url: String,
+    /** `local` / `remote` / `relay`。 */
+    val kind: String,
+    /** 本地 / 远程 / 中继。 */
+    val kindLabel: String,
+    val scheme: String,
+    val host: String,
+    val port: Int,
+    /** `host:port`，IPv6 带方括号。 */
+    val address: String,
+    val current: Boolean,
+)
+
+@Serializable
+data class LineInfoList(val lines: List<LineInfo>)
+
+/** 测速后的线路。 */
+@Serializable
+data class ProbedLine(
+    val url: String,
+    val kind: String,
+    val kindLabel: String,
+    val scheme: String,
+    val host: String,
+    val port: Int,
+    val address: String,
+    val current: Boolean,
+    val reachable: Boolean,
+    val latencyMs: Long? = null,
+    /** `good` / `slow` / `unreachable`，阈值由核心统一给出。 */
+    val latencyTone: String = "",
+)
+
+@Serializable
+data class LineProbeReport(
+    val lines: List<ProbedLine>,
+    /** 延迟最低且可达的线路；全不可达时没有。 */
+    val best: String? = null,
+)
+
 /** 已连接的源。 */
 @Serializable
 data class SourceInfo(
@@ -203,9 +246,13 @@ data class PlayRecord(
     val sourceId: String,
     val seriesTitle: String? = null,
     val parentId: String? = null,
+    /** 所属剧集 id：续播时按整部剧跨季拼选集。 */
+    val seriesId: String? = null,
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val posterPath: String? = null,
+    /** 横版剧照：继续观看卡铺满用（与桌面同图源）。 */
+    val backdropPath: String? = null,
     val positionSeconds: Long = 0,
     val durationSeconds: Long = 0,
     val lastPlayed: Long? = null,

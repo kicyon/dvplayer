@@ -541,6 +541,8 @@ impl JellyfinSource {
                     season_number: d.parent_index_number.filter(|v| *v > 0),
                     episode_number: d.index_number.filter(|v| *v > 0),
                     poster_path: item.poster_path,
+                    // 和 Emby 同构：这一集自己的横版剧照。
+                    backdrop_path: item.backdrop_path.clone(),
                     position_seconds: position.min(duration),
                     duration_seconds: duration,
                     last_played: d

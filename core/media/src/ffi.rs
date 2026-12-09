@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::MediaError;
 use crate::hub::MediaHub;
+use crate::lines::{self, ProbeReport};
 use crate::models::{
     Person,
     MediaInfo,
@@ -83,6 +84,61 @@ where
         }
     }
     out
+}
+
+fn invalid_config() -> MediaError {
+    MediaError::Provider {
+        code: "INVALID_CONFIG",
+        message: "invalid source config",
+        retryable: false,
+    }
+}
+
+/// 一个源的全部线路：类型（本地 / 远程 / 中继）、协议、主机、端口、
+/// 哪条是当前线路。`config` 是 SourceConfig 的 JSON。
+///
+/// 返回 `{"lines":[{url,kind,kindLabel,scheme,host,port,address,current}]}`。
+/// 不联网，界面点开线路选择器时先调它，再调 [`dv_lines_probe`] 测速。
+#[no_mangle]
+pub extern "C" fn dv_lines_inspect(config: *const c_char) -> *mut c_char {
+    guard("dv_lines_inspect", || {
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let lines = lines::inspect(&source);
+                reply(Ok(serde_json::json!({ "lines": lines })))
+            }
+            Err(error) => reply::<serde_json::Value>(Err(error)),
+        }
+    })
+}
+
+/// 逐条测速（TCP 建连耗时），返回同样的线路信息加上
+/// `reachable` / `latencyMs`，以及延迟最低且可达的 `best`。
+/// `timeout_ms` <= 0 时用默认 4000ms。阻塞调用，界面放后台线程。
+#[no_mangle]
+pub extern "C" fn dv_lines_probe(config: *const c_char, timeout_ms: i32) -> *mut c_char {
+    guard("dv_lines_probe", || {
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let timeout = if timeout_ms <= 0 {
+                    lines::DEFAULT_PROBE_TIMEOUT_MS
+                } else {
+                    u32::try_from(timeout_ms).unwrap_or(lines::DEFAULT_PROBE_TIMEOUT_MS)
+                }
+                .clamp(300, 15_000);
+                let report: ProbeReport =
+                    lines::probe(&source, std::time::Duration::from_millis(timeout.into()));
+                reply(Ok(report))
+            }
+            Err(error) => reply::<serde_json::Value>(Err(error)),
+        }
+    })
 }
 
 /// 支持的适配器类型，返回 `["fnos"]`。界面用它填「添加源」的下拉框。
@@ -969,6 +1025,15 @@ pub extern "C" fn dv_hub_image_source(
 #[no_mangle]
 pub extern "C" fn dv_version() -> *mut c_char {
     write_json(&Envelope::ok(env!("CARGO_PKG_VERSION")))
+}
+
+/// 三端共享的界面规格（尺寸 + 五级字号）。
+///
+/// 各端启动时读一次，别把 300×150 / 16 / 12.5 这类数字抄进各自源码——
+/// 抄一份就多一处会漂移的地方。
+#[no_mangle]
+pub extern "C" fn dv_ui_layout() -> *mut c_char {
+    write_json(&Envelope::ok(crate::layout::Layout::default()))
 }
 
 // —— Plex 网页登录 ——

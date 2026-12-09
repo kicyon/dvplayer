@@ -27,6 +27,12 @@ public partial class SourcesPage : Page
     /// <summary>正在编辑的源；null 表示是新增。</summary>
     private string? _editingId;
 
+    /// <summary>线路选择器当前对应的源；null 表示没打开。</summary>
+    private string? _linePopupSourceId;
+    /// <summary>最近一次测速结果（自动择优按钮复用）。</summary>
+    private LineProbeReportDto? _lineProbeReport;
+    private bool _lineProbing;
+
     /// <summary>进行中的 Plex 登录会话；null 表示没在登录。</summary>
     private string? _plexSession;
     /// <summary>本轮登录拿到的服务器；选中后回填地址与令牌。</summary>
@@ -843,7 +849,10 @@ public partial class SourcesPage : Page
                     KindLabel = kind,
                     IconPath = SourceIcons.Pack(s.Kind),
                     Base = AddressSummary(s),
-                    LineVisibility = s.AllLines.Count > 1 ? Visibility.Visible : Visibility.Collapsed,
+                    BaseVisibility = s.AllLines.Count > 1 ? Visibility.Collapsed : Visibility.Visible,
+                    LineChipVisibility = s.AllLines.Count > 1 ? Visibility.Visible : Visibility.Collapsed,
+                    LineChipText = ShortAddress(s.Base),
+                    LineCountText = $"· {s.AllLines.Count} 条线路",
                     StatusText = status,
                     StatusBrush = (Brush)Application.Current.Resources[brush]!,
                 };
@@ -914,6 +923,7 @@ public partial class SourcesPage : Page
         PassBox.Password = string.Empty;
         ProxyBox.Text = string.Empty;
         ResetPlexLogin();
+        LoadCollageOptions(null);
         SelectKind("fnos");
     }
 
@@ -1159,6 +1169,30 @@ public partial class SourcesPage : Page
         }
     }
 
+    private void OnCollageEnabledChanged(object sender, RoutedEventArgs e)
+    {
+        if (LibraryCollageStylePanel is not null)
+            LibraryCollageStylePanel.Visibility = LibraryCollageSwitch.IsChecked == true
+                ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void LoadCollageOptions(string? sourceId)
+    {
+        var options = AppServices.Instance.Settings.CollageFor(sourceId);
+        LibraryCollageSwitch.IsChecked = options.Enabled;
+        LibraryCollageStyleBox.SelectedIndex = options.Style == LibraryCollageOptions.Tilt ? 1 : 0;
+    }
+
+    private void SaveCollageOptions(AppSettings settings, string sourceId)
+    {
+        settings.LibraryCollages[sourceId] = new LibraryCollageOptions
+        {
+            Enabled = LibraryCollageSwitch.IsChecked == true,
+            Style = (LibraryCollageStyleBox.SelectedItem as ComboBoxItem)?.Tag as string
+                    ?? LibraryCollageOptions.Slice,
+        };
+    }
+
     /// <summary>截图巡检用：打开「添加服务器」并选中 Plex（只有登录按钮的表单）。</summary>
     public void ShowPlexAddFormForShot()
     {
@@ -1232,6 +1266,7 @@ public partial class SourcesPage : Page
         UserBox.Text = source.Username;
         PassBox.Password = string.Empty;
         ProxyBox.Text = source.Proxy;
+        LoadCollageOptions(id);
 
         foreach (var line in source.Lines?.Where(item => !string.IsNullOrWhiteSpace(item))
                      ?? Enumerable.Empty<string>())
@@ -1253,8 +1288,11 @@ public partial class SourcesPage : Page
         await ReconnectAsync("已重新连接全部服务器。");
     }
 
-    /// <summary>卡片上的「线路」按钮：列出这个源的所有地址，点一条就切过去。</summary>
-    private void OnLineClick(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 卡片上的线路胶囊：打开线路选择器。类型 / 协议 / 端口 / 测速都在核心算，
+    /// 这里只把结果排成行；打开时自动测一轮。
+    /// </summary>
+    private async void OnLineClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: string id } button)
         {
@@ -1267,18 +1305,307 @@ public partial class SourcesPage : Page
             return;
         }
 
-        var menu = new ContextMenu { PlacementTarget = button };
-        foreach (var line in source.AllLines)
+        _linePopupSourceId = id;
+        _lineProbeReport = null;
+        _lineProbing = false;
+        LinePopupName.Text = source.Name;
+        LinePopupStatus.Text = "";
+        LineMeasureButton.IsEnabled = true;
+        LineAutoButton.IsEnabled = true;
+        FillLineRows(source, null);
+        LinePopup.PlacementTarget = button;
+        LinePopup.IsOpen = true;
+
+        await ProbeLinesAsync(source);
+    }
+
+    private void OnLinePopupClosed(object? sender, EventArgs e)
+    {
+        _linePopupSourceId = null;
+        _lineProbeReport = null;
+    }
+
+    /// <summary>关掉选择器时别把测速结果写到已经换掉的源上。</summary>
+    private SourceConfig? CurrentLineSource()
+    {
+        if (_linePopupSourceId is null)
         {
-            var item = new MenuItem
-            {
-                Header = line == source.Base ? line + "（当前）" : line,
-            };
-            item.Click += (_, _) => _ = SwitchLineAsync(id, line);
-            menu.Items.Add(item);
+            return null;
         }
 
-        menu.IsOpen = true;
+        return AppServices.Instance.Settings.Sources.FirstOrDefault(s => s.Id == _linePopupSourceId);
+    }
+
+    private void FillLineRows(SourceConfig source, LineProbeReportDto? report)
+    {
+        var inspected = MediaCore.InspectLines(source);
+        List<LineInfoDto>? lines;
+        if (report is not null)
+        {
+            lines = report.Lines
+                .Select(line => new LineInfoDto(
+                    line.Url, line.Kind, line.KindLabel, line.Scheme,
+                    line.Host, line.Port, line.Address, line.Current))
+                .ToList();
+        }
+        else
+        {
+            lines = inspected.Ok && inspected.Data is not null ? inspected.Data.Lines : null;
+        }
+
+        if (lines is null)
+        {
+            LineItems.ItemsSource = null;
+            LinePopupStatus.Text = inspected.Error ?? "无法读取线路";
+            return;
+        }
+
+        var probed = report is null
+            ? new Dictionary<string, ProbedLineDto>(StringComparer.Ordinal)
+            : report.Lines.ToDictionary(line => line.Url, StringComparer.Ordinal);
+
+        LineItems.ItemsSource = lines.Select(line =>
+        {
+            var latency = probed.TryGetValue(line.Url, out var item) ? item : null;
+            var latencyText = latency is null
+                ? (_lineProbing ? "检测中…" : "未测速")
+                : latency.LatencyMs is int ms
+                    ? ms < 1 ? "<1 ms" : $"{ms} ms"
+                    : "不可达";
+            var light = ThemeService.IsLight;
+            var latencyBrush = latency is null
+                ? ThemeBrush("FaintBrush")
+                : latency.LatencyTone switch
+                {
+                    "good" => LineGreen,
+                    "slow" => LineRemote(light),
+                    _ => LineDanger(light),
+                };
+            var kindBrush = line.Kind switch
+            {
+                "local" => LineGreen,
+                "relay" => LineAccent,
+                _ => LineRemote(light),
+            };
+
+            return new LineRowView
+            {
+                Url = line.Url,
+                KindLabel = line.KindLabel,
+                Host = line.Host.Contains(':') ? $"[{line.Host}]" : line.Host,
+                PortSuffix = $":{line.Port}",
+                Detail = string.IsNullOrEmpty(line.Scheme)
+                    ? "地址格式无法解析"
+                    : $"{line.Scheme} · 端口 {line.Port}",
+                GlyphGeometry = line.Kind switch
+                {
+                    "local" => HomeGlyph,
+                    "relay" => RelayGlyph,
+                    _ => GlobeGlyph,
+                },
+                KindBrush = kindBrush,
+                KindSoftBrush = SoftBrush(kindBrush),
+                RowBrush = line.Current ? LineSelected(light) : Brushes.Transparent,
+                CheckVisibility = line.Current ? Visibility.Visible : Visibility.Collapsed,
+                EmptyCircleVisibility = line.Current ? Visibility.Collapsed : Visibility.Visible,
+                CircleBrush = LineCircle(light),
+                LatencyText = latencyText,
+                LatencyBrush = latencyBrush,
+            };
+        }).ToList();
+        var overflow = lines.Count > 7 ? Visibility.Visible : Visibility.Collapsed;
+        LineFade.Visibility = overflow;
+        LineScrollHint.Visibility = overflow;
+    }
+
+    private static Brush ThemeBrush(string key) =>
+        Application.Current.Resources[key] as Brush ?? Brushes.Transparent;
+
+    // 线路选择器固定的一套琥珀色，和 mac / Android 相同；不跟 Windows 主题色走。
+    private static readonly Brush LineAccent = Frozen(0xFFB020);
+    private static readonly Brush LineGreen = Frozen(0x4ADE80);
+
+    private static Brush Frozen(uint hex) =>
+        new SolidColorBrush(Color.FromRgb((byte)(hex >> 16), (byte)(hex >> 8), (byte)hex));
+
+    private static Brush LineSelected(bool light) => Frozen(light ? 0xFDF5E7u : 0x392A0Eu);
+    private static Brush LineCircle(bool light) => Frozen(light ? 0xD7DBE2u : 0x3B3B49u);
+    private static Brush LineRemote(bool light) => Frozen(light ? 0x4B5361u : 0xBDBDCBu);
+    private static Brush LineDanger(bool light) => Frozen(light ? 0xC8261Bu : 0xFF6B6Bu);
+
+    /// 三端共用的 14×14 线性图标；坐标和 mac 的 Path、Android 的 Canvas 相同。
+    private static readonly Geometry HomeGlyph = FrozenGeometry(
+        "M2.2,6.4 L7,2 L11.8,6.4 M3.4,5.8 L3.4,11.8 L10.6,11.8 L10.6,5.8");
+    private static readonly Geometry GlobeGlyph = FrozenGeometry(
+        "M2.2,7 A4.8,4.8 0 1 0 11.8,7 A4.8,4.8 0 1 0 2.2,7 " +
+        "M2.2,7 L11.8,7 M7,2.2 C4.2,4.2 4.2,9.8 7,11.8 " +
+        "C9.8,9.8 9.8,4.2 7,2.2");
+    private static readonly Geometry RelayGlyph = FrozenGeometry(
+        "M10.8,3.2 C8.6,1.6 5.5,1.7 3.7,3.4 C1.7,5.3 1.7,8.7 3.7,10.6 " +
+        "C5.6,12.4 8.9,12.4 10.8,10.8 M8.5,1.2 L11.3,2.1 L10.4,4.8");
+
+    private static Geometry FrozenGeometry(string data)
+    {
+        var geometry = Geometry.Parse(data);
+        geometry.Freeze();
+        return geometry;
+    }
+
+    private static Brush SoftBrush(Brush brush)
+    {
+        if (brush is not SolidColorBrush solid)
+        {
+            return Brushes.Transparent;
+        }
+
+        var color = solid.Color;
+        var soft = new SolidColorBrush(Color.FromArgb(31, color.R, color.G, color.B));
+        soft.Freeze();
+        return soft;
+    }
+
+    /// <summary>测速：核心逐条发一次请求，最长约 4 秒。后台线程跑，不卡界面。</summary>
+    private async Task ProbeLinesAsync(SourceConfig source)
+    {
+        if (_lineProbing)
+        {
+            return;
+        }
+
+        _lineProbing = true;
+        LinePopupStatus.Text = "测速中…";
+        LineMeasureButton.IsEnabled = false;
+        LineAutoButton.IsEnabled = false;
+        FillLineRows(source, null);
+
+        var result = await Task.Run(() => MediaCore.ProbeLines(source));
+
+        _lineProbing = false;
+        if (_linePopupSourceId != source.Id)
+        {
+            return;
+        }
+
+        LineMeasureButton.IsEnabled = true;
+        LineAutoButton.IsEnabled = true;
+        LinePopupStatus.Text = "";
+        if (!result.Ok || result.Data is null)
+        {
+            LinePopupStatus.Text = "测速失败";
+            return;
+        }
+
+        _lineProbeReport = result.Data;
+        FillLineRows(source, result.Data);
+    }
+
+    /// <summary>截图用：打开第一个多线路源的线路选择器（与点卡片胶囊同一条路径）。</summary>
+    public void ShowLinePickerForShot(bool probe = true)
+    {
+        var source = AppServices.Instance.Settings.Sources
+            .FirstOrDefault(s => s.AllLines.Count > 1);
+        if (source is null)
+        {
+            return;
+        }
+
+        _linePopupSourceId = source.Id;
+        _lineProbeReport = null;
+        _lineProbing = false;
+        LinePopupName.Text = source.Name;
+        LinePopupStatus.Text = "";
+        LineMeasureButton.IsEnabled = true;
+        LineAutoButton.IsEnabled = true;
+        FillLineRows(source, null);
+        LinePopup.PlacementTarget = this;
+        LinePopup.Placement = System.Windows.Controls.Primitives.PlacementMode.Center;
+        LinePopup.IsOpen = true;
+        if (probe)
+        {
+            _ = ProbeLinesAsync(source);
+        }
+    }
+
+    /// <summary>截图用：把 Popup 的内容单独渲染成 PNG（Popup 是独立窗口）。</summary>
+    public void CaptureLinePickerForShot(string path)
+    {
+        if (LinePopup.Child is FrameworkElement child && child.ActualWidth > 0)
+        {
+            UiCapture.Save(child, path);
+        }
+    }
+
+    public void CloseLinePickerForShot() => LinePopup.IsOpen = false;
+
+    private async void OnLineMeasureClick(object sender, RoutedEventArgs e)
+    {
+        if (CurrentLineSource() is { } source)
+        {
+            await ProbeLinesAsync(source);
+        }
+    }
+
+    private async void OnLineAutoClick(object sender, RoutedEventArgs e)
+    {
+        if (CurrentLineSource() is not { } source)
+        {
+            return;
+        }
+
+        if (_lineProbeReport is null)
+        {
+            await ProbeLinesAsync(source);
+        }
+
+        if (CurrentLineSource() is not { } current)
+        {
+            return;
+        }
+
+        if (_lineProbeReport?.Best is not { } best)
+        {
+            LinePopupStatus.Text = "没有可达的线路";
+            return;
+        }
+
+        if (string.Equals(best, current.Base, StringComparison.Ordinal))
+        {
+            LinePopupStatus.Text = "已是最快线路";
+            return;
+        }
+
+        LinePopup.IsOpen = false;
+        await SwitchLineAsync(current.Id, best);
+    }
+
+    private async void OnLineRowClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string url } || CurrentLineSource() is not { } source)
+        {
+            return;
+        }
+
+        LinePopup.IsOpen = false;
+        if (!string.Equals(url, source.Base, StringComparison.Ordinal))
+        {
+            await SwitchLineAsync(source.Id, url);
+        }
+    }
+
+    /// <summary>卡片胶囊上的短地址：去掉协议，只留 host:port。</summary>
+    private static string ShortAddress(string raw)
+    {
+        var text = raw.Trim();
+        foreach (var prefix in new[] { "https://", "http://" })
+        {
+            if (text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                text = text[prefix.Length..];
+                break;
+            }
+        }
+
+        return text.TrimEnd('/');
     }
 
     /// <summary>手动切换线路：写回设置后重连，下次启动也优先用这条。</summary>
@@ -1319,6 +1646,7 @@ public partial class SourcesPage : Page
 
         NetMount.Release(id);
         settings.Sources.RemoveAll(s => s.Id == id);
+        settings.LibraryCollages.Remove(id);
         if (_editingId == id)
         {
             // 编辑的就是这条：不收表单的话，之后点保存会用同一个 id 把它写回来。
@@ -1389,6 +1717,7 @@ public partial class SourcesPage : Page
             localSettings.Sources.RemoveAll(s => s.Id == localConfig.Id);
             localSettings.Sources.Add(localConfig);
             localSettings.LastSourceId = localConfig.Id;
+            SaveCollageOptions(localSettings, localConfig.Id);
             localSettings.Save();
 
             AddStatus.Text = "正在扫描…";
@@ -1432,8 +1761,8 @@ public partial class SourcesPage : Page
         }
 
         // Emby / Jellyfin 支持只填 API Key：用户名留空，密码框里放 Key。
-        // Plex 只要 X-Plex-Token（密码框），用户名可留空。
-        // 编辑时允许两项都留空（表示沿用原凭据）；NFS 匿名挂载不需要账号。
+        // Plex 不再手填任何东西：登录后地址与令牌由核心回填，这里只校验登录是否完成。
+        // 编辑时允许留空（表示沿用原凭据）；NFS 匿名挂载不需要账号。
         var apiKeyOnly = kind is "emby" or "jellyfin" or "plex";
         var anonymous = kind == "nfs";
         var editingExisting = _editingId is not null;
@@ -1442,7 +1771,7 @@ public partial class SourcesPage : Page
         {
             AddStatus.Text = kind switch
             {
-                "plex" => "请填写 X-Plex-Token（Plex 网页版「账户 → 授权设备」可查）。",
+                "plex" => "请点「登录 Plex」在官方页面完成授权。",
                 "emby" or "jellyfin" => "请填写用户名，或只填 API Key（密码框）。",
                 _ => "请填写用户名。",
             };
@@ -1461,7 +1790,7 @@ public partial class SourcesPage : Page
 
         if (!anonymous && editing is null && string.IsNullOrEmpty(effectivePass))
         {
-            AddStatus.Text = kind == "plex" ? "请填写 X-Plex-Token。" : "请填写密码或 API Key。";
+            AddStatus.Text = kind == "plex" ? "请先登录 Plex。" : "请填写密码或 API Key。";
             return;
         }
 
@@ -1497,11 +1826,13 @@ public partial class SourcesPage : Page
         {
             NetMount.Release(old.Id);
             settings.Sources.Remove(old);
+            settings.LibraryCollages.Remove(old.Id);
         }
 
         settings.Sources.RemoveAll(s => s.Id == config.Id);
         settings.Sources.Add(config);
         settings.LastSourceId = config.Id;
+        SaveCollageOptions(settings, config.Id);
         settings.Save();
 
         // 连接可能被慢源拖很久（甚至不返回）：设置已经落盘，先把表单收起来，
@@ -1531,6 +1862,25 @@ public partial class SourcesPage : Page
         return (ok, error);
     }
 
+    /// <summary>线路选择器的一行。</summary>
+    private sealed class LineRowView
+    {
+        public string Url { get; init; } = "";
+        public string KindLabel { get; init; } = "";
+        public string Host { get; init; } = "";
+        public string PortSuffix { get; init; } = "";
+        public string Detail { get; init; } = "";
+        public Geometry? GlyphGeometry { get; init; }
+        public Brush KindBrush { get; init; } = Brushes.Transparent;
+        public Brush KindSoftBrush { get; init; } = Brushes.Transparent;
+        public Brush RowBrush { get; init; } = Brushes.Transparent;
+        public Visibility CheckVisibility { get; init; } = Visibility.Collapsed;
+        public Visibility EmptyCircleVisibility { get; init; } = Visibility.Visible;
+        public Brush CircleBrush { get; init; } = Brushes.Transparent;
+        public string LatencyText { get; init; } = "";
+        public Brush LatencyBrush { get; init; } = Brushes.Transparent;
+    }
+
     private sealed class SourceCard
     {
         public string Id { get; init; } = "";
@@ -1538,7 +1888,11 @@ public partial class SourcesPage : Page
         public string KindLabel { get; init; } = "";
         public string IconPath { get; init; } = "";
         public string Base { get; init; } = "";
-        public Visibility LineVisibility { get; init; } = Visibility.Collapsed;
+        /// <summary>单线路时显示纯文本地址，多线路时换成可点的线路胶囊。</summary>
+        public Visibility BaseVisibility { get; init; } = Visibility.Visible;
+        public Visibility LineChipVisibility { get; init; } = Visibility.Collapsed;
+        public string LineChipText { get; init; } = "";
+        public string LineCountText { get; init; } = "";
         public string StatusText { get; init; } = "";
         public Brush? StatusBrush { get; init; }
     }

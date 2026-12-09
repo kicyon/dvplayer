@@ -490,8 +490,9 @@ impl EmbySource {
             ("Limit", "30".into()),
             ("Fields", LIST_FIELDS.into()),
             ("EnableImages", "true".into()),
-            ("ImageTypeLimit", "1".into()),
-            ("EnableImageTypes", "Primary".into()),
+            ("ImageTypeLimit", "2".into()),
+            // 继续观看卡在桌面和手机上都用横版剧照铺满，所以两种图都要。
+            ("EnableImageTypes", "Primary,Backdrop".into()),
         ];
 
         let dto: ItemQueryDto = self.get(&format!("/Users/{user}/Items/Resume"), &query)?;
@@ -522,6 +523,9 @@ impl EmbySource {
                     season_number: d.parent_index_number.filter(|v| *v > 0),
                     episode_number: d.index_number.filter(|v| *v > 0),
                     poster_path: item.poster_path,
+                    // 这一条自己的横版剧照（Emby 的单集会带 BackdropImageTags）。
+                    // 没给就是 None，界面退回海报，不去猜剧集的图。
+                    backdrop_path: item.backdrop_path.clone(),
                     position_seconds: position.min(duration),
                     duration_seconds: duration,
                     last_played: d

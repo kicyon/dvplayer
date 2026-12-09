@@ -131,6 +131,39 @@ public final class Core: @unchecked Sendable {
         return try Self.decodeEnvelope([SourceConnection].self, from: text)
     }
 
+    // MARK: - 线路（多地址）
+
+    /// 一个源的全部线路：类型 / 协议 / 主机 / 端口 / 当前。不联网。
+    public func inspectLines(_ config: SourceConfig) async throws -> [LineInfo] {
+        let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
+        let text = try await rawLines { json.withCString { dv_lines_inspect($0) } }
+        return try Self.decodeEnvelope(LineInfoList.self, from: text).lines
+    }
+
+    /// 逐条测速（TCP 建连耗时），返回可达性与最快线路。最长约 `timeoutMs`。
+    public func probeLines(_ config: SourceConfig, timeoutMs: Int = 4000) async throws -> LineProbeReport {
+        let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
+        let text = try await rawLines {
+            json.withCString { dv_lines_probe($0, Int32(timeoutMs)) }
+        }
+        return try Self.decodeEnvelope(LineProbeReport.self, from: text)
+    }
+
+    /// 线路接口不依赖 hub 句柄，走同一条并发队列，不挡主线程。
+    private func rawLines(_ body: @escaping () -> UnsafeMutablePointer<CChar>?) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                guard let pointer = body() else {
+                    continuation.resume(throwing: ApiError("核心返回了空指针"))
+                    return
+                }
+                let text = String(cString: pointer)
+                dv_string_free(pointer)
+                continuation.resume(returning: text)
+            }
+        }
+    }
+
     public func sources() async throws -> [SourceInfo] {
         try await perform { hub in dv_hub_sources(hub) }
     }

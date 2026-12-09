@@ -1437,6 +1437,7 @@ impl MediaSource for LocalSource {
                 season_number: entry.season,
                 episode_number: entry.episode,
                 poster_path: entry.poster.clone(),
+                backdrop_path: None,
                 position_seconds: entry.position,
                 duration_seconds: entry.duration,
                 last_played: Some(entry.at),

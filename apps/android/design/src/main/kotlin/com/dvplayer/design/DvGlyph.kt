@@ -27,7 +27,7 @@ enum class DvGlyph {
     Back, ChevronRight, ChevronDown, More, Refresh, Plus,
     Heart, HeartFilled, CheckCircle, Check, Restart,
     Audio, Subtitle, Trakt, Grid, ListRows, Filter, Sort, Play,
-    Folder, Star, Link,
+    Folder, Star, StarFilled, StarOutline, Trash, Link, Live,
 }
 
 @Composable
@@ -79,6 +79,14 @@ private fun DrawScope.drawGlyph(glyph: DvGlyph, c: Color, u: Float, stroke: Stro
         DvGlyph.Search -> {
             drawCircle(c, u * 0.21f, Offset(u * 0.45f, u * 0.45f), style = stroke)
             line(0.61f, 0.61f, 0.80f, 0.80f)
+        }
+        DvGlyph.Live -> {
+            // 电视机 + 天线：直播。
+            rect(0.12f, 0.34f, 0.76f, 0.46f, 0.09f)
+            line(0.40f, 0.22f, 0.50f, 0.34f)
+            line(0.60f, 0.22f, 0.50f, 0.34f)
+            line(0.28f, 0.62f, 0.42f, 0.62f)
+            line(0.58f, 0.62f, 0.72f, 0.62f)
         }
         DvGlyph.Settings -> {
             drawCircle(c, u * 0.235f, center, style = stroke)
@@ -257,17 +265,8 @@ private fun DrawScope.drawGlyph(glyph: DvGlyph, c: Color, u: Float, stroke: Stro
             lineTo(u * 0.14f, u * 0.74f)
             close()
         }
-        DvGlyph.Star -> {
-            val outer = 0.34f
-            val inner = 0.145f
-            val pts = (0 until 10).map { i ->
-                val r = if (i % 2 == 0) outer else inner
-                val a = Math.toRadians((-90 + i * 36).toDouble())
-                Offset(
-                    u * (0.5f + r * Math.cos(a).toFloat()),
-                    u * (0.5f + r * Math.sin(a).toFloat()),
-                )
-            }
+        DvGlyph.Star, DvGlyph.StarFilled -> {
+            val pts = starPoints(u, 0.34f, 0.145f)
             drawPath(
                 Path().apply {
                     moveTo(pts[0].x, pts[0].y)
@@ -277,5 +276,36 @@ private fun DrawScope.drawGlyph(glyph: DvGlyph, c: Color, u: Float, stroke: Stro
                 c,
             )
         }
+        DvGlyph.StarOutline -> {
+            val pts = starPoints(u, 0.34f, 0.145f)
+            drawPath(
+                Path().apply {
+                    moveTo(pts[0].x, pts[0].y)
+                    pts.drop(1).forEach { lineTo(it.x, it.y) }
+                    close()
+                },
+                c,
+                style = stroke,
+            )
+        }
+        DvGlyph.Trash -> {
+            line(0.26f, 0.26f, 0.74f, 0.26f)
+            line(0.40f, 0.20f, 0.60f, 0.20f)
+            line(0.30f, 0.30f, 0.30f, 0.78f)
+            line(0.70f, 0.30f, 0.70f, 0.78f)
+            line(0.30f, 0.78f, 0.70f, 0.78f)
+            line(0.43f, 0.40f, 0.43f, 0.68f)
+            line(0.57f, 0.40f, 0.57f, 0.68f)
+        }
     }
 }
+
+private fun starPoints(u: Float, outer: Float, inner: Float): List<Offset> =
+    (0 until 10).map { i ->
+        val r = if (i % 2 == 0) outer else inner
+        val a = Math.toRadians((-90 + i * 36).toDouble())
+        Offset(
+            u * (0.5f + r * Math.cos(a).toFloat()),
+            u * (0.5f + r * Math.sin(a).toFloat()),
+        )
+    }

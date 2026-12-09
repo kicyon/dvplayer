@@ -102,10 +102,12 @@ fun SectionHeader(
         Text(title, style = DvType.SectionTitle, color = p.text)
         Spacer(Modifier.weight(1f))
         if (trailing != null) {
-            // 计数 / 「全部 N 个」收进一枚小胶囊：比一行灰字更像栏目，也给了点击区。
+            // 计数 / 「全部 N 个」收进一枚小胶囊，给了点击区；字号 14 与 mac
+            // `SectionTitle` 的 trailing、Windows 首页计数同一档（core TypeScale.card）。
             Text(
                 trailing,
-                style = DvType.Micro,
+                style = DvType.CardTitle,
+                fontWeight = FontWeight.Normal,
                 color = p.faint,
                 modifier = Modifier
                     .clip(RoundedCornerShape(99.dp))
@@ -428,11 +430,41 @@ fun PosterCard(
         onClick = onClick,
         modifier = modifier,
         badge = badge,
-        subtitle = item.year?.toString() ?: item.rating?.let { "★ %.1f".format(it) },
+        subtitle = describeItem(item),
         progress = item.progress.toFloat(),
         width = width,
         fillWidth = fillWidth,
     )
+}
+
+/**
+ * 海报卡第二行：`类型 · 集数/时长`，和 macOS `MediaText.describe` /
+ * Windows `MediaText.Describe` 同一套规则——三端同一张卡显示同一句话。
+ */
+private fun describeItem(item: MediaItem): String {
+    val parts = mutableListOf(kindLabel(item.kind))
+    val episodes = item.episodeCount ?: item.localEpisodeCount
+    if (episodes != null && episodes > 0) {
+        parts += "$episodes 集"
+    } else {
+        runtimeLabel(item.runtimeSeconds)?.let { parts += it }
+    }
+    // 季数只对剧集本身有意义；单集也带着 5 季这种字段，别显示。
+    val kind = item.kind.lowercase()
+    if ((kind == "series" || kind == "tv") && (item.seasonCount ?: 0) > 1) {
+        parts += "${item.seasonCount} 季"
+    }
+    return parts.joinToString(" · ")
+}
+
+private fun kindLabel(kind: String): String = when (kind.lowercase()) {
+    "movie" -> "电影"
+    "series", "tv" -> "剧集"
+    "season" -> "季"
+    "episode" -> "单集"
+    "folder" -> "目录"
+    "video" -> "视频"
+    else -> kind
 }
 
 /** 首屏大图：最新入库 / 继续观看。 */
@@ -582,21 +614,24 @@ fun WideCard(
                 )
             }
         }
+        // 卡片标题一律 14（core TypeScale.card）：和 mac `ContinueCard`、
+        // Windows `ContinueTemplate` 的 FontSize=14 同一档，不随字数变化。
         Text(
             title,
-            style = DvType.Caption,
+            style = DvType.CardTitle,
             color = p.text,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 5.dp),
+            modifier = Modifier.padding(top = 9.dp),
         )
         if (subtitle != null) {
             Text(
                 subtitle,
-                style = DvType.Micro,
-                fontSize = DvType.Micro.fontSize,
+                // 副标题 12.5（core TypeScale.subtitle），与桌面一致。
+                style = DvType.Caption,
                 color = p.faint,
                 maxLines = 1,
+                modifier = Modifier.padding(top = 3.dp),
             )
         }
     }
@@ -610,25 +645,83 @@ fun WideCard(
     width: Dp = 200.dp,
     fillWidth: Boolean = false,
 ) {
-    val remain = record.durationSeconds - record.positionSeconds
-    val badge = when {
-        record.episodeNumber != null && record.seasonNumber != null ->
-            "S${record.seasonNumber} E${record.episodeNumber}"
-        record.episodeNumber != null -> "第 ${record.episodeNumber} 集"
-        else -> null
-    }
     WideCard(
-        title = cleanTitle(record.seriesTitle ?: record.title),
-        posterPath = record.posterPath,
+        title = recordTitle(record),
+        // 横版剧照优先：继续观看卡是 16:9，横图不用裁切；源没给才退回海报。
+        posterPath = record.backdropPath ?: record.posterPath,
         onClick = onClick,
         modifier = modifier,
-        badge = badge,
-        subtitle = runtimeLabel(remain)?.let { "剩 $it" },
+        subtitle = recordSub(record),
         progress = record.progress.toFloat(),
         width = width,
         fillWidth = fillWidth,
     )
 }
+
+/**
+ * 继续观看卡的标题：和 macOS `ContinueCard.recordTitle` / Windows
+ * `MediaText.RecordTitle` 一字不差——「剧名 · 第 N 集」。
+ * 季集号由副标题的 `S05E01` 负责，标题里不重复。
+ */
+private fun recordTitle(record: PlayRecord): String {
+    val series = record.seriesTitle?.trim().orEmpty()
+    val episode = record.episodeNumber?.takeIf { it > 0 }
+
+    if (series.isNotEmpty() && episode != null) {
+        return "${cleanTitle(series)} · 第 $episode 集"
+    }
+    if (series.isNotEmpty() && record.title.isBlank()) return cleanTitle(series)
+    if (episode != null && looksLikeEpisodeFile(record.title)) {
+        return "${seriesTitleFromFile(record.title)} · 第 $episode 集"
+    }
+    return cleanTitle(record.title)
+}
+
+/**
+ * 继续观看卡的副标题：`S05E01 · 还剩 24:15` / `已看完`，和桌面两端同一条规则。
+ * 剩余时间永远显示——只给百分比看不出还要看多久。
+ */
+private fun recordSub(record: PlayRecord): String {
+    val parts = mutableListOf<String>()
+    val episode = record.episodeNumber?.takeIf { it > 0 }
+    if (episode != null) {
+        val season = record.seasonNumber?.takeIf { it > 0 }
+        parts += if (season != null) "S%02dE%02d".format(season, episode) else "E%02d".format(episode)
+    }
+    val left = (record.durationSeconds - record.positionSeconds).coerceAtLeast(0)
+    parts += if (record.progress >= 0.98 || record.durationSeconds <= 0) {
+        "已看完"
+    } else {
+        "还剩 ${clockLabel(left)}"
+    }
+    return parts.joinToString(" · ")
+}
+
+/** 秒 → `H:MM:SS` / `M:SS`，和 `MediaText.duration` 同一条。 */
+private fun clockLabel(seconds: Long): String {
+    val total = seconds.coerceAtLeast(0)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+}
+
+/** 未刮削目录的标题是文件名（`剧名 - S01E106.mp4`）：拆出集号前的剧名。 */
+private fun seriesTitleFromFile(title: String): String {
+    val stem = title.substringBeforeLast('.', missingDelimiterValue = title)
+    val cut = Regex("\\s*[-—_·]\\s*[Ss]\\d{1,2}\\s*[Ee]\\d{1,4}.*$")
+        .find(stem) ?: Regex("\\s*[-—_·]\\s*[Ee][Pp]?\\s*\\d{1,4}.*$").find(stem)
+        ?: Regex("\\s*第\\s*\\d{1,4}\\s*[集话].*$").find(stem)
+    val base = if (cut != null) stem.substring(0, cut.range.first) else stem
+    return cleanTitle(base).ifBlank { cleanTitle(title) }
+}
+
+private fun looksLikeEpisodeFile(title: String): Boolean = listOf(
+    Regex("[Ss]\\d{1,2}\\s*[Ee]\\d{1,4}"),
+    Regex("^[Ee][Pp]?\\s*\\d{1,4}$"),
+    Regex("^第\\s*\\d{1,4}\\s*集$"),
+    Regex("^\\[\\d{1,4}\\]"),
+).any { it.containsMatchIn(title) }
 
 // ------------------------------------------------------------------ 空态
 

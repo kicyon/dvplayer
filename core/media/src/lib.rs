@@ -7,6 +7,8 @@ pub mod dovi;
 pub mod error;
 pub mod ffi;
 pub mod hub;
+pub mod layout;
+pub mod lines;
 pub mod models;
 pub mod sources;
 mod text;
