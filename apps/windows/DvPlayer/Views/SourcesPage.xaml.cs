@@ -36,6 +36,13 @@ public partial class SourcesPage : Page
     /// <summary>探测代际：每次打开选择器 / 关闭弹窗都 +1，旧探测回来对不上号就丢弃。</summary>
     private int _lineProbeGeneration;
 
+    /// <summary>每个源当前线路的显示名（来自核心 `LineInfo.name`）。</summary>
+    private Dictionary<string, string> _lineNames = new(StringComparer.Ordinal);
+    /// <summary>每个源的库统计；没有就整行不显示。</summary>
+    private Dictionary<string, SourceCountsDto> _stats = new(StringComparer.Ordinal);
+    /// <summary>卡片数据的代际：源列表变了之后，旧的后台结果直接丢掉。</summary>
+    private int _cardDataGeneration;
+
     /// <summary>进行中的 Plex 登录会话；null 表示没在登录。</summary>
     private string? _plexSession;
     /// <summary>本轮登录拿到的服务器；选中后回填地址与令牌。</summary>
@@ -50,6 +57,7 @@ public partial class SourcesPage : Page
 
         FillKinds();
         RefreshSources();
+        _ = RefreshCardDataAsync();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -58,7 +66,11 @@ public partial class SourcesPage : Page
     }
 
     private void OnConnectionChanged(object? sender, EventArgs e) =>
-        Dispatcher.BeginInvoke(RefreshSources);
+        Dispatcher.BeginInvoke(() =>
+        {
+            RefreshSources();
+            _ = RefreshCardDataAsync();
+        });
 
     /// <summary>类型按钮按核心支持的种类启用；核心没加载时至少保留飞牛。</summary>
     private void FillKinds()
@@ -375,13 +387,21 @@ public partial class SourcesPage : Page
             .Where(text => text.Length > 0)
             .ToList();
 
-    /// <summary>加一行备用线路；HTTP 服务器源可以有多条。</summary>
-    private void AddLineRow(string text)
+    /// <summary>加一行备用线路（别名 + 地址）；HTTP 服务器源可以有多条。</summary>
+    private void AddLineRow(string text, string name = "")
     {
         var row = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        var alias = new TextBox
+        {
+            Text = name,
+            Style = (Style)FindResource("Input"),
+            Margin = new Thickness(0, 0, 8, 0),
+            ToolTip = "线路别名；留空用默认名",
+        };
         var box = new TextBox
         {
             Text = text,
@@ -397,8 +417,10 @@ public partial class SourcesPage : Page
         };
         remove.Click += (_, _) => LineList.Children.Remove(row);
 
-        Grid.SetColumn(box, 0);
-        Grid.SetColumn(remove, 1);
+        Grid.SetColumn(alias, 0);
+        Grid.SetColumn(box, 1);
+        Grid.SetColumn(remove, 2);
+        row.Children.Add(alias);
         row.Children.Add(box);
         row.Children.Add(remove);
         LineList.Children.Add(row);
@@ -407,20 +429,49 @@ public partial class SourcesPage : Page
     private void OnAddLineRow(object sender, RoutedEventArgs e) => AddLineRow(string.Empty);
 
     /// <summary>表单里的备用线路：去空、去重，也不重复当前地址。</summary>
-    private List<string> CollectLines()
+    private List<(string Name, string Url)> CollectLineRows()
     {
         var primary = BaseBox.Text.Trim();
-        var lines = new List<string>();
-        foreach (var text in LineList.Children
-                     .OfType<Grid>()
-                     .Select(row => row.Children.OfType<TextBox>().FirstOrDefault()?.Text.Trim() ?? ""))
+        var rows = new List<(string, string)>();
+        foreach (var row in LineList.Children.OfType<Grid>())
         {
-            if (text.Length > 0 && text != primary && !lines.Contains(text))
+            var boxes = row.Children.OfType<TextBox>()
+                .OrderBy(Grid.GetColumn)
+                .ToList();
+            if (boxes.Count < 2)
             {
-                lines.Add(text);
+                continue;
+            }
+            var name = boxes[0].Text.Trim();
+            var url = boxes[1].Text.Trim();
+            if (url.Length > 0 && url != primary && rows.All(item => item.Item2 != url))
+            {
+                rows.Add((name, url));
             }
         }
-        return lines;
+        return rows;
+    }
+
+    private List<string> CollectLines() => CollectLineRows().Select(row => row.Url).ToList();
+
+    /// <summary>线路别名以 URL 为键；空别名不存。</summary>
+    private Dictionary<string, string> CollectLineNames(List<string> lines)
+    {
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        var primary = BaseBox.Text.Trim();
+        var primaryName = MainLineNameBox.Text.Trim();
+        if (primary.Length > 0 && primaryName.Length > 0)
+        {
+            names[primary] = primaryName;
+        }
+        foreach (var (name, url) in CollectLineRows())
+        {
+            if (name.Length > 0 && lines.Contains(url))
+            {
+                names[url] = name;
+            }
+        }
+        return names;
     }
 
     /// <summary>卡片上的一行地址：多目录时显示数量 + 第一个路径；多线路时显示线路数。</summary>
@@ -452,7 +503,7 @@ public partial class SourcesPage : Page
     /// 拖动开始时各卡片槽位（按位置记录，不随重排动画变化）。
     /// 落点按槽位算，卡片滑动时命中的旧位置不会造成来回跳。
     /// </summary>
-    private List<Rect>? _cardSlots;
+    private List<(SourceCard Card, Rect Bounds)>? _cardSlots;
 
     private void OnSourceGridPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
@@ -506,24 +557,22 @@ public partial class SourcesPage : Page
         // 换过去后那一格正好是拖着的这张卡，不会再来回换。
         if (_cardSlots is { Count: > 0 } slots)
         {
-            var nearest = 0;
+            SourceCard? target = null;
             var best = double.MaxValue;
-            for (var i = 0; i < slots.Count; i++)
+            foreach (var (card, bounds) in slots)
             {
-                var bounds = slots[i];
                 var dx = position.X - (bounds.Left + bounds.Width / 2);
                 var dy = position.Y - (bounds.Top + bounds.Height / 2);
                 var distance = dx * dx + dy * dy;
                 if (distance < best)
                 {
                     best = distance;
-                    nearest = i;
+                    target = card;
                 }
             }
 
-            if (nearest >= 0 && nearest < SourceGrid.Items.Count &&
-                SourceGrid.Items[nearest] is SourceCard target &&
-                target.Id != _sourceDragCard.Id)
+            if (target is not null && target.Id != _sourceDragCard.Id &&
+                SameGroup(_sourceDragCard.Id, target.Id))
             {
                 MoveSource(_sourceDragCard.Id, target.Id);
             }
@@ -673,7 +722,7 @@ public partial class SourcesPage : Page
         }
 
         var target = NearestCardAt(e.GetPosition(SourceGrid));
-        if (target is null || target.Id == source.Id)
+        if (target is null || target.Id == source.Id || !SameGroup(source.Id, target.Id))
         {
             return;
         }
@@ -716,19 +765,20 @@ public partial class SourcesPage : Page
         HideDragGhost();
     }
 
-    /// <summary>记录拖动开始时每张卡片的位置，作为固定的落点槽位。</summary>
-    private List<Rect> CaptureCardSlots()
+    /// <summary>记录拖动开始时每张卡片的位置，作为固定的落点槽位（分组标题不算）。</summary>
+    private List<(SourceCard Card, Rect Bounds)> CaptureCardSlots()
     {
-        var slots = new List<Rect>();
+        var slots = new List<(SourceCard, Rect)>();
         for (var i = 0; i < SourceGrid.Items.Count; i++)
         {
-            if (SourceGrid.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement element)
+            if (SourceGrid.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement element ||
+                element.DataContext is not SourceCard card)
             {
                 continue;
             }
 
             var topLeft = element.TranslatePoint(new Point(0, 0), SourceGrid);
-            slots.Add(new Rect(topLeft, new Size(element.ActualWidth, element.ActualHeight)));
+            slots.Add((card, new Rect(topLeft, new Size(element.ActualWidth, element.ActualHeight))));
         }
 
         return slots;
@@ -742,24 +792,21 @@ public partial class SourcesPage : Page
             return null;
         }
 
-        var nearest = -1;
+        SourceCard? nearest = null;
         var best = double.MaxValue;
-        for (var i = 0; i < slots.Count; i++)
+        foreach (var (card, bounds) in slots)
         {
-            var bounds = slots[i];
             var dx = point.X - (bounds.Left + bounds.Width / 2);
             var dy = point.Y - (bounds.Top + bounds.Height / 2);
             var distance = dx * dx + dy * dy;
             if (distance < best)
             {
                 best = distance;
-                nearest = i;
+                nearest = card;
             }
         }
 
-        return nearest >= 0 && nearest < SourceGrid.Items.Count
-            ? SourceGrid.Items[nearest] as SourceCard
-            : null;
+        return nearest;
     }
 
     /// <summary>
@@ -768,22 +815,17 @@ public partial class SourcesPage : Page
     public void RunDragStabilityTest()
     {
         SourceGrid.UpdateLayout();
-        if (SourceGrid.Items.Count < 3 || SourceGrid.Items[0] is not SourceCard drag)
+        var attempt = CaptureCardSlots();
+        if (attempt.Count < 3)
         {
             Services.Trace.Write("drag test card skipped");
             return;
         }
 
         var before = string.Join(" | ", AppServices.Instance.Settings.Sources.Select(x => x.Name));
-        _cardSlots = CaptureCardSlots();
-        if (_cardSlots.Count < 3)
-        {
-            Services.Trace.Write("drag test card no slots");
-            _cardSlots = null;
-            return;
-        }
-
-        var bounds = _cardSlots[2];
+        _cardSlots = attempt;
+        var drag = _cardSlots[0].Card;
+        var bounds = _cardSlots[2].Bounds;
         var point = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
         var first = NearestCardAt(point);
         if (first is not null)
@@ -798,6 +840,16 @@ public partial class SourcesPage : Page
                              $"second={second?.Id} drag={drag.Id} order={after} " +
                              $"stable={second?.Id == drag.Id}");
         _cardSlots = null;
+    }
+
+    /// <summary>分组是按类型分的，跨组拖动没有意义；只允许同组换位。</summary>
+    private static bool SameGroup(string id, string targetId)
+    {
+        var sources = AppServices.Instance.Settings.Sources;
+        var first = sources.FirstOrDefault(s => s.Id == id);
+        var second = sources.FirstOrDefault(s => s.Id == targetId);
+        return first is not null && second is not null &&
+               HttpKinds.Contains(first.Kind) == HttpKinds.Contains(second.Kind);
     }
 
     /// <summary>把 id 挪到 targetId 的位置，顺序写回设置并刷新两侧列表。</summary>
@@ -845,37 +897,20 @@ public partial class SourcesPage : Page
         var sources = services.Settings.Sources;
         var connections = services.Connections;
 
-        SourceGrid.ItemsSource = sources
-            .Select(s =>
-            {
-                var connection = connections.FirstOrDefault(c => c.Id == s.Id);
-                var kind = MediaText.SourceKindLabel(s.Kind);
-
-                // 连接结果四分：没试过 / 正在连 / 连上 / 失败。
-                var (status, brush) = connection is null
-                    ? ("尚未连接", "FaintBrush")
-                    : connection.Connecting
-                        ? ("正在连接…", "FaintBrush")
-                        : connection.Ok
-                            ? (ConnectedStatus(connection), "SuccessBrush")
-                            : ("连接失败：" + (connection.Error ?? "未知错误"), "DangerBrush");
-
-                return new SourceCard
-                {
-                    Id = s.Id,
-                    Name = s.Name,
-                    KindLabel = kind,
-                    IconPath = SourceIcons.Pack(s.Kind),
-                    Base = AddressSummary(s),
-                    BaseVisibility = s.AllLines.Count > 1 ? Visibility.Collapsed : Visibility.Visible,
-                    LineChipVisibility = s.AllLines.Count > 1 ? Visibility.Visible : Visibility.Collapsed,
-                    LineChipText = ShortAddress(s.Base),
-                    LineCountText = $"· {s.AllLines.Count} 条线路",
-                    StatusText = status,
-                    StatusBrush = (Brush)Application.Current.Resources[brush]!,
-                };
-            })
-            .ToList();
+        var items = new List<object>();
+        var media = sources.Where(s => HttpKinds.Contains(s.Kind)).ToList();
+        var storage = sources.Where(s => !HttpKinds.Contains(s.Kind)).ToList();
+        if (media.Count > 0)
+        {
+            items.Add(new SourceSection("媒体服务器"));
+            items.AddRange(media.Select(s => MapCard(s, connections)));
+        }
+        if (storage.Count > 0)
+        {
+            items.Add(new SourceSection("本地与网络存储"));
+            items.AddRange(storage.Select(s => MapCard(s, connections)));
+        }
+        SourceGrid.ItemsSource = items;
 
         var ok = connections.Count(c => c.Ok);
         EmptyState.Visibility = sources.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -888,21 +923,165 @@ public partial class SourcesPage : Page
                 : $"{sources.Count} 个服务器 · {ok} 个已连接";
     }
 
-    /// <summary>「已连接 · 09:00 · 延迟 12 ms」。没有时刻 / 延迟就只显示有的那部分。</summary>
-    private static string ConnectedStatus(SourceConnection connection)
+    /// <summary>只有走 HTTP 的服务器有线路；挂载类源的 Base 是路径，不能切。</summary>
+    private static readonly HashSet<string> HttpKinds = new(StringComparer.Ordinal)
     {
-        var parts = new List<string> { "已连接" };
-        if (connection.ConnectedAt is { } at)
+        "fnos", "feiniu", "emby", "jellyfin", "plex",
+    };
+
+    /// <summary>源卡片的一行数据：别名 / 统计 / 在线点 / 失败原因。</summary>
+    private SourceCard MapCard(SourceConfig source, IReadOnlyList<SourceConnection> connections)
+    {
+        var connection = connections.FirstOrDefault(c => c.Id == source.Id);
+        var connected = connection is { Ok: true };
+        var http = HttpKinds.Contains(source.Kind);
+        var hasLines = http && source.AllLines.Count > 1;
+        var lineName = _lineNames.TryGetValue(source.Id, out var name) && name.Length > 0
+            ? name
+            : source.LineNames?.TryGetValue(source.Base, out var custom) == true &&
+              !string.IsNullOrWhiteSpace(custom)
+                ? custom
+                : ShortAddress(source.Base);
+        var subtitle = http ? lineName : AddressSummary(source);
+
+        var countsText = _stats.TryGetValue(source.Id, out var counts) ? CountsText(counts) : null;
+        string? hint = null;
+        if (connection is { Connecting: true })
         {
-            parts.Add(at.ToString("HH:mm"));
+            hint = "正在连接…";
+        }
+        else if (connection is { Ok: false })
+        {
+            hint = "连接失败：" + (connection.Error ?? "未知错误");
         }
 
-        if (connection.LatencyMs is { } latency)
+        return new SourceCard
         {
-            parts.Add(latency < 1 ? "延迟 <1 ms" : $"延迟 {latency} ms");
+            Id = source.Id,
+            Name = source.Name,
+            IconPath = SourceIcons.Pack(source.Kind),
+            Base = subtitle,
+            BaseTip = http ? source.Base : subtitle,
+            BaseVisibility = hasLines ? Visibility.Collapsed : Visibility.Visible,
+            LineChipVisibility = hasLines ? Visibility.Visible : Visibility.Collapsed,
+            LineChipText = lineName,
+            LineCountText = $"· {source.AllLines.Count} 条",
+            LineTip = "当前线路：" + source.Base,
+            CountsText = countsText ?? "",
+            CountsVisibility = countsText is null ? Visibility.Collapsed : Visibility.Visible,
+            HintText = hint ?? "",
+            HintVisibility = hint is null ? Visibility.Collapsed : Visibility.Visible,
+            DotBrush = (Brush)Application.Current.Resources[connected ? "SuccessBrush" : "FaintBrush"]!,
+            DotTip = connected ? "在线" : "未连接",
+        };
+    }
+
+    /// <summary>
+    /// 卡片副标题（当前线路别名）和库统计：先读缓存立即显示，再在后台刷新。
+    /// 统计接口拿不到就保持空，不画 0 占位。
+    /// </summary>
+    private async Task RefreshCardDataAsync()
+    {
+        var generation = ++_cardDataGeneration;
+        var services = AppServices.Instance;
+        var sources = services.Settings.Sources.ToList();
+        var connections = services.Connections.ToList();
+        var cacheDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "dvplayer");
+
+        // 缓存和线路别名都是本地计算，先一次性读出来让卡片立刻完整。
+        var cached = await Task.Run(() => sources
+            .Select(source => (source.Id, Result: MediaCore.CachedSourceCounts(source, cacheDir)))
+            .Where(item => item.Result.Ok && item.Result.Data is { IsEmpty: false })
+            .ToDictionary(item => item.Id, item => item.Result.Data!));
+        if (generation != _cardDataGeneration)
+        {
+            return;
         }
 
-        return string.Join(" · ", parts);
+        var names = await Task.Run(() => sources
+            .Where(source => HttpKinds.Contains(source.Kind))
+            .Select(source => (source.Id, Result: MediaCore.InspectLines(source)))
+            .Where(item => item.Result.Ok && item.Result.Data is not null)
+            .ToDictionary(
+                item => item.Id,
+                item => item.Result.Data!.Lines.FirstOrDefault(line => line.Current)?.Name ?? ""));
+        if (generation != _cardDataGeneration)
+        {
+            return;
+        }
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (generation != _cardDataGeneration)
+            {
+                return;
+            }
+            _stats = cached;
+            _lineNames = names;
+            RefreshSources();
+        });
+
+        // 一轮建连还没结束就别统计：每连上一个源都会触发这里，等状态落定再拉。
+        if (connections.Any(connection => connection.Connecting))
+        {
+            return;
+        }
+
+        var targets = sources
+            .Where(source => HttpKinds.Contains(source.Kind) &&
+                             connections.FirstOrDefault(c => c.Id == source.Id) is { Ok: true })
+            .ToList();
+        if (targets.Count == 0)
+        {
+            return;
+        }
+
+        var tasks = targets
+            .Select(source => Task.Run(() =>
+                (source.Id, Result: MediaCore.SourceCounts(source, cacheDir))))
+            .ToArray();
+        var results = await Task.WhenAll(tasks);
+        if (generation != _cardDataGeneration)
+        {
+            return;
+        }
+
+        var fresh = results
+            .Where(item => item.Result.Ok && item.Result.Data is { IsEmpty: false })
+            .ToDictionary(item => item.Id, item => item.Result.Data!);
+        if (fresh.Count == 0)
+        {
+            return;
+        }
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (generation != _cardDataGeneration)
+            {
+                return;
+            }
+            foreach (var (id, counts) in fresh)
+            {
+                _stats[id] = counts;
+            }
+            RefreshSources();
+        });
+    }
+
+    /// <summary>「电影:5,234　剧集:859」；两项都没有返回 null。</summary>
+    private static string? CountsText(SourceCountsDto counts)
+    {
+        var parts = new List<string>();
+        if (counts.Movies is { } movies)
+        {
+            parts.Add("电影:" + movies.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (counts.Series is { } series)
+        {
+            parts.Add("剧集:" + series.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
+        }
+        return parts.Count == 0 ? null : string.Join("　", parts);
     }
 
     private void OnAddToggleClick(object sender, RoutedEventArgs e)
@@ -937,6 +1116,7 @@ public partial class SourcesPage : Page
         LocalPathList.Children.Clear();
         AddLocalPathRow(string.Empty);
         LineList.Children.Clear();
+        MainLineNameBox.Text = string.Empty;
         UserBox.Text = string.Empty;
         PassBox.Password = string.Empty;
         ProxyBox.Text = string.Empty;
@@ -1297,10 +1477,14 @@ public partial class SourcesPage : Page
         ProxyBox.Text = source.Proxy;
         LoadCollageOptions(id);
 
+        MainLineNameBox.Text = source.LineNames?.TryGetValue(source.Base, out var primaryName) == true
+            ? primaryName
+            : string.Empty;
         foreach (var line in source.Lines?.Where(item => !string.IsNullOrWhiteSpace(item))
                      ?? Enumerable.Empty<string>())
         {
-            AddLineRow(line);
+            var alias = source.LineNames?.TryGetValue(line, out var savedName) == true ? savedName : "";
+            AddLineRow(line, alias);
         }
         // NFS 与 Plex 没有密码框，别留一句「密码留空」让人找。
         AddStatus.Text = SelectedKind() is "nfs" or "plex" ? string.Empty : "密码留空表示不修改。";
@@ -1377,7 +1561,7 @@ public partial class SourcesPage : Page
         {
             lines = report.Lines
                 .Select(line => new LineInfoDto(
-                    line.Url, line.Kind, line.KindLabel, line.Scheme,
+                    line.Url, line.Name, line.Kind, line.KindLabel, line.Scheme,
                     line.Host, line.Port, line.Address, line.Current))
                 .ToList();
         }
@@ -1424,12 +1608,11 @@ public partial class SourcesPage : Page
             return new LineRowView
             {
                 Url = line.Url,
+                Name = line.Name,
                 KindLabel = line.KindLabel,
-                Host = line.Host.Contains(':') ? $"[{line.Host}]" : line.Host,
-                PortSuffix = $":{line.Port}",
                 Detail = string.IsNullOrEmpty(line.Scheme)
                     ? "地址格式无法解析"
-                    : $"{line.Scheme} · 端口 {line.Port}",
+                    : $"{line.Address} · {line.Scheme}",
                 GlyphGeometry = line.Kind switch
                 {
                     "local" => HomeGlyph,
@@ -1842,6 +2025,14 @@ public partial class SourcesPage : Page
             : string.Empty;
         // 备用线路只对 HTTP 服务器源有意义；本地 / 挂载源把地址当路径用。
         var lines = mount || kind == "local" ? new List<string>() : CollectLines();
+        // 别名以 URL 为键：切线路 / 自动换线不会让名字错位。#26 也改这一带时
+        // 从这里往后 rebase，别改动上一行。
+        // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名，别在编辑时丢掉。
+        var lineNames = kind == "plex"
+            ? editing?.LineNames ?? new Dictionary<string, string>()
+            : mount || kind == "local"
+                ? new Dictionary<string, string>()
+                : CollectLineNames(lines);
         var config = new SourceConfig(
             editing?.Id ?? "src-" + Guid.NewGuid().ToString("N")[..8],
             name,
@@ -1851,7 +2042,8 @@ public partial class SourcesPage : Page
             effectivePass,
             dataDir,
             proxy,
-            Lines: lines.Count > 0 ? lines : null);
+            Lines: lines.Count > 0 ? lines : null,
+            LineNames: lineNames.Count > 0 ? lineNames : null);
 
         // 地址可能变了，先卸掉旧的挂载（重连时会按新地址重挂）。
         if (editing is not null)
@@ -1885,6 +2077,7 @@ public partial class SourcesPage : Page
         PassBox.Password = string.Empty;
         CloseAddPanel();
         _ = ReconnectAsync(null);
+        _ = RefreshCardDataAsync();
         (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
     }
 
@@ -1909,9 +2102,9 @@ public partial class SourcesPage : Page
     private sealed class LineRowView
     {
         public string Url { get; init; } = "";
+        /// <summary>显示名：自定义别名，或核心给的默认名（主线路 / 线路 N）。</summary>
+        public string Name { get; init; } = "";
         public string KindLabel { get; init; } = "";
-        public string Host { get; init; } = "";
-        public string PortSuffix { get; init; } = "";
         public string Detail { get; init; } = "";
         public Geometry? GlyphGeometry { get; init; }
         public Brush KindBrush { get; init; } = Brushes.Transparent;
@@ -1928,15 +2121,41 @@ public partial class SourcesPage : Page
     {
         public string Id { get; init; } = "";
         public string Name { get; init; } = "";
-        public string KindLabel { get; init; } = "";
         public string IconPath { get; init; } = "";
+        /// <summary>单线路 / 本地源的副标题。</summary>
         public string Base { get; init; } = "";
-        /// <summary>单线路时显示纯文本地址，多线路时换成可点的线路胶囊。</summary>
+        public string BaseTip { get; init; } = "";
+        /// <summary>单线路时显示纯文本副标题，多线路时换成可点的线路胶囊。</summary>
         public Visibility BaseVisibility { get; init; } = Visibility.Visible;
         public Visibility LineChipVisibility { get; init; } = Visibility.Collapsed;
         public string LineChipText { get; init; } = "";
         public string LineCountText { get; init; } = "";
-        public string StatusText { get; init; } = "";
-        public Brush? StatusBrush { get; init; }
+        public string LineTip { get; init; } = "";
+        /// <summary>「电影:N　剧集:N」；没拿到时整行收起。</summary>
+        public string CountsText { get; init; } = "";
+        public Visibility CountsVisibility { get; init; } = Visibility.Collapsed;
+        /// <summary>只在不健康时显示：正在连接 / 失败原因。</summary>
+        public string HintText { get; init; } = "";
+        public Visibility HintVisibility { get; init; } = Visibility.Collapsed;
+        public Brush? DotBrush { get; init; }
+        public string DotTip { get; init; } = "";
+        /// <summary>ItemContainerStyle 用它判断分组标题（通栏）。</summary>
+        public bool IsSection => false;
     }
+}
+
+/// <summary>卡片列表里的分组标题：独占一整行。</summary>
+public sealed record SourceSection(string Title)
+{
+    public bool IsSection => true;
+}
+
+/// <summary>卡片与分组标题共用同一个 ItemsControl；按数据类型选模板。</summary>
+public sealed class SourceItemTemplateSelector : DataTemplateSelector
+{
+    public DataTemplate? CardTemplate { get; set; }
+    public DataTemplate? SectionTemplate { get; set; }
+
+    public override DataTemplate? SelectTemplate(object item, DependencyObject container) =>
+        item is SourceSection ? SectionTemplate : CardTemplate;
 }

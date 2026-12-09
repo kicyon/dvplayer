@@ -56,6 +56,11 @@ data class SourceConfig(
      * SMB / NFS / WebDAV 永远只用 [base]。
      */
     val lines: List<String> = emptyList(),
+    /**
+     * 线路的自定义显示名，键是配置里原样的 URL。缺省 = 用核心的默认名
+     * （单线路「主线路」，多线路「线路 N」）。
+     */
+    val lineNames: Map<String, String> = emptyMap(),
 ) {
     /** 所有线路：当前地址在前，其余按保存顺序，去空去重。 */
     val allLines: List<String>
@@ -82,6 +87,8 @@ data class SourceConfig(
 @Serializable
 data class LineInfo(
     val url: String,
+    /** 显示名：自定义别名，或核心给的默认名（主线路 / 线路 N）。 */
+    val name: String = "",
     /** `local` / `remote` / `relay`。 */
     val kind: String,
     /** 本地 / 远程 / 中继。 */
@@ -101,6 +108,8 @@ data class LineInfoList(val lines: List<LineInfo>)
 @Serializable
 data class ProbedLine(
     val url: String,
+    /** 与 [LineInfo.name] 相同。 */
+    val name: String = "",
     val kind: String,
     val kindLabel: String,
     val scheme: String,
@@ -120,6 +129,15 @@ data class LineProbeReport(
     /** 延迟最低且可达的线路；全不可达时没有。 */
     val best: String? = null,
 )
+
+/** 库统计（服务器卡片上的「电影:N 剧集:N」）。拿不到的字段缺省。 */
+@Serializable
+data class SourceCounts(
+    val movies: Long? = null,
+    val series: Long? = null,
+) {
+    val isEmpty: Boolean get() = movies == null && series == null
+}
 
 /** 已连接的源。 */
 @Serializable

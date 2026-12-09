@@ -313,6 +313,28 @@ var tests = new (string Name, Action Run)[]
         var unknown = finished with { DurationSeconds = 0, PositionSeconds = 120 };
         Require(HeroResumeMatch.IsUnfinished(unknown));
     }),
+    ("source aliases round-trip and old config stays readable", () =>
+    {
+        var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        var old = JsonSerializer.Deserialize<SourceConfig>(
+            """{"id":"s1","name":"旧源","kind":"emby","base":"http://10.0.0.2:8096","username":"","password":""}""",
+            options)!;
+        Require(old.LineNames is null);
+        var named = old with
+        {
+            Lines = new List<string> { "https://media.example.com" },
+            LineNames = new Dictionary<string, string>
+            {
+                ["http://10.0.0.2:8096"] = "家里",
+                ["https://media.example.com"] = "公网",
+            },
+        };
+        var restored = JsonSerializer.Deserialize<SourceConfig>(JsonSerializer.Serialize(named), options)!;
+        Require(restored.LineNames!["http://10.0.0.2:8096"] == "家里");
+        var switched = restored.WithActiveLine("https://media.example.com");
+        Require(switched.Base == "https://media.example.com");
+        Require(switched.LineNames!["https://media.example.com"] == "公网");
+    }),
     ("shown ids cover record, season and series parents", () =>
     {
         var episode = new PlayRecordDto(

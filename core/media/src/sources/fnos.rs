@@ -18,6 +18,7 @@ use crate::sources::{
 };
 
 const API_PREFIX: &str = "/v/api/v1";
+
 const SIGN_SALT: &str = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh";
 const SIGN_API_KEY: &str = "16CCEB3D-AB42-077D-36A1-F355324E4237";
 
@@ -217,6 +218,41 @@ impl FnOsSource {
                 category: l.category.unwrap_or_default(),
             })
             .collect())
+    }
+
+    /// 库统计：`/item/list` 按类型取总数，电影 / 剧集各一次请求。
+    pub fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        let movies = self.count_items("Movie")?;
+        let series = self.count_items("TV")?;
+        Ok(crate::stats::SourceCounts::new(Some(movies), Some(series)))
+    }
+
+    fn count_items(&self, kind: &str) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct ListDto {
+            #[serde(default)]
+            total: i64,
+        }
+
+        // 不带 ancestor_guid：飞牛的 /item/list 不认 guid，返回全站列表；
+        // tags.type 把范围收在电影 / 剧集，page_size=1 只要 total。
+        let body = compact_json(&serde_json::json!({
+            "page": 1,
+            "page_size": 1,
+            "tags": { "type": [kind] },
+        }))?;
+        let env: ApiEnvelope<ListDto> = self.send_with_timeout(
+            Method::POST,
+            "/item/list",
+            &BTreeMap::new(),
+            Some(&body),
+            Some(crate::stats::FETCH_TIMEOUT),
+        )?;
+        let data = env.data.ok_or_else(|| MediaError::Api {
+            code: env.code,
+            msg: env.msg.unwrap_or_else(|| "no data".into()),
+        })?;
+        Ok(data.total.max(0) as u64)
     }
 
     pub fn items(
@@ -1454,6 +1490,17 @@ impl FnOsSource {
         query: &BTreeMap<String, String>,
         body_json: Option<&str>,
     ) -> Result<ApiEnvelope<T>> {
+        self.send_with_timeout(method, path, query, body_json, None)
+    }
+
+    fn send_with_timeout<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &BTreeMap<String, String>,
+        body_json: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<ApiEnvelope<T>> {
         let full_path = format!("{}{}", API_PREFIX, path);
         let qs = build_query(query);
         let url = if qs.is_empty() {
@@ -1463,6 +1510,9 @@ impl FnOsSource {
         };
 
         let mut request = self.http.request(method.clone(), &url);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
 
         if let Some(token) = &self.token {
             request = request.header("Authorization", token);
@@ -1788,6 +1838,10 @@ impl MediaSource for FnOsSource {
 
     fn libraries(&self) -> Result<Vec<MediaLibrary>> {
         FnOsSource::libraries(self)
+    }
+
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        FnOsSource::counts(self)
     }
 
     fn items(

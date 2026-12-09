@@ -84,6 +84,14 @@ char *dv_lines_inspect(const char *config);
    timeout_ms <= 0 用默认 4000ms。 */
 char *dv_lines_probe(const char *config, int32_t timeout_ms);
 
+/* 库统计（服务器卡片上的「电影:N 剧集:N」）。config 是 SourceConfig 的 JSON，
+   cache_dir 是应用缓存目录（可空 = 不用缓存）。返回 {"movies":N,"series":N}，
+   拿不到的字段省略。`_cached` 只读上次缓存，不联网；`dv_source_counts` 联网
+   刷新并写缓存，max_age_ms > 0 且缓存新鲜时直接回缓存。阻塞调用，界面放后台
+   线程。调用方负责 dv_string_free。 */
+char *dv_source_counts_cached(const char *config, const char *cache_dir);
+char *dv_source_counts(const char *config, const char *cache_dir, int64_t max_age_ms);
+
 /// 注入客户端标识（设备名 / 应用版本），各端启动时调一次；空串用编译期兜底。
 void dv_set_client_info(const char *device, const char *version);
 

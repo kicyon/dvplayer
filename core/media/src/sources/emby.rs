@@ -9,6 +9,7 @@
 //! 解码交给 mpv，服务端只当文件服务器（和飞牛一致）。
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use reqwest::blocking::Client;
 use reqwest::Method;
@@ -1099,7 +1100,21 @@ impl EmbySource {
         query: &[(&str, String)],
         body: Option<&serde_json::Value>,
     ) -> Result<String> {
+        self.send_with_timeout(method, path, query, body, None)
+    }
+
+    fn send_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
         let mut request = self.http.request(method, self.url(path, query));
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         let client = self.client_header();
 
         request = request
@@ -1145,6 +1160,19 @@ impl EmbySource {
         }
 
         Ok(text)
+    }
+
+    /// 库统计：`/Items/Counts` 一次拿到电影 / 剧集数量。
+    pub fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        let user = self.user_id()?.to_string();
+        let text = self.send_with_timeout(
+            Method::GET,
+            "/Items/Counts",
+            &[("UserId", user)],
+            None,
+            Some(crate::stats::FETCH_TIMEOUT),
+        )?;
+        parse_counts(&text, &self.label)
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
@@ -1254,6 +1282,10 @@ impl MediaSource for EmbySource {
 
     fn libraries(&self) -> Result<Vec<MediaLibrary>> {
         EmbySource::libraries(self)
+    }
+
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        EmbySource::counts(self)
     }
 
     fn items(
@@ -1674,6 +1706,28 @@ fn truncate(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect::<String>() + "…"
 }
 
+/// `/Items/Counts` 的解析。字段缺省表示服务器不提供该项，两个都没有算失败。
+fn parse_counts(text: &str, label: &str) -> Result<crate::stats::SourceCounts> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct CountsDto {
+        #[serde(default)]
+        movie_count: Option<u64>,
+        #[serde(default)]
+        series_count: Option<u64>,
+    }
+
+    let dto: CountsDto = serde_json::from_str(text).map_err(|error| MediaError::Api {
+        code: 0,
+        msg: format!("{label} 统计接口返回无法解析：{error}"),
+    })?;
+    let counts = crate::stats::SourceCounts::new(dto.movie_count, dto.series_count);
+    if counts.is_empty() {
+        return Err(MediaError::Other(format!("{label} 没有返回库统计")));
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2069,5 +2123,20 @@ mod tests {
 
         // 电影没有 Primary 时界面用 backdrop 单独一格，不能把背景图当竖版海报。
         assert_eq!(item.poster_path, None);
+    }
+
+    #[test]
+    fn counts_map_movie_and_series_numbers() {
+        let counts = parse_counts(r#"{"MovieCount": 8963, "SeriesCount": 6132}"#, "Emby").unwrap();
+        assert_eq!(counts.movies, Some(8963));
+        assert_eq!(counts.series, Some(6132));
+
+        // 服务器只给其中一项时保留另一项，不要凭空补 0。
+        let partial = parse_counts(r#"{"MovieCount": 12}"#, "Emby").unwrap();
+        assert_eq!(partial.movies, Some(12));
+        assert_eq!(partial.series, None);
+
+        assert!(parse_counts(r#"{"EpisodeCount": 9}"#, "Emby").is_err());
+        assert!(parse_counts("not json", "Emby").is_err());
     }
 }

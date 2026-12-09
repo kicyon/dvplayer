@@ -19,7 +19,13 @@ struct SourcesPage: View {
     @State private var password = ""
     @State private var proxy = ""
     /// HTTP 服务器源的备用线路：当前地址连不上时按顺序自动试。
-    @State private var spareLines: [String] = []
+    @State private var spareLines: [LineDraft] = []
+    /// 主线路的别名（空 = 用核心默认名「主线路」）。
+    @State private var mainLineName = ""
+    /// 每个源当前线路的显示名（来自核心 `LineInfo.name`）。
+    @State private var lineNames: [String: String] = [:]
+    /// 每个源上次拿到的库统计；没有就整行不显示。
+    @State private var sourceCounts: [String: SourceCounts] = [:]
     @State private var collage = LibraryCollageOptions()
     @State private var saving = false
 
@@ -86,9 +92,54 @@ struct SourcesPage: View {
         let primary = base.trimmingCharacters(in: .whitespaces)
         var seen = Set<String>()
         return spareLines
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .map { $0.url.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && $0 != primary }
             .filter { seen.insert($0).inserted }
+    }
+
+    /// 写回配置的线路别名：只保留当前实际存在的线路，空别名不存。
+    private var cleanedLineNames: [String: String]? {
+        var names: [String: String] = [:]
+        let primary = base.trimmingCharacters(in: .whitespaces)
+        let primaryName = mainLineName.trimmingCharacters(in: .whitespaces)
+        if !primary.isEmpty && !primaryName.isEmpty {
+            names[primary] = primaryName
+        }
+        for line in spareLines {
+            let url = line.url.trimmingCharacters(in: .whitespaces)
+            let name = line.name.trimmingCharacters(in: .whitespaces)
+            if !url.isEmpty && url != primary && !name.isEmpty {
+                names[url] = name
+            }
+        }
+        return names.isEmpty ? nil : names
+    }
+
+    private var supportsLineNames: Bool {
+        Self.httpKinds.contains(kind) && !needsPlexLogin
+    }
+
+    /// 源卡片分组的标题：媒体服务器 / 本地与网络存储。
+    private static func groupTitle(for kind: String) -> String {
+        Self.httpKinds.contains(kind) ? "媒体服务器" : "本地与网络存储"
+    }
+
+    private var groupedSources: [SourceGroup] {
+        let servers = state.settings.sources.filter { Self.groupTitle(for: $0.kind) == "媒体服务器" }
+        let storage = state.settings.sources.filter { Self.groupTitle(for: $0.kind) != "媒体服务器" }
+        var groups: [SourceGroup] = []
+        if !servers.isEmpty { groups.append(SourceGroup(title: "媒体服务器", sources: servers)) }
+        if !storage.isEmpty { groups.append(SourceGroup(title: "本地与网络存储", sources: storage)) }
+        return groups
+    }
+
+    /// 卡片数据（别名 / 统计）的加载键：源或连接状态一变就重新读。
+    private var cardDataKey: String {
+        let sources = state.settings.sources
+            .map { "\($0.id)|\($0.kind)|\($0.base)|\($0.lines?.joined(separator: ",") ?? "")" }
+            .joined(separator: ";")
+        let ok = state.connections.filter(\.ok).map(\.id).sorted().joined(separator: ",")
+        return sources + "#" + ok + "#\(state.connecting)#\(state.pendingConnections.count)"
     }
 
     /// 表单里的源已经在设置里（编辑）；新增时 `editing` 也非空，但那是草稿。
@@ -215,38 +266,53 @@ struct SourcesPage: View {
                 } else {
                     // 卡片宽度跟着列宽走：窗口越宽列越多（每列最少 300），
                     // 不写死 320 / 2 列。拖到另一张上仍然直接换位（不是松手才换）。
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 300), spacing: 16,
-                                           alignment: .topLeading)],
-                        alignment: .leading,
-                        spacing: 16
-                    ) {
-                        ForEach(state.settings.sources) { config in
-                            // 拖到另一个源上就占它的位置，顺序写回设置。
-                            let isTarget = dropTargetId == config.id
-                            sourceCard(config)
-                                .scaleEffect(isTarget ? 1.015 : 1)
-                                .animation(.easeOut(duration: 0.12), value: isTarget)
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: Theme.radiusCard)
-                                        .stroke(Theme.accent, lineWidth: isTarget ? 1.5 : 0)
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(groupedSources) { group in
+                            Text(group.title)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Theme.faint)
+                                .padding(.leading, 2)
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 300), spacing: 16,
+                                                   alignment: .topLeading)],
+                                alignment: .leading,
+                                spacing: 16
+                            ) {
+                                ForEach(group.sources) { config in
+                                    // 拖到同组另一个源上就占它的位置；跨组拖动没有意义
+                                    // （组是按类型分的），直接忽略。
+                                    let isTarget = dropTargetId == config.id
+                                    sourceCard(config)
+                                        .scaleEffect(isTarget ? 1.015 : 1)
+                                        .animation(.easeOut(duration: 0.12), value: isTarget)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: Theme.radiusCard)
+                                                .stroke(Theme.accent, lineWidth: isTarget ? 1.5 : 0)
+                                        }
+                                        .onDrag {
+                                            draggingId = config.id
+                                            return NSItemProvider(object: config.id as NSString)
+                                        }
+                                        .onDrop(
+                                            of: [.text],
+                                            delegate: SourceDropDelegate(
+                                                targetId: config.id,
+                                                draggingId: $draggingId,
+                                                dropTargetId: $dropTargetId,
+                                                move: { id, target in
+                                                    guard let from = state.settings.sources.first(where: { $0.id == id }),
+                                                          let to = state.settings.sources.first(where: { $0.id == target }),
+                                                          Self.groupTitle(for: from.kind) == Self.groupTitle(for: to.kind)
+                                                    else { return }
+                                                    state.moveSource(id, to: target)
+                                                }
+                                            )
+                                        )
                                 }
-                                .onDrag {
-                                    draggingId = config.id
-                                    return NSItemProvider(object: config.id as NSString)
-                                }
-                                .onDrop(
-                                    of: [.text],
-                                    delegate: SourceDropDelegate(
-                                        targetId: config.id,
-                                        draggingId: $draggingId,
-                                        dropTargetId: $dropTargetId,
-                                        move: { id, target in state.moveSource(id, to: target) }
-                                    )
-                                )
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 if isEditing {
@@ -290,6 +356,50 @@ struct SourcesPage: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .dvOpenLinePicker)) { _ in
             openLinePickerForScreenshot()
+        }
+        .task(id: cardDataKey) {
+            await loadCardData()
+        }
+    }
+
+    /// 卡片副标题（当前线路别名）和库统计：先读缓存立即显示，再在后台刷新。
+    /// 统计接口拿不到就保持空，不画 0 占位。
+    @MainActor
+    private func loadCardData() async {
+        let configs = state.settings.sources
+        let live = Set(configs.map(\.id))
+        lineNames = lineNames.filter { live.contains($0.key) }
+        sourceCounts = sourceCounts.filter { live.contains($0.key) }
+
+        for config in configs {
+            if Self.httpKinds.contains(config.kind) {
+                let lines = await state.inspectLines(config)
+                if let current = lines.first(where: { $0.current }) {
+                    lineNames[config.id] = current.name
+                }
+            }
+            if let cached = await state.cachedSourceCounts(config) {
+                sourceCounts[config.id] = cached
+            }
+        }
+
+        // 一轮建连还没结束就别统计：每连上一个源都会触发这里，等全部落定再拉，
+        // 避免同一次启动对服务器打十几轮请求。
+        guard !state.connecting, state.pendingConnections.isEmpty else { return }
+        await withTaskGroup(of: (String, SourceCounts?).self) { group in
+            for config in configs
+            where Self.httpKinds.contains(config.kind)
+                && state.connections.first(where: { $0.id == config.id })?.ok == true {
+                group.addTask {
+                    let counts = await state.refreshSourceCounts(config)
+                    return (config.id, counts)
+                }
+            }
+            for await (id, counts) in group {
+                if let counts {
+                    sourceCounts[id] = counts
+                }
+            }
         }
     }
 
@@ -351,89 +461,96 @@ struct SourcesPage: View {
 
     private func sourceCard(_ config: SourceConfig) -> some View {
         let connection = state.connections.first { $0.id == config.id }
+        let connected = connection?.ok == true
+        let counts = sourceCounts[config.id]
 
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 12) {
-                // 按种类给品牌图标：飞牛牛头 / Emby 绿三角 / Jellyfin 紫三角 /
-                // 本地文件夹 / SMB 共享 / NFS 硬盘 / WebDAV 云。
+            // 左上类型图标、右上在线点：绿 = 已连接，灰 = 未连接 / 未知。
+            // 失败的具体原因放在卡片底部，点不再是红色警示。
+            HStack(alignment: .top) {
                 SourceIcon(kind: config.kind, size: 42)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(dotColor(config, connection))
-                            .frame(width: 6, height: 6)
-                        Text(config.name)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Theme.text)
-                            .lineLimit(1)
-                    }
-                    Text(MediaText.sourceKindLabel(config.kind))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.faint)
-                }
-
-                Spacer(minLength: 4)
-
-                HStack(spacing: 2) {
-                    Button {
-                        beginEdit(config)
-                    } label: {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 14))
-                            .foregroundStyle(Theme.muted)
-                            .frame(width: 30, height: 30)
-                            .background(Theme.surfaceHover,
-                                        in: RoundedRectangle(cornerRadius: 9))
-                    }
-                    .buttonStyle(.plain)
-                    .help("编辑这个源")
-
-                    Button {
-                        // 删除会重连整库，误触代价不小，先弹确认卡片。
-                        state.askConfirm(
-                            title: "删除服务器",
-                            message: "删除服务器「\(config.name)」？\n播放记录与已收藏的进度都还在，\n重新添加这个源就能接上。",
-                            confirmTitle: "删除"
-                        ) {
-                            Task { await state.removeSource(config.id) }
-                        }
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 14))
-                            .foregroundStyle(Theme.danger)
-                            .frame(width: 30, height: 30)
-                            .background(Theme.surfaceHover,
-                                        in: RoundedRectangle(cornerRadius: 9))
-                    }
-                    .buttonStyle(.plain)
-                    .help("删除这个源")
-                }
+                Spacer(minLength: 8)
+                Circle()
+                    .fill(connected ? Theme.success : Theme.faint)
+                    .frame(width: 6, height: 6)
+                    .padding(.top, 6)
+                    .help(connected ? "在线" : "未连接")
             }
 
-            if config.allLines.count > 1 && Self.httpKinds.contains(config.kind) {
-                // 多线路：当前线路做成可点的胶囊，点开就是线路选择器。
-                lineChip(config)
-                    .padding(.top, 14)
-            } else {
-                Text(addressSummary(config))
+            Text(config.name)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .padding(.top, 12)
+
+            cardSubtitle(config)
+                .padding(.top, 5)
+
+            if let counts, let text = Self.countsText(counts) {
+                // 统计不占位：拿到后才出现；缓存在下一次打开时先顶上。
+                Text(text)
                     .font(.system(size: 12.5))
+                    .monospacedDigit()
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
-                    .padding(.top, 14)
+                    .padding(.top, 7)
             }
 
-            Text(statusText(config, connection))
-                .font(.system(size: 12.5))
-                .foregroundStyle(connection?.ok == true ? Theme.muted : Theme.faint)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 6)
+            if !connected, let hint = connectionHint(config, connection) {
+                Text(hint)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.faint)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+
+            HStack(spacing: 2) {
+                Spacer(minLength: 0)
+                Button {
+                    beginEdit(config)
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 26, height: 26)
+                        .background(Theme.surfaceHover,
+                                    in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .help("编辑这个源")
+
+                Button {
+                    // 删除会重连整库，误触代价不小，先弹确认卡片。
+                    state.askConfirm(
+                        title: "删除服务器",
+                        message: "删除服务器「\(config.name)」？\n播放记录与已收藏的进度都还在，\n重新添加这个源就能接上。",
+                        confirmTitle: "删除"
+                    ) {
+                        Task { await state.removeSource(config.id) }
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.danger)
+                        .frame(width: 26, height: 26)
+                        .background(Theme.surfaceHover,
+                                    in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .help("删除这个源")
+            }
+            .opacity(hoveredId == config.id ? 1 : 0)
+            .animation(.easeOut(duration: 0.12), value: hoveredId)
+            .padding(.top, 10)
         }
         .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 150, alignment: .leading)
         .background(hoveredId == config.id ? Theme.surfaceHover : Theme.surface,
                     in: RoundedRectangle(cornerRadius: Theme.radiusCard))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.radiusCard)
+                .stroke(Theme.hairline, lineWidth: 1)
+        )
         // 整张卡片都能点：进这个源的媒体首页。编辑 / 删除是 Button，
         // 子视图自己吃掉点击，不会连带打开。
         .contentShape(RoundedRectangle(cornerRadius: Theme.radiusCard))
@@ -451,23 +568,64 @@ struct SourcesPage: View {
         .help("打开「\(config.name)」")
     }
 
+    /// 卡片副标题：HTTP 源显示当前线路别名；本地 / 挂载源仍显示目录或地址。
+    @ViewBuilder
+    private func cardSubtitle(_ config: SourceConfig) -> some View {
+        let lineName = lineNames[config.id] ?? shortAddress(config.base)
+        if Self.httpKinds.contains(config.kind) {
+            if config.allLines.count > 1 {
+                lineChip(config, name: lineName)
+            } else {
+                Text(lineName)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .help(config.base)
+            }
+        } else {
+            Text(addressSummary(config))
+                .font(.system(size: 12.5))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .help(config.base)
+        }
+    }
+
+    /// 卡片底部只在不健康时给一句原因：正在连接 / 失败。
+    private func connectionHint(_ config: SourceConfig, _ connection: SourceConnection?) -> String? {
+        if state.pendingConnections.contains(config.id) { return "正在连接…" }
+        guard let connection else { return nil }
+        if connection.ok { return nil }
+        return connection.error ?? "连接失败"
+    }
+
+    /// 「电影:5,234　剧集:859」；两项都没有返回 nil，整行不画。
+    private static func countsText(_ counts: SourceCounts) -> String? {
+        var parts: [String] = []
+        if let movies = counts.movies {
+            parts.append("电影:\(movies.formatted(.number.grouping(.automatic)))")
+        }
+        if let series = counts.series {
+            parts.append("剧集:\(series.formatted(.number.grouping(.automatic)))")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "  ")
+    }
+
     /// 只有走 HTTP 的服务器有线路；挂载类源的 `base` 是路径，不能切。
     private static let httpKinds: Set<String> = ["fnos", "feiniu", "emby", "jellyfin", "plex"]
 
-    /// 当前线路胶囊：点开线路选择器。类型 / 延迟等细节在核心解析，卡片上
-    /// 只显示当前地址和线路数，避免和列表里的信息重复。
-    private func lineChip(_ config: SourceConfig) -> some View {
+    /// 当前线路胶囊：点开线路选择器。副标题统一用别名，地址放在 tooltip。
+    private func lineChip(_ config: SourceConfig, name: String) -> some View {
         Button {
             openLinePicker(config)
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "network")
                     .font(.system(size: 10, weight: .semibold))
-                Text(shortAddress(config.base))
+                Text(name)
                     .font(.system(size: 12.5, weight: .medium))
                     .lineLimit(1)
-                    .truncationMode(.middle)
-                Text("· \(config.allLines.count) 条线路")
+                Text("· \(config.allLines.count) 条")
                     .font(.system(size: 11.5))
                     .foregroundStyle(Theme.faint)
                 Image(systemName: "chevron.down")
@@ -484,7 +642,7 @@ struct SourcesPage: View {
             )
         }
         .buttonStyle(.plain)
-        .help("切换线路")
+        .help("当前线路：\(config.base)")
         .popover(
             isPresented: Binding(
                 get: { linePickerId == config.id },
@@ -510,34 +668,6 @@ struct SourcesPage: View {
             text.removeFirst(prefix.count)
         }
         return text.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    }
-
-    /// 连上绿点、失败红点、还在连灰点、没试过灰点。
-    private func dotColor(_ config: SourceConfig, _ connection: SourceConnection?) -> Color {
-        if state.pendingConnections.contains(config.id) { return Theme.faint }
-        guard let connection else { return Theme.faint }
-        return connection.ok ? Theme.success : Theme.danger
-    }
-
-    private func statusText(_ config: SourceConfig, _ connection: SourceConnection?) -> String {
-        guard let connection else {
-            return "未连接"
-        }
-        if state.pendingConnections.contains(config.id) {
-            return "正在连接…"
-        }
-        if connection.ok {
-            var parts = ["已连接"]
-            let libraries = state.libraryCount(of: config.id)
-            if libraries > 0 {
-                parts.append("\(libraries) 个媒体库")
-            }
-            if let latency = connection.latencyMs {
-                parts.append(latency < 1 ? "延迟 <1 ms" : "延迟 \(latency) ms")
-            }
-            return parts.joined(separator: " · ")
-        }
-        return connection.error ?? "连接失败"
     }
 
     /// 服务器类型：和 Windows 一样分两行（媒体服务器在前，文件协议在后）。
@@ -716,10 +846,30 @@ struct SourcesPage: View {
 
             if needsProxy && !needsPlexLogin {
                 VStack(alignment: .leading, spacing: 6) {
-                    FieldLabel(text: "备用线路（可选）")
+                    FieldLabel(text: "线路别名（可选）")
+                    HStack(spacing: 8) {
+                        Text("主线路")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.faint)
+                            .frame(width: 48, alignment: .leading)
+                        InputField(placeholder: "别名，如家里", text: $mainLineName)
+                            .frame(width: 126)
+                        Text(base.isEmpty ? "当前地址" : shortAddress(base))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.faint)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                     ForEach(spareLines.indices, id: \.self) { index in
                         HStack(spacing: 8) {
-                            InputField(placeholder: addressPlaceholder, text: $spareLines[index])
+                            Text("线路 \(index + 2)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.faint)
+                                .frame(width: 48, alignment: .leading)
+                            InputField(placeholder: "别名", text: $spareLines[index].name)
+                                .frame(width: 126)
+                            InputField(placeholder: addressPlaceholder,
+                                       text: $spareLines[index].url)
                             Button {
                                 spareLines.remove(at: index)
                             } label: {
@@ -732,12 +882,13 @@ struct SourcesPage: View {
                             .help("移除这条线路")
                         }
                     }
-                    Button("+ 添加线路") { spareLines.append("") }
+                    Button("+ 添加线路") { spareLines.append(LineDraft(name: "", url: "")) }
                         .buttonStyle(SecondaryButtonStyle())
                         .padding(.top, 2)
-                    Text("当前地址连不上时会按顺序自动尝试；也可以点源卡片上的线路按钮手动切换。")
+                    Text("别名显示在卡片和线路选择器上；留空时单线路叫「主线路」，多线路叫「线路 N」。当前地址连不上时会按顺序自动尝试备用线路。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.faint)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -833,6 +984,7 @@ struct SourcesPage: View {
         password = ""
         proxy = ""
         spareLines = []
+        mainLineName = ""
         collage = LibraryCollageOptions()
     }
 
@@ -889,7 +1041,10 @@ struct SourcesPage: View {
         username = config.username
         password = config.password
         proxy = config.proxy ?? ""
-        spareLines = (config.lines ?? []).filter { !$0.isEmpty }
+        spareLines = (config.lines ?? [])
+            .filter { !$0.isEmpty }
+            .map { LineDraft(name: config.lineNames?[$0] ?? "", url: $0) }
+        mainLineName = config.lineNames?[config.base] ?? ""
         collage = state.settings.libraryCollages[config.id] ?? LibraryCollageOptions()
     }
 
@@ -923,6 +1078,11 @@ struct SourcesPage: View {
         config.lines = Self.httpKinds.contains(config.kind) && !cleanedSpareLines.isEmpty
             ? cleanedSpareLines
             : nil
+        // 别名以 URL 为键：切线路 / 自动换线都不会让名字错位。
+        // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名，别在编辑时丢掉。
+        if supportsLineNames {
+            config.lineNames = cleanedLineNames
+        }
 
         saving = true
         let savedCollage = collage
@@ -1076,7 +1236,8 @@ extension SourcesPage {
         base = server.base
         // 令牌走密码字段：和手动填 X-Plex-Token 是同一条通路，保存逻辑不用第二份。
         password = server.token
-        spareLines = server.lines
+        spareLines = server.lines.map { LineDraft(name: "", url: $0) }
+        mainLineName = ""
     }
 
     /// 结束当前登录（保留已选服务器，用户可能还要用）。
@@ -1100,6 +1261,20 @@ extension SourcesPage {
 }
 
 /// 拖动经过某个源时就让它让位，带动画；松手后高亮消失。
+/// 源卡片按类型分组：媒体服务器在前，本地与网络存储在後。
+private struct SourceGroup: Identifiable {
+    let title: String
+    let sources: [SourceConfig]
+    var id: String { title }
+}
+
+/// 表单里一条可命名线路的草稿。
+private struct LineDraft: Identifiable {
+    let id = UUID()
+    var name: String
+    var url: String
+}
+
 struct SourceDropDelegate: DropDelegate {
     let targetId: String
     @Binding var draggingId: String?

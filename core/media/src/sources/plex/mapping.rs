@@ -32,6 +32,53 @@ struct SearchEntry {
     sort_norm: String,
 }
 
+impl PlexSource {
+    /// 库统计：`/library/sections` 按类型汇总每个库的 `totalSize`。
+    ///
+    /// 一次 sections 请求 + 每个库一次「只要总数」的列表请求（`Size=1`，
+    /// 只读 `totalSize`，不解析条目）。拿不到 `totalSize` 的库直接跳过，
+    /// 两个数都没有时按「没有统计」处理。
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        let response = self.get("/library/sections", &[])?;
+        let mut movies: Option<u64> = None;
+        let mut series: Option<u64> = None;
+
+        for section in rows(container(&response)?, "Directory")? {
+            let category = match section["type"].as_str() {
+                Some("movie") => "movie",
+                Some("show") => "show",
+                _ => continue,
+            };
+            let Some(key) = identifier(&section["key"]) else { continue };
+            let total = self
+                .get(
+                    &format!("/library/sections/{key}/all"),
+                    &[
+                        ("X-Plex-Container-Start", "0".into()),
+                        ("X-Plex-Container-Size", "1".into()),
+                    ],
+                )
+                .ok()
+                .and_then(|value| {
+                    let container = container(&value).ok()?;
+                    container["totalSize"].as_u64()
+                });
+            let Some(total) = total else { continue };
+            if category == "movie" {
+                movies = Some(movies.unwrap_or(0).saturating_add(total));
+            } else {
+                series = Some(series.unwrap_or(0).saturating_add(total));
+            }
+        }
+
+        let counts = crate::stats::SourceCounts::new(movies, series);
+        if counts.is_empty() {
+            return Err(crate::MediaError::Other("Plex 没有返回库统计".into()));
+        }
+        Ok(counts)
+    }
+}
+
 impl MediaSource for PlexSource {
     fn kind(&self) -> &'static str { "plex" }
     fn name(&self) -> &str { &self.name }
@@ -61,6 +108,10 @@ impl MediaSource for PlexSource {
 
     fn children(&self, id: &str, page: i32, size: i32, query: &ListQuery) -> Result<Paged<MediaItem>> {
         self.page(BrowseTarget::Parent(id),page,size,query)
+    }
+
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        PlexSource::counts(self)
     }
 
     fn search(&self, query: &str) -> Result<Vec<MediaItem>> {

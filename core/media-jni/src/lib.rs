@@ -122,6 +122,37 @@ pub extern "system" fn Java_com_dvplayer_core_Native_linesProbe<'l>(
     unsafe { take(&mut env, core::dv_lines_probe(cstr(&json), timeout_ms)) }
 }
 
+/// `com.dvplayer.core.Native.sourceCountsCached(config, cacheDir)`
+///
+/// 读上次缓存的库统计（电影 / 剧集数量），不联网。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_sourceCountsCached<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+    cache_dir: JString<'l>,
+) -> jstring {
+    let json = read(&mut env, &config);
+    let dir = read(&mut env, &cache_dir);
+    unsafe { take(&mut env, core::dv_source_counts_cached(cstr(&json), cstr(&dir))) }
+}
+
+/// `com.dvplayer.core.Native.sourceCounts(config, cacheDir, maxAgeMs)`
+///
+/// 刷新库统计并写缓存；阻塞调用，Kotlin 侧放 IO 线程。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_sourceCounts<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+    cache_dir: JString<'l>,
+    max_age_ms: jlong,
+) -> jstring {
+    let json = read(&mut env, &config);
+    let dir = read(&mut env, &cache_dir);
+    unsafe { take(&mut env, core::dv_source_counts(cstr(&json), cstr(&dir), max_age_ms)) }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_dvplayer_core_Native_sourceCreate<'l>(
     mut env: JNIEnv<'l>,

@@ -520,6 +520,17 @@ private fun SubscriptionCard(
             .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.Top) {
+            // 和服务器卡片同一套：左上类型图标（电视 + 天线），名称与地址在右。
+            Box(
+                Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(IptvAccent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                DvGlyph(DvGlyph.Live, tint = IptvAccent, sizeDp = 18)
+            }
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     sub.name.ifBlank { "直播订阅" },

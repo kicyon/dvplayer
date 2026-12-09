@@ -142,23 +142,18 @@ struct LinePicker: View {
                             .padding(.vertical, 2)
                             .background(kindTint(line).opacity(0.14),
                                         in: Capsule())
-                        // 地址中间省略，端口单独固定显示：长 plex.direct 域名
-                        // 截断时也不会把端口一起吃掉。
-                        HStack(spacing: 0) {
-                            Text(verbatim: line.host.contains(":")
-                                 ? "[\(line.host)]" : line.host)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text(verbatim: ":\(line.port)")
-                                .fixedSize()
-                        }
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.text)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        // 所有显示线路的地方统一用别名；地址放在下面一行。
+                        Text(line.name)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.text)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Text(verbatim: "\(line.scheme) · 端口 \(line.port)")
+                    Text(verbatim: "\(line.address) · \(line.scheme)")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.faint)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 

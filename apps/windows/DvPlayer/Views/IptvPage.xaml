@@ -93,8 +93,15 @@
                 <StackPanel>
                   <Grid>
                     <StackPanel Margin="0,0,76,0">
+                      <!-- 和服务器卡片同一套：左上类型图标（电视），名称与地址在右。 -->
+                      <Border Width="34" Height="34" CornerRadius="9" HorizontalAlignment="Left"
+                              Background="{DynamicResource SurfaceHoverBrush}">
+                        <TextBlock Text="&#xE7F4;" FontFamily="{StaticResource IconFont}"
+                                   FontSize="16" Foreground="{StaticResource IptvAccentBrush}"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                      </Border>
                       <TextBlock Text="{Binding Name}" FontSize="16" FontWeight="SemiBold"
-                                 Foreground="{DynamicResource TextBrush}"
+                                 Foreground="{DynamicResource TextBrush}" Margin="0,9,0,0"
                                  TextTrimming="CharacterEllipsis" />
                       <TextBlock Text="{Binding UrlMasked}" FontSize="12.5" Margin="0,4,0,0"
                                  Foreground="{DynamicResource MutedBrush}"

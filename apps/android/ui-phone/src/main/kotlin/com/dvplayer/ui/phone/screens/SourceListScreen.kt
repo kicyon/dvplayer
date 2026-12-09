@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -33,6 +34,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,17 +48,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.dvplayer.core.MediaLibrary
+import com.dvplayer.core.DvCore
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.SourceConnection
+import com.dvplayer.core.SourceCounts
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvPageInset
 import com.dvplayer.design.DvSpace
@@ -71,16 +72,18 @@ import com.dvplayer.ui.phone.data.LibrarySort
 import com.dvplayer.ui.phone.data.LibraryView
 import com.dvplayer.ui.phone.data.PhoneRepository
 import com.dvplayer.ui.phone.data.SourceAddress
-import com.dvplayer.ui.phone.data.SourceMetrics
 import com.dvplayer.ui.phone.data.SourceState
 import com.dvplayer.ui.phone.data.friendlyError
-import com.dvplayer.ui.phone.data.relativeTime
 import com.dvplayer.ui.phone.data.sourceBrandColor
-import com.dvplayer.ui.phone.data.sourceMetrics
 import com.dvplayer.ui.phone.data.sourceSubtitle
 import com.dvplayer.ui.phone.data.sourceState
 import com.dvplayer.ui.phone.ui.PrimaryButton
 import com.dvplayer.ui.phone.ui.SourceIcon
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 
 /**
  * 媒体库首页 = 源列表。
@@ -110,6 +113,62 @@ fun SourceListScreen(
 
     // 线路上下文：卡片上的线路胶囊和 ⋯ 菜单都打开同一个弹层。
     var lineSheetConfig by remember { mutableStateOf<SourceConfig?>(null) }
+
+    // 卡片副标题（当前线路别名）和库统计：先读缓存立即显示，再在后台刷新。
+    val context = LocalContext.current
+    val cacheDir = remember(context) { context.cacheDir.absolutePath }
+    var lineNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var sourceCounts by remember { mutableStateOf<Map<String, SourceCounts>>(emptyMap()) }
+    val connectedKey = repo.connections.filterValues { it.ok }.keys.sorted().joinToString(",")
+    val cardDataKey = repo.configs.joinToString("|") {
+        "${it.id}:${it.kind}:${it.base}:${it.lines.joinToString(",")}"
+    } + "#" + connectedKey + "#" + repo.connecting + "#" + repo.reconnecting.size
+
+    LaunchedEffect(cardDataKey) {
+        val configs = repo.configs
+        val live = configs.map { it.id }.toSet()
+        lineNames = lineNames.filterKeys { it in live }
+        sourceCounts = sourceCounts.filterKeys { it in live }
+
+        val cached = withContext(Dispatchers.IO) {
+            configs.mapNotNull { config ->
+                runCatching { DvCore.cachedSourceCounts(config, cacheDir) }
+                    .getOrNull()
+                    ?.let { config.id to it }
+            }
+        }
+        if (cached.isNotEmpty()) sourceCounts = sourceCounts + cached
+
+        val names = withContext(Dispatchers.IO) {
+            configs
+                .filter { SourceAddress.supportsLines(it.kind) }
+                .mapNotNull { config ->
+                    runCatching { DvCore.inspectLines(config) }
+                        .getOrNull()
+                        ?.firstOrNull { it.current }
+                        ?.let { config.id to it.name }
+                }
+                .toMap()
+        }
+        lineNames = names
+
+        // 一轮建连 / 重连还没结束就别统计，等状态落定再拉。
+        if (repo.connecting || repo.reconnecting.isNotEmpty()) return@LaunchedEffect
+        val targets = configs.filter {
+            SourceAddress.supportsLines(it.kind) && repo.connections[it.id]?.ok == true
+        }
+        if (targets.isEmpty()) return@LaunchedEffect
+        val fresh = coroutineScope {
+            targets.map { config ->
+                async(Dispatchers.IO) {
+                    runCatching { DvCore.sourceCounts(config, cacheDir) }
+                        .getOrNull()
+                        ?.let { config.id to it }
+                }
+            }.awaitAll()
+        }
+        sourceCounts = sourceCounts + fresh.filterNotNull()
+    }
 
     // 排序只在「连接状态 / 打开记录 / 配置」变了之后重算，滚动不重排。
     val ordered = remember(repo.configs, prefs.sort, prefs.openedRevision) {
@@ -145,7 +204,8 @@ fun SourceListScreen(
             prefs.view == LibraryView.Grid -> LibraryGrid(
                 configs = ordered,
                 repo = repo,
-                prefs = prefs,
+                lineNames = lineNames,
+                sourceCounts = sourceCounts,
                 onOpenSource = onOpenSource,
                 onReconnect = onReconnect,
                 onEditSource = onEditSource,
@@ -158,7 +218,8 @@ fun SourceListScreen(
             else -> LibraryList(
                 configs = ordered,
                 repo = repo,
-                prefs = prefs,
+                lineNames = lineNames,
+                sourceCounts = sourceCounts,
                 onOpenSource = onOpenSource,
                 onReconnect = onReconnect,
                 onEditSource = onEditSource,
@@ -394,7 +455,8 @@ private fun MenuDivider() {
 private fun LibraryGrid(
     configs: List<SourceConfig>,
     repo: PhoneRepository,
-    prefs: LibraryPrefs,
+    lineNames: Map<String, String>,
+    sourceCounts: Map<String, SourceCounts>,
     onOpenSource: (String) -> Unit,
     onReconnect: (String) -> Unit,
     onEditSource: (SourceConfig) -> Unit,
@@ -410,6 +472,7 @@ private fun LibraryGrid(
         window.medium -> 3
         else -> 2
     }
+    val groups = remember(configs) { groupSources(configs) }
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns),
         modifier = modifier.fillMaxWidth(),
@@ -421,25 +484,32 @@ private fun LibraryGrid(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        items(configs, key = { it.id }) { config ->
-            val conn = repo.connections[config.id]
-            SourceGridCard(
-                config = config,
-                conn = conn,
-                busy = busyOf(repo, config.id, conn),
-                libraries = repo.libraryOf(config.id),
-                counts = repo.counts,
-                lastOpened = prefs.lastOpened(config.id),
-                onClick = {
-                    if (conn?.ok == true) onOpenSource(config.id) else onReconnect(config.id)
-                },
-                onReconnect = { onReconnect(config.id) },
-                onEdit = { onEditSource(config) },
-                onDelete = { onDeleteSource(config) },
-                hasLines = onSwitchLine != null &&
-                    SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
-                onOpenLines = { onOpenLines(config) },
-            )
+        groups.forEach { group ->
+            item(
+                key = "group-${group.title}",
+                span = { GridItemSpan(maxLineSpan) },
+            ) {
+                GroupHeading(group.title)
+            }
+            items(group.sources, key = { it.id }) { config ->
+                val conn = repo.connections[config.id]
+                SourceGridCard(
+                    config = config,
+                    conn = conn,
+                    busy = busyOf(repo, config.id, conn),
+                    lineName = lineNames[config.id],
+                    stats = sourceCounts[config.id],
+                    onClick = {
+                        if (conn?.ok == true) onOpenSource(config.id) else onReconnect(config.id)
+                    },
+                    onReconnect = { onReconnect(config.id) },
+                    onEdit = { onEditSource(config) },
+                    onDelete = { onDeleteSource(config) },
+                    hasLines = onSwitchLine != null &&
+                        SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
+                    onOpenLines = { onOpenLines(config) },
+                )
+            }
         }
     }
 }
@@ -448,7 +518,8 @@ private fun LibraryGrid(
 private fun LibraryList(
     configs: List<SourceConfig>,
     repo: PhoneRepository,
-    prefs: LibraryPrefs,
+    lineNames: Map<String, String>,
+    sourceCounts: Map<String, SourceCounts>,
     onOpenSource: (String) -> Unit,
     onReconnect: (String) -> Unit,
     onEditSource: (SourceConfig) -> Unit,
@@ -457,6 +528,7 @@ private fun LibraryList(
     onOpenLines: (SourceConfig) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val groups = remember(configs) { groupSources(configs) }
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(
@@ -466,27 +538,54 @@ private fun LibraryList(
         ),
         verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        items(configs, key = { it.id }) { config ->
-            val conn = repo.connections[config.id]
-            SourceListRow(
-                config = config,
-                conn = conn,
-                busy = busyOf(repo, config.id, conn),
-                libraries = repo.libraryOf(config.id),
-                counts = repo.counts,
-                lastOpened = prefs.lastOpened(config.id),
-                onClick = {
-                    if (conn?.ok == true) onOpenSource(config.id) else onReconnect(config.id)
-                },
-                onReconnect = { onReconnect(config.id) },
-                onEdit = { onEditSource(config) },
-                onDelete = { onDeleteSource(config) },
-                hasLines = onSwitchLine != null &&
-                    SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
-                onOpenLines = { onOpenLines(config) },
-            )
+        groups.forEach { group ->
+            item(key = "group-${group.title}") {
+                GroupHeading(group.title)
+            }
+            items(group.sources, key = { it.id }) { config ->
+                val conn = repo.connections[config.id]
+                SourceListRow(
+                    config = config,
+                    conn = conn,
+                    busy = busyOf(repo, config.id, conn),
+                    lineName = lineNames[config.id],
+                    stats = sourceCounts[config.id],
+                    onClick = {
+                        if (conn?.ok == true) onOpenSource(config.id) else onReconnect(config.id)
+                    },
+                    onReconnect = { onReconnect(config.id) },
+                    onEdit = { onEditSource(config) },
+                    onDelete = { onDeleteSource(config) },
+                    hasLines = onSwitchLine != null &&
+                        SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
+                    onOpenLines = { onOpenLines(config) },
+                )
+            }
         }
     }
+}
+
+private data class SourceGroup(val title: String, val sources: List<SourceConfig>)
+
+/** 媒体服务器在前、本地与网络存储在後；组内保持用户配置顺序。 */
+private fun groupSources(configs: List<SourceConfig>): List<SourceGroup> {
+    val servers = configs.filter { SourceAddress.supportsLines(it.kind) }
+    val storage = configs.filterNot { SourceAddress.supportsLines(it.kind) }
+    return buildList {
+        if (servers.isNotEmpty()) add(SourceGroup("媒体服务器", servers))
+        if (storage.isNotEmpty()) add(SourceGroup("本地与网络存储", storage))
+    }
+}
+
+@Composable
+private fun GroupHeading(title: String) {
+    val p = DvTheme.palette
+    Text(
+        title,
+        style = DvType.Caption,
+        color = p.faint,
+        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp, start = 2.dp),
+    )
 }
 
 internal fun busyOf(repo: PhoneRepository, id: String, conn: SourceConnection?): Boolean =
@@ -499,9 +598,8 @@ private fun SourceGridCard(
     config: SourceConfig,
     conn: SourceConnection?,
     busy: Boolean,
-    libraries: List<MediaLibrary>,
-    counts: Map<String, Long>,
-    lastOpened: Long,
+    lineName: String?,
+    stats: SourceCounts?,
     onClick: () -> Unit,
     onReconnect: () -> Unit,
     onEdit: () -> Unit,
@@ -511,65 +609,36 @@ private fun SourceGridCard(
 ) {
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
+    val connected = state == SourceState.Connected
     val tint = sourceBrandColor(config.kind, p.accent)
     val shape = RoundedCornerShape(20.dp)
     val interaction = remember { MutableInteractionSource() }
-    val metrics = sourceMetrics(libraries, counts, max = 2)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(134.dp)
+            .height(152.dp)
             .sourceCardSurface(tint, shape)
             .pressScale(interaction, pressed = 0.98f)
             .clickableNoRipple(interaction, onClick)
-            .padding(11.dp),
+            .padding(12.dp),
     ) {
         Row(verticalAlignment = Alignment.Top) {
-            Box {
-                SourceIcon(config.kind, 27.dp)
-                StateDot(
-                    state = state,
-                    size = 9.dp,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .offset(x = 2.dp, y = 2.dp),
-                    ring = p.background,
-                )
-            }
+            SourceIcon(config.kind, 30.dp)
             Spacer(Modifier.width(7.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    config.name,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = p.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (hasLines) {
-                    // 多线路：当前地址做成可点的线路胶囊，点开线路选择器。
-                    LineChip(
-                        base = config.base,
-                        count = config.allLines.size,
-                        fontSize = 9.5.sp,
-                        onClick = onOpenLines,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                } else {
-                    Text(
-                        sourceSubtitle(config.kind, config.base, config.paths),
-                        fontSize = 9.5.sp,
-                        color = p.faint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                }
-            }
+            Text(
+                config.name,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(top = 4.dp),
+            )
+            CardOnlineDot(connected)
             SourceMenu(
                 state = state,
-                hit = 32.dp,
+                hit = 30.dp,
                 glyphSize = 13,
                 onReconnect = onReconnect,
                 onEdit = onEdit,
@@ -579,27 +648,42 @@ private fun SourceGridCard(
             )
         }
 
-        Spacer(Modifier.weight(1f))
+        Spacer(Modifier.height(5.dp))
 
-        StatusLine(state = state, lastOpened = lastOpened, fontSize = 10.sp)
-        if (state == SourceState.Failed) {
-            // 网格卡只有 ~130dp 宽：完整的「连接被网络拦截，先在浏览器登录网络」
-            // 一行放不下，取逗号前那半句，后半句是操作提示，放列表 / 点一下重试里说。
+        val subtitle = lineName ?: shortAddress(config.base)
+        if (hasLines) {
+            LineChip(
+                name = subtitle,
+                count = config.allLines.size,
+                fontSize = 9.5.sp,
+                onClick = onOpenLines,
+            )
+        } else {
             Text(
-                friendlyError(conn?.error).substringBefore('，'),
-                fontSize = 10.sp,
-                color = p.danger,
+                if (SourceAddress.supportsLines(config.kind)) subtitle
+                else sourceSubtitle(config.kind, config.base, config.paths),
+                fontSize = 9.5.sp,
+                color = p.faint,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 4.dp),
             )
         }
 
-        MetricsLine(
-            metrics = metrics,
-            fontSize = 9.5.sp,
-            modifier = Modifier.padding(top = 8.dp),
-        )
+        Spacer(Modifier.weight(1f))
+
+        CountsLine(stats, fontSize = 9.5.sp)
+        if (state == SourceState.Failed) {
+            // 网格卡只有 ~130dp 宽：完整错误一行放不下，取逗号前那半句，
+            // 后半句是操作提示，放列表 / 点一下重试里说。
+            Text(
+                friendlyError(conn?.error).substringBefore('，'),
+                fontSize = 9.5.sp,
+                color = p.danger,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 3.dp),
+            )
+        }
     }
 }
 
@@ -608,9 +692,8 @@ private fun SourceListRow(
     config: SourceConfig,
     conn: SourceConnection?,
     busy: Boolean,
-    libraries: List<MediaLibrary>,
-    counts: Map<String, Long>,
-    lastOpened: Long,
+    lineName: String?,
+    stats: SourceCounts?,
     onClick: () -> Unit,
     onReconnect: () -> Unit,
     onEdit: () -> Unit,
@@ -620,10 +703,10 @@ private fun SourceListRow(
 ) {
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
+    val connected = state == SourceState.Connected
     val tint = sourceBrandColor(config.kind, p.accent)
     val shape = RoundedCornerShape(20.dp)
     val interaction = remember { MutableInteractionSource() }
-    val metrics = sourceMetrics(libraries, counts, max = 2)
 
     Row(
         modifier = Modifier
@@ -631,20 +714,10 @@ private fun SourceListRow(
             .sourceCardSurface(tint, shape)
             .pressScale(interaction, pressed = 0.98f)
             .clickableNoRipple(interaction, onClick)
-            .padding(start = 12.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
+            .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box {
-            SourceIcon(config.kind, 36.dp)
-            StateDot(
-                state = state,
-                size = 10.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .offset(x = 2.dp, y = 2.dp),
-                ring = p.background,
-            )
-        }
+        SourceIcon(config.kind, 36.dp)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -655,35 +728,19 @@ private fun SourceListRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            val subtitle = lineName ?: shortAddress(config.base)
             if (hasLines) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                LineChip(
+                    name = subtitle,
+                    count = config.allLines.size,
+                    fontSize = 10.sp,
+                    onClick = onOpenLines,
                     modifier = Modifier.padding(top = 3.dp),
-                ) {
-                    LineChip(
-                        base = config.base,
-                        count = config.allLines.size,
-                        fontSize = 10.sp,
-                        onClick = onOpenLines,
-                    )
-                    relativeTime(lastOpened).takeIf { it.isNotEmpty() }?.let { ago ->
-                        Text(
-                            " · $ago",
-                            fontSize = 10.sp,
-                            color = p.faint,
-                        )
-                    }
-                }
+                )
             } else {
                 Text(
-                    buildString {
-                        append(sourceSubtitle(config.kind, config.base, config.paths))
-                        val ago = relativeTime(lastOpened)
-                        if (ago.isNotEmpty()) {
-                            append(" · ")
-                            append(ago)
-                        }
-                    },
+                    if (SourceAddress.supportsLines(config.kind)) subtitle
+                    else sourceSubtitle(config.kind, config.base, config.paths),
                     fontSize = 10.sp,
                     color = p.faint,
                     maxLines = 1,
@@ -702,14 +759,13 @@ private fun SourceListRow(
                 )
             }
         }
-        if (state == SourceState.Connected && metrics.shown.isNotEmpty()) {
-            MetricsLine(
-                metrics = metrics,
-                fontSize = 9.5.sp,
-                alignEnd = true,
-                modifier = Modifier.padding(start = 8.dp),
-            )
-        }
+        CountsLine(
+            stats,
+            fontSize = 9.5.sp,
+            alignEnd = true,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+        CardOnlineDot(connected, modifier = Modifier.padding(start = 6.dp))
         SourceMenu(
             state = state,
             hit = 32.dp,
@@ -721,6 +777,52 @@ private fun SourceListRow(
             onOpenLines = if (hasLines) onOpenLines else null,
         )
     }
+}
+
+/** 右上角在线点：绿 = 已连接，灰 = 未连接 / 连接中；不画红色警示。 */
+@Composable
+private fun CardOnlineDot(connected: Boolean, modifier: Modifier = Modifier) {
+    val p = DvTheme.palette
+    Box(
+        modifier
+            .padding(top = 6.dp)
+            .size(6.dp)
+            .clip(CircleShape)
+            .background(if (connected) p.success else p.faint),
+    )
+}
+
+/** 「电影:5,234　剧集:859」；没有统计时整行不画，不放 0 占位。 */
+@Composable
+private fun CountsLine(
+    stats: SourceCounts?,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    alignEnd: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val p = DvTheme.palette
+    if (stats == null || stats.isEmpty) return
+    val formatter = remember { java.text.NumberFormat.getIntegerInstance() }
+    val text = buildString {
+        stats.movies?.let {
+            append("电影:")
+            append(formatter.format(it))
+        }
+        stats.series?.let {
+            if (isNotEmpty()) append("  ")
+            append("剧集:")
+            append(formatter.format(it))
+        }
+    }
+    Text(
+        text,
+        fontSize = fontSize,
+        color = p.muted,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        textAlign = if (alignEnd) androidx.compose.ui.text.style.TextAlign.End else null,
+        modifier = modifier,
+    )
 }
 
 /** 卡片底：深色是「比页面亮一档 + 左上角一团源色」，浅色是白卡 + 更淡的源色。 */
@@ -795,85 +897,10 @@ internal fun StateDot(
     )
 }
 
-@Composable
-private fun StatusLine(
-    state: SourceState,
-    lastOpened: Long,
-    fontSize: androidx.compose.ui.unit.TextUnit,
-) {
-    val p = DvTheme.palette
-    val text = when (state) {
-        SourceState.Connected -> {
-            val ago = relativeTime(lastOpened)
-            if (ago.isEmpty()) "已连接" else "已连接 · $ago"
-        }
-
-        SourceState.Connecting -> "连接中…"
-        SourceState.Failed -> "连接失败 · 点一下重试"
-        SourceState.Idle -> "未连接"
-    }
-    val color = when (state) {
-        SourceState.Failed -> p.danger
-        SourceState.Connecting -> p.warning
-        else -> p.muted
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        StateDot(state, 5.dp)
-        Spacer(Modifier.width(5.dp))
-        Text(
-            text,
-            fontSize = fontSize,
-            color = color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-/** 「影视 1926 · 剧集 2884 · +2」一行；数字走拉丁字体。 */
-@Composable
-private fun MetricsLine(
-    metrics: SourceMetrics,
-    fontSize: androidx.compose.ui.unit.TextUnit,
-    alignEnd: Boolean = false,
-    modifier: Modifier = Modifier,
-) {
-    val p = DvTheme.palette
-    if (metrics.shown.isEmpty() && metrics.more == 0) return
-    val text = buildAnnotatedString {
-        metrics.shown.forEachIndexed { index, metric ->
-            if (index > 0) append(" · ")
-            withStyle(SpanStyle(color = p.faint)) { append(metric.label) }
-            append(" ")
-            withStyle(
-                SpanStyle(
-                    color = p.muted,
-                    fontWeight = FontWeight.SemiBold,
-                ),
-            ) {
-                append(metric.count?.toString() ?: "—")
-            }
-        }
-        if (metrics.more > 0) {
-            if (metrics.shown.isNotEmpty()) append(" · ")
-            append("+${metrics.more}")
-        }
-    }
-    Text(
-        text,
-        fontSize = fontSize,
-        color = p.faint,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        textAlign = if (alignEnd) androidx.compose.ui.text.style.TextAlign.End else null,
-        modifier = modifier,
-    )
-}
-
-/** 卡片上的当前线路胶囊：`host:port · N 条 · ⌄`，点开线路选择器。 */
+/** 卡片上的当前线路胶囊：`别名 · N 条 · ⌄`，点开线路选择器。 */
 @Composable
 private fun LineChip(
-    base: String,
+    name: String,
     count: Int,
     fontSize: androidx.compose.ui.unit.TextUnit,
     onClick: () -> Unit,
@@ -887,7 +914,7 @@ private fun LineChip(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            shortAddress(base),
+            name,
             fontSize = fontSize,
             color = p.muted,
             maxLines = 1,

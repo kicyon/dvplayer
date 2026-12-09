@@ -26,11 +26,14 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
     public var proxy: String?
     /// 网络服务器的备用线路。`base` 是当前使用的那条，这里按顺序放其它地址。
     public var lines: [String]?
+    /// 线路的自定义显示名，键是配置里原样的 URL。缺省 = 用核心的默认名
+    /// （单线路「主线路」，多线路「线路 N」）。
+    public var lineNames: [String: String]?
 
     public init(id: String = UUID().uuidString, name: String, kind: String = "fnos",
                 base: String, username: String = "", password: String = "",
                 dataDir: String? = nil, paths: [String]? = nil, proxy: String? = nil,
-                lines: [String]? = nil) {
+                lines: [String]? = nil, lineNames: [String: String]? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -41,6 +44,7 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
         self.paths = paths
         self.proxy = proxy
         self.lines = lines
+        self.lineNames = lineNames
     }
 
     /// 所有线路：当前地址在前，其余按保存顺序，去空去重。
@@ -93,6 +97,8 @@ public struct SourceInfo: Codable, Identifiable, Hashable, Sendable {
 /// 类型、协议、主机、端口都由核心解析，界面不自己拆地址。
 public struct LineInfo: Codable, Identifiable, Hashable, Sendable {
     public let url: String
+    /// 显示名：自定义别名，或核心给的默认名（主线路 / 线路 N）。
+    public let name: String
     /// `local` / `remote` / `relay`。
     public let kind: String
     /// 本地 / 远程 / 中继。
@@ -111,6 +117,8 @@ public struct LineInfo: Codable, Identifiable, Hashable, Sendable {
 /// 测速后的线路：线路信息 + 可达性与延迟。
 public struct ProbedLine: Codable, Identifiable, Hashable, Sendable {
     public let url: String
+    /// 与 `LineInfo.name` 相同，测速结果里一起带回来。
+    public let name: String
     public let kind: String
     public let kindLabel: String
     public let scheme: String
@@ -135,6 +143,12 @@ public struct LineProbeReport: Codable, Sendable {
 /// 线路列表的返回外壳。
 public struct LineInfoList: Codable, Sendable {
     public let lines: [LineInfo]
+}
+
+/// 库统计（服务器卡片上的「电影:N 剧集:N」）。拿不到的字段缺省。
+public struct SourceCounts: Codable, Sendable, Equatable {
+    public let movies: Int?
+    public let series: Int?
 }
 
 /// 一个源连没连上。设置页和侧栏都用它。

@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 
 namespace DvPlayer.Controls;
 
@@ -35,6 +36,22 @@ public class ServerGrid : Panel
         set => SetValue(GapProperty, value);
     }
 
+    /// <summary>整行通栏（分组标题用）：独占一行，不参与列数计算。</summary>
+    public static readonly DependencyProperty FullWidthProperty = DependencyProperty.RegisterAttached(
+        "FullWidth", typeof(bool), typeof(ServerGrid),
+        new PropertyMetadata(false, OnChildLayoutChanged));
+
+    public static bool GetFullWidth(UIElement element) => (bool)element.GetValue(FullWidthProperty);
+    public static void SetFullWidth(UIElement element, bool value) => element.SetValue(FullWidthProperty, value);
+
+    private static void OnChildLayoutChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is UIElement child && VisualTreeHelper.GetParent(child) is ServerGrid grid)
+        {
+            grid.InvalidateMeasure();
+        }
+    }
+
     private static void OnLayoutChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
         => ((ServerGrid)d).InvalidateMeasure();
 
@@ -45,54 +62,88 @@ public class ServerGrid : Panel
         double rowHeight = 0;
         var inRow = 0;
 
+        void FlushRow()
+        {
+            if (inRow == 0)
+            {
+                return;
+            }
+            total += rowHeight + Gap;
+            rowHeight = 0;
+            inRow = 0;
+        }
+
         foreach (UIElement child in InternalChildren)
         {
+            if (GetFullWidth(child))
+            {
+                FlushRow();
+                child.Measure(new Size(availableSize.Width, double.PositiveInfinity));
+                total += child.DesiredSize.Height + Gap;
+                continue;
+            }
+
             child.Measure(new Size(cardWidth, double.PositiveInfinity));
             rowHeight = Math.Max(rowHeight, child.DesiredSize.Height);
 
             if (++inRow == columns)
             {
-                total += rowHeight + Gap;
-                rowHeight = 0;
-                inRow = 0;
+                FlushRow();
             }
         }
 
-        if (inRow > 0)
-        {
-            total += rowHeight;
-        }
-
+        FlushRow();
         var width = double.IsInfinity(availableSize.Width) ? cardWidth : availableSize.Width;
-        return new Size(width, total);
+        return new Size(width, total > 0 ? Math.Max(0, total - Gap) : 0);
     }
 
     protected override Size ArrangeOverride(Size finalSize)
     {
         var (columns, cardWidth) = Metrics(finalSize.Width);
         double y = 0;
-        var index = 0;
+        var row = new List<UIElement>();
+        var inRow = 0;
 
-        while (index < InternalChildren.Count)
+        void FlushRow()
         {
-            var end = Math.Min(index + columns, InternalChildren.Count);
+            if (row.Count == 0)
+            {
+                return;
+            }
             double rowHeight = 0;
-            for (var i = index; i < end; i++)
+            foreach (var child in row)
             {
-                rowHeight = Math.Max(rowHeight, InternalChildren[i].DesiredSize.Height);
+                rowHeight = Math.Max(rowHeight, child.DesiredSize.Height);
             }
-
-            for (var i = index; i < end; i++)
+            for (var i = 0; i < row.Count; i++)
             {
-                var x = (i - index) * (cardWidth + Gap);
-                InternalChildren[i].Arrange(new Rect(x, y, cardWidth, rowHeight));
+                var x = i * (cardWidth + Gap);
+                row[i].Arrange(new Rect(x, y, cardWidth, rowHeight));
             }
-
             y += rowHeight + Gap;
-            index = end;
+            row.Clear();
+            inRow = 0;
         }
 
-        var height = InternalChildren.Count == 0 ? 0 : Math.Max(0, y - Gap);
+        foreach (UIElement child in InternalChildren)
+        {
+            if (GetFullWidth(child))
+            {
+                FlushRow();
+                child.Arrange(new Rect(0, y, finalSize.Width, child.DesiredSize.Height));
+                y += child.DesiredSize.Height + Gap;
+                continue;
+            }
+
+            row.Add(child);
+            if (++inRow == columns)
+            {
+                FlushRow();
+            }
+        }
+
+        FlushRow();
+        var height = y > 0 ? Math.Max(0, y - Gap) : 0;
         return new Size(finalSize.Width, height);
     }
 

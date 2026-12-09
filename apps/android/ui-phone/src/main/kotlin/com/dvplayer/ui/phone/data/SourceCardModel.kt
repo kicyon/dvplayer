@@ -1,11 +1,7 @@
 package com.dvplayer.ui.phone.data
 
 import androidx.compose.ui.graphics.Color
-import com.dvplayer.core.MediaLibrary
 import com.dvplayer.core.SourceConnection
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /** 卡片左侧状态点的四档。 */
 enum class SourceState { Connected, Connecting, Failed, Idle }
@@ -79,37 +75,6 @@ fun sourceSubtitle(kind: String, base: String, paths: List<String> = emptyList()
     return if (addr.isBlank() || addr == label) label else "$label · $addr"
 }
 
-
-data class SourceMetric(val label: String, val count: Long?)
-
-data class SourceMetrics(val shown: List<SourceMetric>, val more: Int)
-
-fun sourceMetrics(
-    libraries: List<MediaLibrary>,
-    counts: Map<String, Long>,
-    max: Int,
-): SourceMetrics {
-    if (libraries.isEmpty()) return SourceMetrics(emptyList(), 0)
-    // 条目多的库排前面，拿不到计数的沉底，但仍显示（会是「—」）。
-    val sorted = libraries.sortedByDescending { counts[it.id] ?: -1L }
-    return SourceMetrics(
-        shown = sorted.take(max).map { SourceMetric(it.title, counts[it.id]) },
-        more = (sorted.size - max).coerceAtLeast(0),
-    )
-}
-
-/** 「刚刚 / 12 分钟前 / 3 小时前 / 2 天前 / 2025-11-02」。 */
-fun relativeTime(at: Long, now: Long = System.currentTimeMillis()): String {
-    if (at <= 0) return ""
-    val delta = (now - at).coerceAtLeast(0)
-    return when {
-        delta < 60_000 -> "刚刚"
-        delta < 3_600_000 -> "${delta / 60_000} 分钟前"
-        delta < 86_400_000 -> "${delta / 3_600_000} 小时前"
-        delta < 30L * 86_400_000 -> "${delta / 86_400_000} 天前"
-        else -> SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(at))
-    }
-}
 
 /**
  * 把适配器抛上来的英文 HTTP 错误收成一句人话。

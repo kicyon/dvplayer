@@ -153,6 +153,38 @@ public sealed class MediaCore : IDisposable
         }
     }
 
+    /// <summary>读上次缓存的库统计（电影 / 剧集数量），不联网。</summary>
+    public static ApiResult<SourceCountsDto> CachedSourceCounts(SourceConfig source, string cacheDir)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<SourceCountsDto>(dv_source_counts_cached(json, cacheDir));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<SourceCountsDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 刷新库统计并写缓存。缓存还新鲜（maxAgeMs &gt; 0）时核心直接回缓存，
+    /// 不联网。阻塞调用，调用方放后台线程。
+    /// </summary>
+    public static ApiResult<SourceCountsDto> SourceCounts(
+        SourceConfig source, string cacheDir, long maxAgeMs = 600_000)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<SourceCountsDto>(dv_source_counts(json, cacheDir, maxAgeMs));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<SourceCountsDto>.Fail(ex.Message);
+        }
+    }
+
     /// <summary>
     /// 读 Plex 登录返回的 JSON 外壳。这三条接口的错误里带机器可读的 code，
     /// 界面要按 code 区分「等授权」和「失败」，所以不走忽略错误的 ReadEnvelope。
@@ -714,6 +746,17 @@ public sealed class MediaCore : IDisposable
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
         int timeoutMs);
 
+    [DllImport(Lib, EntryPoint = "dv_source_counts_cached", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_source_counts_cached(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? cacheDir);
+
+    [DllImport(Lib, EntryPoint = "dv_source_counts", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_source_counts(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? cacheDir,
+        long maxAgeMs);
+
     [DllImport(Lib, EntryPoint = "dv_plex_login_start", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_plex_login_start(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? config);
@@ -794,7 +837,10 @@ public sealed record SourceConfig(
     List<string>? Paths = null,
     /// <summary>网络服务器的备用线路；Base 是当前使用的那条。</summary>
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    List<string>? Lines = null)
+    List<string>? Lines = null,
+    /// <summary>线路的自定义显示名，键是配置里原样的 URL；缺省 = 核心默认名。</summary>
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    Dictionary<string, string>? LineNames = null)
 {
     /// <summary>所有线路：当前地址在前，其余按保存顺序，去空去重。</summary>
     [JsonIgnore]
@@ -1072,6 +1118,7 @@ public sealed record PlexLoginStartDto(string Session, string AuthUrl, int PollA
 /// <summary>一条线路。字段与核心 `lines::LineInfo` 一致（camelCase）。</summary>
 public sealed record LineInfoDto(
     string Url,
+    string Name,
     string Kind,
     string KindLabel,
     string Scheme,
@@ -1085,6 +1132,7 @@ public sealed record LineInfoListDto(List<LineInfoDto> Lines);
 /// <summary>测速后的线路。</summary>
 public sealed record ProbedLineDto(
     string Url,
+    string Name,
     string Kind,
     string KindLabel,
     string Scheme,
@@ -1097,6 +1145,12 @@ public sealed record ProbedLineDto(
     string LatencyTone);
 
 public sealed record LineProbeReportDto(List<ProbedLineDto> Lines, string? Best);
+
+/// <summary>库统计（卡片上的「电影:N 剧集:N」）。拿不到的字段为 null。</summary>
+public sealed record SourceCountsDto(long? Movies, long? Series)
+{
+    public bool IsEmpty => Movies is null && Series is null;
+}
 
 public sealed record PlexServerDto(
     string MachineId,

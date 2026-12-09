@@ -101,6 +101,25 @@ object DvCore {
         val json = CoreJson.format.encodeToString(SourceConfig.serializer(), config)
         return decodeEnvelope(Native.linesProbe(json, timeoutMs))
     }
+
+    /** 上次缓存的库统计（不联网）；没有缓存返回 null。 */
+    fun cachedSourceCounts(config: SourceConfig, cacheDir: String): SourceCounts? {
+        val json = CoreJson.format.encodeToString(SourceConfig.serializer(), config)
+        return decodeEnvelopeOrNull(Native.sourceCountsCached(json, cacheDir))
+    }
+
+    /**
+     * 刷新库统计并写缓存。`maxAgeMs > 0` 且缓存新鲜时核心直接回缓存，不联网。
+     * 阻塞调用，界面在 IO 线程调。
+     */
+    fun sourceCounts(
+        config: SourceConfig,
+        cacheDir: String,
+        maxAgeMs: Long = 600_000,
+    ): SourceCounts {
+        val json = CoreJson.format.encodeToString(SourceConfig.serializer(), config)
+        return decodeEnvelope(Native.sourceCounts(json, cacheDir, maxAgeMs))
+    }
 }
 
 /**
