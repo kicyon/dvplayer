@@ -70,7 +70,15 @@ public static class HomeLibraryConfig
         IReadOnlyList<MediaLibraryDto> libraries,
         IEnumerable<HomeLibraryEntry>? entries)
     {
-        var byId = libraries.ToDictionary(l => l.Id, StringComparer.Ordinal);
+        // 服务器数据可能带重复 id：ToDictionary 遇到重复键直接抛
+        // ArgumentException，而 Resolve 的调用方都没有兜底，会崩掉整个应用。
+        // 手工去重保留第一条，与 macOS `uniquingKeysWith` first-wins 同口径。
+        var byId = new Dictionary<string, MediaLibraryDto>(StringComparer.Ordinal);
+        foreach (var library in libraries)
+        {
+            byId.TryAdd(library.Id, library);
+        }
+
         return Normalize(libraries, entries).Select(entry =>
         {
             var library = byId[entry.Id];

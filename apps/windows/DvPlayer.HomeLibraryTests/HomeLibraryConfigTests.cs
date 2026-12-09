@@ -69,6 +69,19 @@ public class HomeLibraryConfigTests
     }
 
     [Fact]
+    public void DuplicatedLibraryIdsKeepFirstWithoutThrowing()
+    {
+        // 服务器返回的库列表可能带重复 id：ToDictionary 会抛异常崩掉应用，
+        // 对齐 macOS first-wins——保留第一条、不抛、结果不重复。
+        var libs = new[] { Lib("a", "第一个"), Lib("a", "第二个") };
+        var resolved = Resolve(libs, new[] { new HomeLibraryEntry { Id = "a" } });
+        Assert.Equal(1, resolved.Count);
+        var single = resolved.Single();
+        Assert.Equal("第一个", single.Library.Title);
+        Assert.Equal(MediaText.Clean("第一个"), single.Title);
+    }
+
+    [Fact]
     public void AliasTrimmedAndLengthCappedByGraphemes()
     {
         var libs = new[] { Lib("a") };
