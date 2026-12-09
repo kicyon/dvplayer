@@ -64,6 +64,14 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: 准备 NuGet 本地源目录（git 里没有，见 apps/windows/NuGet.config 注释）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # NuGet.config 里有个本地源 packages\（打包机用它躲 nuget.org 超时）。
+          # 仓库里没有这个目录，先建空的，免得 restore 报源不存在。
+          New-Item -ItemType Directory -Force apps\windows\packages | Out-Null
+
       - name: 编译 WPF 外壳（DvPlayer）
         shell: pwsh
         run: |
