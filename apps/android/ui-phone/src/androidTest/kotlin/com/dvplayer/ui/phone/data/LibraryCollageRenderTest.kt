@@ -8,6 +8,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -30,6 +31,30 @@ class LibraryCollageRenderTest {
         return LibraryCollage.composeBitmaps(
             context, posterList, backdropList, "动漫·哆啦A梦", style,
         )
+    }
+
+    @Test
+    fun dominantColorsKeepRedGreenBlueChannelOrder() {
+        for ((color, name) in listOf(
+            Color.RED to "red", Color.GREEN to "green", Color.BLUE to "blue",
+        )) {
+            val posters = (0 until 9).map { art(120, 180, color) }
+            val bitmap = LibraryCollage.composeBitmaps(
+                context, posters, emptyList(), "电影", LibraryCollageStyle.Slice,
+            )
+            assertNotNull("$name poster", bitmap)
+            // 左上色板区域，避开标题和海报墙。
+            val pixel = bitmap!!.getPixel(40, 30)
+            val r = Color.red(pixel)
+            val g = Color.green(pixel)
+            val b = Color.blue(pixel)
+            when (name) {
+                "red" -> assertTrue("red: $r/$g/$b", r > g && r > b)
+                "green" -> assertTrue("green: $r/$g/$b", g > r && g > b)
+                else -> assertTrue("blue: $r/$g/$b", b > r && b > g)
+            }
+            bitmap.recycle()
+        }
     }
 
     @Test

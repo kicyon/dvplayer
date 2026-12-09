@@ -66,6 +66,12 @@ var tests = new (string Name, Action Run)[]
         Require(LibraryCollagePolicy.SelectPosters(items, 21).Count == 21);
         Require(LibraryCollagePolicy.SelectBackdrops(items, 20).Count == 20);
     }),
+    ("bgra bytes keep red green blue channels", () =>
+    {
+        Require(LibraryCollagePolicy.BgraToRgb(0, 0, 255) == ((byte)255, (byte)0, (byte)0));
+        Require(LibraryCollagePolicy.BgraToRgb(0, 255, 0) == ((byte)0, (byte)255, (byte)0));
+        Require(LibraryCollagePolicy.BgraToRgb(255, 0, 0) == ((byte)0, (byte)0, (byte)255));
+    }),
     ("all seventeen style ids stay stable", () =>
     {
         var expected = new[]

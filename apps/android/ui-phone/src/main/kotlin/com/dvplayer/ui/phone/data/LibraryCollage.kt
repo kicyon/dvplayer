@@ -275,10 +275,49 @@ object LibraryCollage {
 
     private fun blurred(bitmap: Bitmap, radius: Float): Bitmap {
         if (radius <= 0.01f) return bitmap
-        val factor = max(2f, radius * 2.2f)
-        val width = max(4, (bitmap.width / factor).toInt())
-        val height = max(3, (bitmap.height / factor).toInt())
-        return Bitmap.createScaledBitmap(bitmap, width, height, true)
+        val width = max(32, bitmap.width / 4)
+        val height = max(16, (bitmap.height.toFloat() * width / bitmap.width).toInt())
+        val small = Bitmap.createScaledBitmap(bitmap, width, height, true)
+        val pass = max(1, width / 80)
+        var output = boxBlur(small, pass)
+        // createScaledBitmap 在尺寸相同时会返回原图，不能回收调用方的素材。
+        if (small !== bitmap) small.recycle()
+        val second = boxBlur(output, pass)
+        if (second !== output) output.recycle()
+        return second
+    }
+
+    /** 小图上的两遍盒式模糊：降采样后不再出现方块。 */
+    private fun boxBlur(source: Bitmap, radius: Int): Bitmap {
+        if (radius <= 0) return source
+        val w = source.width
+        val h = source.height
+        val input = IntArray(w * h)
+        source.getPixels(input, 0, w, 0, 0, w, h)
+        val output = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var a = 0
+                var r = 0
+                var g = 0
+                var b = 0
+                var count = 0
+                for (yy in max(0, y - radius)..min(h - 1, y + radius)) {
+                    for (xx in max(0, x - radius)..min(w - 1, x + radius)) {
+                        val pixel = input[yy * w + xx]
+                        a += Color.alpha(pixel)
+                        r += Color.red(pixel)
+                        g += Color.green(pixel)
+                        b += Color.blue(pixel)
+                        count++
+                    }
+                }
+                output[y * w + x] = Color.argb(a / count, r / count, g / count, b / count)
+            }
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(output, 0, w, 0, 0, w, h)
+        }
     }
 
     private fun croppedSquare(bitmap: Bitmap, size: Int = 320): Bitmap? {
@@ -335,7 +374,8 @@ object LibraryCollage {
     }
 
     private fun colorOfHsv(h: Float, s: Float, v: Float, a: Float = 1f): Color3 {
-        val rgb = Color.HSVToColor(floatArrayOf((h * 360f) % 360f, s, v))
+        // Color.RGBToHSV 返回的角度就是 0..360，不要再乘一次。
+        val rgb = Color.HSVToColor(floatArrayOf(((h % 360f) + 360f) % 360f, s, v))
         return Color3(Color.red(rgb) / 255f, Color.green(rgb) / 255f,
             Color.blue(rgb) / 255f, a)
     }
@@ -361,15 +401,58 @@ object LibraryCollage {
     }
 
     private fun squarePixels(bitmap: Bitmap, sample: Int = 100): List<Color3> {
-        val output = Bitmap.createBitmap(sample, sample, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val rect = RectF(0f, 0f, sample.toFloat(), sample.toFloat())
-        canvas.drawBitmap(bitmap, Rect(0, 0, bitmap.width, bitmap.height), coverRect(bitmap, rect), coverPaint)
+        // 与预览一致：先按 min 边长裁成正方形，再高质量缩到 100。直接缩到
+        // 100 会改变色块面积占比，主色可能落到相反色相上。
+        val side = min(1000, min(bitmap.width, bitmap.height)).coerceAtLeast(1)
+        val square = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+        val squareCanvas = Canvas(square)
+        val squareRect = RectF(0f, 0f, side.toFloat(), side.toFloat())
+        squareCanvas.drawBitmap(bitmap, Rect(0, 0, bitmap.width, bitmap.height),
+            coverRect(bitmap, squareRect), coverPaint)
+        val output = scaleBox(square, sample)
+        square.recycle()
         val pixels = IntArray(sample * sample)
         output.getPixels(pixels, 0, sample, 0, 0, sample, sample)
         output.recycle()
         return pixels.map {
             Color3(Color.red(it) / 255f, Color.green(it) / 255f, Color.blue(it) / 255f)
+        }
+    }
+
+    /** 面积平均降采样：比 createScaledBitmap 的双线性更接近预览的 LANCZOS。 */
+    private fun scaleBox(source: Bitmap, sample: Int): Bitmap {
+        val src = IntArray(source.width * source.height)
+        source.getPixels(src, 0, source.width, 0, 0, source.width, source.height)
+        val output = IntArray(sample * sample)
+        for (y in 0 until sample) {
+            val y0 = y * source.height / sample
+            val y1 = max(y0 + 1, (y + 1) * source.height / sample)
+            for (x in 0 until sample) {
+                val x0 = x * source.width / sample
+                val x1 = max(x0 + 1, (x + 1) * source.width / sample)
+                var a = 0L
+                var r = 0L
+                var g = 0L
+                var b = 0L
+                var count = 0
+                for (yy in y0 until y1) {
+                    for (xx in x0 until x1) {
+                        val pixel = src[yy * source.width + xx]
+                        a += Color.alpha(pixel)
+                        r += Color.red(pixel)
+                        g += Color.green(pixel)
+                        b += Color.blue(pixel)
+                        count++
+                    }
+                }
+                output[y * sample + x] = Color.argb(
+                    (a / count).toInt(), (r / count).toInt(),
+                    (g / count).toInt(), (b / count).toInt(),
+                )
+            }
+        }
+        return Bitmap.createBitmap(sample, sample, Bitmap.Config.ARGB_8888).apply {
+            setPixels(output, 0, sample, 0, 0, sample, sample)
         }
     }
 
@@ -411,7 +494,7 @@ object LibraryCollage {
             val hsv = hsvOf(base)
             val color = colorOfHsv(hsv[0], hsv[1].coerceIn(0.2f, 0.7f),
                 hsv[2].coerceIn(0.55f, 0.85f))
-            val degrees = hsv[0] * 360f
+            val degrees = hsv[0]
             if (hues.all { abs(it - degrees) >= 15f }) {
                 hues.add(degrees)
                 output.add(color)
@@ -742,7 +825,8 @@ object LibraryCollage {
     private fun drawAuroraFan(canvas: Canvas, material: Material, title: String, typeface: Typeface) {
         val source = material.backdrop(3)
         val colors = vibrantColors(source)
-        val background = (colors.firstOrNull() ?: Color3(120f / 255f, 90f / 255f, 70f / 255f)).shade(0.85f)
+        val background = colors.firstOrNull()?.shade(0.85f)
+            ?: Color3(120f / 255f, 90f / 255f, 70f / 255f).shade(0.85f)
         val cardColors = listOf(
             if (colors.size > 1) colors[1] else Color3(186f / 255f, 225f / 255f, 255f / 255f),
             if (colors.size > 2) colors[2] else Color3(255f / 255f, 223f / 255f, 186f / 255f),
@@ -792,6 +876,10 @@ object LibraryCollage {
         val sliceWidth = (totalWidth - spacing * (count - 1)) / count
         val startX = if (angle < 0) 0f else -offset
         val shift = HEIGHT * tan(radians).toFloat()
+        // 底部留标题安全带：海报片名不再和封面库名压在同一个位置。
+        val safeTop = HEIGHT * 0.78f
+        canvas.save()
+        canvas.clipRect(0f, 0f, WIDTH, safeTop)
         for (index in 0 until count) {
             val x1 = startX + index * (sliceWidth + spacing)
             val x2 = x1 + sliceWidth
@@ -809,7 +897,19 @@ object LibraryCollage {
             canvas.drawLine(x1, 0f, x1 - shift, HEIGHT, linePaint)
             if (index == count - 1) canvas.drawLine(x2, 0f, x2 - shift, HEIGHT, linePaint)
         }
-        titleScrim(canvas, 0.50f, 0.34f, 250f / 255f)
+        canvas.restore()
+
+        // 安全带重新铺背景并压暗，保证库名下方没有海报自带文字。
+        canvas.save()
+        canvas.clipRect(0f, safeTop, WIDTH, HEIGHT)
+        drawCover(canvas, blurred(material.backdrop(0), 2f * K), RectF(0f, 0f, WIDTH, HEIGHT))
+        fill(canvas, RectF(0f, safeTop, WIDTH, HEIGHT), Color3(0f, 0f, 0f, 0.72f).argb())
+        canvas.restore()
+        linePaint.style = Paint.Style.STROKE
+        linePaint.strokeWidth = 1f
+        linePaint.color = Color.argb(40, 255, 255, 255)
+        canvas.drawLine(0f, safeTop, WIDTH, safeTop, linePaint)
+        titleScrim(canvas, 0.50f, 0.22f, 210f / 255f)
         drawTitle(canvas, title, TITLE_LEFT, TITLE_BOTTOM, TITLE_SIZE, WIDTH * 0.46f,
             typeface, "bottom")
     }
@@ -962,7 +1062,7 @@ object LibraryCollage {
         fill(canvas, RectF(0f, 0f, WIDTH, HEIGHT), Color.argb(153, 0, 0, 0))
         val count = 3
         val margin = 40f * K
-        val bottom = HEIGHT * 0.19f
+        val bottom = HEIGHT * 0.24f
         val gap = 20f * K
         val panelWidth = (WIDTH - margin * 2 - gap * (count - 1)) / count
         val panelHeight = HEIGHT - margin - bottom

@@ -114,6 +114,10 @@ internal static class LibraryCollagePolicy
             .Take(limit)
             .ToArray();
 
+    /// <summary>WPF 的 Bgra32 按 B,G,R,A 排列；统一从字节解出 R/G/B。</summary>
+    public static (byte R, byte G, byte B) BgraToRgb(byte blue, byte green, byte red) =>
+        (red, green, blue);
+
     public static string Fingerprint(params string?[] parts) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(parts))));
 

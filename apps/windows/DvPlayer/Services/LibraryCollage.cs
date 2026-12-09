@@ -293,13 +293,22 @@ internal static partial class LibraryCollage
     private static BitmapSource Blurred(BitmapSource image, double radius)
     {
         if (radius <= 0.01) return image;
-        var factor = Math.Max(2, radius * 2.2);
-        var w = Math.Max(4, (int)(image.PixelWidth / factor));
-        var h = Math.Max(3, (int)(image.PixelHeight / factor));
+        var width = Math.Max(32, image.PixelWidth / 4);
+        var height = Math.Max(16, (int)((double)image.PixelHeight * width / image.PixelWidth));
         var scaled = new TransformedBitmap(image,
-            new ScaleTransform((double)w / image.PixelWidth, (double)h / image.PixelHeight));
-        scaled.Freeze();
-        return scaled;
+            new ScaleTransform((double)width / image.PixelWidth,
+                (double)height / image.PixelHeight));
+        var converted = new FormatConvertedBitmap(scaled, PixelFormats.Bgra32, null, 0);
+        var stride = converted.PixelWidth * 4;
+        var pixels = new byte[stride * converted.PixelHeight];
+        converted.CopyPixels(pixels, stride, 0);
+        var pass = Math.Max(1, width / 80);
+        pixels = BoxBlur(pixels, converted.PixelWidth, converted.PixelHeight, stride, pass);
+        pixels = BoxBlur(pixels, converted.PixelWidth, converted.PixelHeight, stride, pass);
+        var output = BitmapSource.Create(converted.PixelWidth, converted.PixelHeight,
+            96, 96, PixelFormats.Bgra32, null, pixels, stride);
+        output.Freeze();
+        return output;
     }
 
     // ---------------------------------------------------------------- slice / tilt
@@ -560,6 +569,8 @@ internal static partial class LibraryCollage
         var sliceWidth = (totalWidth - spacing * (count - 1)) / count;
         var startX = angle < 0 ? 0 : -offset;
         var shift = Height * Math.Tan(radians);
+        var safeTop = Height * 0.78;
+        dc.PushClip(new RectangleGeometry(new Rect(0, 0, Width, safeTop)));
         for (var index = 0; index < count; index++)
         {
             var x1 = startX + index * (sliceWidth + spacing);
@@ -584,7 +595,19 @@ internal static partial class LibraryCollage
             if (index == count - 1)
                 dc.DrawLine(pen, new Point(x2, 0), new Point(x2 - shift, Height));
         }
-        TitleScrim(dc, 0.50, 0.34, 250.0 / 255);
+        dc.Pop();
+
+        var band = new Rect(0, safeTop, Width, Height - safeTop);
+        dc.PushClip(new RectangleGeometry(band));
+        DrawCover(dc, Blurred(material.Backdrop(0), 2 * K),
+            new Rect(0, 0, Width, Height));
+        Fill(dc, band, new C(0, 0, 0, 0.72));
+        dc.Pop();
+        var hairline = new Pen(new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)), 1);
+        hairline.Freeze();
+        dc.DrawLine(hairline, new Point(0, safeTop), new Point(Width, safeTop));
+
+        TitleScrim(dc, 0.50, 0.22, 210.0 / 255);
         DrawTitle(dc, title, TitleLeft, TitleBottom, TitleSize, Width * 0.46);
     }
 
@@ -763,7 +786,7 @@ internal static partial class LibraryCollage
         Fill(dc, new Rect(0, 0, Width, Height), new C(0, 0, 0, 0.6));
         const int count = 3;
         var margin = 40 * K;
-        var bottom = Height * 0.19;
+        var bottom = Height * 0.24;
         var gap = 20 * K;
         var panelWidth = (Width - margin * 2 - gap * (count - 1)) / count;
         var panelHeight = Height - margin - bottom;

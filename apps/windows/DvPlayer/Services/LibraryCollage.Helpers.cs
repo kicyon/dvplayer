@@ -46,6 +46,38 @@ internal static partial class LibraryCollage
         return output;
     }
 
+    private static byte[] BoxBlur(byte[] source, int width, int height, int stride,
+        int radius)
+    {
+        var output = new byte[source.Length];
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                int a = 0, r = 0, g = 0, b = 0, count = 0;
+                for (var yy = Math.Max(0, y - radius); yy <= Math.Min(height - 1, y + radius); yy++)
+                {
+                    for (var xx = Math.Max(0, x - radius);
+                         xx <= Math.Min(width - 1, x + radius); xx++)
+                    {
+                        var offset = yy * stride + xx * 4;
+                        b += source[offset];
+                        g += source[offset + 1];
+                        r += source[offset + 2];
+                        a += source[offset + 3];
+                        count++;
+                    }
+                }
+                var target = y * stride + x * 4;
+                output[target] = (byte)(b / count);
+                output[target + 1] = (byte)(g / count);
+                output[target + 2] = (byte)(r / count);
+                output[target + 3] = (byte)(a / count);
+            }
+        }
+        return output;
+    }
+
     private static void Background(DrawingContext dc, Material material, int index,
         double blur, double dark)
     {
@@ -138,18 +170,61 @@ internal static partial class LibraryCollage
         var output = new List<C>(converted.PixelWidth * converted.PixelHeight);
         for (var i = 0; i < pixels.Length; i += 4)
         {
-            output.Add(new C(pixels[i + 2] / 255.0, pixels[i + 1] / 255.0,
-                pixels[i] / 255.0));
+            var (red, green, blue) = LibraryCollagePolicy.BgraToRgb(
+                pixels[i], pixels[i + 1], pixels[i + 2]);
+            output.Add(new C(red / 255.0, green / 255.0, blue / 255.0));
         }
         return output;
     }
 
+    private static BitmapSource DownsampleArea(BitmapSource source, int sample)
+    {
+        var converted = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+        var sourceStride = converted.PixelWidth * 4;
+        var sourcePixels = new byte[sourceStride * converted.PixelHeight];
+        converted.CopyPixels(sourcePixels, sourceStride, 0);
+        var stride = sample * 4;
+        var output = new byte[stride * sample];
+        for (var y = 0; y < sample; y++)
+        {
+            var y0 = y * converted.PixelHeight / sample;
+            var y1 = Math.Max(y0 + 1, (y + 1) * converted.PixelHeight / sample);
+            for (var x = 0; x < sample; x++)
+            {
+                var x0 = x * converted.PixelWidth / sample;
+                var x1 = Math.Max(x0 + 1, (x + 1) * converted.PixelWidth / sample);
+                int a = 0, r = 0, g = 0, b = 0, count = 0;
+                for (var yy = y0; yy < y1; yy++)
+                {
+                    for (var xx = x0; xx < x1; xx++)
+                    {
+                        var offset = yy * sourceStride + xx * 4;
+                        b += sourcePixels[offset];
+                        g += sourcePixels[offset + 1];
+                        r += sourcePixels[offset + 2];
+                        a += sourcePixels[offset + 3];
+                        count++;
+                    }
+                }
+                var target = y * stride + x * 4;
+                output[target] = (byte)(b / count);
+                output[target + 1] = (byte)(g / count);
+                output[target + 2] = (byte)(r / count);
+                output[target + 3] = (byte)(a / count);
+            }
+        }
+        var result = BitmapSource.Create(sample, sample, 96, 96, PixelFormats.Bgra32,
+            null, output, stride);
+        result.Freeze();
+        return result;
+    }
+
     private static List<C> SquarePixels(BitmapSource image, int sample = 100)
     {
-        var square = CroppedSquare(image, sample);
-        var scaled = new TransformedBitmap(square,
-            new ScaleTransform((double)sample / square.PixelWidth,
-                (double)sample / square.PixelHeight));
+        // 与预览一致：先按 min 边长裁成正方形，再面积平均缩到 100。
+        var side = Math.Min(1000, Math.Min(image.PixelWidth, image.PixelHeight));
+        var square = CroppedSquare(image, side);
+        var scaled = DownsampleArea(square, sample);
         var converted = new FormatConvertedBitmap(scaled, PixelFormats.Bgra32, null, 0);
         var stride = converted.PixelWidth * 4;
         var pixels = new byte[stride * converted.PixelHeight];
@@ -157,8 +232,9 @@ internal static partial class LibraryCollage
         var output = new List<C>(converted.PixelWidth * converted.PixelHeight);
         for (var i = 0; i < pixels.Length; i += 4)
         {
-            output.Add(new C(pixels[i + 2] / 255.0, pixels[i + 1] / 255.0,
-                pixels[i] / 255.0));
+            var (red, green, blue) = LibraryCollagePolicy.BgraToRgb(
+                pixels[i], pixels[i + 1], pixels[i + 2]);
+            output.Add(new C(red / 255.0, green / 255.0, blue / 255.0));
         }
         return output;
     }

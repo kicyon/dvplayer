@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import CoreText
 import DvCore
 
@@ -333,7 +334,7 @@ enum LibraryCollageRenderer {
 
     private static let defaultHue = CoverColor(red: 126, green: 28, blue: 32)
 
-    private static func colorless(_ c: CoverColor, threshold: CGFloat = 20.0 / 255.0) -> Bool {
+    private static func isColorful(_ c: CoverColor, threshold: CGFloat = 20.0 / 255.0) -> Bool {
         let r = c.r, g = c.g, b = c.b
         if (r < threshold && g < threshold && b < threshold) ||
             (r > 1 - threshold && g > 1 - threshold && b > 1 - threshold) { return false }
@@ -386,7 +387,25 @@ enum LibraryCollageRenderer {
     }
 
     private static func squarePixels(_ image: NSImage, sample: Int = 100) -> [CoverColor] {
-        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else { return [] }
+        // 预览取色是「先裁成 min 边长的正方形，再缩到 100」。先保留原始
+        // 分辨率做一次正方形裁切，再高质量缩放；直接缩到 100 会把主色采样
+        // 偏到面积最大但色相不同的区域。
+        let side = min(1000, min(cg.width, cg.height))
+        guard side > 0,
+              let square = CGContext(data: nil, width: side, height: side,
+                                     bitsPerComponent: 8, bytesPerRow: side * 4,
+                                     space: CGColorSpace(name: CGColorSpace.sRGB) ??
+                                       CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return [] }
+        square.interpolationQuality = .high
+        let squareRect = CGRect(x: 0, y: 0, width: side, height: side)
+        square.translateBy(x: 0, y: CGFloat(side))
+        square.scaleBy(x: 1, y: -1)
+        square.draw(cg, in: coverRect(cg, squareRect))
+        guard let squareImage = square.makeImage(),
               let ctx = CGContext(data: nil, width: sample, height: sample,
                                   bitsPerComponent: 8, bytesPerRow: sample * 4,
                                   space: CGColorSpace(name: CGColorSpace.sRGB) ??
@@ -394,10 +413,7 @@ enum LibraryCollageRenderer {
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return [] }
         ctx.interpolationQuality = .high
-        let rect = CGRect(x: 0, y: 0, width: sample, height: sample)
-        ctx.translateBy(x: 0, y: CGFloat(sample))
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(cg, in: coverRect(cg, rect))
+        ctx.draw(squareImage, in: CGRect(x: 0, y: 0, width: sample, height: sample))
         guard let data = ctx.data else { return [] }
         let bytes = data.bindMemory(to: UInt8.self, capacity: sample * sample * 4)
         var output: [CoverColor] = []
@@ -414,13 +430,18 @@ enum LibraryCollageRenderer {
         let sampled = squarePixels(image)
         var counts: [Int: Int] = [:]
         var order: [Int] = []
-        for color in sampled where colorless(color) {
+        for color in sampled where isColorful(color) {
             let key = Int(color.r * 255) << 16 | Int(color.g * 255) << 8 | Int(color.b * 255)
             if counts[key] == nil { order.append(key) }
             counts[key, default: 0] += 1
         }
         if order.isEmpty { return [] }
-        let sorted = order.sorted { counts[$0, default: 0] > counts[$1, default: 0] }
+        // 同票时按首次出现顺序：Swift 的 sort 不稳定，否则主色会在等价颜色间漂移。
+        let sorted = order.enumerated().sorted { left, right in
+            let lc = counts[left.element, default: 0]
+            let rc = counts[right.element, default: 0]
+            return lc == rc ? left.offset < right.offset : lc > rc
+        }.map(\.element)
         var output: [CoverColor] = []
         var hues: [CGFloat] = []
         for key in sorted.prefix(limit * 4) {
@@ -633,24 +654,22 @@ enum LibraryCollageRenderer {
                            CoverColor(0, 0, 0, alpha), CoverColor(0, 0, 0, 0))
     }
 
+    private static let ciContext = CIContext(options: [
+        .workingColorSpace: CGColorSpaceCreateDeviceRGB(),
+    ])
+
     private static func blurred(_ image: NSImage, radius: CGFloat) -> NSImage {
         guard radius > 0.01,
-              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let filter = CIFilter(name: "CIGaussianBlur")
         else { return image }
-        let sourceWidth = CGFloat(cg.width)
-        let sourceHeight = CGFloat(cg.height)
-        let factor = max(2, radius * 2.2)
-        let targetWidth = max(4, Int(sourceWidth / factor))
-        let targetHeight = max(3, Int(sourceHeight / factor))
-        guard let ctx = CGContext(data: nil, width: targetWidth, height: targetHeight,
-                                  bitsPerComponent: 8, bytesPerRow: targetWidth * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        let input = CIImage(cgImage: cg).clampedToExtent()
+        filter.setValue(input, forKey: kCIInputImageKey)
+        filter.setValue(max(0.5, radius * 1.5), forKey: kCIInputRadiusKey)
+        guard let output = filter.outputImage?.cropped(to: CIImage(cgImage: cg).extent),
+              let blurred = ciContext.createCGImage(output, from: output.extent)
         else { return image }
-        ctx.interpolationQuality = .high
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        guard let output = ctx.makeImage() else { return image }
-        return NSImage(cgImage: output, size: NSSize(width: targetWidth, height: targetHeight))
+        return NSImage(cgImage: blurred, size: image.size)
     }
 
     private static func cropped(_ image: NSImage, width targetWidth: Int,
@@ -973,7 +992,8 @@ enum LibraryCollageRenderer {
                                       _ title: String) {
         let source = material.backdrop(3)
         let colors = vibrantColors(source, 6)
-        let background = (colors.first ?? CoverColor(red: 120, green: 90, blue: 70)).shade(0.85)
+        let background = (colors.first ??
+            CoverColor(red: 120, green: 90, blue: 70)).shade(0.85)
         let cardColors = [
             colors.count > 1 ? colors[1] : CoverColor(red: 186, green: 225, blue: 255),
             colors.count > 2 ? colors[2] : CoverColor(red: 255, green: 223, blue: 186),
@@ -1035,7 +1055,10 @@ enum LibraryCollageRenderer {
         let sliceWidth = (totalWidth - spacing * CGFloat(count - 1)) / CGFloat(count)
         let startX: CGFloat = angle < 0 ? 0 : -offset
         let shift = height * tan(radians)
+        let safeTop = height * 0.78
 
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: 0, y: 0, width: width, height: safeTop))
         for index in 0..<count {
             let x1 = startX + CGFloat(index) * (sliceWidth + spacing)
             let x2 = x1 + sliceWidth
@@ -1062,8 +1085,23 @@ enum LibraryCollageRenderer {
                 ctx.strokePath()
             }
         }
+        ctx.restoreGState()
 
-        titleScrim(ctx, widthRatio: 0.50, heightRatio: 0.34, alpha: 250.0 / 255)
+        // 安全带重新铺背景并压暗，海报自带片名不会再被库名压住。
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: 0, y: safeTop, width: width, height: height - safeTop))
+        drawCover(ctx, blurred(material.backdrop(0), radius: 2 * k),
+                  CGRect(x: 0, y: 0, width: width, height: height))
+        fill(ctx, CGRect(x: 0, y: safeTop, width: width, height: height - safeTop),
+             CoverColor(0, 0, 0, 0.72))
+        ctx.restoreGState()
+        ctx.setStrokeColor(CoverColor(1, 1, 1, 40.0 / 255).cg)
+        ctx.setLineWidth(1)
+        ctx.move(to: CGPoint(x: 0, y: safeTop))
+        ctx.addLine(to: CGPoint(x: width, y: safeTop))
+        ctx.strokePath()
+
+        titleScrim(ctx, widthRatio: 0.50, heightRatio: 0.22, alpha: 210.0 / 255)
         drawTitle(ctx, title, x: titleLeft, yTop: titleBottom, size: titleSize,
                   maxWidth: width * 0.46, anchor: "bottom")
     }
@@ -1269,7 +1307,7 @@ enum LibraryCollageRenderer {
              CoverColor(0, 0, 0, 0.6))
         let count = 3
         let margin = 40 * k
-        let bottom = height * 0.19
+        let bottom = height * 0.24
         let gap = 20 * k
         let panelWidth = (width - margin * 2 - gap * CGFloat(count - 1)) / CGFloat(count)
         let panelHeight = height - margin - bottom
