@@ -270,6 +270,12 @@ public partial class LibrariesPage : Page
             {
                 _ = RefreshBrowseAsync();
             }
+            else if (OverviewPanel.Visibility == Visibility.Visible)
+            {
+                // 回到首页（D7）：同签名 skip 时首页行原本不重拉，详情页里
+                // 标记过的「已看」反映不到行上——这里重拉各库第一页原地换条目。
+                _ = RefreshHomeRowsAsync();
+            }
 
             return;
         }
@@ -692,8 +698,14 @@ public partial class LibrariesPage : Page
         _resolvedLibraries.FirstOrDefault(r => r.Library.Id == libraryId)?.Title
         ?? MediaText.Clean(_libraries.FirstOrDefault(l => l.Id == libraryId)?.Title);
 
-    private void ApplySections(List<LibrarySection> sections) =>
+    /// <summary>最近一次画到首页的 sections：右键标记后就地按 Id 更新「已看」角标。</summary>
+    private List<LibrarySection> _sections = new();
+
+    private void ApplySections(List<LibrarySection> sections)
+    {
+        _sections = sections;
         Sections.ItemsSource = sections;
+    }
 
     /// <summary>库卡清单和首页同一份数据；整页打开时同步。</summary>
     private void SyncMyMediaCards()
@@ -911,7 +923,7 @@ public partial class LibrariesPage : Page
                 Title = titles.GetValueOrDefault(page.Library.Id)
                         ?? MediaText.Clean(page.Library.Title),
                 CountLabel = $"{page.Total}",
-                Items = page.Items.Select(ToCard).ToList(),
+                Items = page.Items.Select(i => ToCard(i, showWatchedBadge: true)).ToList(),
             });
 
             // 「我的媒体」用最近入库的三张海报拼图，和列表顺序一致。
@@ -2858,6 +2870,9 @@ public partial class LibrariesPage : Page
 
         // 看完了就不再出现在「继续观看」。
         RemoveContinueCard(id);
+        // 角标就地更新：首页行 / 库内 Grid 里同 Id 的卡片立刻显示「已看」
+        //（分辨率角标让位），不必等重拉。失败路径在上面已 return，不动卡片。
+        MarkWatchedOnCards(id);
         FlashStatus("已标记为已观看");
     }
 
@@ -2921,6 +2936,34 @@ public partial class LibrariesPage : Page
         ContinueMoreButton.Visibility = _continueCards.Count == 0
             ? Visibility.Collapsed
             : Visibility.Visible;
+    }
+
+    /// <summary>
+    /// 右键「标记为已观看」成功后就地更新角标：按 Id 找首页行 / 库内 Grid 里的
+    /// 卡片，置已看状态（「已看」角标显示、分辨率角标隐藏）。卡片实例是同一份，
+    /// 基类 INotifyPropertyChanged 直接驱动 UI，不必等重拉。只遍历这两处装配
+    /// （D6：角标范围严格限定首页行与库内 Grid），其它列表不在此更新。
+    /// </summary>
+    private void MarkWatchedOnCards(string id)
+    {
+        foreach (var section in _sections)
+        {
+            foreach (var card in section.Items)
+            {
+                if (card.Id == id)
+                {
+                    card.IsWatched = true;
+                }
+            }
+        }
+
+        foreach (var card in _allCards)
+        {
+            if (card.Id == id)
+            {
+                card.IsWatched = true;
+            }
+        }
     }
 
     /// <summary>操作结果只在状态行闪一下，不打断列表和滚动位置。</summary>
@@ -3045,7 +3088,7 @@ public partial class LibrariesPage : Page
                 return;
             }
 
-            var first = result.Data.Items.Select(ToCard).ToList();
+            var first = result.Data.Items.Select(i => ToCard(i, showWatchedBadge: true)).ToList();
             var fresh = new List<ItemCard>(_allCards);
             if (fresh.Count <= first.Count)
             {
@@ -3085,6 +3128,99 @@ public partial class LibrariesPage : Page
                 _loadingPage = false;
             }
         }
+    }
+
+    /// <summary>
+    /// 从详情页回到首页时就地重拉各库第一页（D7，网格视图走 RefreshBrowseAsync）：
+    /// 只换每个库一行的条目，Hero / 继续观看 / 库卡 / 滚动位置都不动。
+    /// 失败保留旧数据（对齐 RefreshBrowseAsync 的容错）：单库失败留该库旧快照，
+    /// 全部失败整页不动。
+    /// </summary>
+    private async Task RefreshHomeRowsAsync()
+    {
+        // 整页加载正在跑：它本来就会重拉全部，这轮跳过。
+        if (_loading || AppServices.Instance.Core is not { } core)
+        {
+            return;
+        }
+
+        var libraries = _visibleLibraries;
+        if (libraries.Count == 0)
+        {
+            return;
+        }
+
+        var version = _loadVersion;
+        // 与首屏同款查询：按添加时间倒序，每库一页（PreviewPerLibrary 条）。
+        var addedQuery = new ListQuery { Sort = "added", Descending = true };
+
+        (MediaLibraryDto Library, ApiResult<PagedDto<MediaItemDto>> Page)[] pages;
+        try
+        {
+            pages = await Task.WhenAll(libraries.Select(library => Task.Run(() =>
+            {
+                var page = core.Items(library.Id, 1, PreviewPerLibrary, addedQuery);
+                return (Library: library, Page: page);
+            }))).ConfigureAwait(true);
+        }
+        catch (ObjectDisposedException)
+        {
+            // 刷新途中点了「重新连接」：旧核心已释放，这轮作废。
+            return;
+        }
+
+        // 刷新期间连接状态变了或整页重载过了：这轮结果作废。
+        if (version != _loadVersion || !IsVisible)
+        {
+            return;
+        }
+
+        var freshById = pages
+            .Where(p => p.Page.Ok && p.Page.Data is not null)
+            .ToDictionary(p => p.Library.Id, p => p, StringComparer.Ordinal);
+
+        // 全部失败：旧数据原样保留，不弹错。
+        if (freshById.Count == 0)
+        {
+            return;
+        }
+
+        // 失败保留旧数据：这次没拉回来的库沿用旧快照；只认当前可见的库，
+        // 上次全量加载之后被隐藏的不再画回来。
+        var visibleIds = libraries.Select(l => l.Id).ToHashSet(StringComparer.Ordinal);
+        var merged = _lastSnapshots
+            .Where(p => visibleIds.Contains(p.Library.Id))
+            .Select(old => freshById.TryGetValue(old.Library.Id, out var fresh)
+                ? new LibrarySnapshot
+                {
+                    Library = old.Library,
+                    Items = fresh.Page.Data!.Items,
+                    Total = fresh.Page.Data.Total,
+                }
+                : old)
+            .ToList();
+
+        // 上次全量加载部分失败时 _lastSnapshots 缺的库，这次拉回来了就补上。
+        foreach (var (id, fresh) in freshById)
+        {
+            if (merged.All(m => m.Library.Id != id))
+            {
+                merged.Add(new LibrarySnapshot
+                {
+                    Library = fresh.Library,
+                    Items = fresh.Page.Data!.Items,
+                    Total = fresh.Page.Data.Total,
+                });
+            }
+        }
+
+        _lastSnapshots = merged;
+        var sections = BuildSections(merged, _resolvedLibraries);
+        ApplySections(sections);
+
+        // 新卡片都是渐变占位：补海报（PosterLoader 有内存 / 磁盘缓存，多数直接命中）。
+        var all = sections.SelectMany(s => s.Items).ToList();
+        await Task.WhenAll(all.Select(c => c.ApplyPosterAsync(c.PosterPath))).ConfigureAwait(true);
     }
 
     /// <summary>拉下一页并追加到列表末尾；滚到底由 OnBrowseScroll 触发。</summary>
@@ -3135,7 +3271,7 @@ public partial class LibrariesPage : Page
 
             _pageRetries = 0;
 
-            var cards = result.Data.Items.Select(ToCard).ToList();
+            var cards = result.Data.Items.Select(i => ToCard(i, showWatchedBadge: true)).ToList();
             Trace($"page {page} ok n={cards.Count} total={result.Data.Total}");
             if (page == 1)
             {
@@ -3547,7 +3683,11 @@ public partial class LibrariesPage : Page
 
     // —— 数据装配 ——
 
-    private static ItemCard ToCard(MediaItemDto item)
+    /// <summary>
+    /// 列表条目 → 卡片。showWatchedBadge 只给首页每库行与库内 Grid 传 true
+    /// （D6：角标范围严格限定这两处）；其它装配路径保持默认 false，不出角标。
+    /// </summary>
+    private static ItemCard ToCard(MediaItemDto item, bool showWatchedBadge = false)
     {
         var showBadge = AppServices.Instance.Settings.ShowResolution &&
                         !string.IsNullOrEmpty(item.Resolution);
@@ -3559,7 +3699,9 @@ public partial class LibrariesPage : Page
             Title = MediaText.Clean(item.Title),
             Sub = MediaText.Describe(item),
             Badge = showBadge ? item.Resolution! : "",
-            BadgeVisibility = showBadge ? Visibility.Visible : Visibility.Collapsed,
+            ResolutionVisibility = showBadge ? Visibility.Visible : Visibility.Collapsed,
+            // 只认 Some(true)：源不支持 / 未看都是 null 或 false，一律不显示（D2）。
+            IsWatched = showWatchedBadge && item.IsWatched == true,
             PosterPath = item.PosterPath,
             Initial = Palette.InitialOf(item.Title),
         };
@@ -3634,7 +3776,38 @@ public partial class LibrariesPage : Page
         public string Badge { get; init; } = "";
         public string Initial { get; init; } = "";
         public string? PosterPath { get; init; }
-        public Visibility BadgeVisibility { get; init; } = Visibility.Collapsed;
+
+        /// <summary>分辨率角标本该不该显示（「显示分辨率」设置开 + 有条目分辨率）；
+        /// 已看时让位给「已看」角标（D5），由 <see cref="BadgeVisibility"/> 汇总。</summary>
+        public Visibility ResolutionVisibility { get; init; } = Visibility.Collapsed;
+
+        private bool _watched;
+
+        /// <summary>已看状态。右键「标记为已观看」成功后就地置位（基类
+        /// INotifyPropertyChanged）：「已看」角标出现、分辨率角标隐藏，不重拉列表。</summary>
+        public bool IsWatched
+        {
+            get => _watched;
+            set
+            {
+                if (_watched == value)
+                {
+                    return;
+                }
+
+                _watched = value;
+                Raise(nameof(IsWatched));
+                Raise(nameof(WatchedVisibility));
+                Raise(nameof(BadgeVisibility));
+            }
+        }
+
+        /// <summary>「已看」角标可见性：随 IsWatched 联动。</summary>
+        public Visibility WatchedVisibility => _watched ? Visibility.Visible : Visibility.Collapsed;
+
+        /// <summary>分辨率角标可见性：未看 且 设置开 且 有分辨率才显示；
+        /// 已看时收起——右上角同一时刻只显示一个角标（D5 / 方案 A）。</summary>
+        public Visibility BadgeVisibility => _watched ? Visibility.Collapsed : ResolutionVisibility;
 
         public bool IsPlayable => MediaText.IsPlayable(Kind);
     }
