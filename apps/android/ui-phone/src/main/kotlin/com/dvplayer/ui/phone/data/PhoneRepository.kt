@@ -352,9 +352,16 @@ class PhoneRepository(context: Context) {
     // ---------------------------------------------------------------- 配置
 
     fun addSource(config: SourceConfig, coverOptions: LibraryCollageOptions? = null) {
-        store.upsert(config)
-        if (coverOptions != null) libraryCollagePrefs.save(config.id, coverOptions)
-        invalidateLibraryCovers(config.id)
+        // 编辑已有源时类型锁定：类型决定适配器与地址含义，界面之外的调用也不能改。
+        val existing = configs.firstOrNull { it.id == config.id }
+        val saved = if (existing != null && existing.kind != config.kind) {
+            config.copy(kind = lockedSourceKind(existing, config.kind))
+        } else {
+            config
+        }
+        store.upsert(saved)
+        if (coverOptions != null) libraryCollagePrefs.save(saved.id, coverOptions)
+        invalidateLibraryCovers(saved.id)
         configs = store.load().sortedBy { it.name }
     }
 
