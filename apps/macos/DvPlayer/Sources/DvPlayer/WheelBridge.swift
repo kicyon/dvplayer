@@ -234,8 +234,14 @@ final class RowOffsetView: NSView {
     }
 
     /// 和 `RowJumpView` 同一套找法：按兄弟节点找这一行的横向 NSScrollView。
+    /// 先认 SwiftUI 放背景视图的容器（按类型名 PlatformGroupContainer）；类型名
+    /// 是 SwiftUI 的内部实现，哪天改名就认不出来了——所以同时逐级往上记一个
+    /// 不依赖类型名的候选：祖先子树里第一个横向可滚的视图。背景视图就贴在行的
+    /// NSScrollView 旁边，往上第一个命中的通常就是这一行的；更高一级真出现
+    /// 类型名容器时仍以它为准。
     private static func rowScroll(for view: NSView) -> NSScrollView? {
         var node: NSView? = view.superview
+        var fallback: NSScrollView?
         while let current = node {
             if String(describing: type(of: current)).contains("PlatformGroupContainer") {
                 for sibling in current.subviews {
@@ -243,21 +249,15 @@ final class RowOffsetView: NSView {
                         return scroll
                     }
                 }
+            } else if fallback == nil {
+                fallback = firstHorizontalScroll(in: current)
             }
             node = current.superview
         }
 
-        // 兜底：上一级能横向滚的那个。
-        var up: NSView? = view.superview
-        while let current = up {
-            if let scroll = current as? NSScrollView,
-               let document = scroll.documentView,
-               document.bounds.width > scroll.contentView.bounds.width + 1 {
-                return scroll
-            }
-            up = current.superview
-        }
-        return nil
+        // 兜底：类型名没认出来时，用逐级记下的候选（含「上一级自己能横向滚」
+        // 的情形：firstHorizontalScroll 先查自身再查子树）。
+        return fallback
     }
 
     private static func firstHorizontalScroll(in view: NSView) -> NSScrollView? {
