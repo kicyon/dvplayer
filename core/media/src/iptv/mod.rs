@@ -12,7 +12,7 @@
 pub mod epg;
 pub mod parse;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -405,6 +405,12 @@ impl Store {
 
     fn summaries(&self) -> Vec<SubscriptionSummary> {
         self.data.subscriptions.iter().map(|sub| self.summary_of(sub)).collect()
+    }
+
+    /// 单个订阅的摘要：refresh 因「已有刷新在途」被跳过时直接回当前状态。
+    fn summary(&self, id: &str) -> Result<SubscriptionSummary, String> {
+        let index = self.index(id)?;
+        Ok(self.summary_of(&self.data.subscriptions[index]))
     }
 
     fn channels(&self, id: &str, group: &str, query: &str, favorites_only: bool) -> Result<ChannelsView, String> {
@@ -1075,6 +1081,41 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, S
     f(store)
 }
 
+/// 正在刷新的订阅 id（跨调用）。refreshDue 可能被多处反复触发（打开页面 /
+/// 定时到期 / 手动刷新撞在一起），每个订阅又是串行刷、单个最长 30s：同一
+/// 订阅已有刷新在途时再刷一遍只会叠加重复请求。认领制：第一个调用者做网络
+/// I/O，后来的直接跳过。锁里只有集合读写，绝不跨网络 I/O（与 STORE 锁同一
+/// 纪律）。
+static REFRESHING: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn lock_refreshing() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    // 与 lock_store 同样的中毒容忍：认领表里残留脏 id 会让该订阅永远跳过刷新，
+    // 恢复继续用比永久卡住安全。
+    REFRESHING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 认领一次订阅刷新的 RAII 守卫：认领失败说明该 id 已有刷新在途，调用方应
+/// 跳过；drop 时（含 panic 展开）释放认领。
+struct RefreshGuard(String);
+
+impl RefreshGuard {
+    /// 认领成功返回守卫；该 id 已有刷新在途时返回 None。
+    fn claim(id: &str) -> Option<Self> {
+        let mut set = lock_refreshing();
+        if !set.insert(id.to_owned()) {
+            return None;
+        }
+        Some(Self(id.to_owned()))
+    }
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        lock_refreshing().remove(&self.0);
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct DirPayload {
@@ -1175,13 +1216,24 @@ pub fn call(op: &str, payload: &str) -> Result<Value, String> {
         }
         "refresh" => {
             let input: IdPayload = decode(payload)?;
+            // 同一订阅已有刷新在途（手动连点 / 与 refreshDue 撞上）：直接回当前
+            // 摘要，不再叠一次最长 30s 的网络往返；在途那次刷完状态自然会更新。
+            let Some(_guard) = RefreshGuard::claim(&input.id) else {
+                return with_store(|store| Ok(json!(store.summary(&input.id)?)));
+            };
             let config = with_store(|store| store.refresh_prepare(&input.id))?;
             let outcome = fetch_playlist(&config);
-            with_store(|store| Ok(json!(store.refresh_finish(&config, outcome)?)))
+            let summary = with_store(|store| store.refresh_finish(&config, outcome))?;
+            Ok(json!(summary))
         }
         "refreshDue" => {
             let ids = with_store(|store| Ok(store.due_ids()))?;
             for id in ids {
+                // 已有刷新在途的订阅直接跳过，避免重复刷新叠加；守卫在每轮
+                // 迭代结束（或 panic 展开）时释放认领。
+                let Some(_guard) = RefreshGuard::claim(&id) else {
+                    continue;
+                };
                 // 单个订阅失败不影响其它订阅；结果状态在 summaries 里。
                 if let Ok(config) = with_store(|store| store.refresh_prepare(&id)) {
                     let outcome = fetch_playlist(&config);
@@ -1437,6 +1489,91 @@ mod tests {
         assert_eq!(find(&due.id).last_status, "error");
         assert_eq!(find(&recent.id).last_status, "never");
         assert_eq!(find(&manual.id).last_status, "never");
+    }
+
+    /// I 回归：刷新跨调用去重（refreshDue / 手动 refresh 都走 REFRESHING 认领
+    /// 集合）：同一订阅已有刷新在途时，后来的调用直接跳过，不再叠一次网络
+    /// 往返。全局 STORE 不允许两个测试同时 setDir，两个场景合成一个测试。
+    #[test]
+    fn refreshes_are_deduplicated_across_calls() {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        call("setDir", &json!({ "dir": dir.path().to_str().unwrap() }).to_string()).unwrap();
+        let saved: Value = call(
+            "save",
+            &json!({
+                "subscription": {
+                    "name": "手动",
+                    "url": "https://example.invalid/a.m3u",
+                    "autoRefresh": false
+                }
+            }).to_string(),
+        ).unwrap();
+        let id = saved["id"].as_str().unwrap().to_owned();
+
+        // —— 手动 refresh：认领未释放时直接回当前摘要，不再发请求 ——
+        let guard = RefreshGuard::claim(&id).unwrap();
+        let started = Instant::now();
+        let reply = call("refresh", &json!({ "id": id }).to_string()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "在途期间应跳过而不是再刷一遍");
+        assert_eq!(reply["lastStatus"], json!("never"), "跳过时应回当前摘要");
+        drop(guard);
+
+        // —— refreshDue：同一订阅在途时第二个调用秒回、只发一次请求 ——
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&requests);
+        std::thread::spawn(move || {
+            // 一轮 refreshDue 只会发一个订阅列表请求，接一次就够。
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            // 挂到测试放行才回包：稳定制造「第一个 refreshDue 还在途」的窗口。
+            let _ = release_rx.recv();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let body = "#EXTM3U\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let slow = call(
+            "save",
+            &json!({
+                "subscription": {
+                    "name": "在途",
+                    "url": format!("http://{address}/list.m3u"),
+                    "autoRefresh": true,
+                    "refreshMinutes": 15
+                }
+            }).to_string(),
+        ).unwrap();
+        let slow_id = slow["id"].as_str().unwrap().to_owned();
+
+        let first = std::thread::spawn(|| call("refreshDue", "{}"));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("第一个 refreshDue 应已进入网络 I/O");
+        let started = Instant::now();
+        let second = call("refreshDue", "{}").unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "在途期间应跳过而不是再刷一遍");
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "只应发一次请求");
+        assert!(
+            second.as_array().unwrap().iter().any(|item| item["id"] == json!(slow_id)),
+            "跳过也应回完整的 summaries"
+        );
+
+        release_tx.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        assert!(lock_refreshing().is_empty(), "刷完后认领应全部释放");
     }
 
     #[test]
