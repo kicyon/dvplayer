@@ -14,6 +14,7 @@ pub mod lines;
 pub mod models;
 pub mod sources;
 pub mod stats;
+pub mod sync;
 mod text;
 
 pub use error::{MediaError, Result};

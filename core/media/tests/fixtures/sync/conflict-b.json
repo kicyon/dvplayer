@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "sections": {
+    "sources": {
+      "kind": "list",
+      "rev": {"t": 1765330002001, "c": 0, "d": "bbbbbbbb"},
+      "items": [
+        {
+          "id": "A1B2C3D4-0000-4000-8000-000000000001",
+          "rev": {"t": 1765330002001, "c": 0, "d": "bbbbbbbb"},
+          "data": {"name": "客厅 Emby（B）", "kind": "emby", "base": "https://b.example.com"}
+        }
+      ]
+    }
+  }
+}

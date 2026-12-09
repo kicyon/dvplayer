@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "sections": {
+    "appearance": {
+      "kind": "value",
+      "rev": {"t": 1765330000000, "c": 0, "d": "00000000"},
+      "data": {"mode": "system", "accent": "default"}
+    },
+    "danmaku": {
+      "kind": "value",
+      "rev": {"t": 1765330000000, "c": 0, "d": "00000000"},
+      "data": {"enabled": false, "areaPercent": 50, "fontScalePercent": 100, "speedPercent": 100}
+    },
+    "libraryCovers": {
+      "kind": "map",
+      "rev": {"t": 1765330000000, "c": 0, "d": "00000000"},
+      "items": []
+    },
+    "playback": {
+      "kind": "value",
+      "rev": {"t": 1765330000000, "c": 0, "d": "00000000"},
+      "data": {
+        "pageSize": 60,
+        "resumePlayback": true,
+        "prefetchNextEpisode": true,
+        "libraryShuffle": false,
+        "showResolution": true
+      }
+    },
+    "sources": {
+      "kind": "list",
+      "rev": {"t": 1765330000000, "c": 0, "d": "00000000"},
+      "items": [
+        {
+          "id": "A1B2C3D4-0000-4000-8000-000000000001",
+          "rev": {"t": 1765330000000, "c": 0, "d": "00000000"},
+          "data": {
+            "name": "客厅 Emby",
+            "kind": "emby",
+            "base": "https://emby.example.com:8920",
+            "username": "demo",
+            "password": "",
+            "lines": ["https://emby.example.com:8920"]
+          }
+        }
+      ]
+    },
+    "subtitles": {
+      "kind": "value",
+      "rev": {"t": 1765330000000, "c": 0, "d": "00000000"},
+      "data": {
+        "style": {
+          "font": "",
+          "size": 1,
+          "bold": false,
+          "opacity": 1,
+          "preset": "default",
+          "outlineSize": 1.65,
+          "outlineColor": "#FF000000",
+          "shadowOffset": 0,
+          "shadowSize": 0,
+          "shadowColor": "#80000000",
+          "assOverride": false,
+          "position": 100,
+          "secondaryRatio": 0.8,
+          "secondaryPosition": 90
+        },
+        "languages": []
+      }
+    }
+  }
+}
