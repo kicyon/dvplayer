@@ -27,8 +27,13 @@ class MediaSessionController(
     private val context: Context,
     private val engine: PlayerEngine,
     private val title: String,
+    positionMs: () -> Long = { engine.state().positionMs },
+    onSeekTo: (Long) -> Unit = engine::seekTo,
 ) {
 
+    // App sessions inject their cached position and seek method; standalone engine users
+    // retain the existing defaults. All system seek entry points use these same callbacks.
+    private val seeks = MediaSeekActions(positionMs, onSeekTo)
     private val session = MediaSession(context, "DVPlayer")
     private var lastTitle: String = title
     private var lastPaused: Boolean? = null
@@ -39,8 +44,8 @@ class MediaSessionController(
         override fun onReceive(ctx: Context, intent: Intent) {
             when (intent.action) {
                 ACTION_TOGGLE -> engine.togglePause()
-                ACTION_FORWARD -> engine.seekTo(engine.state().positionMs + 10_000)
-                ACTION_REWIND -> engine.seekTo((engine.state().positionMs - 10_000).coerceAtLeast(0))
+                ACTION_FORWARD -> seeks.forward()
+                ACTION_REWIND -> seeks.rewind()
             }
         }
     }
@@ -50,10 +55,9 @@ class MediaSessionController(
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() = engine.play()
             override fun onPause() = engine.pause()
-            override fun onSeekTo(pos: Long) = engine.seekTo(pos)
-            override fun onSkipToNext() = engine.seekTo(engine.state().positionMs + 10_000)
-            override fun onSkipToPrevious() =
-                engine.seekTo((engine.state().positionMs - 10_000).coerceAtLeast(0))
+            override fun onSeekTo(pos: Long) = seeks.seekTo(pos)
+            override fun onSkipToNext() = seeks.forward()
+            override fun onSkipToPrevious() = seeks.rewind()
         })
         session.isActive = true
 

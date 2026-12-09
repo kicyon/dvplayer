@@ -127,8 +127,8 @@ class PlaybackSession(
     @Volatile private var lastReportAtMs = 0L
     @Volatile private var lastReportedMs = -1L
 
-    /** 防止 close 被重复调用（切换内核 / 退栈都可能走到）。 */
-    private var closed = false
+    private val progress = PlaybackProgress(startPositionMs)
+    private val closed: Boolean get() = progress.isClosed
 
     /**
      * 退出播放时那次「上报停止」的 Job。`PlaybackHolder` 等它落地后再通知
@@ -199,7 +199,7 @@ class PlaybackSession(
     /**
      * 起播位置。mpv 在文件打开前 seek 会被丢掉，所以等第一次拿到时长再 seek。
      */
-    private var pendingSeekMs = startPositionMs
+    @Volatile private var pendingSeekMs = startPositionMs
 
     /** 详情页的音轨 / 字幕偏好只在第一次拿到轨道列表时应用。 */
     private var appliedPreferredTracks = false
@@ -217,10 +217,6 @@ class PlaybackSession(
         if (index < 0 || tracks.isEmpty()) return null
         return tracks.getOrNull(index) ?: if (fallbackFirst) tracks.first() else null
     }
-
-    /** mpv 在 seek / EOF 时 `duration` 会短暂变 0，用最后一次有效值兜住。 */
-    private var lastDurationMs = 0L
-    private var lastPositionMs = startPositionMs
 
     init {
         if (engine is MpvPlayer) {
@@ -313,10 +309,14 @@ class PlaybackSession(
     }
 
     fun seekTo(positionMs: Long) {
+        if (closed) return
         // keep-open 播完后再 seek 回来，mpv 会重新进入播放；但要显式取消暂停，
         // 否则停在第一帧不动（eof 时 pause 可能已被内核置位）。
         val wasEnded = _state.value.ended
-        engine.seekTo(positionMs)
+        pendingSeekMs = 0
+        val target = progress.seekTo(positionMs)
+        _state.value = _state.value.copy(positionMs = target.positionMs, ended = false)
+        engine.seekTo(target.positionMs)
         if (wasEnded) engine.play()
     }
 
@@ -344,10 +344,10 @@ class PlaybackSession(
      * 选的音轨 / 字幕重新套一遍。
      */
     fun retry() {
-        if (_error.value == null) return
+        if (closed || _error.value == null) return
         _error.value = null
         appliedPreferredTracks = false
-        pendingSeekMs = lastPositionMs
+        pendingSeekMs = progress.snapshot().positionMs
         _state.value = _state.value.copy(paused = false, ended = false)
         engine.load(source.url)
         engine.play()
@@ -449,37 +449,17 @@ class PlaybackSession(
         _danmakuPlan.value = null
     }
 
-    /**
-     * 退出 / 进后台时读一次位置和时长。
-     *
-     * 不能直接用 `engine.state()`：mpv 在 seek / EOF 的瞬间 duration 会短暂
-     * 变 0（[onEvent] 用 [lastDurationMs] 给 UI 兜过），这里不兜的话最后一次
-     * 保存 / 上报会被跳过，详情页就停在旧时间。
-     */
-    private fun snapshot(): Pair<Long, Long> {
-        val now = engine.state()
-        val duration = if (now.durationMs > 0) now.durationMs else _state.value.durationMs
-        // 位置只在「内核什么都没报」（时长和位置同时为 0，mpv 在 seek / EOF 的
-        // 那一瞬）时回退；否则信任内核，用户拖回开头（位置正好 0）也照实保存，
-        // 别写回旧位置。判断口径和 [onEvent] 里的 `unknown` 一致。
-        val position =
-            if (now.durationMs > 0 || now.positionMs > 0) now.positionMs else _state.value.positionMs
-        return position to duration
-    }
-
     /** 写回本地续播位置（退出、进后台时调用）。 */
     fun save() {
-        // 已经 close 过就别再写：内核释放后 `state()` 是关闭前的缓存，
-        // 「拖回开头后立刻退出」会在 close 里存 0、再被 ON_STOP 这次存回旧位置。
         if (closed) return
-        val (position, duration) = snapshot()
+        val (position, duration) = progress.snapshot()
         if (duration > 0) memory.save(source.url, position, duration)
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
-        val (position, duration) = snapshot()
+        // No engine property reads: a stalled mpv poll cannot block progress capture.
+        val (position, duration) = progress.closeSnapshot() ?: return
+        engine.setListener(null)
         if (duration > 0) memory.save(source.url, position, duration)
         reportStopped(position, duration)
         reportScope.cancel()
@@ -522,7 +502,7 @@ class PlaybackSession(
      * 只是回到列表，进程还在，异步发完即可（不像桌面退出 App 要同步等）。
      */
     private fun reportStopped(positionMs: Long, durationMs: Long) {
-        if (positionMs <= 0 || durationMs <= 0) return
+        if (positionMs < 0 || durationMs <= 0) return
         val itemId = source.itemId
         val position = positionMs / 1000
         val duration = durationMs / 1000
@@ -533,13 +513,17 @@ class PlaybackSession(
     }
 
     private fun onEvent(event: PlayerEvent) {
+        if (closed) return
         when (event) {
             is PlayerEvent.State -> {
                 val s = event.state
+                val revision = progress.seekRevision()
+                var observed = progress.observe(s.positionMs, s.durationMs, revision)
                 if (pendingSeekMs > 0 && s.durationMs > 0) {
                     // 片尾 5 秒内当已看完：从头播。服务端 ts 可能停在片尾
                     // （上一轮播到结尾），不这么兜会直接落在最后一帧。
                     val target = if (pendingSeekMs >= s.durationMs - 5_000) 0L else pendingSeekMs
+                    observed = progress.seekTo(target)
                     engine.seekTo(target)
                     // 上报的起点跟着实际 seek 走：否则「起播即 0」会把服务端
                     // 刚读出来的续播点覆盖掉。这一次事件里的位置还是 seek 前的
@@ -549,15 +533,7 @@ class PlaybackSession(
                     lastReportAtMs = SystemClock.elapsedRealtime()
                     pendingSeekMs = 0
                 }
-                val duration = if (s.durationMs > 0) s.durationMs else lastDurationMs
-                lastDurationMs = duration
-                // 只有「时长和位置同时为 0」才当成未知（mpv 在 seek / EOF 的那一瞬间），
-                // 保留上一次的值避免进度条闪回片头。
-                // 不能只看 duration：Media3 起播时 duration 还是 TIME_UNSET，但位置
-                // 已经在推进，一律兜底会把真实位置丢掉，UI 就永远停在 00:00。
-                val unknown = s.durationMs <= 0 && s.positionMs <= 0
-                val position = if (unknown) lastPositionMs else s.positionMs
-                lastPositionMs = position
+                val (position, duration) = observed
                 _state.value = _state.value.copy(
                     positionMs = position,
                     durationMs = duration,
@@ -627,6 +603,7 @@ class PlaybackSession(
                     if (audio != null || subtitle != null || subtitlesOff) {
                         // 引擎的选轨要落在主线程（Media3 的 TrackSelectionOverride 就是）。
                         Handler(Looper.getMainLooper()).post {
+                            if (closed) return@post
                             audio?.let {
                                 Log.i(TAG, "应用音轨偏好：${it.title} (${it.id})")
                                 engine.selectTrack(TrackKind.AUDIO, it.id)
