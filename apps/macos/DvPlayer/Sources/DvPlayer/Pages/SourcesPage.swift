@@ -814,21 +814,34 @@ extension SourcesPage {
     /// 开始登录：核心给 PIN 与官方地址，浏览器打开后轮询到授权成功。
     func startPlexLogin() {
         plexStatus = nil
-        do {
-            let begun = try PlexLogin.start()
-            plexSession = begun.session
-            // 只打开核心给出的官方地址，不做任何改写或拼接。
-            if let url = URL(string: begun.authUrl) {
-                NSWorkspace.shared.open(url)
+        plexStatusIsError = false
+        // PlexLogin.start 是阻塞调用（向 plex.tv 申请 PIN，最长 ~15s）：
+        // 挪到后台线程，回来再在主线程更新界面并开轮询。
+        Task.detached(priority: .userInitiated) {
+            let begun: Result<PlexLoginStart, Error>
+            do {
+                begun = .success(try PlexLogin.start())
+            } catch {
+                begun = .failure(error)
             }
-            // 浏览器抢焦点后，本进程仍在轮询；授权一完成就把窗口拉回前台，
-            // 不需要用户自己切回来。
-            plexStatus = "已打开 Plex 授权页，授权后会自动完成，无需手动返回。"
-            plexStatusIsError = false
-            pollPlexLogin(session: begun.session, delayMs: max(begun.pollAfterMs, 1000))
-        } catch {
-            plexStatus = "无法开始登录：\(error.localizedDescription)"
-            plexStatusIsError = true
+            await MainActor.run {
+                switch begun {
+                case .success(let begun):
+                    plexSession = begun.session
+                    // 只打开核心给出的官方地址，不做任何改写或拼接。
+                    if let url = URL(string: begun.authUrl) {
+                        NSWorkspace.shared.open(url)
+                    }
+                    // 浏览器抢焦点后，本进程仍在轮询；授权一完成就把窗口拉回前台，
+                    // 不需要用户自己切回来。
+                    plexStatus = "已打开 Plex 授权页，授权后会自动完成，无需手动返回。"
+                    plexStatusIsError = false
+                    pollPlexLogin(session: begun.session, delayMs: max(begun.pollAfterMs, 1000))
+                case .failure(let error):
+                    plexStatus = "无法开始登录：\(error.localizedDescription)"
+                    plexStatusIsError = true
+                }
+            }
         }
     }
 

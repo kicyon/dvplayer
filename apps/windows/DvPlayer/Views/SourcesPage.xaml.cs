@@ -935,7 +935,9 @@ public partial class SourcesPage : Page
         }
 
         PlexSignInButton.IsEnabled = false;
-        var start = MediaCore.PlexLoginStart("DV Player");
+        // PlexLoginStart 是阻塞 P/Invoke（向 plex.tv 申请 PIN，最长 ~15s）：
+        // 挪到线程池，不能压着 UI 线程，否则整个窗口冻结。
+        var start = await Task.Run(() => MediaCore.PlexLoginStart("DV Player"));
         PlexSignInButton.IsEnabled = true;
         if (!start.Ok || start.Data is not { } begun)
         {
@@ -977,7 +979,9 @@ public partial class SourcesPage : Page
                 return;
             }
 
-            var poll = MediaCore.PlexLoginPoll(session);
+            // PlexLoginPoll 是阻塞 P/Invoke（轮询 PIN + 资源发现，最长 ~30s）：
+            // 挪到线程池；续体仍回 UI 上下文（ConfigureAwait(true)），下面的界面更新都在 UI 线程。
+            var poll = await Task.Run(() => MediaCore.PlexLoginPoll(session));
             if (!poll.Ok || poll.Data is not { } state)
             {
                 // 一次网络抖动不该让整次登录作废：PIN 有 5 分钟，退避重试。
@@ -1118,7 +1122,9 @@ public partial class SourcesPage : Page
     {
         if (_plexSession is { } session)
         {
-            MediaCore.PlexLoginCancel(session);
+            // cancel 同为 P/Invoke：核心修复后只是删一条会话表记录、通常瞬回，
+            // 但也不在 UI 线程上冒险——丢给线程池，火忘不管（进程退出时会话随之消失）。
+            _ = Task.Run(() => MediaCore.PlexLoginCancel(session));
         }
         _plexPolling?.Cancel();
         _plexPolling?.Dispose();
