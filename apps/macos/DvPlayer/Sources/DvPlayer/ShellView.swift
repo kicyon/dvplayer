@@ -89,7 +89,11 @@ struct ShellView: View {
     }
 
     /// 详情页自带全套浮层控制（返回 / 片名），不再压一条全局顶栏。
-    private var topBarVisible: Bool { state.detailItemId == nil }
+    /// 首页本地详情（`homeDetailId`）叠在页面内部，顶栏同样要藏：
+    /// 否则源胶囊（与返回钮同一条 leading）会盖住返回钮。
+    private var topBarVisible: Bool {
+        state.detailItemId == nil && state.homeDetailId == nil
+    }
 
     @ViewBuilder
     private var content: some View {

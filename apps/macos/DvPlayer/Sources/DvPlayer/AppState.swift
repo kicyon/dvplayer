@@ -76,10 +76,13 @@ final class AppState: ObservableObject {
     ///
     /// 详情压在首页 / 每日推荐上面时，全局顶栏还在，左上角胶囊属于顶栏，
     /// 正文从顶栏下面开始——和普通页面一样用 `contentLeading`（40）。
-    /// 从搜索 / 记录直接打开的详情会接管顶栏（`topBarVisible == false`），
-    /// ☰ 胶囊落到页面顶部、正好压在返回钮的位置，得让到 `contentLeadingTop`。
+    /// 详情接管顶栏时（`topBarVisible == false`：全局 `detailItemId` 路由，
+    /// 或首页本地 `homeDetailId` 路由），☰ 胶囊落到页面顶部、正好压在
+    /// 返回钮的位置，得让到 `contentLeadingTop`。
     var immersiveLeading: CGFloat {
-        detailItemId == nil ? contentLeading : contentLeadingTop
+        (detailItemId == nil && homeDetailId == nil)
+            ? contentLeading
+            : contentLeadingTop
     }
 
     /// 首页是不是「全部源」跨源模式。
@@ -105,9 +108,12 @@ final class AppState: ObservableObject {
 
     @Published var page: Page = AppState.initialPage() {
         // 侧栏换页时收起详情，避免「搜索 → 详情 → 点记录」还停在详情上。
+        // 首页本地详情（homeDetailId）也一起收：它的存储不在页面里，
+        // 页面销毁不会替它清，留着会让新页面的顶栏一直藏着。
         didSet {
             if page != oldValue {
                 detailItemId = nil
+                homeDetailId = nil
             }
         }
     }
@@ -147,6 +153,15 @@ final class AppState: ObservableObject {
 
     /// 从搜索结果 / 记录收藏这类页面打开的详情（nil = 不显示）。
     @Published var detailItemId: String?
+
+    /// 首页（LibrariesPage）里打开的详情（nil = 没开）。
+    ///
+    /// 首页详情叠在页面内部（保住库网格的滚动 / 筛选状态），不走全局
+    /// `detailItemId` 路由；但顶栏显隐（`topBarVisible`）和沉浸左缘
+    /// （`immersiveLeading`）由外壳判定，首页必须把打开状态记在这里——
+    /// 否则首页进详情时顶栏不隐藏，源胶囊（与返回钮同一条 leading）
+    /// 会盖住返回钮。换页时与 `detailItemId` 一起清空。
+    @Published var homeDetailId: String?
 
     func openDetail(_ itemId: String) {
         detailItemId = itemId

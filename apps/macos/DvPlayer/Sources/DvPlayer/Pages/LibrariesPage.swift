@@ -111,7 +111,8 @@ struct LibrariesPage: View {
     @State private var heroStepped = false
     @State private var loading = true
     @State private var browseTarget: BrowseTarget?
-    @State private var detailId: String?
+    // 首页要打开的详情存 AppState.homeDetailId（读写走 setDetail），
+    // 外壳的顶栏显隐 / 沉浸左缘靠它判定。
     /// 详情关掉后 +1：让库网格重拉已加载页（进度 / 收藏会变），筛选和滚动不动。
     @State private var browseRefresh = 0
     /// 详情关掉后 +1（与 browseRefresh 同处）：重拉各库第一页、只替换首页行的
@@ -199,7 +200,7 @@ struct LibrariesPage: View {
                            isLibrary: target.isLibrary,
                            refreshToken: browseRefresh,
                            onBack: { self.browseTarget = nil },
-                           onOpen: { self.detailId = $0 })
+                           onOpen: { self.setDetail($0) })
                     .transition(.opacity)
             } else if showingMyMediaWall {
                 myMediaWall
@@ -212,14 +213,14 @@ struct LibrariesPage: View {
             // 详情**叠在**列表上面，不要替掉它：换成 if/else 分支会把 BrowseView
             // 从视图树里摘掉，@State 跟着销毁，返回后分类、排序、分页和滚动位置
             // 全回到默认值（选了「电影」再点进详情，回来又变成「全部」）。
-            if let detailId {
-                DetailPage(itemId: detailId, onBack: {
-                    self.detailId = nil
+            if let detail = state.homeDetailId {
+                DetailPage(itemId: detail, onBack: {
+                    self.setDetail(nil)
                     self.browseRefresh &+= 1
                     self.sectionsRefresh &+= 1
                 })
                 // 换片时重建：否则会沿用上一部上溯后的 resolvedId。
-                .id(detailId)
+                .id(detail)
                 .transition(.opacity)
                 .zIndex(1)
             }
@@ -883,7 +884,7 @@ struct LibrariesPage: View {
     private func openHero() {
         guard let item = currentHero else { return }
         NSLog("[HeroOpen] id=%@ title=%@", item.id, item.title)
-        detailId = item.id
+        setDetail(item.id)
     }
 
     /// 截图巡检：`DVPLAYER_HERO_NEXT=N` 自动按 N 次「下一张」，
@@ -1149,15 +1150,21 @@ struct LibrariesPage: View {
 
     // MARK: - 动作
 
+    /// 首页详情开 / 关的唯一出入口：写 AppState.homeDetailId（外壳的
+    /// topBarVisible / immersiveLeading 靠它判定），单一存储不会漂移。
+    private func setDetail(_ id: String?) {
+        state.homeDetailId = id
+    }
+
     private func open(_ item: MediaItem, id: String? = nil) {
         // 和 Windows 的 OnCardClick 一致：卡片点击一律进详情页。
-        detailId = id ?? item.id
+        setDetail(id ?? item.id)
     }
 
     /// 「继续观看」卡片点画面进详情：单集记录优先跳它所在的季，
     /// 详情页再上溯到整部剧并选中这一季；没有季 id 才退回剧 id。
     private func openDetail(_ record: PlayRecord) {
-        detailId = record.parentId ?? record.seriesId ?? record.itemId
+        setDetail(record.parentId ?? record.seriesId ?? record.itemId)
     }
 
     private func clearRecord(_ record: PlayRecord) {
@@ -1188,7 +1195,7 @@ struct LibrariesPage: View {
             loadedScopeKey = scopeKey
             loadedGeneration = generation
             loadedRefreshSerial = state.homeRefreshSerial
-            detailId = nil
+            setDetail(nil)
             browseTarget = nil
             sections = []
             heroes = []
@@ -1272,7 +1279,7 @@ struct LibrariesPage: View {
 
         // 截图巡检：直接打开某个条目 / 某个库。
         if let detail = state.debugDetail {
-            detailId = detail
+            setDetail(detail)
         } else if let library = state.debugLibrary {
             NSLog("[DebugLibrary] want=%@ have=%@", library,
                   built.map { $0.library.id }.joined(separator: ","))
