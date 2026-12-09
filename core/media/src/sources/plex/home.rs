@@ -1,3 +1,12 @@
+//! Plex Home 切换的能力占位。
+//!
+//! Plex 官方文档只描述了自家 App 的 Home 在线切换与 PIN 要求，受限 / PIN
+//! 保护成员的行为没有可验证的适配契约，因此本模块不实现切换，固定上报
+//! `blocked`（`HOME_INTEROP_UNVERIFIED`）并返回不可用错误。
+//!
+//! 状态：有意先行合入的 v2 基础设施，当前未接线（never-used 警告属预期）。
+//! 后续 PR 验证了契约再放开；在此之前请勿删除本模块。
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 

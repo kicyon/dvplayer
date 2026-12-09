@@ -5,6 +5,9 @@
 //! types as diagnostics, and never treats a marker array as proof of a Plex
 //! Pass entitlement. DVPlayer's own manual skip marks are a separate source and
 //! are not merged here.
+//!
+//! 状态：有意先行合入的 v2 基础设施，当前未接线（never-used 警告属预期）。
+//! 校验与诊断逻辑已实现并带自带测试，后续 PR 接入播放器时再启用。
 
 use serde::Serialize;
 use serde_json::{json, Value};

@@ -26,6 +26,10 @@
 //! contents use the documented `X-Plex-Container-Start/Size` arguments, which
 //! PMS accepts as query arguments because every `X-Plex-*` header is also a
 //! query argument.
+//!
+//! 状态：有意先行合入的 v2 基础设施，当前未接线。三端 UI 与播放路径还没有
+//! 任何调用，编译期的 never-used 警告属预期现象；接口按上面的契约实现并带
+//! 自带测试，后续 PR 再接线。在此之前请勿删除本模块或「清理」这些警告。
 
 use serde_json::{json, Value};
 
