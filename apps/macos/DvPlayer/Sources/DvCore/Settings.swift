@@ -73,6 +73,10 @@ public struct AppSettings: Codable, Sendable {
     public var alwaysOnTop: Bool?
 
     /// 字幕外观：设置页 / 播放页「字幕样式」里调，跨文件保留。
+    /// 字幕外观：字体 / 字号 / 粗体 / 透明度 / 描边 / 阴影 / 预设。
+    /// 新配置写这里；`subtitleScale` 等散字段只用于老配置迁移和旧版本回读。
+    public var subtitleStyle: SubtitleStyle?
+
     /// 主字幕字号倍数（1 = 原字幕大小）；位置 0–100，0 = 最上，100 = 默认底部。
     public var subtitleScale: Double?
     public var subtitlePosition: Double?
@@ -160,6 +164,8 @@ public struct AppSettings: Codable, Sendable {
         hdrPeakNits = try c.decodeIfPresent(Int.self, forKey: .hdrPeakNits)
         playerVolume = try c.decodeIfPresent(Int.self, forKey: .playerVolume)
         alwaysOnTop = try c.decodeIfPresent(Bool.self, forKey: .alwaysOnTop)
+        // 嵌套样式坏了只回退字幕样式，不能让整份设置解码失败（失败会被 save() 清空）。
+        subtitleStyle = try? c.decodeIfPresent(SubtitleStyle.self, forKey: .subtitleStyle)
         subtitleScale = try c.decodeIfPresent(Double.self, forKey: .subtitleScale)
         subtitlePosition = try c.decodeIfPresent(Double.self, forKey: .subtitlePosition)
         secondarySubtitleRatio = try c.decodeIfPresent(Double.self, forKey: .secondarySubtitleRatio)
@@ -183,6 +189,18 @@ public struct AppSettings: Codable, Sendable {
         tmdbProxy = try c.decodeIfPresent(String.self, forKey: .tmdbProxy)
         moviePilotUrl = try c.decodeIfPresent(String.self, forKey: .moviePilotUrl)
         moviePilotToken = try c.decodeIfPresent(String.self, forKey: .moviePilotToken)
+    }
+
+    /// 真正生效的字幕样式：新配置用嵌套对象；老配置用散字段补齐。
+    public var effectiveSubtitleStyle: SubtitleStyle {
+        guard let style = subtitleStyle else {
+            return SubtitleStyle(legacyScale: subtitleScale,
+                                 legacyPosition: subtitlePosition,
+                                 legacySecondaryRatio: secondarySubtitleRatio,
+                                 legacySecondaryPosition: secondarySubtitlePosition)
+                .normalized()
+        }
+        return style.normalized()
     }
 
     public static var directory: URL {
@@ -219,9 +237,17 @@ public struct AppSettings: Codable, Sendable {
         do {
             try FileManager.default.createDirectory(at: Self.directory,
                                                     withIntermediateDirectories: true)
+            // 同步散字段：新版写嵌套 subtitleStyle，但旧版本 / 旧播放页仍读
+            // subtitleScale 这一组，降级时不至于把字号位置丢回默认。
+            var snapshot = self
+            let style = effectiveSubtitleStyle
+            snapshot.subtitleScale = style.size
+            snapshot.subtitlePosition = style.position
+            snapshot.secondarySubtitleRatio = style.secondaryRatio
+            snapshot.secondarySubtitlePosition = style.secondaryPosition
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(self).write(to: Self.fileURL, options: .atomic)
+            try encoder.encode(snapshot).write(to: Self.fileURL, options: .atomic)
             // 文件里有服务器密码、弹幕 AppSecret、OpenSubtitles 凭据：
             // 默认 0644 会让同机其它本地用户读到，收紧到 0600。
             try? FileManager.default.setAttributes(
