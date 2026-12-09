@@ -40,6 +40,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -77,6 +78,7 @@ import com.dvplayer.ui.phone.data.SourceAddress
 import com.dvplayer.ui.phone.data.sourceKindLabel
 import com.dvplayer.ui.phone.ui.DvPill
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -152,6 +154,17 @@ fun AddSourceSheet(
     var plexSelected by remember { mutableStateOf("") }
     var plexStatus by remember { mutableStateOf<String?>(null) }
     var plexStatusIsError by remember { mutableStateOf(false) }
+
+    // 面板不走 dismiss() 也被销毁时（导航切走 / 父视图移除）的兜底清理：
+    // 此时组合的 scope 正随组合一起拆掉，靠不住，只能另发清理——cancel
+    // 幂等，失败还有核心的 TTL（600s）兜底。正常关闭仍走 dismiss()。
+    DisposableEffect(Unit) {
+        onDispose {
+            plexSession?.let { session ->
+                GlobalScope.launch(Dispatchers.IO) { PlexLogin.cancel(session) }
+            }
+        }
+    }
 
     // 编辑一个不在四档里的源（SMB / NFS 之类）时，把当前种类也列出来，别把选中态弄丢。
     val kinds = remember(initialKind) {
