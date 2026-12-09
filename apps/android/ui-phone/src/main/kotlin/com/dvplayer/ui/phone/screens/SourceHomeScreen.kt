@@ -195,7 +195,8 @@ fun SourceHomeScreen(
                 state.heroUpgraded = false
             }
         } else if (state.watchedRevision != repo.watchedRevision) {
-            // 详情页标记 / 取消后返回：重拉首屏，让「已看」角标跟上（D7）。
+            // 详情页标记 / 取消、本地播放完成（进度跨过 95%）后返回：重拉首屏，
+            // 让「已看」角标跟上（D7；播放完成这一路是 T5 回归补的）。
             // 失败保留旧数据、revision 不前进，下次返回再试。
             val fresh = loadSourceHome(
                 repo = repo, state = state, sourceId = sourceId, libs = libs,

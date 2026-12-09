@@ -79,14 +79,18 @@ class PhoneRepository(context: Context) {
         private set
 
     /**
-     * [setWatched] 成功次数（每成功一次 +1）。
+     * 「已看状态变化」事件次数（每成功一次 +1）：[setWatched] 标记成功，
+     * 以及本地库播放完成——进度保存首次跨过 95% 阈值（见 [notePlaybackFinished]）。
      *
-     * 源首页记录首屏加载时的值，从详情返回发现变了就重拉首屏，
-     * 让「已看」角标跟着更新（方案 D7 / §4.5-4）。失败不计数：
-     * 详情页按钮会回滚，首页也不该刷。
+     * 源首页记录首屏加载时的值，从详情 / 播放返回发现变了就重拉首屏，
+     * 让「已看」角标跟着更新（方案 D7 / §4.5-4；播放完成这一路是 T5 回归补的）。
+     * 失败不计数：详情页按钮会回滚、核心没落盘，首页也不该刷。
      */
     var watchedRevision by mutableIntStateOf(0)
         private set
+
+    /** 本地源「播放完成」的翻转去重计数，见 [notePlaybackFinished]。 */
+    private val finishCounter = PlaybackFinishCounter()
 
     /** 第一次连接流程走完（无论成功失败）。 */
     var ready by mutableStateOf(false)
@@ -484,11 +488,15 @@ class PhoneRepository(context: Context) {
      * 桌面端每 10 秒上报一次、关窗时再报 stopped。服务端 `records()` /
      * `play_source()` 的 `ts` 就是靠这个更新的——换线路后本地记录按 URL
      * 对不上，续播点只能从服务端拿。
+     *
+     * 本地源写完进度若首次跨过 95%（看完口径），计一次 [watchedRevision]，
+     * 见 [notePlaybackFinished]。
      */
     suspend fun reportProgress(itemId: String, positionSeconds: Long, durationSeconds: Long) =
         withContext(Dispatchers.IO) {
             val h = ensureHub() ?: return@withContext
             runCatching { h.reportProgress(itemId, positionSeconds, durationSeconds) }
+                .onSuccess { notePlaybackFinished(itemId, positionSeconds, durationSeconds) }
                 .onFailure { Log.w("DvRepo", "上报播放进度失败：${it.message}") }
         }
 
@@ -496,8 +504,32 @@ class PhoneRepository(context: Context) {
         withContext(Dispatchers.IO) {
             val h = ensureHub() ?: return@withContext
             runCatching { h.reportStopped(itemId, positionSeconds, durationSeconds) }
+                .onSuccess { notePlaybackFinished(itemId, positionSeconds, durationSeconds) }
                 .onFailure { Log.w("DvRepo", "上报播放停止失败：${it.message}") }
         }
+
+    /**
+     * 本地库「播放完成」事件：进度保存达到 ≥95% 看完口径（与核心
+     * `finished_entry` 同口径）时计一次 [watchedRevision]，返回首页时
+     * SourceHomeScreen 据此重拉首屏，让「已看」角标自动出现。
+     *
+     * - 只认本地源：服务端源「已看」由服务器自己定（各有阈值），客户端的
+     *   95% 不代表它看完，不替它扩首页重拉的范围；
+     * - 只计翻转：[PlaybackFinishCounter] 按条目去重，≥95% 的重复保存
+     *   （每 10 秒一次）不会反复 bump；
+     * - 只在核心写成功后计：保存失败核心状态没变，首页也不该刷
+     *   （与 [setWatched] 失败不计数同一语义）。
+     *
+     * 剧集无需特殊处理：每集的 itemId 各自计数，最后一集未看集翻过 95%
+     * 时重拉，核心的剧卡 is_watched 按「至少一集且全看完」现推，角标自然跟上。
+     */
+    private fun notePlaybackFinished(itemId: String, positionSeconds: Long, durationSeconds: Long) {
+        // 条目 id 形如 `<sourceId>:<原始 id>`（核心 hub 统一加的前缀）。
+        val sourceId = itemId.substringBefore(':')
+        val kind = configs.firstOrNull { it.id == sourceId }?.kind
+        if (!isLocalSourceKind(kind)) return
+        if (finishCounter.note(itemId, positionSeconds, durationSeconds)) watchedRevision++
+    }
 
     // ---------------------------------------------------------------- 图片
 
@@ -633,6 +665,17 @@ internal fun imageSampleSize(sourceWidth: Int, targetWidth: Int): Int {
 /** 图片缓存键：目标宽度不同要分开存，hero 的大图和卡片的小图互不挤占。 */
 internal fun imageCacheKey(path: String, targetWidth: Int): String =
     if (targetWidth > 0) "$path@$targetWidth" else path
+
+/**
+ * 是否本地目录源。口径与核心 `sources::create` 一致：kind 为 `local` / `folder`。
+ *
+ * 只有本地源的「已看」是核心按进度（≥95%）现推的，播放完成事件才需要在
+ * 客户端计数触发首页重拉；服务端源的已看状态由服务器说了算。
+ */
+internal fun isLocalSourceKind(kind: String?): Boolean {
+    val normalized = kind?.trim()?.lowercase()
+    return normalized == "local" || normalized == "folder"
+}
 
 /**
  * 源显示名的占位判断。
