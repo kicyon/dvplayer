@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dvplayer.core.MediaItem
 import com.dvplayer.core.PlayRecord
+import com.dvplayer.design.DvColors
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
@@ -340,6 +341,9 @@ fun ProgressLine(
  *
  * `badge` 优先放集数（"12"），否则放清晰度（"4K"）——两者都放会挤，
  * 而集数对"追到哪了"更有用。
+ *
+ * `watchedBadge` 为 true 时右上角画「已看」角标，并顶掉 [badge]（同一角标位
+ * 同一时刻只显示一个，方案 D5）。
  */
 @Composable
 fun PosterCard(
@@ -348,6 +352,7 @@ fun PosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     badge: String? = null,
+    watchedBadge: Boolean = false,
     subtitle: String? = null,
     progress: Float = 0f,
     width: Dp = 104.dp,
@@ -372,7 +377,37 @@ fun PosterCard(
                 ),
         ) {
             RemoteImage(posterPath, Modifier.fillMaxSize())
-            if (badge != null) {
+            if (watchedBadge) {
+                // 「已看」角标：与集数 / 分辨率角标同一右上角位，同一时刻只显示一个
+                // （D5）——已看时顶掉原角标（包装层已把 badge 置空，这里再兜一层）。
+                // 底色沿用现有角标的深色半透明。前景不用 palette.success（浅色是
+                // #22A55B）而用固定的 DvColors.Success（#4ADE80）：角标永远压在深色
+                // 半透明底上，且 macOS / Windows 两端深浅主题都是 #4ADE80，固定同值
+                // 才能三端一致、两主题下都够亮（方案 §4.5-2 / §4.6 的备选取色）。
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(3.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color.Black.copy(alpha = 0.62f))
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    DvGlyph(
+                        glyph = DvGlyph.Check,
+                        tint = DvColors.Success,
+                        sizeDp = 10,
+                    )
+                    Text(
+                        text = "已看",
+                        style = DvType.Micro,
+                        fontSize = DvType.Badge.fontSize,
+                        fontWeight = FontWeight.Bold,
+                        color = DvColors.Success,
+                    )
+                }
+            } else if (badge != null) {
                 Text(
                     text = badge,
                     style = DvType.Micro,
@@ -428,15 +463,23 @@ fun PosterCard(
     modifier: Modifier = Modifier,
     width: Dp = 104.dp,
     fillWidth: Boolean = false,
+    /**
+     * 是否显示「已看」角标：只有首页每库行与库内 Grid 传 true（方案 D6），
+     * 搜索页 / 观看记录页不传。条目 `isWatched` 非 true 时一律不显示。
+     */
+    showsWatchedBadge: Boolean = false,
 ) {
-    val badge = item.episodeCount?.takeIf { it > 1 }?.toString()
-        ?: item.resolution
+    val watched = showsWatchedBadge && item.isWatched == true
+    // D5：「已看」与集数 / 分辨率共用右上角同一角标位，已看时顶掉原角标。
+    val badge = if (watched) null
+    else item.episodeCount?.takeIf { it > 1 }?.toString() ?: item.resolution
     PosterCard(
         title = cleanTitle(item.title),
         posterPath = item.posterPath,
         onClick = onClick,
         modifier = modifier,
         badge = badge,
+        watchedBadge = watched,
         subtitle = describeItem(item),
         progress = item.progress.toFloat(),
         width = width,

@@ -174,6 +174,11 @@ data class MediaItem(
     /** 已看进度 0..1。 */
     val progress: Double = 0.0,
     val isFavorite: Boolean = false,
+    /**
+     * 已看：服务端源透传列表的 `is_watched`，本地库由进度推导（core T1）。
+     * 没看过 / 源不支持时核心省略该键，默认 null——UI 只认 `true`。
+     */
+    val isWatched: Boolean? = null,
     val overview: String? = null,
     val resolution: String? = null,
     /** 上次观看（unix 秒）。 */

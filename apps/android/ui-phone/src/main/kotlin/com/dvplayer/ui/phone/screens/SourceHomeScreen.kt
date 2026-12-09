@@ -179,7 +179,7 @@ fun SourceHomeScreen(
     // 别名已经是用户起好的名字，不再过一次文件名清洗；只有没别名时才回退到 cleanTitle。
     fun titleOf(lib: MediaLibrary): String = libTitles[lib.id] ?: cleanTitle(lib.title)
 
-    LaunchedEffect(sourceId, libIds, contentRevision, repo.connecting, repo.reconnecting) {
+    LaunchedEffect(sourceId, libIds, contentRevision, repo.watchedRevision, repo.connecting, repo.reconnecting) {
         if (repo.connecting || sourceId in repo.reconnecting) return@LaunchedEffect
         val ids = libIds.toHashSet()
         if (!state.loaded || state.contentRevision != contentRevision || state.loadedLibIds != ids) {
@@ -191,6 +191,18 @@ fun SourceHomeScreen(
             )
             if (fresh) {
                 state.contentRevision = contentRevision
+                state.watchedRevision = repo.watchedRevision
+                state.heroUpgraded = false
+            }
+        } else if (state.watchedRevision != repo.watchedRevision) {
+            // 详情页标记 / 取消后返回：重拉首屏，让「已看」角标跟上（D7）。
+            // 失败保留旧数据、revision 不前进，下次返回再试。
+            val fresh = loadSourceHome(
+                repo = repo, state = state, sourceId = sourceId, libs = libs,
+                preserveOnFailure = true,
+            )
+            if (fresh) {
+                state.watchedRevision = repo.watchedRevision
                 state.heroUpgraded = false
             }
         } else if (!myMediaMode) {
@@ -828,6 +840,8 @@ fun SourceHomeScreen(
                                         item = item,
                                         onClick = { onOpenDetail(item.id) },
                                         modifier = Modifier.appearStagger(index),
+                                        // 首页每库行开「已看」角标（D6 仅两处之一）。
+                                        showsWatchedBadge = true,
                                     )
                                 }
                             }
@@ -1576,6 +1590,8 @@ private suspend fun upgradeHeroes(
  */
 private class SourceHomeState {
     var contentRevision: Int = -1
+    /** 上一次首屏加载时的 `PhoneRepository.watchedRevision`；从详情返回发现变了就重拉（D7）。 */
+    var watchedRevision: Int = -1
     /** 上一次首屏是按哪些库拉的；隐藏 / 取消隐藏后和当前列表对不上就重拉。 */
     var loadedLibIds by mutableStateOf<Set<String>>(emptySet())
     var heroes by mutableStateOf<List<HeroCard>>(emptyList())

@@ -35,6 +35,7 @@ import java.net.Proxy
 import java.net.URI
 import java.net.URL
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -75,6 +76,16 @@ class PhoneRepository(context: Context) {
 
     /** 正在单独重连的源；卡片据此显示「重连中」。 */
     var reconnecting by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /**
+     * [setWatched] 成功次数（每成功一次 +1）。
+     *
+     * 源首页记录首屏加载时的值，从详情返回发现变了就重拉首屏，
+     * 让「已看」角标跟着更新（方案 D7 / §4.5-4）。失败不计数：
+     * 详情页按钮会回滚，首页也不该刷。
+     */
+    var watchedRevision by mutableIntStateOf(0)
         private set
 
     /** 第一次连接流程走完（无论成功失败）。 */
@@ -463,6 +474,8 @@ class PhoneRepository(context: Context) {
     suspend fun setWatched(itemId: String, watched: Boolean) = withContext(Dispatchers.IO) {
         val h = ensureHub() ?: throw CoreException("核心未加载")
         h.setWatched(itemId, watched)
+        // 只有核心没抛错才算成功：首页据此决定要不要重拉（D7）。
+        watchedRevision++
     }
 
     /**

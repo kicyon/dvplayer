@@ -304,6 +304,8 @@ fun CategoryScreen(
                     // 首屏逐张淡入（每张晚 26ms），滚回来不重播。
                     modifier = Modifier.appearStagger(index),
                     fillWidth = true,
+                    // 库内 Grid 开「已看」角标（D6 仅两处之一）。
+                    showsWatchedBadge = true,
                 )
             }
 
