@@ -358,79 +358,86 @@ struct LibraryCard: View {
         guard collage.enabled, generatedKey == collageKey else { return nil }
         return generated
     }
+    /// Plex 关闭「生成海报墙」后的统一回退图（打包在 Contents/Resources）。
+    private static let plexFallback: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "plex-library-fallback",
+                                        withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }()
+    private var plexFallbackCover: NSImage? {
+        guard !collage.enabled,
+              state.settings.sources.first(where: { $0.id == library.sourceId })?.kind == "plex"
+        else { return nil }
+        return Self.plexFallback
+    }
     private var cover: String? {
         guard let poster = library.posterPath, !poster.isEmpty else { return nil }
         return poster
     }
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Button(action: onTap) {
-                ZStack(alignment: .bottomLeading) {
-                    if let generatedCover {
-                        Image(nsImage: generatedCover).resizable().scaledToFill()
-                    } else {
-                        HStack(spacing: 0) {
-                            if let cover {
-                                PosterImage(path: cover, title: titleText)
-                            } else if arts.isEmpty {
-                                Palette.gradient(for: library.id)
-                            } else {
-                                ForEach(Array(arts.enumerated()), id: \.offset) { _, art in
-                                    PosterImage(path: art, title: titleText)
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack(alignment: .bottomTrailing) {
+                Button(action: onTap) {
+                    ZStack(alignment: .bottomLeading) {
+                        if let generatedCover {
+                            Image(nsImage: generatedCover).resizable().scaledToFill()
+                        } else if let plexFallbackCover {
+                            Image(nsImage: plexFallbackCover).resizable().scaledToFill()
+                        } else {
+                            HStack(spacing: 0) {
+                                if let cover {
+                                    PosterImage(path: cover, title: titleText)
+                                } else if arts.isEmpty {
+                                    Palette.gradient(for: library.id)
+                                } else {
+                                    ForEach(Array(arts.enumerated()), id: \.offset) { _, art in
+                                        PosterImage(path: art, title: titleText)
+                                    }
                                 }
                             }
                         }
-
-                        LinearGradient(colors: [.clear, Color.black.opacity(0.85)],
-                                       startPoint: .top, endPoint: .bottom)
-                            .frame(height: height * 0.64)
-                            .frame(maxHeight: .infinity, alignment: .bottom)
-                            .allowsHitTesting(false)
-
-                        // 兜底封面（合集没生成出来）的库名：字号只跟卡高走（0.19×H，
-                        // 与 LibraryCoverStore 画进图里的标题、Windows
-                        // LibraryCardTitleSize=28.5、Android LibraryCollage 同一比例），
-                        // 不随字数变化。
-                        Text(titleText)
-                            .font(.system(size: height * 0.19, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.95))
-                            .lineLimit(1)
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 13)
                     }
-
-                }
-                // 2:1，首页一行和「继续观看」卡一致（300×150）；合集自己渲的
-                // 封面也是这个比例，「我的媒体」清单传更小的尺寸。
-                .frame(width: width, height: height)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(titleText)
-            .help(titleText)
-
-            if let onShuffle {
-                Button(action: onShuffle) {
-                    ZStack {
-                        if isShuffling {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "shuffle")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(Color.white.opacity(0.95))
-                        }
-                    }
-                    .frame(width: 36, height: 36)
-                    .background(Color.black.opacity(0.55), in: Circle())
+                    // 2:1，首页一行和「继续观看」卡一致（300×150）；合集自己渲的
+                    // 封面也是这个比例，「我的媒体」清单传更小的尺寸。
+                    .frame(width: width, height: height)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(isShuffling)
-                .help(isShuffling ? "正在随机挑选…" : "随机播放")
-                .padding(12)
+                .accessibilityLabel(titleText)
+                .help(titleText)
+
+                if let onShuffle {
+                    Button(action: onShuffle) {
+                        ZStack {
+                            if isShuffling {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(Color.white.opacity(0.95))
+                            }
+                        }
+                        .frame(width: 36, height: 36)
+                        .background(Color.black.opacity(0.55), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isShuffling)
+                    .help(isShuffling ? "正在随机挑选…" : "随机播放")
+                    .padding(12)
+                }
             }
+
+            // 图上不再写字；合集封面自身带标题，没生成合集时在下面补小标题。
+            // opacity 0 也保留高度，生成封面后卡片高度不跳。
+            Text(titleText)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .frame(width: width, alignment: .leading)
+                .opacity(generatedCover == nil ? 1 : 0)
         }
         .task(id: collageKey) { await loadCollage() }
     }

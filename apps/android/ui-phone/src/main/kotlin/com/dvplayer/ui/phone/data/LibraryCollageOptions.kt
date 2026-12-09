@@ -37,6 +37,16 @@ internal data class LibraryCoverKey(
 internal fun collageArtPaths(paths: List<String>): List<String> =
     paths.asSequence().filter(String::isNotBlank).distinct().take(8).toList()
 
+/**
+ * Plex 统一回退图判据（三端同一口径）：「拼贴未启用 + plex」才显示品牌回退图。
+ *
+ * 不能用「封面 key 为空」当判据：connecting / reconnecting / 源未就绪时 key
+ * 也为空，拼贴开着也会闪过回退图；macOS（!collage.enabled）与 Windows
+ * （!options.Enabled）就是这个口径。
+ */
+internal fun usePlexLibraryFallback(collageEnabled: Boolean, sourceKind: String?): Boolean =
+    !collageEnabled && sourceKind.equals("plex", ignoreCase = true)
+
 internal fun libraryCoverTitle(title: String, serverNames: Collection<String>): String {
     val index = title.lastIndexOf(" · ")
     if (index <= 0) return title

@@ -1,18 +1,10 @@
 <Page x:Class="DvPlayer.Views.LibrariesPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      xmlns:sys="clr-namespace:System;assembly=System.Runtime"
       xmlns:controls="clr-namespace:DvPlayer.Controls"
       Background="Transparent">
 
   <Page.Resources>
-
-    <!-- 合集卡(300×150)标题：字号/边距/最大宽只由卡尺寸推出，与
-         Services/LibraryCollage.cs 画进图里的标题用同一套比例(0.19 / 0.055 / 0.44)。
-         卡尺寸与 core/media/src/layout.rs 的 Metrics::default() 一致。 -->
-    <sys:Double x:Key="LibraryCardTitleSize">28.5</sys:Double>
-    <Thickness x:Key="LibraryCardTitleMargin">16.5,0,27,0</Thickness>
-    <sys:Double x:Key="LibraryCardTitleMaxWidth">132</sys:Double>
 
     <!-- Hero 左右箭头：悬停整张横幅才淡入 -->
     <Style x:Key="HeroArrow" TargetType="Button">
@@ -102,22 +94,6 @@
               </ItemsControl.ItemTemplate>
             </ItemsControl>
 
-            <Border VerticalAlignment="Bottom" Height="42" IsHitTestVisible="False"
-                    Visibility="{Binding TitleVisibility}">
-              <Border.Background>
-                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                  <GradientStop Color="#00000000" Offset="0" />
-                  <GradientStop Color="#D9000000" Offset="1" />
-                </LinearGradientBrush>
-              </Border.Background>
-            </Border>
-            <!-- 字号只跟卡高走(Height*0.19 = 23.56)，与 LibraryCollage 画进图里的一致。 -->
-            <TextBlock Text="{Binding Title}"
-                       FontSize="{StaticResource LibraryCardTitleSize}" FontWeight="SemiBold"
-                       Foreground="#F2FFFFFF" Margin="{StaticResource LibraryCardTitleMargin}"
-                       MaxWidth="{StaticResource LibraryCardTitleMaxWidth}"
-                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                       Visibility="{Binding TitleVisibility}" />
             <!-- 右下角随机播放：设置「媒体库随机播放」开了才出现 -->
             <Button Style="{StaticResource LibraryShuffle}" Content="&#xE8B1;" Tag="{Binding Id}"
                     Visibility="{Binding ShuffleVisibility}"
@@ -125,6 +101,9 @@
                     Click="OnLibraryShuffleClick" />
           </Grid>
         </Border>
+        <TextBlock Text="{Binding Title}" FontSize="12.5" Margin="2,7,0,1"
+                   Foreground="{DynamicResource TextBrush}" TextTrimming="CharacterEllipsis"
+                   Visibility="{Binding TitleVisibility}" />
       </StackPanel>
     </DataTemplate>
 
@@ -157,22 +136,6 @@
               </ItemsControl.ItemTemplate>
             </ItemsControl>
 
-            <Border VerticalAlignment="Bottom" Height="34" IsHitTestVisible="False"
-                    Visibility="{Binding TitleVisibility}">
-              <Border.Background>
-                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                  <GradientStop Color="#00000000" Offset="0" />
-                  <GradientStop Color="#D9000000" Offset="1" />
-                </LinearGradientBrush>
-              </Border.Background>
-            </Border>
-            <!-- 字号只跟卡高走(Height*0.19)，与 LibraryCollage 画进图里的一致。 -->
-            <TextBlock Text="{Binding Title}"
-                       FontSize="22" FontWeight="SemiBold"
-                       Foreground="#F2FFFFFF" Margin="14,0,14,12"
-                       MaxWidth="200"
-                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                       Visibility="{Binding TitleVisibility}" />
             <!-- 右下角随机播放：设置「媒体库随机播放」开了才出现 -->
             <Button Style="{StaticResource LibraryShuffle}" Content="&#xE8B1;" Tag="{Binding Id}"
                     Visibility="{Binding ShuffleVisibility}"
@@ -181,6 +144,10 @@
                     Click="OnLibraryShuffleClick" />
           </Grid>
         </Border>
+        <!-- 与首页库卡同款：图上不写库名，合集封面没生成出来时在下面补小标题。 -->
+        <TextBlock Text="{Binding Title}" FontSize="12.5" Margin="2,7,0,1"
+                   Foreground="{DynamicResource TextBrush}" TextTrimming="CharacterEllipsis"
+                   Visibility="{Binding TitleVisibility}" />
       </StackPanel>
     </DataTemplate>
     <!-- 横向海报（每个库一行） -->

@@ -82,6 +82,13 @@
           CopyToPublishDirectory="PreserveNewest" />
     <None Include="..\..\..\assets\fonts\OFL.txt" Link="Assets\Fonts\OFL.txt"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- Plex 关闭海报墙后的统一回退图：随输出/发布目录一起走。
+         与 macOS 打包用同一份（assets/branding），link 进来，不重复存 1.17MB 图片。 -->
+    <Content Include="..\..\..\assets\branding\plex-library-fallback.png"
+             Link="Assets\plex-library-fallback.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
 
   <!-- 服务器图标：飞牛 / Emby / Jellyfin / 本地 / SMB / NFS / WebDAV，
