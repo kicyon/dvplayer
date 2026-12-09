@@ -2,6 +2,10 @@
 //!
 //! 从 v2 的 `source_session` 取来 Plex 真正用到的那部分：`MediaRef` 用来
 //! 标明一次播放属于哪个源 / 哪个账号 / 哪个条目，`validate` 挡住畸形 id。
+//!
+//! 状态：随 v2 基础设施有意先行合入。目前只被同样未接线的 features /
+//! markers / timeline 使用（never-used 警告属预期）；后续 PR 接线它们时
+//! 直接复用这里的类型，不要另引入第二份。
 
 use super::error::{validate_id, ApiError};
 

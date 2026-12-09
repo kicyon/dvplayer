@@ -5,6 +5,9 @@
 //! to item-global milliseconds and reports it to the exact server identity
 //! captured when the session was opened. It never looks up the current UI
 //! principal.
+//!
+//! 状态：有意先行合入的 v2 基础设施，当前未接线（never-used 警告属预期）。
+//! 队列与上报逻辑已实现并带自带测试，后续 PR 接入播放会话时再启用。
 
 use std::sync::{Arc, Mutex};
 
