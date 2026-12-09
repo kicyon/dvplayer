@@ -312,7 +312,8 @@ final class PlayerLauncher {
 
     /// 直播：直链 + 订阅请求头 / 代理，不经过媒体库核心。
     ///
-    /// `itemId` 只用于窗口去重（同一个频道重复点时置前而不是重开）。
+    /// 窗口条目 id 由流地址拼出（`live:<url>`）；重复点同一频道时先关掉
+    /// 旧窗口再开新的（不是置前——直播流每次打开都要重新建连）。
     func playLive(title: String, url: String, headers: [HttpHeader], proxy: String) {
         if let existing = controller {
             existing.close()

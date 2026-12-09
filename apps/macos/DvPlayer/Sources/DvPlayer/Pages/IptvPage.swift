@@ -748,8 +748,36 @@ enum IptvFormat {
 }
 
 
-/// 台标：AsyncImage 在 macOS 上对 HTTP 图片经常停在 placeholder，
+/// 台标：AsyncImage 在 macOS 上对 HTTP 图片经常停在加载态，
 /// 直接走 URLSession + NSImage，行为和海报缓存一致。
+///
+/// 下载限长 2 MB（台标是图标，超限一律当坏地址）；内存缓存用 actor
+/// 收敛——列表滚动时同一个台标会被反复请求，不限长不缓存会把带宽耗光。
+private actor IptvLogoLoader {
+    static let shared = IptvLogoLoader()
+    private static let maxBytes = 2 * 1024 * 1024
+
+    /// 失败也记 null：坏地址不反复重试。
+    private var cache: [URL: NSImage?] = [:]
+
+    func image(url: URL) async -> NSImage? {
+        if let entry = cache[url] {
+            return entry
+        }
+        guard let (data, response) = try? await URLSession.shared.data(from: url),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              data.count <= Self.maxBytes,
+              let image = NSImage(data: data)
+        else {
+            cache[url] = nil
+            return nil
+        }
+        cache[url] = image
+        return image
+    }
+}
+
 private struct RemoteLogo: View {
     let url: URL
     @State private var image: NSImage?
@@ -773,9 +801,7 @@ private struct RemoteLogo: View {
         .frame(width: 34, height: 34)
         .clipShape(RoundedRectangle(cornerRadius: 7))
         .task(id: url) {
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let downloaded = NSImage(data: data) else { return }
-            image = downloaded
+            image = await IptvLogoLoader.shared.image(url: url)
         }
     }
 }

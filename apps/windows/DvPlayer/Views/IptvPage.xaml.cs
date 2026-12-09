@@ -32,7 +32,35 @@ public partial class IptvPage : Page
     private readonly Dictionary<string, List<IptvProgrammeDto>> _epg = new();
     private readonly Dictionary<string, long> _latency = new();
     private static readonly HttpClient LogoHttp = new() { Timeout = TimeSpan.FromSeconds(8) };
+    /// <summary>台标上限：图标都是小图，2 MB 足够；超限直接放弃，
+    /// 免得填错地址时把整盘带宽吃光。</summary>
+    private const int MaxLogoBytes = 2 * 1024 * 1024;
+    /// <summary>台标缓存（含「拉取失败」的 null 占位，避免反复重试坏地址）。
+    /// LoadLogosAsync 在后台线程跑、可能被连续触发，访问必须加锁
+    /// （普通 Dictionary 并发读写会直接损坏）。</summary>
     private static readonly Dictionary<string, BitmapImage?> LogoCache = new();
+    private static readonly object LogoCacheGate = new();
+
+    private static bool TryGetCachedLogo(string url, out BitmapImage? image)
+    {
+        lock (LogoCacheGate)
+        {
+            if (LogoCache.TryGetValue(url, out image))
+            {
+                return true;
+            }
+            image = null;
+            return false;
+        }
+    }
+
+    private static void RememberLogo(string url, BitmapImage? image)
+    {
+        lock (LogoCacheGate)
+        {
+            LogoCache[url] = image;
+        }
+    }
     private string _epgLoadedFor = "";
     private bool _busy;
     private bool _dueChecked;
@@ -216,14 +244,29 @@ public partial class IptvPage : Page
             var results = new List<(ChannelRow Row, BitmapImage? Image)>();
             foreach (var row in pending)
             {
-                if (LogoCache.TryGetValue(row.LogoUrl!, out var cached))
+                if (TryGetCachedLogo(row.LogoUrl!, out var cached))
                 {
                     results.Add((row, cached));
                     continue;
                 }
                 try
                 {
-                    var bytes = await LogoHttp.GetByteArrayAsync(row.LogoUrl);
+                    // 限长读取：台标是图标，超过 2 MB 的一律当坏地址丢弃。
+                    using var response = await LogoHttp.GetAsync(row.LogoUrl, HttpCompletionOption.ResponseHeadersRead);
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        throw new HttpRequestException($"status {(int)response.StatusCode}");
+                    }
+
+                    if (response.Content.Headers.ContentLength > MaxLogoBytes)
+                    {
+                        throw new InvalidDataException("logo too large");
+                    }
+
+                    await using var body = await response.Content.ReadAsStreamAsync();
+                    using var bounded = new MemoryStream();
+                    await LibraryCollagePolicy.ReadBoundedAsync(body, MaxLogoBytes, default);
+                    var bytes = bounded.ToArray();
                     using var stream = new MemoryStream(bytes);
                     var image = new BitmapImage();
                     image.BeginInit();
@@ -231,12 +274,12 @@ public partial class IptvPage : Page
                     image.StreamSource = stream;
                     image.EndInit();
                     image.Freeze();
-                    LogoCache[row.LogoUrl!] = image;
+                    RememberLogo(row.LogoUrl!, image);
                     results.Add((row, image));
                 }
                 catch (Exception error)
                 {
-                    LogoCache[row.LogoUrl!] = null;
+                    RememberLogo(row.LogoUrl!, null);
                     Trace.Write("iptv logo fail " + error.GetType().Name);
                 }
             }
@@ -492,7 +535,11 @@ public partial class IptvPage : Page
                 null,
                 null,
                 new List<AudioTrackDto>(),
-                new List<SubtitleTrackDto>());
+                new List<SubtitleTrackDto>(),
+                // 订阅配的代理必须带给播放窗：直播流在代理后面的源（地区限制 /
+                // 内网源）不带代理就完全连不上。mac playLive / Android live_proxy
+                // 都传了，Windows 之前漏了。
+                string.IsNullOrEmpty(plan.Proxy) ? null : plan.Proxy);
             return PlayWindow.OpenLive(Window.GetWindow(this), source);
         }
         catch (Exception error)
@@ -695,6 +742,9 @@ public sealed class SubscriptionRow
     public string UrlMasked { get; init; } = "";
     public string RefreshText { get; init; } = "";
     public string ErrorText { get; init; } = "";
+    /// <summary>是否当前使用的订阅。XAML 的强调描边 DataTrigger 绑的就是它——
+    /// 之前只有 ActiveVisibility，描边触发器一直静默失效。</summary>
+    public bool Active { get; init; }
     public Visibility ActiveVisibility { get; init; }
     public Visibility UseVisibility { get; init; }
     public Visibility ErrorVisibility { get; init; }
@@ -727,6 +777,7 @@ public sealed class SubscriptionRow
             UrlMasked = sub.UrlMasked,
             RefreshText = refresh,
             ErrorText = sub.LastStatus == "error" ? sub.LastError : "",
+            Active = sub.Active,
             ActiveVisibility = sub.Active ? Visibility.Visible : Visibility.Collapsed,
             UseVisibility = sub.Active ? Visibility.Collapsed : Visibility.Visible,
             ErrorVisibility = sub.LastStatus == "error" && sub.LastError.Length > 0

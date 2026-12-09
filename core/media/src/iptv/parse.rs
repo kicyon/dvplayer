@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use url::Url;
 
 use crate::models::HttpHeader;
@@ -81,6 +82,7 @@ pub fn parse(body: &[u8], base: Option<&Url>) -> Result<ParsedPlaylist, String> 
 
 fn parse_m3u(text: &str, base: Option<&Url>) -> Result<ParsedPlaylist, String> {
     let mut playlist = ParsedPlaylist::default();
+    let mut seen = HashSet::new();
     let mut current: Option<Channel> = None;
     let mut default_groups: Vec<String> = Vec::new();
 
@@ -147,7 +149,7 @@ fn parse_m3u(text: &str, base: Option<&Url>) -> Result<ParsedPlaylist, String> {
         if channel.groups.is_empty() {
             channel.groups.push(UNGROUPED.to_owned());
         }
-        finish_channel(&mut playlist.channels, channel);
+        finish_channel(&mut playlist.channels, &mut seen, channel);
         if playlist.channels.len() > MAX_CHANNELS {
             return Err("频道数量超过 50000".into());
         }
@@ -289,13 +291,19 @@ fn set_header(headers: &mut Vec<HttpHeader>, header: HttpHeader) {
     }
 }
 
-fn finish_channel(channels: &mut Vec<Channel>, mut channel: Channel) {
+fn finish_channel(
+    channels: &mut Vec<Channel>,
+    seen: &mut HashSet<String>,
+    mut channel: Channel,
+) {
     channel.name = truncate_chars(channel.name.trim(), MAX_FIELD_CHARS);
     if channel.name.is_empty() {
         return;
     }
     channel.id = channel_id(&channel.url, &channel.name);
-    if channels.iter().any(|known| known.id == channel.id) {
+    // 去重用哈希表：一个源几万频道时，逐条线性比对是 O(n²)，
+    // 大源解析会卡出秒级停顿。
+    if !seen.insert(channel.id.clone()) {
         return;
     }
     channels.push(channel);
@@ -314,6 +322,7 @@ pub fn channel_id(url: &str, name: &str) -> String {
 
 fn parse_txt(text: &str, base: Option<&Url>) -> Result<ParsedPlaylist, String> {
     let mut playlist = ParsedPlaylist::default();
+    let mut seen = HashSet::new();
     let mut group = String::new();
     for raw in text.split('\n') {
         let line = raw.trim_end_matches('\r').trim();
@@ -342,7 +351,7 @@ fn parse_txt(text: &str, base: Option<&Url>) -> Result<ParsedPlaylist, String> {
             groups: vec![if group.is_empty() { UNGROUPED.to_owned() } else { group.clone() }],
             ..Channel::default()
         };
-        if playlist.channels.iter().any(|known| known.id == channel.id) {
+        if !seen.insert(channel.id.clone()) {
             continue;
         }
         channel.name.shrink_to_fit();

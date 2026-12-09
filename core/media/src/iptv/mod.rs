@@ -167,8 +167,24 @@ impl Store {
             if bytes.is_empty() {
                 Data::default()
             } else {
-                serde_json::from_slice::<Data>(&bytes)
-                    .map_err(|_| "直播订阅数据损坏，已保留原文件".to_string())?
+                match serde_json::from_slice::<Data>(&bytes) {
+                    Ok(data) => data,
+                    Err(_) => {
+                        // 损坏（断电写一半 / 磁盘坏块）：备份原文件再重建空表。
+                        // 订阅是用户配置，不该因为缓存文件坏了就让直播功能
+                        // 整体报「数据损坏」不可用；备份留作排查证据，
+                        // 同名旧备份会被覆盖（只保留最近一份）。
+                        let backup = dir.join(format!(
+                            "{STORE_FILE}.corrupt-{}",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0)
+                        ));
+                        let _ = fs::rename(&path, &backup);
+                        Data::default()
+                    }
+                }
             }
         } else {
             Data::default()
@@ -327,15 +343,24 @@ impl Store {
         Ok(true)
     }
 
-    fn refresh(&mut self, id: &str) -> Result<SubscriptionSummary, String> {
+    /// 刷新第一段（持锁）：只把订阅配置复制出来，网络 I/O 在锁外做。
+    /// 旧实现整段 refresh 持着全局锁跑 30 秒 HTTP，期间列表 / 收藏 / 播放
+    /// 全部排队——一个慢订阅能把整个直播页卡死。
+    fn refresh_prepare(&self, id: &str) -> Result<Subscription, String> {
         let index = self.index(id)?;
-        let config = self.data.subscriptions[index].clone();
-        let headers = fetch_headers(&config);
-        let body = http_get(&config.url, &headers, &config.proxy, parse::MAX_PLAYLIST_BYTES, Duration::from_secs(30));
-        let outcome = body.and_then(|body| {
-            let base = Url::parse(&config.url).ok();
-            parse::parse(&body, base.as_ref())
-        });
+        Ok(self.data.subscriptions[index].clone())
+    }
+
+    /// 刷新第二段（持锁）：把锁外抓回来的结果写回。订阅在 I/O 期间被删掉
+    /// 就安静丢弃，不复活。
+    fn refresh_finish(
+        &mut self,
+        config: &Subscription,
+        outcome: Result<ParsedPlaylist, String>,
+    ) -> Result<SubscriptionSummary, String> {
+        let Some(index) = self.data.subscriptions.iter().position(|item| item.id == config.id) else {
+            return Err("订阅不存在".to_string());
+        };
         match outcome {
             Ok(parsed) => {
                 {
@@ -363,10 +388,10 @@ impl Store {
         }
     }
 
-    fn refresh_due(&mut self) -> Vec<SubscriptionSummary> {
+    /// 到期的订阅 id（auto_refresh 且超过刷新间隔）。锁外逐个刷新用。
+    fn due_ids(&self) -> Vec<String> {
         let now = now_ms();
-        let ids: Vec<String> = self
-            .data
+        self.data
             .subscriptions
             .iter()
             .filter(|sub| {
@@ -375,31 +400,38 @@ impl Store {
                         || now - sub.last_refresh_ms >= i64::from(sub.refresh_minutes) * 60_000)
             })
             .map(|sub| sub.id.clone())
-            .collect();
-        for id in ids {
-            let _ = self.refresh(&id);
-        }
+            .collect()
+    }
+
+    fn summaries(&self) -> Vec<SubscriptionSummary> {
         self.data.subscriptions.iter().map(|sub| self.summary_of(sub)).collect()
     }
 
     fn channels(&self, id: &str, group: &str, query: &str, favorites_only: bool) -> Result<ChannelsView, String> {
         let sub = &self.data.subscriptions[self.index(id)?];
         let query = query.trim().to_lowercase();
+        // 分组计数 / 收藏判断都走哈希表：几万频道时逐条线性比对会卡。
+        let mut group_index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut groups: Vec<GroupInfo> = Vec::new();
         for channel in &sub.channels {
             for label in &channel.groups {
-                match groups.iter_mut().find(|item| &item.name == label) {
-                    Some(item) => item.count += 1,
-                    None => groups.push(GroupInfo { name: label.clone(), count: 1 }),
+                match group_index.get(label.as_str()) {
+                    Some(&index) => groups[index].count += 1,
+                    None => {
+                        group_index.insert(label.as_str(), groups.len());
+                        groups.push(GroupInfo { name: label.clone(), count: 1 });
+                    }
                 }
             }
         }
+        let favorites: std::collections::HashSet<&str> =
+            sub.favorites.iter().map(String::as_str).collect();
         let mut channels = Vec::new();
         for channel in &sub.channels {
             if !group.is_empty() && !channel.groups.iter().any(|label| label == group) {
                 continue;
             }
-            if favorites_only && !sub.favorites.iter().any(|favorite| favorite == &channel.id) {
+            if favorites_only && !favorites.contains(channel.id.as_str()) {
                 continue;
             }
             if !query.is_empty() {
@@ -422,7 +454,7 @@ impl Store {
                 groups: channel.groups.clone(),
                 number: channel.number.clone(),
                 url_masked: mask_url(&channel.url),
-                favorite: sub.favorites.iter().any(|favorite| favorite == &channel.id),
+                favorite: favorites.contains(channel.id.as_str()),
             });
             if channels.len() >= MAX_CHANNEL_VIEW {
                 break;
@@ -449,50 +481,64 @@ impl Store {
         Ok(self.summary_of(&self.data.subscriptions[index]))
     }
 
-    fn epg(&mut self, payload: EpgPayload) -> Result<EpgView, String> {
+    /// 节目单第一段（持锁）：解析地址、查缓存。缓存命中直接带结果返回；
+    /// 未命中时把订阅配置和地址复制出来，XMLTV 下载在锁外做。
+    /// 地址未设置时 `url` 为空、`need_fetch` 为假，第二段直接回空视图。
+    fn epg_begin(&self, payload: &EpgPayload) -> Result<EpgSession, String> {
         let index = self.index(&payload.id)?;
         let sub = self.data.subscriptions[index].clone();
-        let Some(url) = resolve_epg_url(&sub, &self.data.global_epg_url) else {
-            return Ok(EpgView {
+        let url = resolve_epg_url(&sub, &self.data.global_epg_url).unwrap_or_default();
+        let now = now_ms();
+        let cached = !url.is_empty()
+            && sub.epg_cache.url == url
+            && now - sub.epg_cache.fetched_ms < EPG_CACHE_TTL_MS
+            && !sub.epg_cache.guide.is_empty();
+        let guide = if cached { Some(sub.epg_cache.guide.clone()) } else { None };
+        Ok(EpgSession {
+            sub,
+            url,
+            guide,
+            channel_ids: payload.channel_ids.clone(),
+        })
+    }
+
+    /// 节目单第二段（持锁）：把锁外抓回来的节目单写进缓存并拼出视图。
+    /// 订阅在 I/O 期间被删掉就只回视图、不落盘。
+    fn epg_end(&mut self, mut session: EpgSession, fetched: Result<epg::Guide, String>) -> EpgView {
+        if session.url.is_empty() {
+            return EpgView {
                 source: String::new(),
                 channels: BTreeMap::new(),
                 error: Some("未设置节目单地址".to_owned()),
-            });
-        };
+            };
+        }
         let now = now_ms();
-        let cached = sub.epg_cache.url == url
-            && now - sub.epg_cache.fetched_ms < EPG_CACHE_TTL_MS
-            && !sub.epg_cache.guide.is_empty();
         let mut source_error = None;
-        let guide = if cached {
-            sub.epg_cache.guide.clone()
-        } else {
-            let headers = play_headers(&sub, None);
-            match http_get(&url, &headers, &sub.proxy, MAX_EPG_BYTES, Duration::from_secs(25)) {
-                Ok(body) => match epg::parse(&body, payload.utc_offset_minutes) {
-                    Ok(mut guide) => {
-                        guide.trim(now);
-                        if !guide.is_empty() {
-                            let sub = &mut self.data.subscriptions[index];
-                            sub.epg_cache = EpgCache { url: url.clone(), fetched_ms: now, guide: guide.clone() };
+        let guide = if session.guide.is_none() {
+            match fetched {
+                Ok(mut guide) => {
+                    guide.trim(now);
+                    if !guide.is_empty() {
+                        if let Ok(index) = self.index(&session.sub.id) {
+                            self.data.subscriptions[index].epg_cache =
+                                EpgCache { url: session.url.clone(), fetched_ms: now, guide: guide.clone() };
                             let _ = self.persist();
                         }
-                        guide
                     }
-                    Err(error) => {
-                        source_error = Some(error);
-                        epg::Guide::default()
-                    }
-                },
+                    guide
+                }
                 Err(error) => {
                     source_error = Some(error);
                     epg::Guide::default()
                 }
             }
+        } else {
+            session.guide.take().unwrap_or_default()
         };
 
+        let sub = &session.sub;
         let mut channels = BTreeMap::new();
-        for channel_id in payload.channel_ids.iter().take(64) {
+        for channel_id in session.channel_ids.iter().take(64) {
             let Some(channel) = sub.channels.iter().find(|channel| &channel.id == channel_id) else {
                 continue;
             };
@@ -517,51 +563,25 @@ impl Store {
                 channels.insert(channel.id.clone(), programmes);
             }
         }
-        Ok(EpgView { source: mask_url(&url), channels, error: source_error })
+        EpgView { source: mask_url(&session.url), channels, error: source_error }
     }
 
-    fn probe(&self, id: &str, channel_ids: &[String]) -> Result<BTreeMap<String, u64>, String> {
+    /// 测速第一段（持锁）：把要探测的目标复制出来，TCP 探测在锁外跑。
+    fn probe_targets(&self, id: &str, channel_ids: &[String]) -> Result<Vec<ProbeTarget>, String> {
         let sub = &self.data.subscriptions[self.index(id)?];
         let mut targets = Vec::new();
         for channel_id in channel_ids.iter().take(MAX_PROBE) {
             let Some(channel) = sub.channels.iter().find(|channel| &channel.id == channel_id) else {
                 continue;
             };
-            targets.push((
-                channel.id.clone(),
-                channel.url.clone(),
-                play_headers(sub, Some(channel)),
-                sub.proxy.clone(),
-            ));
+            targets.push(ProbeTarget {
+                id: channel.id.clone(),
+                url: channel.url.clone(),
+                headers: play_headers(sub, Some(channel)),
+                proxy: sub.proxy.clone(),
+            });
         }
-        let mut result = BTreeMap::new();
-        let workers = 6usize;
-        let chunk_size = (targets.len().max(1) + workers - 1) / workers;
-        let chunks: Vec<&[(String, String, Vec<HttpHeader>, String)]> =
-            targets.chunks(chunk_size).collect();
-        let collected = Mutex::new(Vec::new());
-        std::thread::scope(|scope| {
-            for chunk in chunks {
-                let collected = &collected;
-                scope.spawn(move || {
-                    let mut local = Vec::new();
-                    for (id, url, headers, proxy) in chunk {
-                        if let Some(ms) = probe_one(url, headers, proxy) {
-                            local.push((id.clone(), ms));
-                        }
-                    }
-                    if let Ok(mut sink) = collected.lock() {
-                        sink.extend(local);
-                    }
-                });
-            }
-        });
-        if let Ok(items) = collected.into_inner() {
-            for (id, ms) in items {
-                result.insert(id, ms);
-            }
-        }
-        Ok(result)
+        Ok(targets)
     }
 
     fn play(&self, id: &str, channel_id: &str) -> Result<PlayPlan, String> {
@@ -950,24 +970,107 @@ fn probe_one(url: &str, headers: &[HttpHeader], proxy: &str) -> Option<u64> {
 fn apply_playlist(sub: &mut Subscription, parsed: ParsedPlaylist) {
     sub.tvg_url = parsed.tvg_urls.first().cloned().unwrap_or_default();
     sub.channels = parsed.channels;
+    // 分组去重用哈希表：频道多、分组多时逐条线性比对是 O(n²)。
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut groups: Vec<String> = Vec::new();
     for channel in &sub.channels {
         for label in &channel.groups {
-            if !groups.iter().any(|known| known == label) {
+            if known.insert(label.clone()) {
                 groups.push(label.clone());
             }
         }
     }
     sub.groups = groups;
-    sub.favorites.retain(|favorite| sub.channels.iter().any(|channel| &channel.id == favorite));
+    // 收藏按频道 id 过滤；频道表可能几万条，先建 id 集合再查，别逐条线性扫。
+    let live: std::collections::HashSet<&str> =
+        sub.channels.iter().map(|channel| channel.id.as_str()).collect();
+    sub.favorites.retain(|favorite| live.contains(favorite.as_str()));
+}
+
+/// 拉一个订阅的播放列表并在锁外解析（refresh_prepare 的配套）。
+fn fetch_playlist(config: &Subscription) -> Result<ParsedPlaylist, String> {
+    let headers = fetch_headers(config);
+    let body =
+        http_get(&config.url, &headers, &config.proxy, parse::MAX_PLAYLIST_BYTES, Duration::from_secs(30))?;
+    let base = Url::parse(&config.url).ok();
+    parse::parse(&body, base.as_ref())
+}
+
+/// 一条待测速的频道（probe_targets 在锁内复制出来，探测在锁外跑）。
+struct ProbeTarget {
+    id: String,
+    url: String,
+    headers: Vec<HttpHeader>,
+    proxy: String,
+}
+
+/// 一次节目单请求的中间状态（epg_begin 锁内产出，epg_end 锁内消费）。
+struct EpgSession {
+    sub: Subscription,
+    url: String,
+    /// 缓存命中时已带节目单；None = 需要在锁外抓取。
+    guide: Option<epg::Guide>,
+    channel_ids: Vec<String>,
+}
+
+/// 锁外抓 XMLTV / DIYP 并解析（epg_begin 的配套）。
+fn fetch_epg(session: &EpgSession, utc_offset_minutes: i32) -> Result<epg::Guide, String> {
+    let headers = play_headers(&session.sub, None);
+    let body = http_get(
+        &session.url,
+        &headers,
+        &session.sub.proxy,
+        MAX_EPG_BYTES,
+        Duration::from_secs(25),
+    )?;
+    epg::parse(&body, utc_offset_minutes)
+}
+
+/// 并发 TCP 建连测速（锁外执行）。
+fn probe_all(targets: &[ProbeTarget]) -> BTreeMap<String, u64> {
+    let mut result = BTreeMap::new();
+    let workers = 6usize;
+    let chunk_size = (targets.len().max(1) + workers - 1) / workers;
+    let chunks: Vec<&[ProbeTarget]> = targets.chunks(chunk_size).collect();
+    let collected = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for chunk in chunks {
+            let collected = &collected;
+            scope.spawn(move || {
+                let mut local = Vec::new();
+                for target in chunk {
+                    if let Some(ms) = probe_one(&target.url, &target.headers, &target.proxy) {
+                        local.push((target.id.clone(), ms));
+                    }
+                }
+                if let Ok(mut sink) = collected.lock() {
+                    sink.extend(local);
+                }
+            });
+        }
+    });
+    if let Ok(items) = collected.into_inner() {
+        for (id, ms) in items {
+            result.insert(id, ms);
+        }
+    }
+    result
 }
 
 // —— 全局 store 与 JSON 分发 ——
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
+/// 取 store 锁。panic 会让 std 锁「中毒」，之后每次 lock 都报错——不恢复
+/// 的话，任何一个操作里的 panic 都会让直播功能永久报「直播状态不可用」。
+/// Store 的每次操作都是「改完立刻落盘」，中毒时内存里的状态仍然一致，
+/// 恢复继续用是安全的。
+fn lock_store() -> std::sync::MutexGuard<'static, Option<Store>> {
+    STORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-    let mut guard = STORE.lock().map_err(|_| "直播状态不可用".to_string())?;
+    let mut guard = lock_store();
     let store = guard.as_mut().ok_or_else(|| "直播数据目录未初始化".to_string())?;
     f(store)
 }
@@ -1051,7 +1154,7 @@ pub fn call(op: &str, payload: &str) -> Result<Value, String> {
                 return Err("数据目录为空".into());
             }
             let dir = PathBuf::from(input.dir.trim());
-            let mut guard = STORE.lock().map_err(|_| "直播状态不可用".to_string())?;
+            let mut guard = lock_store();
             if guard.as_ref().is_none_or(|store| store.dir != dir) {
                 *guard = Some(Store::open(&dir)?);
             }
@@ -1072,9 +1175,21 @@ pub fn call(op: &str, payload: &str) -> Result<Value, String> {
         }
         "refresh" => {
             let input: IdPayload = decode(payload)?;
-            with_store(|store| Ok(json!(store.refresh(&input.id)?)))
+            let config = with_store(|store| store.refresh_prepare(&input.id))?;
+            let outcome = fetch_playlist(&config);
+            with_store(|store| Ok(json!(store.refresh_finish(&config, outcome)?)))
         }
-        "refreshDue" => with_store(|store| Ok(json!(store.refresh_due()))),
+        "refreshDue" => {
+            let ids = with_store(|store| Ok(store.due_ids()))?;
+            for id in ids {
+                // 单个订阅失败不影响其它订阅；结果状态在 summaries 里。
+                if let Ok(config) = with_store(|store| store.refresh_prepare(&id)) {
+                    let outcome = fetch_playlist(&config);
+                    let _ = with_store(|store| store.refresh_finish(&config, outcome));
+                }
+            }
+            with_store(|store| Ok(json!(store.summaries())))
+        }
         "channels" => {
             let input: ChannelsPayload = decode(payload)?;
             with_store(|store| Ok(json!(store.channels(&input.id, &input.group, &input.query, input.favorites_only)?)))
@@ -1085,11 +1200,19 @@ pub fn call(op: &str, payload: &str) -> Result<Value, String> {
         }
         "epg" => {
             let input: EpgPayload = decode(payload)?;
-            with_store(|store| Ok(json!(store.epg(input)?)))
+            let session = with_store(|store| store.epg_begin(&input))?;
+            // 缓存命中（url 为空或已带 guide）就不发请求。
+            let fetched = if session.url.is_empty() || session.guide.is_some() {
+                Ok(epg::Guide::default())
+            } else {
+                fetch_epg(&session, input.utc_offset_minutes)
+            };
+            with_store(|store| Ok(json!(store.epg_end(session, fetched))))
         }
         "probe" => {
             let input: EprobePayload = decode(payload)?;
-            with_store(|store| Ok(json!(store.probe(&input.id, &input.channel_ids)?)))
+            let targets = with_store(|store| store.probe_targets(&input.id, &input.channel_ids))?;
+            Ok(json!(probe_all(&targets)))
         }
         "play" => {
             let input: PlayPayload = decode(payload)?;
@@ -1269,7 +1392,8 @@ mod tests {
         });
         let (_dir, mut store) = store();
         let saved = store.save(subscription(&format!("http://{address}/list.m3u"))).unwrap();
-        let refreshed = store.refresh(&saved.id).unwrap();
+        let config = store.refresh_prepare(&saved.id).unwrap();
+        let refreshed = store.refresh_finish(&config, fetch_playlist(&config)).unwrap();
         assert_eq!(refreshed.channel_count, 1);
         assert_eq!(refreshed.group_count, 1);
         assert_eq!(refreshed.last_status, "ready");
@@ -1302,7 +1426,13 @@ mod tests {
         let now = now_ms();
         let recent_index = store.index(&recent.id).unwrap();
         store.data.subscriptions[recent_index].last_refresh_ms = now;
-        let summaries = store.refresh_due();
+        let ids = store.due_ids();
+        assert_eq!(ids, vec![due.id.clone()]);
+        for id in ids {
+            let config = store.refresh_prepare(&id).unwrap();
+            let _ = store.refresh_finish(&config, fetch_playlist(&config));
+        }
+        let summaries = store.summaries();
         let find = |id: &str| summaries.iter().find(|item| item.id == id).unwrap();
         assert_eq!(find(&due.id).last_status, "error");
         assert_eq!(find(&recent.id).last_status, "never");
@@ -1321,7 +1451,8 @@ mod tests {
             groups: vec![UNGROUPED.into()],
             ..Channel::default()
         });
-        let error = store.refresh(&saved.id).unwrap_err();
+        let config = store.refresh_prepare(&saved.id).unwrap();
+        let error = store.refresh_finish(&config, fetch_playlist(&config)).unwrap_err();
         assert!(!error.contains("127.0.0.1:1"));
         assert_eq!(store.data.subscriptions[index].channels.len(), 1);
         assert_eq!(store.data.subscriptions[index].last_status, "error");
@@ -1355,9 +1486,57 @@ mod tests {
             guide,
         };
         store.data.subscriptions[index].epg_url = "https://example.invalid/epg.xml".into();
-        let view = store.epg(EpgPayload { id: saved.id, channel_ids: vec!["c1".into()], utc_offset_minutes: 480 }).unwrap();
+        let payload = EpgPayload { id: saved.id, channel_ids: vec!["c1".into()], utc_offset_minutes: 480 };
+        let session = store.epg_begin(&payload).unwrap();
+        // 缓存命中：不发请求，第二段直接拼视图。
+        let view = store.epg_end(session, Ok(epg::Guide::default()));
         assert_eq!(view.channels["c1"][0].title, "新闻联播");
         assert!(view.source.contains("example.invalid"));
         assert!(!view.source.contains("epg.xml"));
+    }
+
+    #[test]
+    fn corrupt_store_file_is_backed_up_and_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STORE_FILE);
+        // 模拟断电写一半的 JSON。
+        std::fs::write(&path, b"{\"subscriptions\": [truncated").unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.data.subscriptions.is_empty());
+        // 原文件被备份（.corrupt-* 后缀），主文件让位给新数据。
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.starts_with(&format!("{STORE_FILE}.corrupt-")))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        // 重建后可以正常保存，且落盘的是全新数据。
+        let mut store = store;
+        store.save(subscription("https://example.invalid/a.m3u")).unwrap();
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.data.subscriptions.len(), 1);
+    }
+
+    #[test]
+    fn play_plan_carries_subscription_proxy() {
+        let (_dir, mut store) = store();
+        let saved = store.save(Subscription {
+            name: "代理订阅".into(),
+            url: "https://example.invalid/a.m3u".into(),
+            proxy: "http://127.0.0.1:7890".into(),
+            ..Subscription::default()
+        }).unwrap();
+        let index = store.index(&saved.id).unwrap();
+        store.data.subscriptions[index].channels = vec![Channel {
+            id: "c1".into(),
+            name: "CCTV-1".into(),
+            url: "http://127.0.0.1/live.m3u8".into(),
+            groups: vec![UNGROUPED.into()],
+            ..Channel::default()
+        }];
+        // 播放计划必须把订阅代理带出去：直播页起播走的就是它。
+        let plan = store.play(&saved.id, "c1").unwrap();
+        assert_eq!(plan.proxy, "http://127.0.0.1:7890");
+        assert!(plan.live);
     }
 }

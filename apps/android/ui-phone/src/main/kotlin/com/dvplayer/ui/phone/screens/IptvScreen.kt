@@ -759,21 +759,57 @@ private fun RemoteLogo(url: String?) {
     }
 }
 
-private val logoCache = HashMap<String, Bitmap?>()
+/// 台标缓存。列表在后台线程也可能触发加载（预取 / 重建），普通 HashMap
+/// 并发读写会损坏，必须加锁；失败记 null，坏地址不反复重试。
+private val logoCache: MutableMap<String, Bitmap?> =
+    java.util.Collections.synchronizedMap(HashMap())
+
+/// 台标字节上限：图标都是小图，超限一律当坏地址，别把带宽吃光。
+private const val MAX_LOGO_BYTES = 2 * 1024 * 1024
+
+/// 限长读流：超过 limit 直接返回 null（调用方当加载失败处理）。
+private fun readBounded(input: java.io.InputStream, limit: Int): ByteArray? {
+    val output = java.io.ByteArrayOutputStream(limit)
+    val chunk = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val read = input.read(chunk)
+        if (read <= 0) break
+        total += read
+        if (total > limit) return null
+        output.write(chunk, 0, read)
+    }
+    return output.toByteArray()
+}
 
 @Composable
 private fun rememberLogo(url: String): Bitmap? {
-    var bitmap by remember(url) { mutableStateOf(logoCache[url]) }
+    var bitmap by remember(url) { mutableStateOf(synchronized(logoCache) { logoCache[url] }) }
     LaunchedEffect(url) {
-        if (logoCache.containsKey(url)) return@LaunchedEffect
+        if (synchronized(logoCache) { logoCache.containsKey(url) }) return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
             try {
-                URL(url).openStream().use { BitmapFactory.decodeStream(it) }
+                val connection = URL(url).openConnection() as java.net.HttpURLConnection
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+                connection.connect()
+                if (!connection.responseCode.toString().startsWith("2")) {
+                    null
+                } else {
+                    connection.inputStream.use { stream ->
+                        readBounded(stream, MAX_LOGO_BYTES)
+                            ?.let { bytes -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+                    }
+                }
             } catch (_: Exception) {
                 null
             }
         }
-        logoCache[url] = loaded
+        synchronized(logoCache) {
+            // 频道最多 5 万个，台标位图不能无限囤：超量整表清空重来。
+            if (logoCache.size > 512) logoCache.clear()
+            logoCache[url] = loaded
+        }
         bitmap = loaded
     }
     return bitmap
