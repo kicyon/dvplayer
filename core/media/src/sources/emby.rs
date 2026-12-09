@@ -96,7 +96,7 @@ impl EmbySource {
             password,
             token: None,
             user_id: None,
-            http: super::http_client(&proxy),
+            http: super::authenticated_http_client(&proxy),
             proxy,
             play: Mutex::new(None),
         }
@@ -141,7 +141,8 @@ impl EmbySource {
             .header("Authorization", client)
             .header("Content-Type", "application/json")
             .body(body.to_string())
-            .send()?;
+            .send()
+            .map_err(super::http_error)?;
 
         // 401 时把请求地址、状态码和最终地址一起写进错误：反代把 http 301 到
         // https 时，POST 会被改写成 GET，服务端回的就是「账号不对」。
@@ -1111,7 +1112,7 @@ impl EmbySource {
                 .body(body.to_string());
         }
 
-        let response = request.send()?;
+        let response = request.send().map_err(super::http_error)?;
         super::ensure_same_host(&response, &self.base)?;
         self.read_body(response)
     }
