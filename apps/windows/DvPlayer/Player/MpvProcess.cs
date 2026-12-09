@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using DvPlayer.Services;
 
 namespace DvPlayer.Player;
 
@@ -33,18 +34,75 @@ internal readonly record struct SubtitleStyleSettings(
     double Scale,
     double Position,
     double SecondaryScale,
-    double SecondaryPosition)
+    double SecondaryPosition,
+    string Font,
+    bool Bold,
+    string TextColor,
+    double OutlineSize,
+    string OutlineColor,
+    double ShadowOffset,
+    double ShadowSize,
+    string ShadowColor,
+    bool AssOverride)
 {
-    public static SubtitleStyleSettings From(DvPlayer.Services.AppSettings settings)
+    public static SubtitleStyleSettings From(DvPlayer.Services.AppSettings settings) =>
+        From(settings.EffectiveSubtitleStyle);
+
+    public static SubtitleStyleSettings From(SubtitleStyle style)
     {
-        // 夹取范围跟设置页 / 播放页的滑杆一致：配置里从别处来的超范围值
-        // 也按这里算，界面标签和真正推给 mpv 的值不会对不上。
-        var scale = Math.Clamp(settings.SubtitleScale, 0.6, 1.6);
-        var position = Math.Clamp(settings.SubtitlePosition, 0, 100);
-        var ratio = Math.Clamp(settings.SecondarySubtitleRatio, 0.4, 1.2);
-        var secondaryPosition = Math.Clamp(settings.SecondarySubtitlePosition, 0, 100);
+        var normalized = style.Normalized();
+        var scale = normalized.Size;
+        var ratio = Math.Clamp(normalized.SecondaryRatio, 0.4, 1.2);
         return new SubtitleStyleSettings(
-            scale, position, Math.Clamp(scale * ratio, 0.15, 3), secondaryPosition);
+            scale,
+            normalized.Position,
+            Math.Clamp(scale * ratio, 0.15, 3),
+            normalized.SecondaryPosition,
+            normalized.ResolvedFontFamily,
+            normalized.Bold,
+            normalized.MpvTextColor,
+            normalized.OutlineSize,
+            normalized.OutlineColor,
+            normalized.ShadowOffset,
+            normalized.ShadowSize,
+            normalized.ShadowColor,
+            normalized.AssOverride);
+    }
+
+    /// <summary>播放页按影片覆盖字号 / 位置时，用全局样式换掉这四项。</summary>
+    public SubtitleStyleSettings With(double scale, double position,
+                                      double ratio, double secondaryPosition) =>
+        this with
+        {
+            Scale = Math.Clamp(scale, 0.6, 1.6),
+            Position = Math.Clamp(position, 0, 100),
+            SecondaryScale = Math.Clamp(scale * Math.Clamp(ratio, 0.4, 1.2), 0.15, 3),
+            SecondaryPosition = Math.Clamp(secondaryPosition, 0, 100),
+        };
+
+    public IEnumerable<(string Name, string Value)> MainOptions()
+    {
+        yield return ("sub-scale", Format(Scale));
+        yield return ("sub-pos", Format(Position));
+        yield return ("sub-bold", Bold ? "yes" : "no");
+        yield return ("sub-color", TextColor);
+        yield return ("sub-outline-size", Format(OutlineSize));
+        yield return ("sub-outline-color", OutlineColor);
+        yield return ("sub-shadow-offset", Format(ShadowOffset));
+        yield return ("sub-shadow-color", ShadowColor);
+        // mpv 没有独立的阴影大小，用边框高斯模糊近似「阴影柔和度」。
+        yield return ("sub-blur", Format(ShadowSize));
+        yield return ("sub-ass-override", AssOverride ? "force" : "scale");
+        if (!string.IsNullOrWhiteSpace(Font))
+        {
+            yield return ("sub-font", Font);
+        }
+    }
+
+    public IEnumerable<(string Name, string Value)> SecondaryOptions()
+    {
+        yield return ("secondary-sub-scale", Format(SecondaryScale));
+        yield return ("secondary-sub-pos", Format(SecondaryPosition));
     }
 
     public static string Format(double value) =>
@@ -369,10 +427,14 @@ public sealed class MpvProcess : IMpvEngine
         // 字幕外观：字号用 `sub-scale`（内嵌 ASS 也会跟着缩放），
         // 辅字幕字号 = 主字幕字号 × 用户设的比例。
         var subtitleStyle = SubtitleStyleSettings.From(settings);
-        yield return "--sub-scale=" + SubtitleStyleSettings.Format(subtitleStyle.Scale);
-        yield return "--sub-pos=" + SubtitleStyleSettings.Format(subtitleStyle.Position);
-        yield return "--secondary-sub-scale=" + SubtitleStyleSettings.Format(subtitleStyle.SecondaryScale);
-        yield return "--secondary-sub-pos=" + SubtitleStyleSettings.Format(subtitleStyle.SecondaryPosition);
+        foreach (var (name, value) in subtitleStyle.MainOptions())
+        {
+            yield return $"--{name}={value}";
+        }
+        foreach (var (name, value) in subtitleStyle.SecondaryOptions())
+        {
+            yield return $"--{name}={value}";
+        }
         // 自检：libbluray 的调试位只在 mpv 的 trace 级别才全开，查盘内菜单
         // 的鼠标命中 / 页面切换时用它。
         yield return LibMpvProcess.TraceLibbluray
