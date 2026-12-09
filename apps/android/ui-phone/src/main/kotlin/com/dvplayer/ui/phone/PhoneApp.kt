@@ -49,6 +49,7 @@ import com.dvplayer.ui.phone.screens.busyOf
 import com.dvplayer.ui.phone.screens.CategoryScreen
 import com.dvplayer.ui.phone.screens.DiscoverScreen
 import com.dvplayer.ui.phone.screens.DetailScreen
+import com.dvplayer.ui.phone.screens.IptvScreen
 import com.dvplayer.ui.phone.screens.SearchScreen
 import com.dvplayer.ui.phone.screens.SettingsScreen
 import com.dvplayer.ui.phone.screens.SourceHomeScreen
@@ -68,6 +69,7 @@ sealed interface PhoneRoute {
 
 private val PhoneTabs = listOf(
     DvTab("媒体", DvGlyph.Media),
+    DvTab("直播", DvGlyph.Live),
     DvTab("观看", DvGlyph.Watch),
     DvTab("发现", DvGlyph.Star),
     DvTab("搜索", DvGlyph.Search),
@@ -86,7 +88,10 @@ private val PhoneTabs = listOf(
  * [onPlay] 第二个参数是「这部剧」的条目 id（剧集播放时用来取同季的其他集）；
  * 电影没有父级，传 null。
  */
-fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
+fun PhoneApp(
+    onPlay: (String, String?) -> Unit = { _, _ -> },
+    onPlayLive: (url: String, title: String, headersJson: String, proxy: String) -> Unit = { _, _, _, _ -> },
+) {
     val context = LocalContext.current
     val repo = remember { PhoneRepository(context) }
     // 外观偏好：设置页改、这里读，Compose 状态一变整页立刻跟着换色。
@@ -154,14 +159,14 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
                     tabs = PhoneTabs,
                     selectedTab = tab,
                     onTab = { next ->
-                        if (next == 1 && tab != 1) watchRevision += 1
+                        if (next == 2 && tab != 2) watchRevision += 1
                         tab = next
                     },
                     showTab = !keyboardOpen,
                     backdropKey = tab to stack.lastOrNull(),
                     topInset = !heroPage && !discoverDetailOpen,
                     // 搜索照参考图单独做成右侧的圆形按钮，胶囊里只留三个页签。
-                    detachedTab = 3,
+                    detachedTab = 4,
                 ) {
                     when (tab) {
                         0 -> MediaHost(
@@ -174,19 +179,20 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
                             onDeleteSource = { deletingSource = it },
                             onOpenSwitcher = { switchingSource = true },
                         )
-                        1 -> WatchScreen(
+                        1 -> IptvScreen(onPlay = onPlayLive)
+                        2 -> WatchScreen(
                             repo = repo,
                             revision = watchRevision,
                             onPlay = onPlay,
                             onOpenDetail = { stack.add(PhoneRoute.Detail(it)); tab = 0 },
                         )
-                        2 -> DiscoverScreen(
+                        3 -> DiscoverScreen(
                             prefs = discoverPrefs,
                             store = discoverStore,
                             onOpenDetail = { discoverResourceId = it },
                             onDetailOpenChange = { discoverDetailOpen = it },
                         )
-                        3 -> SearchScreen(
+                        4 -> SearchScreen(
                             repo = repo,
                             search = searchPrefs,
                             onOpenDetail = { stack.add(PhoneRoute.Detail(it)); tab = 0 },

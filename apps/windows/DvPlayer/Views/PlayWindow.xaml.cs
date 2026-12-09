@@ -808,6 +808,19 @@ public partial class PlayWindow : Window
     }
 
     /// <summary>
+    /// 直播直链：和本地文件一样「窗口先出来，再起 mpv」，不经过媒体库。
+    /// </summary>
+    public static PlayWindow OpenLive(Window? owner, PlaySourceDto source)
+    {
+        var window = new PlayWindow(source, 0);
+        window._started = true;
+        window.AttachSurface(owner);
+        window.Show();
+        window.BeginPlayback(source, 0);
+        return window;
+    }
+
+    /// <summary>
     /// 直接播一个本地文件（不进媒体库）：自检 / 排障用。
     /// 字幕、音轨这些和片源无关的能力，用一条造出来的样片验最省事。
     /// </summary>
@@ -8348,8 +8361,23 @@ public partial class PlayWindow : Window
     public void ScreenshotForShot(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        _ipc?.Command("screenshot-to-file", path, "window");
+        // mpv 的截图命令不认 Windows 反斜杠，也不支持 --wid 的 window 模式；
+        // 用正斜杠 + video，截图由 mpv 自己从解码帧生成，不依赖桌面会话。
+        _ipc?.Command("screenshot-to-file", path.Replace('\\', '/'), "video");
         Trace.Write("shot " + Path.GetFileName(path));
+    }
+
+    /// <summary>
+    /// 直播截图：同时请求精确路径和 screenshot-directory，后者由调用方回收
+    /// mpv 自动命名的文件。部分 mpv 构建在 --wid 下只认其中一种。
+    /// </summary>
+    public void CaptureLiveFrame(string path)
+    {
+        var dir = Path.GetDirectoryName(path)!;
+        _ipc?.Command("screenshot-to-file", path.Replace('\\', '/'));
+        _ipc?.Command("set_property", "screenshot-directory", dir.Replace('\\', '/'));
+        _ipc?.Command("screenshot", "video");
+        Trace.Write("live shot request " + Path.GetFileName(path));
     }
 
     /// <summary>自检用：按秒设定时关闭（菜单里是分钟）。</summary>

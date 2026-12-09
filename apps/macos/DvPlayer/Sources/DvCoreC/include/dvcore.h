@@ -64,6 +64,18 @@ char *dv_version(void);
  * 各端启动时读一次；别把卡宽 / 字号抄进各自源码。调用方负责 dv_string_free。 */
 char *dv_ui_layout(void);
 
+/* Plex 网页登录：核心持有 PIN 流程，UI 打开 auth_url 后按 poll_after_ms 轮询。
+   start 的 config 是 {"deviceName":"…"}，返回 {"session":"…","authUrl":"…"}；
+   poll 返回 {"phase":"awaiting_user|authorized|expired","servers":[…]}。 */
+char *dv_plex_login_start(const char *config);
+char *dv_plex_login_poll(const char *session);
+char *dv_plex_login_cancel(const char *session);
+
+/* IPTV（直播）统一入口：op 是操作名（list / save / refresh / channels / epg /
+   probe / play / favorite / activate / remove / setGlobalEpg / setDir），
+   payload 是 JSON。返回统一 JSON 外壳，调用方负责 dv_string_free。 */
+char *dv_iptv_call(const char *op, const char *payload);
+
 /* 一个源的全部线路（类型 / 协议 / 主机 / 端口 / 当前线路），config 是
    SourceConfig 的 JSON。不联网。 */
 char *dv_lines_inspect(const char *config);
@@ -74,13 +86,6 @@ char *dv_lines_probe(const char *config, int32_t timeout_ms);
 
 /// 注入客户端标识（设备名 / 应用版本），各端启动时调一次；空串用编译期兜底。
 void dv_set_client_info(const char *device, const char *version);
-
-/* Plex 网页登录：核心持有 PIN 流程，UI 打开 auth_url 后按 poll_after_ms 轮询。
-   start 的 config 是 {"deviceName":"…"}，返回 {"session":"…","authUrl":"…"}；
-   poll 返回 {"phase":"awaiting_user|authorized|expired","servers":[…]}。 */
-char *dv_plex_login_start(const char *config);
-char *dv_plex_login_poll(const char *session);
-char *dv_plex_login_cancel(const char *session);
 
 void dv_string_free(char *text);
 

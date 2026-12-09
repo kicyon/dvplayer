@@ -310,6 +310,47 @@ final class PlayerLauncher {
         Task { await session.start() }
     }
 
+    /// 直播：直链 + 订阅请求头 / 代理，不经过媒体库核心。
+    ///
+    /// `itemId` 只用于窗口去重（同一个频道重复点时置前而不是重开）。
+    func playLive(title: String, url: String, headers: [HttpHeader], proxy: String) {
+        if let existing = controller {
+            existing.close()
+            controller = nil
+        }
+
+        let frame = PlayerWindowController.preferredFrame()
+        let values = Dictionary(headers.map { ($0.name, $0.value) }, uniquingKeysWith: { _, last in last })
+        let local = LocalPlayback(itemId: "live:" + url,
+                                  title: title,
+                                  url: url,
+                                  duration: 0,
+                                  startSeconds: nil,
+                                  headers: values,
+                                  proxy: proxy.isEmpty ? nil : proxy)
+        guard let session = PlayerSession(itemId: local.itemId,
+                                          startSeconds: nil,
+                                          playlist: [],
+                                          seriesTitle: nil,
+                                          hintTitle: title,
+                                          frame: frame,
+                                          local: local) else {
+            AppState.shared.showToast("播放器启动失败")
+            return
+        }
+
+        let window = PlayerWindowController(session: session, frame: frame) { [weak self] in
+            self?.controller = nil
+        }
+        session.onClose = { [weak window] in window?.closePlayer() }
+
+        controller = window
+        window.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.window?.makeKeyAndOrderFront(nil)
+        Task { await session.start() }
+    }
+
     /// 从观看记录续播：先播记录本身，选集后台补。
     func play(record: PlayRecord) {
         play(itemId: record.itemId,

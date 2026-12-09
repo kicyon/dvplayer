@@ -844,3 +844,16 @@ pub extern "system" fn Java_com_dvplayer_core_Native_uiLayout<'l>(
     unsafe { take(&mut env, core::dv_ui_layout()) }
 }
 
+/// `Native.iptvCall(op, payload)`：IPTV 订阅 / 频道 / EPG 的统一入口。
+/// 业务逻辑在 `dvplayer_media::iptv`，这里只转发 JSON。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_iptvCall<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    op: JString<'l>,
+    payload: JString<'l>,
+) -> jstring {
+    let op = read(&mut env, &op);
+    let payload = read(&mut env, &payload);
+    unsafe { take(&mut env, core::dv_iptv_call(cstr(&op), cstr(&payload))) }
+}
