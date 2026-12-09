@@ -389,9 +389,9 @@ enum LibraryCollageRenderer {
     private static func squarePixels(_ image: NSImage, sample: Int = 100) -> [CoverColor] {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { return [] }
-        // 预览取色是「先裁成 min 边长的正方形，再缩到 100」。先保留原始
-        // 分辨率做一次正方形裁切，再高质量缩放；直接缩到 100 会把主色采样
-        // 偏到面积最大但色相不同的区域。
+        // 先裁成 min 边长的正方形，再按面积平均缩到 100。面积平均比
+        // CoreGraphics 的高质量插值更接近 Android `scaleBox`，避免同一张
+        // 背景在 macOS 上取到偏亮的青色主色。
         let side = min(1000, min(cg.width, cg.height))
         guard side > 0,
               let square = CGContext(data: nil, width: side, height: side,
@@ -402,26 +402,37 @@ enum LibraryCollageRenderer {
         else { return [] }
         square.interpolationQuality = .high
         let squareRect = CGRect(x: 0, y: 0, width: side, height: side)
+        // 采样路径单独翻转一次，只用于读取像素，不参与出图。
         square.translateBy(x: 0, y: CGFloat(side))
         square.scaleBy(x: 1, y: -1)
         square.draw(cg, in: coverRect(cg, squareRect))
-        guard let squareImage = square.makeImage(),
-              let ctx = CGContext(data: nil, width: sample, height: sample,
-                                  bitsPerComponent: 8, bytesPerRow: sample * 4,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB) ??
-                                    CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return [] }
-        ctx.interpolationQuality = .high
-        ctx.draw(squareImage, in: CGRect(x: 0, y: 0, width: sample, height: sample))
-        guard let data = ctx.data else { return [] }
-        let bytes = data.bindMemory(to: UInt8.self, capacity: sample * sample * 4)
+        guard let data = square.data else { return [] }
+        let bytes = data.bindMemory(to: UInt8.self, capacity: side * side * 4)
+        let count = max(1, sample)
         var output: [CoverColor] = []
-        for index in 0..<(sample * sample) {
-            let offset = index * 4
-            output.append(CoverColor(CGFloat(bytes[offset]) / 255,
-                                     CGFloat(bytes[offset + 1]) / 255,
-                                     CGFloat(bytes[offset + 2]) / 255))
+        output.reserveCapacity(count * count)
+        for y in 0..<count {
+            let y0 = y * side / count
+            let y1 = max(y0 + 1, (y + 1) * side / count)
+            for x in 0..<count {
+                let x0 = x * side / count
+                let x1 = max(x0 + 1, (x + 1) * side / count)
+                var red = 0, green = 0, blue = 0, pixels = 0
+                for py in y0..<y1 {
+                    let row = py * side * 4
+                    for px in x0..<x1 {
+                        let offset = row + px * 4
+                        red += Int(bytes[offset])
+                        green += Int(bytes[offset + 1])
+                        blue += Int(bytes[offset + 2])
+                        pixels += 1
+                    }
+                }
+                let divisor = CGFloat(max(1, pixels)) * 255
+                output.append(CoverColor(CGFloat(red) / divisor,
+                                         CGFloat(green) / divisor,
+                                         CGFloat(blue) / divisor))
+            }
         }
         return output
     }
@@ -483,21 +494,11 @@ enum LibraryCollageRenderer {
     }
 
     private static func uprightImage(_ ctx: CGContext, _ image: CGImage, in rect: CGRect) {
-        ctx.saveGState()
-        ctx.translateBy(x: rect.minX, y: rect.minY + rect.height)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
-        ctx.restoreGState()
+        CollageBitmap.drawUpright(image, in: rect, context: ctx)
     }
 
     private static func coverRect(_ image: CGImage, _ rect: CGRect) -> CGRect {
-        let imageWidth = CGFloat(image.width)
-        let imageHeight = CGFloat(image.height)
-        let factor = max(rect.width / imageWidth, rect.height / imageHeight)
-        let drawnWidth = imageWidth * factor
-        let drawnHeight = imageHeight * factor
-        return CGRect(x: rect.midX - drawnWidth / 2, y: rect.midY - drawnHeight / 2,
-                      width: drawnWidth, height: drawnHeight)
+        CollageBitmap.coverRect(image, in: rect)
     }
 
     private static func drawCover(_ ctx: CGContext, _ image: NSImage, _ rect: CGRect,
@@ -594,6 +595,24 @@ enum LibraryCollageRenderer {
         uprightImage(ctx, image, in: rect)
     }
 
+    /// 椭圆径向渐变；用于只压暗标题周围或堆叠卡片的柔和暗角。
+    private static func radialShade(_ ctx: CGContext, center: CGPoint,
+                                    rx: CGFloat, ry: CGFloat,
+                                    stops: [(location: CGFloat, color: CoverColor)]) {
+        guard rx > 0, ry > 0, !stops.isEmpty,
+              let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                        colors: stops.map { $0.color.cg } as CFArray,
+                                        locations: stops.map { $0.location })
+        else { return }
+        ctx.saveGState()
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.scaleBy(x: rx, y: ry)
+        ctx.drawRadialGradient(gradient, startCenter: .zero, startRadius: 0,
+                               endCenter: .zero, endRadius: 1,
+                               options: [.drawsAfterEndLocation])
+        ctx.restoreGState()
+    }
+
     private static func titleScrim(_ ctx: CGContext, widthRatio: CGFloat = 0.62,
                                    heightRatio: CGFloat = 0.36, alpha: CGFloat = 228.0 / 255) {
         let w = self.width * widthRatio
@@ -675,17 +694,9 @@ enum LibraryCollageRenderer {
     private static func cropped(_ image: NSImage, width targetWidth: Int,
                                 height targetHeight: Int) -> NSImage? {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let ctx = CGContext(data: nil, width: targetWidth, height: targetHeight,
-                                  bitsPerComponent: 8, bytesPerRow: targetWidth * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+              let output = CollageBitmap.cropped(cg, width: targetWidth,
+                                                 height: targetHeight)
         else { return nil }
-        ctx.interpolationQuality = .high
-        let rect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
-        ctx.translateBy(x: 0, y: CGFloat(targetHeight))
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(cg, in: coverRect(cg, rect))
-        guard let output = ctx.makeImage() else { return nil }
         return NSImage(cgImage: output, size: NSSize(width: targetWidth, height: targetHeight))
     }
 
@@ -1055,10 +1066,7 @@ enum LibraryCollageRenderer {
         let sliceWidth = (totalWidth - spacing * CGFloat(count - 1)) / CGFloat(count)
         let startX: CGFloat = angle < 0 ? 0 : -offset
         let shift = height * tan(radians)
-        let safeTop = height * 0.78
 
-        ctx.saveGState()
-        ctx.clip(to: CGRect(x: 0, y: 0, width: width, height: safeTop))
         for index in 0..<count {
             let x1 = startX + CGFloat(index) * (sliceWidth + spacing)
             let x2 = x1 + sliceWidth
@@ -1085,23 +1093,9 @@ enum LibraryCollageRenderer {
                 ctx.strokePath()
             }
         }
-        ctx.restoreGState()
 
-        // 安全带重新铺背景并压暗，海报自带片名不会再被库名压住。
-        ctx.saveGState()
-        ctx.clip(to: CGRect(x: 0, y: safeTop, width: width, height: height - safeTop))
-        drawCover(ctx, blurred(material.backdrop(0), radius: 2 * k),
-                  CGRect(x: 0, y: 0, width: width, height: height))
-        fill(ctx, CGRect(x: 0, y: safeTop, width: width, height: height - safeTop),
-             CoverColor(0, 0, 0, 0.72))
-        ctx.restoreGState()
-        ctx.setStrokeColor(CoverColor(1, 1, 1, 40.0 / 255).cg)
-        ctx.setLineWidth(1)
-        ctx.move(to: CGPoint(x: 0, y: safeTop))
-        ctx.addLine(to: CGPoint(x: width, y: safeTop))
-        ctx.strokePath()
-
-        titleScrim(ctx, widthRatio: 0.50, heightRatio: 0.22, alpha: 210.0 / 255)
+        // 只在左下角压暗，斜切条铺满画布；渐变在右边和上边淡出，没有横向色带。
+        titleScrim(ctx, widthRatio: 0.46, heightRatio: 0.34, alpha: 238.0 / 255)
         drawTitle(ctx, title, x: titleLeft, yTop: titleBottom, size: titleSize,
                   maxWidth: width * 0.46, anchor: "bottom")
     }
@@ -1476,12 +1470,12 @@ enum LibraryCollageRenderer {
             (66 * k, 50 * k, -5), (0, 70 * k, 2),
         ]
 
-        mask(ctx, CGRect(x: 0, y: 0, width: width, height: height), columns: 64, rows: 32) { x, y in
-            let px = x * width, py = y * height
-            let distance = sqrt(pow((px - center.x) / (620 * k), 2) +
-                                pow((py - center.y) / (460 * k), 2))
-            return pow(max(0, min(1, 1 - distance)), 2) * (64.0 / 255)
+        // 用连续径向渐变代替 64x32 的 alpha 位图，消除背景上的横向色阶。
+        let vignette = (0...8).map { step -> (location: CGFloat, color: CoverColor) in
+            let t = CGFloat(step) / 8
+            return (t, CoverColor(0, 0, 0, pow(1 - t, 2) * (64.0 / 255)))
         }
+        radialShade(ctx, center: center, rx: 620 * k, ry: 460 * k, stops: vignette)
 
         let backIndices = [2, 4, 5, 6, 7]
         for index in 0..<5 {

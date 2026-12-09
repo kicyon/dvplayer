@@ -569,8 +569,6 @@ internal static partial class LibraryCollage
         var sliceWidth = (totalWidth - spacing * (count - 1)) / count;
         var startX = angle < 0 ? 0 : -offset;
         var shift = Height * Math.Tan(radians);
-        var safeTop = Height * 0.78;
-        dc.PushClip(new RectangleGeometry(new Rect(0, 0, Width, safeTop)));
         for (var index = 0; index < count; index++)
         {
             var x1 = startX + index * (sliceWidth + spacing);
@@ -595,19 +593,9 @@ internal static partial class LibraryCollage
             if (index == count - 1)
                 dc.DrawLine(pen, new Point(x2, 0), new Point(x2 - shift, Height));
         }
-        dc.Pop();
 
-        var band = new Rect(0, safeTop, Width, Height - safeTop);
-        dc.PushClip(new RectangleGeometry(band));
-        DrawCover(dc, Blurred(material.Backdrop(0), 2 * K),
-            new Rect(0, 0, Width, Height));
-        Fill(dc, band, new C(0, 0, 0, 0.72));
-        dc.Pop();
-        var hairline = new Pen(new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)), 1);
-        hairline.Freeze();
-        dc.DrawLine(hairline, new Point(0, safeTop), new Point(Width, safeTop));
-
-        TitleScrim(dc, 0.50, 0.22, 210.0 / 255);
+        // 斜切条铺满画布，只在左下角压暗，渐变在右边和上边淡出。
+        TitleScrim(dc, 0.46, 0.34, 238.0 / 255);
         DrawTitle(dc, title, TitleLeft, TitleBottom, TitleSize, Width * 0.46);
     }
 

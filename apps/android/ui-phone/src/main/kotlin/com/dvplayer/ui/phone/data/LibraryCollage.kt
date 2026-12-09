@@ -876,10 +876,6 @@ object LibraryCollage {
         val sliceWidth = (totalWidth - spacing * (count - 1)) / count
         val startX = if (angle < 0) 0f else -offset
         val shift = HEIGHT * tan(radians).toFloat()
-        // 底部留标题安全带：海报片名不再和封面库名压在同一个位置。
-        val safeTop = HEIGHT * 0.78f
-        canvas.save()
-        canvas.clipRect(0f, 0f, WIDTH, safeTop)
         for (index in 0 until count) {
             val x1 = startX + index * (sliceWidth + spacing)
             val x2 = x1 + sliceWidth
@@ -897,19 +893,9 @@ object LibraryCollage {
             canvas.drawLine(x1, 0f, x1 - shift, HEIGHT, linePaint)
             if (index == count - 1) canvas.drawLine(x2, 0f, x2 - shift, HEIGHT, linePaint)
         }
-        canvas.restore()
 
-        // 安全带重新铺背景并压暗，保证库名下方没有海报自带文字。
-        canvas.save()
-        canvas.clipRect(0f, safeTop, WIDTH, HEIGHT)
-        drawCover(canvas, blurred(material.backdrop(0), 2f * K), RectF(0f, 0f, WIDTH, HEIGHT))
-        fill(canvas, RectF(0f, safeTop, WIDTH, HEIGHT), Color3(0f, 0f, 0f, 0.72f).argb())
-        canvas.restore()
-        linePaint.style = Paint.Style.STROKE
-        linePaint.strokeWidth = 1f
-        linePaint.color = Color.argb(40, 255, 255, 255)
-        canvas.drawLine(0f, safeTop, WIDTH, safeTop, linePaint)
-        titleScrim(canvas, 0.50f, 0.22f, 210f / 255f)
+        // 斜切条铺满画布，只在左下角压暗，渐变在右边和上边淡出。
+        titleScrim(canvas, 0.46f, 0.34f, 238f / 255f)
         drawTitle(canvas, title, TITLE_LEFT, TITLE_BOTTOM, TITLE_SIZE, WIDTH * 0.46f,
             typeface, "bottom")
     }
