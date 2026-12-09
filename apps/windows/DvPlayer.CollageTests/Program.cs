@@ -122,6 +122,22 @@ var tests = new (string Name, Action Run)[]
         }
         catch (OperationCanceledException) { }
     }),
+    ("logo capture keeps returned bytes for decoding", () =>
+    {
+        // 防回归：台标调用点曾把 ReadBoundedAsync 的返回值丢掉、改读自建的空流，
+        // bytes 恒 0 字节 → BitmapImage.EndInit() 必抛 NotSupportedException。
+        // 本例用与修复后调用点完全相同的捕获形状钉住契约：字节来自返回值。
+        // 真解码验证在 Windows 测试机回归阶段做（本工程不引用 WPF，测不了 BitmapImage）。
+        var png = Convert.FromHexString(
+            "89504e470d0a1a0a0000000d4948445200" +
+            "000001000000010802000000907753de0000000c4944415478da63f8cfc0000003010100f7034143" +
+            "0000000049454e44ae426082");
+        using var source = new MemoryStream(png);
+        var bytes = LibraryCollagePolicy.ReadBoundedAsync(source, png.Length + 1, default).GetAwaiter().GetResult();
+        Require(bytes.Length > 0);
+        Require(bytes.SequenceEqual(png));
+        Require(bytes[0] == 0x89 && bytes[1] == (byte)'P');
+    }),
     ("hero resume matches episode records by parent and series ids", () =>
     {
         // Plex / Emby 的 hero 条目是剧集，记录的 itemId 是单集：

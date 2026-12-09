@@ -95,10 +95,15 @@ public partial class IptvPage : Page
 
     private static async Task<BitmapImage?> DownloadLogoAsync(string url)
     {
+        // 诊断：记录失败发生在哪一步、已捕获多少字节（head 为前 16 字节 hex），
+        // 「下载成功但不渲染」类问题靠它直接定位。
+        byte[]? logoBytes = null;
+        string logoStage = "get";
         try
         {
             // 限长读取：台标是图标，超过 2 MB 的一律当坏地址丢弃。
             using var response = await LogoHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            logoStage = "status";
             if (!response.IsSuccessStatusCode)
             {
                 throw new HttpRequestException($"status {(int)response.StatusCode}");
@@ -109,16 +114,27 @@ public partial class IptvPage : Page
                 throw new InvalidDataException("logo too large");
             }
 
+            logoStage = "read";
             await using var body = await response.Content.ReadAsStreamAsync();
-            using var bounded = new MemoryStream();
-            await LibraryCollagePolicy.ReadBoundedAsync(body, MaxLogoBytes, default);
-            var bytes = bounded.ToArray();
+            // ReadBoundedAsync 是功能式 API：字节由返回值承载，不写调用方准备的流。
+            var bytes = await LibraryCollagePolicy.ReadBoundedAsync(body, MaxLogoBytes, default);
+            logoBytes = bytes;
+            // 防回归守卫：0 字节说明捕获形状退回了「空流 + 丢返回值」，喂给 EndInit
+            // 必抛 NotSupportedException；这里响亮失败，而不是静默显示占位图标。
+            if (bytes.Length == 0)
+            {
+                throw new InvalidDataException("logo body is empty");
+            }
+
+            logoStage = "decode";
             using var stream = new MemoryStream(bytes);
             var image = new BitmapImage();
             image.BeginInit();
             image.CacheOption = BitmapCacheOption.OnLoad;
             image.StreamSource = stream;
+            logoStage = "EndInit";
             image.EndInit();
+            logoStage = "freeze";
             image.Freeze();
             RememberLogo(url, image);
             return image;
@@ -127,6 +143,13 @@ public partial class IptvPage : Page
         {
             RememberLogo(url, null);
             Trace.Write("iptv logo fail " + error.GetType().Name);
+            var head = logoBytes is null
+                ? "none"
+                : logoBytes.Length == 0
+                    ? "empty"
+                    : Convert.ToHexString(logoBytes.AsSpan(0, Math.Min(16, logoBytes.Length)));
+            Trace.Write($"iptv logo diag stage={logoStage} url={url} bytes={(logoBytes?.Length ?? -1)} head={head}");
+            Trace.Write("iptv logo exc " + error.ToString());
             return null;
         }
         finally
