@@ -62,6 +62,12 @@ public partial class IptvPage : Page
     {
         lock (LogoCacheGate)
         {
+            // 频道最多 5 万个，台标位图不能无限囤：超 512 整表清空重来
+            // （和 Android 对齐）。
+            if (LogoCache.Count > 512)
+            {
+                LogoCache.Clear();
+            }
             LogoCache[url] = image;
         }
     }

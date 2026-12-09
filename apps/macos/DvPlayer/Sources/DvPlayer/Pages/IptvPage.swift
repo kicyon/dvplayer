@@ -819,6 +819,10 @@ private actor IptvLogoLoader {
     }
 
     private func remember(url: URL, image: NSImage?) {
+        // 频道最多 5 万个，台标不能无限囤：和 Android 对齐，超 512 整表清空重来。
+        if cache.count > 512 {
+            cache.removeAll()
+        }
         cache[url] = image
     }
 }
