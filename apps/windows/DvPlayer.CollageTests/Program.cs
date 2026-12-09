@@ -5,10 +5,10 @@ using DvPlayer.Services;
 
 var tests = new (string Name, Action Run)[]
 {
-    ("missing settings are disabled slice", () =>
+    ("missing settings are enabled slice", () =>
     {
         var value = JsonSerializer.Deserialize<LibraryCollageOptions>("{}")!;
-        Require(!value.Enabled && value.Style == "slice");
+        Require(value.Enabled && value.Style == "slice");
     }),
     ("unknown and null styles degrade to slice", () =>
     {
@@ -30,13 +30,13 @@ var tests = new (string Name, Action Run)[]
         };
         var restored = JsonSerializer.Deserialize<Dictionary<string, LibraryCollageOptions>>(JsonSerializer.Serialize(prefs))!;
         restored["server-a"] = restored["server-a"] with { Enabled = false };
-        Require(!restored["server-b"].Enabled && restored["server-b"].Style == "slice");
+        Require(restored["server-b"].Enabled && restored["server-b"].Style == "slice");
         Require(restored["server-a"].Style == "tilt");
     }),
-    ("old kind filters do not enable a source", () =>
+    ("old kind filters do not disable a source", () =>
     {
         var value = JsonSerializer.Deserialize<LibraryCollageOptions>("{\"autoLibraryCollage\":true,\"libraryCollageKinds\":[\"plex\"]}")!;
-        Require(!value.Enabled);
+        Require(value.Enabled);
     }),
     ("artwork prefers movies but retains other unique posters", () =>
     {
@@ -121,6 +121,45 @@ var tests = new (string Name, Action Run)[]
             throw new InvalidOperationException("Cancelled stream was read");
         }
         catch (OperationCanceledException) { }
+    }),
+    ("hero resume matches episode records by parent and series ids", () =>
+    {
+        // Plex / Emby 的 hero 条目是剧集，记录的 itemId 是单集：
+        // 只按 itemId 精确匹配会漏掉整类记录（mac resumeRecord 同一条规则）。
+        var episode = new PlayRecordDto(
+            "ep-1", "第 1 集", "src-a", "某剧", "season-1", "series-1",
+            1, 1, null, null, 300, 2400, 100);
+        Require(HeroResumeMatch.PointsAt(episode, "series-1"));
+        Require(HeroResumeMatch.PointsAt(episode, "season-1"));
+        Require(HeroResumeMatch.ResumeFor(new[] { episode }, "series-1") is { ItemId: "ep-1" });
+        Require(HeroResumeMatch.ResumeFor(new[] { episode }, "other") is null);
+    }),
+    ("hero resume prefers the most recent unfinished record", () =>
+    {
+        var old = new PlayRecordDto(
+            "ep-1", "第 1 集", "src-a", "某剧", "season-1", "series-1", 1, 1, null, null, 60, 2400, 10);
+        var recent = new PlayRecordDto(
+            "ep-9", "第 9 集", "src-a", "某剧", "season-1", "series-1", 1, 9, null, null, 60, 2400, 90);
+        Require(HeroResumeMatch.ResumeFor(new[] { old, recent }, "series-1") is { ItemId: "ep-9" });
+    }),
+    ("finished records are not resume candidates", () =>
+    {
+        var finished = new PlayRecordDto(
+            "movie-1", "电影", "src-a", null, null, null, null, null, null, null, 2390, 2400, 5);
+        Require(!HeroResumeMatch.IsUnfinished(finished));
+        Require(HeroResumeMatch.ResumeFor(new[] { finished }, "movie-1") is null);
+        // 时长未知（还没刮削到）：旧行为保留，可续播。
+        var unknown = finished with { DurationSeconds = 0, PositionSeconds = 120 };
+        Require(HeroResumeMatch.IsUnfinished(unknown));
+    }),
+    ("shown ids cover record, season and series parents", () =>
+    {
+        var episode = new PlayRecordDto(
+            "ep-1", "第 1 集", "src-a", "某剧", "season-1", "series-1", 1, 1, null, null, 300, 2400, 100);
+        var movie = new PlayRecordDto(
+            "movie-1", "电影", "src-a", null, null, null, null, null, null, null, 0, 2400, 90);
+        var shown = HeroResumeMatch.ShownIds(new[] { episode, movie });
+        Require(shown.SetEquals(new[] { "ep-1", "season-1", "series-1", "movie-1" }));
     }),
 };
 

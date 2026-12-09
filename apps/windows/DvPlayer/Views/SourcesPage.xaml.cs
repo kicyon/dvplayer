@@ -31,7 +31,10 @@ public partial class SourcesPage : Page
     private string? _linePopupSourceId;
     /// <summary>最近一次测速结果（自动择优按钮复用）。</summary>
     private LineProbeReportDto? _lineProbeReport;
-    private bool _lineProbing;
+    /// <summary>正在测速的源 id；null 表示没有探测在跑。</summary>
+    private string? _lineProbingId;
+    /// <summary>探测代际：每次打开选择器 / 关闭弹窗都 +1，旧探测回来对不上号就丢弃。</summary>
+    private int _lineProbeGeneration;
 
     /// <summary>进行中的 Plex 登录会话；null 表示没在登录。</summary>
     private string? _plexSession;
@@ -1313,7 +1316,8 @@ public partial class SourcesPage : Page
 
         _linePopupSourceId = id;
         _lineProbeReport = null;
-        _lineProbing = false;
+        _lineProbingId = null;
+        _lineProbeGeneration++;
         LinePopupName.Text = source.Name;
         LinePopupStatus.Text = "";
         LineMeasureButton.IsEnabled = true;
@@ -1329,6 +1333,9 @@ public partial class SourcesPage : Page
     {
         _linePopupSourceId = null;
         _lineProbeReport = null;
+        _lineProbingId = null;
+        // 关闭后在途的探测回来时 generation 对不上，结果直接丢弃。
+        _lineProbeGeneration++;
     }
 
     /// <summary>关掉选择器时别把测速结果写到已经换掉的源上。</summary>
@@ -1374,7 +1381,7 @@ public partial class SourcesPage : Page
         {
             var latency = probed.TryGetValue(line.Url, out var item) ? item : null;
             var latencyText = latency is null
-                ? (_lineProbing ? "检测中…" : "未测速")
+                ? (_lineProbingId is not null ? "检测中…" : "未测速")
                 : latency.LatencyMs is int ms
                     ? ms < 1 ? "<1 ms" : $"{ms} ms"
                     : "不可达";
@@ -1473,12 +1480,14 @@ public partial class SourcesPage : Page
     /// <summary>测速：核心逐条发一次请求，最长约 4 秒。后台线程跑，不卡界面。</summary>
     private async Task ProbeLinesAsync(SourceConfig source)
     {
-        if (_lineProbing)
+        // 同一时间只跑一轮探测：重复点击「测速」不再起第二轮。
+        if (_lineProbingId is not null)
         {
             return;
         }
 
-        _lineProbing = true;
+        _lineProbingId = source.Id;
+        var generation = ++_lineProbeGeneration;
         LinePopupStatus.Text = "测速中…";
         LineMeasureButton.IsEnabled = false;
         LineAutoButton.IsEnabled = false;
@@ -1486,12 +1495,15 @@ public partial class SourcesPage : Page
 
         var result = await Task.Run(() => MediaCore.ProbeLines(source));
 
-        _lineProbing = false;
-        if (_linePopupSourceId != source.Id)
+        // 回来时弹窗已关 / 已换源 / 又开过新一轮：这一轮结果作废，
+        // 绝不写进别的源的界面（旧实现按「源 id 相同」判断，重开同一源
+        // 时旧结果会盖掉新一轮）。
+        if (_lineProbeGeneration != generation || _linePopupSourceId != source.Id)
         {
             return;
         }
 
+        _lineProbingId = null;
         LineMeasureButton.IsEnabled = true;
         LineAutoButton.IsEnabled = true;
         LinePopupStatus.Text = "";
@@ -1517,7 +1529,8 @@ public partial class SourcesPage : Page
 
         _linePopupSourceId = source.Id;
         _lineProbeReport = null;
-        _lineProbing = false;
+        _lineProbingId = null;
+        _lineProbeGeneration++;
         LinePopupName.Text = source.Name;
         LinePopupStatus.Text = "";
         LineMeasureButton.IsEnabled = true;

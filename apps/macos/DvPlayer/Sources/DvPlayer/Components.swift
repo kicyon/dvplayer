@@ -517,6 +517,12 @@ struct HorizontalRow<Item: Identifiable, Content: View>: View {
                 .padding(.vertical, 2)
             }
             .background(RowWheelBridge())
+            .background(RowOffsetBridge { x, _ in
+                // move() 翻页仍以 index 为锚：从真实偏移同步，触控板滚之后
+                // 再点箭头就从当前位置接着翻，端点箭头也按真实位置显隐。
+                let step = max(itemWidth, 1)
+                index = min(max(0, Int((x + step / 2) / step)), max(0, items.count - 1))
+            })
             .overlay {
                 GeometryReader { geo in
                     let perPage = max(1, Int(geo.size.width / max(itemWidth, 1)))

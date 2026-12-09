@@ -36,9 +36,10 @@ public partial class LibrariesPage : Page
     private const double ScrollStep = 262;
 
     // —— Hero 版式规格（三端共享，改动先对齐 mac 的 heroHeight / heroCopy）——
-    /// <summary>全宽大图高度 = clamp(380, Overview 视口高 * 0.58, 560)；拿不到视口时用 420。</summary>
+    /// <summary>全宽大图高度 = clamp(360, Overview 视口高 * 0.58, 560)；拿不到视口时用 420。
+    /// 下限与 mac（360–560）、Android、core layout.rs 的 hero_min_height 一致。</summary>
     private const double HeroHeightRatio = 0.58;
-    private const double HeroHeightMin = 380;
+    private const double HeroHeightMin = 360;
     private const double HeroHeightMax = 560;
     private const double HeroHeightFallback = 420;
     /// <summary>中文标题 = clamp(40, heroH * 0.125, 64)。</summary>
@@ -138,6 +139,9 @@ public partial class LibrariesPage : Page
 
     /// <summary>首页「继续观看」的卡片 → 原始记录：续播要拿剧名 / 季号去拼选集。</summary>
     private readonly Dictionary<string, PlayRecordDto> _continueRecords = new();
+
+    /// <summary>「继续观看」露出的 id（记录 + 季 / 剧集父级）：Hero 候选排除这些。</summary>
+    private HashSet<string> _heroExcluded = new();
 
     private int _total;
     private bool _loadingPage;
@@ -324,11 +328,16 @@ public partial class LibrariesPage : Page
 
         _loading = true;
         _artworkCancellation?.Cancel();
-        _artworkGeneration = Guid.NewGuid().ToString("N");
         var version = ++_loadVersion;
         // 指纹必须在发请求之前采样：数据反映的是「此刻的已连接源」。
         // 结束后再采样，会把加载期间才连上的源也算进去，它的库永远补不进来。
         var signature = ConnectionSignature();
+        // 图片 / 拼贴缓存的作用域跟着连接指纹走：同一轮加载里反复回到本页
+        // （OnLoaded 的 skip 分支也会重画封面）指纹不变，命中同一份缓存；
+        // 源配置、拼贴偏好或连接状态真的变了，指纹变，旧缓存自然作废。
+        // 以前每次加载都换新 Guid，缓存永远打不中，还让 PosterLoader 的
+        // 内存表按轮膨胀（同一张图换 key 重下一份）。
+        _artworkScope = signature;
         Services.Trace.Write(
             $"home load begin v={version} sig={signature} connected={AppServices.Instance.IsConnected}");
         try
@@ -607,10 +616,9 @@ public partial class LibrariesPage : Page
             HideHeroExtras();
         }
 
-        // 详情补齐横版图和简介，不挡首屏。
-        _ = UpgradeHeroAsync(snapshots, sourceId, version);
-
-        // 继续观看（当前源的全部记录，取前 12 条未看完的）
+        // 继续观看（当前源的全部记录，取前 12 条未看完的）。
+        // 排在 hero 详情补齐之前：hero 取样要按「继续观看露出的 id」去重，
+        // 记录没到就开跑的话，排除表是空的，去重形同虚设。
         var recordsResult = await recordsTask.ConfigureAwait(true);
         if (recordsResult.Ok && recordsResult.Data is not null)
         {
@@ -622,6 +630,9 @@ public partial class LibrariesPage : Page
             // 继续观看失败不影响库内容，但别让「没有记录」和「读不到记录」长得一样。
             StatusText.Text = "读取观看记录失败：" + (recordsResult.Error ?? "未知错误");
         }
+
+        // 详情补齐横版图和简介，不挡首屏。
+        _ = UpgradeHeroAsync(snapshots, sourceId, version);
 
         // 库卡片与分组里的海报最后补，先把结构画出来。
         var all = sections.SelectMany(s2 => s2.Items).ToList();
@@ -658,14 +669,16 @@ public partial class LibrariesPage : Page
             .ToList();
 
     private IReadOnlyList<LibrarySnapshot> _artworkPages = Array.Empty<LibrarySnapshot>();
-    private string _artworkGeneration = Guid.NewGuid().ToString("N");
+    /// <summary>图片 / 拼贴缓存作用域：跟随连接指纹（ConnectionSignature），
+    /// 同一轮加载内稳定，配置 / 连接变了才换。</summary>
+    private string _artworkScope = "";
     private MediaCore? _artworkCore;
 
     private string CollageSourceFingerprint(string? sourceId)
     {
         var settings = AppServices.Instance.Settings;
         var source = settings.Sources.FirstOrDefault(item => item.Id == sourceId);
-        return LibraryCollagePolicy.Fingerprint(_artworkGeneration, sourceId,
+        return LibraryCollagePolicy.Fingerprint(_artworkScope, sourceId,
             System.Text.Json.JsonSerializer.Serialize(source),
             System.Text.Json.JsonSerializer.Serialize(settings.CollageFor(sourceId)));
     }
@@ -679,8 +692,9 @@ public partial class LibrariesPage : Page
         var core = AppServices.Instance.Core;
         if (!ReferenceEquals(_artworkCore, core))
         {
+            // 换了核心实例（重连 / 换源）：旧核心的图不能再用，换新作用域。
             _artworkCore = core;
-            _artworkGeneration = Guid.NewGuid().ToString("N");
+            _artworkScope = ConnectionSignature();
         }
         var cards = _libraryCards.ToArray();
         try
@@ -953,7 +967,7 @@ public partial class LibrariesPage : Page
     {
         var continuing = records
             .Where(r => !sourceOk || r.SourceId == sourceId)
-            .Where(r => r.DurationSeconds <= 0 || r.PositionSeconds < r.DurationSeconds * 0.98)
+            .Where(HeroResumeMatch.IsUnfinished)
             .OrderByDescending(r => r.LastPlayed ?? 0)
             .Take(12)
             .ToList();
@@ -970,6 +984,11 @@ public partial class LibrariesPage : Page
         {
             _continueRecords[record.ItemId] = record;
         }
+
+        // Hero 候选与继续观看去重（同 mac shownRecordIds）：那一行露出的
+        // 记录本身和它的季 / 剧集父级都不进主推。只影响之后的取样，
+        // 已经在池子里的不重排（用户可能正看着某一帧）。
+        _heroExcluded = HeroResumeMatch.ShownIds(continuing);
 
         // Hero 主按钮可能比 records 先到：进度落定后刷一次「继续观看」文案。
         if (_heroPool.Count > 0)
@@ -1136,6 +1155,13 @@ public partial class LibrariesPage : Page
 
             foreach (var detail in sampled)
             {
+                // 与继续观看去重（同 mac）：那一行露出的记录 / 季 / 剧集不进主推。
+                // 记录可能比 hero 详情晚到，所以每轮都重新查一次排除表。
+                if (_heroExcluded.Contains(detail.Id))
+                {
+                    continue;
+                }
+
                 if (!string.IsNullOrWhiteSpace(detail.BackdropPath) ||
                     !string.IsNullOrWhiteSpace(detail.PosterPath))
                 {
@@ -1715,7 +1741,9 @@ public partial class LibrariesPage : Page
     /// <summary>Hero 主按钮：有观看进度就「继续观看 · 第 N 集」，否则「播放」（同 mac）。</summary>
     private void UpdateHeroActions(HeroItem hero)
     {
-        if (_continueRecords.TryGetValue(hero.Id, out var resume) && resume.EpisodeNumber > 0)
+        // 记录可能指向这个 hero（记录本身是它，或单集的季 / 剧集父级是它）。
+        var resume = HeroResumeMatch.ResumeFor(_continueRecords.Values, hero.Id);
+        if (resume is { EpisodeNumber: > 0 })
         {
             HeroPlayLabel.Text = $"继续观看 · 第 {resume.EpisodeNumber} 集";
         }
@@ -1940,7 +1968,9 @@ public partial class LibrariesPage : Page
         }
 
         var hero = _heroPool[_heroIndex];
-        if (_continueRecords.TryGetValue(hero.Id, out var record))
+        // 记录可能挂在季 / 剧集父级上（Plex / Emby 的 itemId 是单集）：
+        // 按父级匹配，命中的记录直接续播（PlayRecordAsync 自带选集拼装）。
+        if (HeroResumeMatch.ResumeFor(_continueRecords.Values, hero.Id) is { } record)
         {
             await Playlists.PlayRecordAsync(Window.GetWindow(this), record);
             return;
