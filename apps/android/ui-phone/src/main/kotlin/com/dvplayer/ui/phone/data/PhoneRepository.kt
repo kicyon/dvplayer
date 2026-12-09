@@ -114,6 +114,8 @@ class PhoneRepository(context: Context) {
 
     internal fun libraryCoverKey(
         library: MediaLibrary, arts: List<String>, refreshGeneration: Int,
+        /** 本机显示名（别名）；非空时烙进封面图，替代服务器原名。 */
+        displayTitle: String? = null,
     ): LibraryCoverKey? {
         val options = libraryCollagePrefs[library.sourceId]
         if (!options.enabled || connecting || library.sourceId in reconnecting) return null
@@ -122,7 +124,9 @@ class PhoneRepository(context: Context) {
         return LibraryCoverKey(
             sourceId = library.sourceId,
             libraryId = library.id,
-            title = libraryCoverTitle(library.title, connections.values.map { it.name }),
+            // 别名是用户起好的名字，原样烙进封面；原名才需要剥「 · 服务器名」后缀。
+            title = displayTitle?.takeIf { it.isNotBlank() }
+                ?: libraryCoverTitle(library.title, connections.values.map { it.name }),
             style = options.style,
             arts = collageArtPaths(arts),
             revision = sourceContentRevision(library.sourceId),

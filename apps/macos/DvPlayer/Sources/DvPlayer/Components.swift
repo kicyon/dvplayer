@@ -320,6 +320,12 @@ struct LibraryCard: View {
 
     let library: MediaLibrary
     let arts: [String?]
+    /// 用户起的显示名；nil = 服务器原名。别名已经清洗过，这里不再过 clean。
+    var displayTitle: String? = nil
+    /// 卡片尺寸；默认是首页一行的 300×150（和「继续观看」卡一致），
+    /// 「我的媒体」整页清单传更小的 280×147。
+    var width: CGFloat = 300
+    var height: CGFloat = 150
     /// 随机播放按钮（设置开关开了才传）；放在卡片主 Button 外面，不跟它抢点击。
     var onShuffle: (() -> Void)? = nil
     /// 正在挑选中：按钮换成转圈指示器，用户知道点上了、也不用再点。
@@ -329,13 +335,21 @@ struct LibraryCard: View {
     private var collage: LibraryCollageOptions {
         state.settings.libraryCollages[library.sourceId] ?? LibraryCollageOptions()
     }
+    /// 调用方传进来的显示名（别名或清洗过的原名）；没传就用服务器原名。
+    private var titleText: String { displayTitle ?? library.title }
     private var collageKey: LibraryCoverStore.Key? {
         guard collage.enabled,
               !state.pendingConnections.contains(library.sourceId),
               state.connections.contains(where: { $0.id == library.sourceId && $0.ok })
         else { return nil }
-        let title = LibraryCoverStore.baseTitle(MediaText.clean(library.title),
-            servers: state.settings.sources.map(\.name))
+        // 别名必须进封面生成链路：拼图卡上烙的库名和卡片文字层必须是同一个。
+        let title: String
+        if let displayTitle, !displayTitle.isEmpty {
+            title = displayTitle
+        } else {
+            title = LibraryCoverStore.baseTitle(MediaText.clean(library.title),
+                servers: state.settings.sources.map(\.name))
+        }
         return LibraryCoverStore.Key(sourceID: library.sourceId, libraryID: library.id,
             title: title, style: collage.style, connection: state.connectionSerial,
             refresh: state.homeRefreshSerial)
@@ -358,19 +372,19 @@ struct LibraryCard: View {
                     } else {
                         HStack(spacing: 0) {
                             if let cover {
-                                PosterImage(path: cover, title: library.title)
+                                PosterImage(path: cover, title: titleText)
                             } else if arts.isEmpty {
                                 Palette.gradient(for: library.id)
                             } else {
                                 ForEach(Array(arts.enumerated()), id: \.offset) { _, art in
-                                    PosterImage(path: art, title: library.title)
+                                    PosterImage(path: art, title: titleText)
                                 }
                             }
                         }
 
                         LinearGradient(colors: [.clear, Color.black.opacity(0.85)],
                                        startPoint: .top, endPoint: .bottom)
-                            .frame(height: 96)
+                            .frame(height: height * 0.64)
                             .frame(maxHeight: .infinity, alignment: .bottom)
                             .allowsHitTesting(false)
 
@@ -378,8 +392,8 @@ struct LibraryCard: View {
                         // 与 LibraryCoverStore 画进图里的标题、Windows
                         // LibraryCardTitleSize=28.5、Android LibraryCollage 同一比例），
                         // 不随字数变化。
-                        Text(library.title)
-                            .font(.system(size: 150 * 0.19, weight: .semibold))
+                        Text(titleText)
+                            .font(.system(size: height * 0.19, weight: .semibold))
                             .foregroundStyle(Color.white.opacity(0.95))
                             .lineLimit(1)
                             .padding(.horizontal, 14)
@@ -387,14 +401,15 @@ struct LibraryCard: View {
                     }
 
                 }
-                // 2:1，宽度和「继续观看」卡一致（300）；合集自己渲的封面也是这个比例。
-                .frame(width: 300, height: 150)
+                // 2:1，首页一行和「继续观看」卡一致（300×150）；合集自己渲的
+                // 封面也是这个比例，「我的媒体」清单传更小的尺寸。
+                .frame(width: width, height: height)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(library.title)
-            .help(library.title)
+            .accessibilityLabel(titleText)
+            .help(titleText)
 
             if let onShuffle {
                 Button(action: onShuffle) {
