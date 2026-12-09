@@ -7,7 +7,9 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceView
+import androidx.media3.common.text.CueGroup
 import com.dvplayer.core.PlaySource
+import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.PlayerEngine
@@ -17,6 +19,7 @@ import com.dvplayer.player.TrackKind
 import com.dvplayer.player.media3.Media3Player
 import com.dvplayer.player.mpv.MpvPlayer
 import com.dvplayer.ui.phone.data.PhoneRepoHolder
+import com.dvplayer.ui.phone.data.SubtitleStylePrefs
 import com.dvplayer.ui.phone.data.TrackLabels
 import com.dvplayer.ui.phone.data.TrackPrefs
 import com.dvplayer.ui.phone.danmaku.DanmakuAss
@@ -82,6 +85,7 @@ class PlaybackSession(
 
     private val appContext = context.applicationContext
     private val memory = PlaybackMemory(appContext)
+    private val subtitleStylePrefs = SubtitleStylePrefs(appContext)
 
     /** 进度上报的后台 scope；[close] 时取消。 */
     private val reportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -159,6 +163,23 @@ class PlaybackSession(
     val engine: PlayerEngine = when (engineId) {
         EngineId.MEDIA3 -> Media3Player(context.applicationContext, bufferSizeMb)
         EngineId.MPV -> MpvPlayer()
+    }
+
+    init {
+        // 起播前先摆好字幕样式；mpv 的 sub-* 属性随时可改，Media3 的
+        // SubtitleView 在 Activity 里按同一份样式初始化。
+        applySubtitleStyle(subtitleStylePrefs.style)
+    }
+
+    /** 播放中改样式：mpv 立即生效；Media3 由壳层的 SubtitleView 负责。 */
+    fun applySubtitleStyle(style: SubtitleStyle) {
+        val normalized = style.normalized()
+        (engine as? MpvPlayer)?.applySubtitleStyle(normalized)
+    }
+
+    /** Media3 的 cue 回调；mpv 自己把字画进画面，不需要壳层。 */
+    fun setOnCues(listener: ((CueGroup) -> Unit)?) {
+        (engine as? Media3Player)?.onCues = listener
     }
 
     private val _state = MutableStateFlow(

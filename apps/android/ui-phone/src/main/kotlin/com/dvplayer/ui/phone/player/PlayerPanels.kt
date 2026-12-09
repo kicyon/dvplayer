@@ -48,11 +48,12 @@ import com.dvplayer.design.DvGlassSurface
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
+import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.design.dvSafeTopPadding
 import com.dvplayer.ui.phone.danmaku.DanmakuAss
 import com.kyant.backdrop.Backdrop
 
-enum class PlayerPanel { None, Audio, Subtitle, Episodes, Ratio, Info, Markers, Danmaku }
+enum class PlayerPanel { None, Audio, Subtitle, Episodes, Ratio, Info, Markers, Danmaku, SubtitleStyle }
 
 private val card = Color(0xFF1F1F27)
 private val divider = Color(0xFF3B3B49)
@@ -121,6 +122,11 @@ fun PlayerBottomSheet(
     onPickAudio: (Int) -> Unit,
     onPickSubtitle: (Int) -> Unit,
     onPickEpisode: (Int) -> Unit,
+    /** 字幕外观：字幕面板右上角「样式」进入，改完立即生效。 */
+    subtitleStyle: SubtitleStyle = SubtitleStyle(),
+    onSubtitleStyleChange: ((SubtitleStyle) -> Unit)? = null,
+    onResetSubtitleStyle: (() -> Unit)? = null,
+    onOpenSubtitleStyle: (() -> Unit)? = null,
 ) {
     if (panel == PlayerPanel.None || panel == PlayerPanel.Info || panel == PlayerPanel.Ratio) return
 
@@ -185,6 +191,7 @@ fun PlayerBottomSheet(
                             text = when (panel) {
                                 PlayerPanel.Audio -> "音轨"
                                 PlayerPanel.Subtitle -> "字幕"
+                                PlayerPanel.SubtitleStyle -> "字幕样式"
                                 else -> "选集"
                             },
                             color = text,
@@ -200,6 +207,20 @@ fun PlayerBottomSheet(
                             )
                         }
                         Spacer(Modifier.weight(1f))
+                        if (panel == PlayerPanel.Subtitle && onOpenSubtitleStyle != null) {
+                            Text(
+                                text = "样式",
+                                color = DvTheme.palette.accentInk,
+                                fontSize = DvType.Caption.fontSize,
+                                modifier = Modifier
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = onOpenSubtitleStyle,
+                                    )
+                                    .padding(end = 14.dp),
+                            )
+                        }
                         Text(
                             text = "关闭",
                             color = muted,
@@ -215,6 +236,15 @@ fun PlayerBottomSheet(
                     when (panel) {
                         PlayerPanel.Audio -> TrackList(model.audios, onPickAudio, listMax)
                         PlayerPanel.Subtitle -> TrackList(model.subtitles, onPickSubtitle, listMax)
+                        PlayerPanel.SubtitleStyle -> SubtitleStyleEditor(
+                            style = subtitleStyle,
+                            onStyleChange = { onSubtitleStyleChange?.invoke(it) },
+                            onReset = onResetSubtitleStyle,
+                            modifier = Modifier
+                                .heightIn(max = listMax)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp),
+                        )
                         PlayerPanel.Episodes -> if (model.episodes.isEmpty()) {
                             Text(
                                 text = "这部片没有分集",

@@ -16,6 +16,7 @@ import android.widget.Toast
 import org.json.JSONArray
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -35,11 +36,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.SubtitleView
 import com.dvplayer.core.HttpHeader
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaHub
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.MediaInfo
+import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.core.PlaySource
 import com.dvplayer.core.config.SourceStore
 import com.dvplayer.design.DvTheme
@@ -51,6 +55,7 @@ import com.dvplayer.player.TrackKind
 import com.dvplayer.ui.phone.data.AppearancePrefs
 import com.dvplayer.ui.phone.data.PhoneRepoHolder
 import com.dvplayer.ui.phone.data.PlaybackPrefs
+import com.dvplayer.ui.phone.data.SubtitleStylePrefs
 import com.dvplayer.ui.phone.cast.CastController
 import com.dvplayer.ui.phone.cast.CastSheet
 import com.dvplayer.ui.phone.cast.CastUiState
@@ -91,6 +96,7 @@ import kotlinx.coroutines.withContext
  * 布局验收参数：`--es mode landscape|portrait|info|menu|audio|subtitle|episodes`
  * 和 `--ez no_hide true`（关掉 3 秒自动淡出）。
  */
+@OptIn(UnstableApi::class)
 class PlaybackActivity : ComponentActivity() {
 
     private companion object {
@@ -158,6 +164,7 @@ class PlaybackActivity : ComponentActivity() {
             "info" -> PlayerPanel.Info
             "audio" -> PlayerPanel.Audio
             "subtitle" -> PlayerPanel.Subtitle
+            "substyle" -> PlayerPanel.SubtitleStyle
             "episodes" -> PlayerPanel.Episodes
             // 验收截图用：直接打开弹幕 / 片头片尾面板。
             "danmaku" -> PlayerPanel.Danmaku
@@ -625,6 +632,16 @@ class PlaybackActivity : ComponentActivity() {
             )
         }
 
+        // 字幕外观：设置页和播放页「字幕 → 样式」共用这一份；改完立即推给内核。
+        val subtitleStylePrefs = remember { SubtitleStylePrefs(context) }
+        var subtitleStyle by remember { mutableStateOf(subtitleStylePrefs.style) }
+        fun updateSubtitleStyle(next: SubtitleStyle) {
+            val normalized = next.normalized()
+            subtitleStyle = normalized
+            subtitleStylePrefs.update(normalized)
+            session.applySubtitleStyle(normalized)
+        }
+
         // Activity 销毁只断开画面，播放继续（音频不断）。
         DisposableEffect(session) {
             onDispose { PlaybackHolder.detachSurface() }
@@ -777,6 +794,30 @@ class PlaybackActivity : ComponentActivity() {
             }
         }
 
+        // Media3 的文本 / PGS 字幕由 SubtitleView 画；mpv 自己画进 Surface，
+        // 这里只在 Media3 内核时叠一层，避免两个内核各画一份。
+        val subtitleView = remember(session, currentEngine) {
+            if (currentEngine != EngineId.MEDIA3) {
+                null
+            } else {
+                SubtitleView(context).apply {
+                    isClickable = false
+                    isFocusable = false
+                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+            }
+        }
+        DisposableEffect(session, subtitleView) {
+            session.setOnCues { cues -> subtitleView?.setCues(cues.cues) }
+            onDispose {
+                session.setOnCues(null)
+                subtitleView?.setCues(emptyList())
+            }
+        }
+        LaunchedEffect(subtitleView, subtitleStyle) {
+            subtitleView?.applySubtitleStyle(subtitleStyle)
+        }
+
         // 投屏：发现设备 → 手机当媒体桥 → 电视直接拉流。控制器跟着播放页生死。
         DisposableEffect(cast) {
             onDispose { cast.release() }
@@ -838,6 +879,9 @@ class PlaybackActivity : ComponentActivity() {
                 onSetSpeed = session::setSpeed,
                 onSelectAudio = { session.selectTrack(TrackKind.AUDIO, it) },
                 onSelectSubtitle = { session.selectTrack(TrackKind.SUB, it) },
+                subtitleStyle = subtitleStyle,
+                onSubtitleStyleChange = ::updateSubtitleStyle,
+                onResetSubtitleStyle = { updateSubtitleStyle(SubtitleStyle()) },
                 danmakuEnabled = danmakuEnabled,
                 danmakuArea = danmakuArea,
                 danmakuFontSize = danmakuFontSize,
@@ -889,10 +933,18 @@ class PlaybackActivity : ComponentActivity() {
                     // 必须把 View 一起换掉，否则新的 mpv 拿不到 Surface（日志里是
                     // 「GL 未就绪，暂存」），画面停在上一集的最后一帧。
                     key(session) {
-                        AndroidView(
-                            factory = { surfaceView },
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        Box(Modifier.fillMaxSize()) {
+                            AndroidView(
+                                factory = { surfaceView },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (subtitleView != null) {
+                                AndroidView(
+                                    factory = { subtitleView },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
                     }
                 },
             )
