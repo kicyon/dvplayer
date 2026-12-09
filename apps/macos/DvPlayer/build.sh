@@ -113,6 +113,8 @@ fi
 cp "$ROOT/assets/branding/AppIcon.icns" "$APP/Contents/Resources/"
 # 品牌图：侧栏左上角和 Windows 的 exe 图标用同一份位图。
 cp "$ROOT/assets/branding/DvPlayer-256.png" "$APP/Contents/Resources/"
+cp "$ROOT/assets/fonts/DouyinSansBold.ttf" "$APP/Contents/Resources/"
+cp "$ROOT/assets/fonts/OFL.txt" "$APP/Contents/Resources/DouyinSans-OFL.txt"
 
 # 服务器图标（飞牛 / Emby / Jellyfin / 本地 / SMB / NFS / WebDAV）：
 # 和 Windows 工程里同一份图，scripts/make-source-icons.py 生成。
@@ -223,7 +225,7 @@ for round in 1 2 3 4 5 6; do
             realbase="$(basename "$real")"
             if [[ ! -f "$FRAMEWORKS/$realbase" ]]; then
                 cp "$real" "$FRAMEWORKS/"
-                echo "  补齐依赖 $realbase（prefix）"
+                echo "  补齐依赖 ${realbase}（prefix）"
                 added=1
             fi
         done < <(otool -L "$file" | tail -n +2 | awk '{print $1}')

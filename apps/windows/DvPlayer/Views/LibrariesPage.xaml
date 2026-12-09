@@ -1,10 +1,18 @@
 <Page x:Class="DvPlayer.Views.LibrariesPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:sys="clr-namespace:System;assembly=System.Runtime"
       xmlns:controls="clr-namespace:DvPlayer.Controls"
       Background="Transparent">
 
   <Page.Resources>
+
+    <!-- 合集卡(300×150)标题：字号/边距/最大宽只由卡尺寸推出，与
+         Services/LibraryCollage.cs 画进图里的标题用同一套比例(0.19 / 0.055 / 0.44)。
+         卡尺寸与 core/media/src/layout.rs 的 Metrics::default() 一致。 -->
+    <sys:Double x:Key="LibraryCardTitleSize">28.5</sys:Double>
+    <Thickness x:Key="LibraryCardTitleMargin">16.5,0,27,0</Thickness>
+    <sys:Double x:Key="LibraryCardTitleMaxWidth">132</sys:Double>
 
     <!-- Hero 左右箭头：悬停整张横幅才淡入 -->
     <Style x:Key="HeroArrow" TargetType="Button">
@@ -66,13 +74,14 @@
 
     <!-- 媒体库卡片（「我的媒体」）：最近入库的三张竖版海报拼成一张横卡 -->
     <DataTemplate x:Key="LibraryTemplate">
-      <StackPanel Margin="0,0,16,16" Cursor="Hand">
-        <Border Width="315" Height="165" CornerRadius="12" Background="{Binding Background}"
+      <StackPanel Margin="0,0,16,4" Cursor="Hand">
+        <!-- 300×150、2:1，与「继续观看」卡同宽；间距 16 与行内步长一致。 -->
+        <Border Width="300" Height="150" CornerRadius="12" Background="{Binding Background}"
                 SnapsToDevicePixels="True" Tag="{Binding Id}"
                 MouseLeftButtonUp="OnLibraryClick">
           <Grid>
             <Grid.Clip>
-              <RectangleGeometry Rect="0,0,315,165" RadiusX="12" RadiusY="12" />
+              <RectangleGeometry Rect="0,0,300,150" RadiusX="12" RadiusY="12" />
             </Grid.Clip>
 
             <ItemsControl ItemsSource="{Binding Arts}" Visibility="{Binding CollageVisibility}">
@@ -93,7 +102,8 @@
               </ItemsControl.ItemTemplate>
             </ItemsControl>
 
-            <Border VerticalAlignment="Bottom" Height="72" IsHitTestVisible="False">
+            <Border VerticalAlignment="Bottom" Height="42" IsHitTestVisible="False"
+                    Visibility="{Binding TitleVisibility}">
               <Border.Background>
                 <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
                   <GradientStop Color="#00000000" Offset="0" />
@@ -101,9 +111,13 @@
                 </LinearGradientBrush>
               </Border.Background>
             </Border>
-            <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold"
-                       Foreground="#F2FFFFFF" Margin="12,0,12,11"
-                       VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis" />
+            <!-- 字号只跟卡高走(Height*0.19 = 23.56)，与 LibraryCollage 画进图里的一致。 -->
+            <TextBlock Text="{Binding Title}"
+                       FontSize="{StaticResource LibraryCardTitleSize}" FontWeight="SemiBold"
+                       Foreground="#F2FFFFFF" Margin="{StaticResource LibraryCardTitleMargin}"
+                       MaxWidth="{StaticResource LibraryCardTitleMaxWidth}"
+                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                       Visibility="{Binding TitleVisibility}" />
             <!-- 右下角随机播放：设置「媒体库随机播放」开了才出现 -->
             <Button Style="{StaticResource LibraryShuffle}" Content="&#xE8B1;" Tag="{Binding Id}"
                     Visibility="{Binding ShuffleVisibility}"
@@ -152,7 +166,8 @@
             </Border>
           </Grid>
         </Border>
-        <TextBlock Text="{Binding Title}" FontSize="13.5" Margin="1,9,0,0"
+        <!-- 卡片标题一律 14（core TypeScale.card），不随字数变化。 -->
+        <TextBlock Text="{Binding Title}" FontSize="14" Margin="1,9,0,0"
                    Width="{Binding CardWidth, RelativeSource={RelativeSource AncestorType=controls:PosterGrid}, FallbackValue=148}"
                    Foreground="{DynamicResource TextBrush}"
                    TextTrimming="CharacterEllipsis" />
@@ -167,8 +182,8 @@
          - 底部一条（进度条 + 时间角标，含时间左边空白）→ 继续播放；
          - 其余画面 → 进详情页。 -->
     <DataTemplate x:Key="ContinueTemplate">
-      <StackPanel Width="248" Margin="0,0,14,4">
-        <Border Height="140" CornerRadius="10" Background="{Binding Background}"
+      <StackPanel Width="300" Margin="0,0,16,4">
+        <Border Height="169" CornerRadius="10" Background="{Binding Background}"
                 SnapsToDevicePixels="True" Tag="{Binding ItemId}"
                 Cursor="Hand" MouseLeftButtonUp="OnContinueBodyClick">
           <Border.ContextMenu>
@@ -320,24 +335,27 @@
 
     <!-- 源首页：Hero 贴边铺满，顶栏浮在它上面 -->
     <!-- v3 氛围页底挪到了窗口根层（MainWindow.xaml），边距条也能吃到色。 -->
-    <Grid x:Name="OverviewPanel">
-      <ScrollViewer x:Name="OverviewRoot" VerticalScrollBarVisibility="Hidden"
-                    ScrollChanged="OnOverviewScroll">
-        <StackPanel>
+    <Grid x:Name="OverviewPanel" SizeChanged="OnOverviewSize">
 
           <!--
-            Hero 轮播（v3 §6.4，对齐 macOS）：悬浮圆角卡 + 左下文案，不再
-            贴边铺满。高度 ≈ 视口 52% 夹在 320–520（代码随窗口调），圆角靠
-            SizeChanged 同步 RectangleGeometry 裁剪。
+            Hero 轮播（对齐 macOS）：全宽大图钉在滚动流底层，左下文案块。
+            高度 = clamp(380, Overview 视口高 * 0.58, 560)，由 UpdateHeroSize
+            随窗口算；ScrollViewer 首元素是等高的透明占位，内容块垫页面底色
+            往上滚就盖住它，底图与文案按滚动量做视差/淡出。
           -->
-          <Border x:Name="HeroShell" Height="480" Margin="32,12,32,0" CornerRadius="14"
+          <Border x:Name="HeroShell" Height="480" VerticalAlignment="Top"
                   Cursor="Hand" MouseLeftButtonUp="OnHeroClick"
                   MouseEnter="OnHeroEnter" MouseLeave="OnHeroLeave"
-                  SizeChanged="OnHeroShellSize">
-            <Grid>
-              <Grid.Clip>
-                <RectangleGeometry x:Name="HeroClipRect" Rect="0,0,1376,480" RadiusX="14" RadiusY="14" />
-              </Grid.Clip>
+                  PreviewMouseWheel="OnHeroWheel">
+            <Grid ClipToBounds="True">
+              <!-- 底图组：整体做轻微位移 + 放大；文案、按钮、圆点不跟着动。 -->
+              <Grid x:Name="HeroBackdropGroup" RenderTransformOrigin="0.5,0.5">
+                <Grid.RenderTransform>
+                  <TransformGroup>
+                    <ScaleTransform x:Name="HeroBackdropScale" ScaleX="1" ScaleY="1" />
+                    <TranslateTransform x:Name="HeroBackdropShift" />
+                  </TransformGroup>
+                </Grid.RenderTransform>
 
               <!--
                 Hero 底图按有没有横版图二选一（ShowHeroAsync 里切）：
@@ -345,7 +363,7 @@
                   上下各裁一截，但图本身是清晰的（用户 2026-12-02 再次确认
                   「这 hero 的大图明显不对，有大图但是被模糊了」）。
                 · 只有竖海报 → HeroBlur 放大模糊铺满。竖图铺满会裁成一条窄图，
-                  反正完整海报已经在左边卡片里露出来了。
+                  反正海报不会在 hero 里再重复出现。
                 别再一律只留模糊层——2026-12-01 试过，用户两次都报图糊。
               -->
               <Border x:Name="HeroBackdrop" Background="{DynamicResource SurfaceBrush}"
@@ -381,9 +399,11 @@
                 </Border>
               </Grid>
 
-              <!-- 两层压暗（§1.3，同 mac bannerBackdrop）：左侧 86→55→12 给海报卡
-                   和文字留出可读区，底部 0→35 收底。固定 0A0A0E 不跟外观——
-                   图上白字底下必垫这层深色。海报卡叠在这层之上，所以卡本身不受影响。 -->
+            </Grid>
+
+            <!-- 两层压暗（§1.3，同 mac bannerBackdrop）：左侧 86→55→12 给文字
+                 留出可读区，底部 0→35 收底。固定 0A0A0E 不跟外观——
+                 图上白字底下必垫这层深色。 -->
               <Border IsHitTestVisible="False">
                 <Border.Background>
                   <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
@@ -402,46 +422,20 @@
                 </Border.Background>
               </Border>
 
-              <!--
-                版式（2026-12-01 用户参考图）：左竖版海报卡 + 右侧文字列。
-                海报卡整张等比装进、不裁切；文字列垂直居中，横向排在卡片右边。
-              -->
-              <Grid Margin="32,28">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="Auto" />
-                  <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
+              <!-- hero 底部渐隐到页面底色，避免大图与内容区出现硬边。 -->
+              <Rectangle Height="150" VerticalAlignment="Bottom" IsHitTestVisible="False"
+                         Fill="{DynamicResource HeroFadeBrush}">
+                <Rectangle.OpacityMask>
+                  <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#00000000" Offset="0" />
+                    <GradientStop Color="#FF000000" Offset="1" />
+                  </LinearGradientBrush>
+                </Rectangle.OpacityMask>
+              </Rectangle>
 
-                <!-- 竖版海报卡：尺寸由代码按横幅高度算（HeroPoster / HeroPosterHost）。 -->
-                <Border x:Name="HeroPosterHost" Grid.Column="0" VerticalAlignment="Center"
-                        Margin="0,0,24,0"
-                        CornerRadius="10" Background="{DynamicResource SurfaceBrush}"
-                        Visibility="Collapsed" IsHitTestVisible="False">
-                  <Border.Effect>
-                    <!-- 同 mac heroPosterCard：shadow(radius 18, y 8, opacity 0.45)。
-                         以前是 36/14，卡右侧被压出一片暗块，看着像图被切了一刀。 -->
-                    <DropShadowEffect BlurRadius="18" ShadowDepth="8" Direction="270"
-                                      Opacity="0.45" Color="#000000" />
-                  </Border.Effect>
-                  <Grid>
-                    <Grid.Clip>
-                      <RectangleGeometry x:Name="HeroPosterClip" Rect="0,0,200,300"
-                                         RadiusX="10" RadiusY="10" />
-                    </Grid.Clip>
-                    <TextBlock x:Name="HeroPosterInitial" FontSize="40" FontWeight="SemiBold"
-                               Foreground="#2AFFFFFF" HorizontalAlignment="Center"
-                               VerticalAlignment="Center" />
-                    <Border x:Name="HeroPoster" Visibility="Collapsed"
-                            RenderOptions.BitmapScalingMode="HighQuality">
-                      <Border.Background>
-                        <ImageBrush Stretch="Uniform" />
-                      </Border.Background>
-                    </Border>
-                  </Grid>
-                </Border>
-
-                <StackPanel x:Name="HeroCopy" Grid.Column="1" VerticalAlignment="Center"
-                            Margin="0,0,0,0">
+              <!-- 左下文案块：左边距 40、底边距 56（同 mac heroCopy）。 -->
+              <StackPanel x:Name="HeroCopy" HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                          Margin="40,0,40,56" MaxWidth="900">
                   <!-- kicker：跨源轮播时标注这一帧来自哪台服务器（单源不标）。 -->
                   <Border x:Name="HeroKickerPill" HorizontalAlignment="Left"
                           CornerRadius="5" Padding="8,3" Margin="0,0,0,9"
@@ -450,21 +444,46 @@
                     <TextBlock x:Name="HeroKicker" FontSize="11.5" FontWeight="SemiBold"
                                Foreground="{DynamicResource OnAccentBrush}" />
                   </Border>
-                  <TextBlock x:Name="HeroTitle" Text="正在读取…" FontSize="32"
+                  <!-- 字号/行高由代码按 hero 高度算（clamp(40, heroH*0.125, 64)），
+                       这里只定字体与颜色；最多两行，超高按字符省略。 -->
+                  <TextBlock x:Name="HeroTitle" Text="正在读取…" FontSize="48"
                              FontFamily="{StaticResource DisplayFont}" FontWeight="SemiBold"
                              Foreground="{DynamicResource OnImageTextBrush}"
-                             HorizontalAlignment="Left"
-                             TextTrimming="CharacterEllipsis" MaxWidth="760" />
-                  <TextBlock x:Name="HeroOriginal" FontSize="15" Margin="0,7,0,0"
-                             Foreground="{DynamicResource OnImageSecondaryBrush}"
+                             HorizontalAlignment="Left" TextWrapping="Wrap"
+                             TextTrimming="CharacterEllipsis" MaxWidth="760"
+                             LineStackingStrategy="BlockLineHeight" />
+                  <!-- 英文名：全大写 + 细字距，字号 = 中文 * 0.34（代码里设）。 -->
+                  <TextBlock x:Name="HeroOriginal" FontSize="16" Margin="0,6,0,0"
+                             FontFamily="{StaticResource DisplayFont}" FontWeight="SemiBold"
+                             Foreground="#E6FFFFFF"
                              HorizontalAlignment="Left"
                              TextTrimming="CharacterEllipsis" MaxWidth="640"
                              Visibility="Collapsed" />
-                  <TextBlock x:Name="HeroMeta" FontSize="14" Foreground="{DynamicResource OnImageSecondaryBrush}"
+                  <TextBlock x:Name="HeroMeta" FontSize="13.5" Foreground="#B8FFFFFF"
                              HorizontalAlignment="Left"
-                             Margin="0,9,0,0" />
-                  <ItemsControl x:Name="HeroChips" Margin="0,10,0,0" HorizontalAlignment="Left"
-                                Visibility="Collapsed">
+                             Margin="0,10,0,0" TextTrimming="CharacterEllipsis" MaxWidth="760" />
+                  <TextBlock x:Name="HeroOverview" FontSize="13" Foreground="#A9FFFFFF"
+                             HorizontalAlignment="Left"
+                             Margin="0,8,0,0" MaxWidth="620" MaxHeight="42"
+                             TextTrimming="CharacterEllipsis" TextWrapping="Wrap" />
+                  <!-- 徽章行：评分（星形 + 数值）+ 分辨率等 chips，小圆角胶囊。 -->
+                  <WrapPanel x:Name="HeroBadgeRow" Orientation="Horizontal" Margin="0,12,0,0"
+                             HorizontalAlignment="Left">
+                    <Border x:Name="HeroRatingPill" Background="{DynamicResource OnImagePillBrush}"
+                            BorderBrush="{DynamicResource OnImageStrokeBrush}" BorderThickness="1"
+                            CornerRadius="6" Padding="8,3" Margin="0,0,8,0"
+                            Visibility="Collapsed">
+                      <StackPanel Orientation="Horizontal">
+                        <!-- 和 mac 一致：星与数字同色（白），11.5；只用胶囊底 + 描边区分。 -->
+                        <TextBlock Text="&#xE735;" FontFamily="{StaticResource IconFont}"
+                                   FontSize="11.5" Foreground="#F2FFFFFF" VerticalAlignment="Center"
+                                   Margin="0,0,5,0" />
+                        <TextBlock x:Name="HeroRating" Text="0.0" FontSize="11.5"
+                                   Foreground="#F2FFFFFF" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </Border>
+                    <ItemsControl x:Name="HeroChips" HorizontalAlignment="Left"
+                                  Visibility="Collapsed">
                     <ItemsControl.ItemsPanel>
                       <ItemsPanelTemplate>
                         <WrapPanel HorizontalAlignment="Left" />
@@ -481,11 +500,7 @@
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
-                  <TextBlock x:Name="HeroOverview" FontSize="13"
-                             Foreground="{DynamicResource OnImageSecondaryBrush}"
-                             HorizontalAlignment="Left"
-                             Margin="0,10,0,0" MaxWidth="560" MaxHeight="44"
-                             TextTrimming="CharacterEllipsis" TextWrapping="Wrap" />
+                  </WrapPanel>
 
                   <!-- 动作按钮：主 = 播放 / 继续观看（墨色胶囊），副 = 详情（玻璃胶囊） -->
                   <StackPanel x:Name="HeroActions" Orientation="Horizontal" Margin="0,20,0,0">
@@ -502,7 +517,6 @@
                             Margin="10,0,0,0" Click="OnHeroDetailClick" Content="详情" FontSize="13.5" />
                   </StackPanel>
                 </StackPanel>
-              </Grid>
 
               <Button x:Name="HeroPrev" Style="{StaticResource HeroArrow}" Content="&#xE76B;"
                       HorizontalAlignment="Left" VerticalAlignment="Center" Margin="16,0,0,0"
@@ -511,9 +525,9 @@
                       HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,16,0"
                       Click="OnHeroNext" />
 
-              <!-- 轮播圆点：右下（mac 同款），让开左下文案 -->
-              <ItemsControl x:Name="HeroDots" HorizontalAlignment="Right"
-                            VerticalAlignment="Bottom" Margin="0,0,22,14">
+              <!-- 轮播圆点：底部水平居中（与参考图一致）。 -->
+              <ItemsControl x:Name="HeroDots" HorizontalAlignment="Center"
+                            VerticalAlignment="Bottom" Margin="0,0,0,18">
                 <ItemsControl.ItemsPanel>
                   <ItemsPanelTemplate>
                     <StackPanel Orientation="Horizontal" />
@@ -528,27 +542,21 @@
             </Grid>
           </Border>
 
+          <!-- 滚动流：与 hero 等高的透明占位；内容块垫不透明页面底色，
+               往上滚就逐渐盖住底层的 hero。 -->
+          <ScrollViewer x:Name="OverviewRoot" VerticalScrollBarVisibility="Hidden"
+                        ScrollChanged="OnOverviewScroll">
+            <StackPanel>
+              <Border x:Name="HeroPlaceholder" Height="480" IsHitTestVisible="False" />
+              <Border Background="{DynamicResource BgBrush}">
           <!-- 内容区 -->
           <StackPanel Margin="32,26,32,44">
 
-            <!-- 我的媒体 -->
+            <!-- 继续观看（参考图：hero 下面第一块） -->
             <Grid Margin="0,0,0,11">
-              <TextBlock Text="我的媒体" Style="{StaticResource SectionTitle}" FontSize="16" />
-              <TextBlock x:Name="LibrariesCount" Style="{StaticResource Caption}"
-                         HorizontalAlignment="Right" VerticalAlignment="Bottom" />
-            </Grid>
-            <ItemsControl x:Name="LibraryCards" ItemTemplate="{StaticResource LibraryTemplate}">
-              <ItemsControl.ItemsPanel>
-                <ItemsPanelTemplate>
-                  <WrapPanel />
-                </ItemsPanelTemplate>
-              </ItemsControl.ItemsPanel>
-            </ItemsControl>
-
-            <!-- 继续观看 -->
-            <Grid Margin="0,10,0,11">
               <TextBlock Text="继续观看" Style="{StaticResource SectionTitle}" FontSize="16" />
-              <TextBlock x:Name="ContinueCount" Style="{StaticResource Caption}"
+              <!-- 计数和 mac 的 SectionTitle trailing 同一档（14），不跟着 Caption 走。 -->
+              <TextBlock x:Name="ContinueCount" Style="{StaticResource Caption}" FontSize="14"
                          HorizontalAlignment="Right" VerticalAlignment="Bottom" />
             </Grid>
             <Grid>
@@ -571,6 +579,31 @@
             <TextBlock x:Name="ContinueEmpty" Text="还没有看到一半的内容。"
                        Style="{StaticResource Caption}" Margin="0,10,0,0" Visibility="Collapsed" />
 
+            <!-- 我的媒体 -->
+            <Grid Margin="0,10,0,11">
+              <TextBlock Text="我的媒体" Style="{StaticResource SectionTitle}" FontSize="16" />
+              <TextBlock x:Name="LibrariesCount" Style="{StaticResource Caption}" FontSize="14"
+                         HorizontalAlignment="Right" VerticalAlignment="Bottom" />
+            </Grid>
+            <!-- 一行横向滚动:超出时悬停出左右箭头(与继续观看同一套 HorizontalRow)。 -->
+            <Grid>
+              <controls:HorizontalRow>
+                <ItemsControl x:Name="LibraryCards" ItemTemplate="{StaticResource LibraryTemplate}">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <StackPanel Orientation="Horizontal" />
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                </ItemsControl>
+              </controls:HorizontalRow>
+              <Button Style="{StaticResource ScrollArrow}" Content="&#xE76B;"
+                      HorizontalAlignment="Left" VerticalAlignment="Top" Margin="2,39,0,0"
+                      Click="OnScrollLeft" />
+              <Button Style="{StaticResource ScrollArrow}" Content="&#xE76C;"
+                      HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,39,2,0"
+                      Click="OnScrollRight" />
+            </Grid>
+
             <!-- 每个媒体库一行 -->
             <ItemsControl x:Name="Sections" ItemTemplate="{StaticResource SectionTemplate}"
                           Margin="0,26,0,0" />
@@ -578,79 +611,10 @@
             <TextBlock x:Name="StatusText" Style="{StaticResource Caption}"
                        Margin="0,16,0,0" TextWrapping="Wrap" />
           </StackPanel>
-        </StackPanel>
-      </ScrollViewer>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
 
-    </Grid>
-
-    <!-- 页内搜索：只在当前服务器里找，不跳全局搜索页 -->
-    <Grid x:Name="SearchPanel" Margin="32,88,32,0" Visibility="Collapsed">
-      <Grid.RowDefinitions>
-        <RowDefinition Height="Auto" />
-        <RowDefinition Height="*" />
-      </Grid.RowDefinitions>
-
-      <Border Background="{DynamicResource GlassPanelBrush}" CornerRadius="12" Padding="16,11"
-              controls:SearchBoxFocus.Enabled="True">
-        <Grid>
-          <TextBlock Text="&#xE721;" FontFamily="{StaticResource IconFont}" FontSize="14"
-                     Foreground="{DynamicResource FaintBrush}" VerticalAlignment="Center" />
-          <TextBox x:Name="InlineSearchBox" TextChanged="OnInlineSearchTextChanged"
-                   Style="{StaticResource SearchBoxInput}" Padding="0"
-                   FontSize="14" Margin="30,0,8,0" CaretBrush="{DynamicResource AccentInkBrush}" />
-          <TextBlock x:Name="InlineSearchPlaceholder" Text="搜索"
-                     Foreground="{DynamicResource FaintBrush}" FontSize="14"
-                     Margin="31,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" />
-        </Grid>
-      </Border>
-
-      <Grid Grid.Row="1">
-        <StackPanel x:Name="InlineSearchEmpty" HorizontalAlignment="Center"
-                    VerticalAlignment="Center" Margin="0,0,0,60">
-          <TextBlock Text="&#xE721;" Style="{StaticResource EmptyIcon}" />
-          <TextBlock x:Name="InlineSearchEmptyTitle" Text="搜索此服务器中的内容"
-                     Style="{StaticResource EmptyText}" FontSize="14" />
-          <TextBlock x:Name="InlineSearchEmptyHint" Text="输入片名、剧名或关键词"
-                     Style="{StaticResource EmptyText}" FontSize="12.5" Margin="0,6,0,0"
-                     Foreground="{DynamicResource FaintBrush}" />
-        </StackPanel>
-
-        <ScrollViewer x:Name="InlineSearchScroll" VerticalScrollBarVisibility="Hidden"
-                      Margin="0,16,0,0" Visibility="Collapsed">
-          <StackPanel Margin="0,0,0,32">
-            <TextBlock x:Name="InlineSearchStatus" Style="{StaticResource Caption}"
-                       Margin="0,0,0,12" />
-            <controls:PosterGrid x:Name="InlineSearchResults"
-                                 ItemTemplate="{StaticResource PosterTemplate}" />
-          </StackPanel>
-        </ScrollViewer>
-      </Grid>
-    </Grid>
-
-    <!-- 收藏 -->
-    <Grid x:Name="FavoriteRoot" Margin="32,88,32,0" Visibility="Collapsed">
-      <Grid.RowDefinitions>
-        <RowDefinition Height="Auto" />
-        <RowDefinition Height="*" />
-      </Grid.RowDefinitions>
-
-      <TextBlock x:Name="FavoriteCountText" Text="收藏" Style="{StaticResource PageTitle}"
-                 FontSize="21" VerticalAlignment="Center" />
-
-      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,18,0,0">
-        <controls:PosterGrid x:Name="FavoriteResults"
-                             ItemTemplate="{StaticResource PosterTemplate}" />
-      </ScrollViewer>
-
-      <StackPanel x:Name="FavoriteEmpty" Grid.Row="1" HorizontalAlignment="Center"
-                  VerticalAlignment="Center" Margin="0,0,0,80" Visibility="Collapsed">
-        <TextBlock Text="&#xE734;" Style="{StaticResource EmptyIcon}" />
-        <TextBlock x:Name="FavoriteEmptyTitle" Text="还没有收藏"
-                   Style="{StaticResource EmptyText}" FontSize="14" />
-        <TextBlock x:Name="FavoriteEmptyHint" Text="收藏的影片会集中在这里"
-                   Style="{StaticResource EmptyText}" FontSize="12.5" Margin="0,6,0,0"
-                   Foreground="{DynamicResource FaintBrush}" />
-      </StackPanel>
     </Grid>
 
     <!-- 媒体库内容（原网格视图）。顶部 12：ContentFrame 已从顶栏（52）
@@ -834,7 +798,8 @@
                       </Border>
                     </Grid>
                   </Border>
-                  <TextBlock Text="{Binding Title}" FontSize="13.5" Margin="1,9,0,0"
+                  <!-- 卡片标题一律 14（core TypeScale.card），不随字数变化。 -->
+        <TextBlock Text="{Binding Title}" FontSize="14" Margin="1,9,0,0"
                              Width="{Binding CardWidth, RelativeSource={RelativeSource AncestorType=controls:PosterGrid}}"
                              Foreground="{DynamicResource TextBrush}"
                              TextTrimming="CharacterEllipsis" />
@@ -863,23 +828,9 @@
               IsHitTestVisible="False" Opacity="0"
               Background="{DynamicResource TopBarScrimStrongBrush}" />
 
-      <Grid Height="72" x:Name="TopBar" Margin="32,0,32,0" VerticalAlignment="Top">
-
-        <Border Style="{StaticResource SegmentGroup}" HorizontalAlignment="Center"
-                VerticalAlignment="Center" Background="{DynamicResource GlassPanelBrush}"
-                BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1">
-          <StackPanel Orientation="Horizontal">
-            <RadioButton x:Name="MediaSegment" Content="媒体" GroupName="LibraryTab"
-                         Style="{StaticResource SegmentItem}" IsChecked="True"
-                         Checked="OnTabChanged" />
-            <RadioButton x:Name="SearchSegment" Content="搜索" GroupName="LibraryTab"
-                         Style="{StaticResource SegmentItem}" Margin="2,0,0,0"
-                         Checked="OnTabChanged" />
-            <RadioButton x:Name="FavoriteSegment" Content="收藏" GroupName="LibraryTab"
-                         Style="{StaticResource SegmentItem}" Margin="2,0,0,0"
-                         Checked="OnTabChanged" />
-          </StackPanel>
-        </Border>
-      </Grid>
+      <!-- 顶栏去掉「媒体 / 搜索 / 收藏」分段：和 macOS 对齐，
+           搜索走全局搜索框、收藏在「记录」页，侧栏已经能到，
+           hero 上再放一排重复入口既挡画面也容易和侧栏语义冲突。 -->
+      <Grid Height="72" x:Name="TopBar" Margin="32,0,32,0" VerticalAlignment="Top" />
   </Grid>
 </Page>

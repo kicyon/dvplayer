@@ -170,6 +170,10 @@ pub struct PlayRecord {
     pub episode_number: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poster_path: Option<String>,
+    /// 同一条记录的横版剧照（继续观看卡用，三端同图源）。
+    /// 桌面端（mac / Windows）与 Android 都按这个字段取图，不再各猜一张。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backdrop_path: Option<String>,
     pub position_seconds: u64,
     pub duration_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]

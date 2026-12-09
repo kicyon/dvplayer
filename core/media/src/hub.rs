@@ -993,6 +993,9 @@ impl MediaHub {
                 record.parent_id = qualify_opt(&entry.id, record.parent_id);
                 record.series_id = qualify_opt(&entry.id, record.series_id);
                 record.poster_path = qualify_opt(&entry.id, record.poster_path);
+                // 横版剧照和海报一样要带源前缀，否则 image_source 在路由处失败，
+                // 继续观看卡只剩渐变占位（2026-12-09 实测）。
+                record.backdrop_path = qualify_opt(&entry.id, record.backdrop_path);
                 record
             },
         )?;
@@ -1857,6 +1860,7 @@ mod tests {
                 season_number: None,
                 episode_number: None,
                 poster_path: Some("/p.webp".into()),
+                backdrop_path: Some("/b.webp".into()),
                 position_seconds: 10,
                 duration_seconds: 100,
                 last_played: Some(last),
@@ -2450,6 +2454,10 @@ mod tests {
         assert_eq!(records[1].item_id, "a:9");
         assert_eq!(records[0].series_id.as_deref(), Some("b:9"));
         assert_eq!(records[1].series_id.as_deref(), Some("a:9"));
+        // 横版剧照和海报一样要带源前缀：不带的话取图会在路由处失败，
+        // 继续观看卡只剩占位（2026-12-09 Windows 实测）。
+        assert_eq!(records[0].backdrop_path.as_deref(), Some("b:/b.webp"));
+        assert_eq!(records[1].backdrop_path.as_deref(), Some("a:/b.webp"));
     }
 
     #[test]
@@ -2489,6 +2497,9 @@ mod tests {
             while !stop_server.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
+                        // BSD/macOS accept() inherits O_NONBLOCK from the listener;
+                        // Linux does not. Writes need a blocking socket.
+                        socket.set_nonblocking(false).unwrap();
                         socket
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();

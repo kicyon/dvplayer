@@ -59,6 +59,19 @@ char *dv_hub_image_source(const DVHub handle, const char *path);
 char *dv_hub_image_source_w(const DVHub handle, const char *path, int32_t width);
 char *dv_version(void);
 
+/* 三端共享的界面规格（尺寸 + 五级字号），JSON：
+ * {"ok":true,"data":{"metrics":{...},"type_scale":{...}}}
+ * 各端启动时读一次；别把卡宽 / 字号抄进各自源码。调用方负责 dv_string_free。 */
+char *dv_ui_layout(void);
+
+/* 一个源的全部线路（类型 / 协议 / 主机 / 端口 / 当前线路），config 是
+   SourceConfig 的 JSON。不联网。 */
+char *dv_lines_inspect(const char *config);
+
+/* 逐条测速（TCP 建连），返回 reachable / latencyMs / best。阻塞调用。
+   timeout_ms <= 0 用默认 4000ms。 */
+char *dv_lines_probe(const char *config, int32_t timeout_ms);
+
 /// 注入客户端标识（设备名 / 应用版本），各端启动时调一次；空串用编译期兜底。
 void dv_set_client_info(const char *device, const char *version);
 

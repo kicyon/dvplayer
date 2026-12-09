@@ -26,6 +26,15 @@ on:
   push:
     tags:
       - 'v*'
+  # PR 触发只跑「WPF 外壳编译 + CollageTests」这一小段，不编 mpv、不打包：
+  # Windows 侧改动以前完全没有 CI 把关（本地也没有 dotnet），XAML / C# 的
+  # 编译错误要到打包阶段才暴露。完整出包仍然只在手动 / tag 时跑。
+  pull_request:
+    paths:
+      - 'apps/windows/**'
+      - 'core/**'
+      - 'scripts/**'
+      - '.github/workflows/windows.yml'
 
 # softprops/action-gh-release 要写 Release；仓库默认 token 可能只有只读权限，
 # 显式声明，别等附产物时才 403。
@@ -38,8 +47,56 @@ permissions:
 # 重跑会编出不同的包。换版本时在真机上重跑一遍 DV P7 FEL 自检。
 
 jobs:
+  # PR 只验证 Windows 外壳能编译、纯逻辑测试能过：不装 MSYS2、不编 mpv、
+  # 不打包。装 Rust 核心 dll 也不是必须的（DvPlayer.csproj 只警告缺失），
+  # 所以这一段几分钟内就能出结果。
+  shell-check:
+    name: WPF 编译 + CollageTests
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 装 .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: 准备 NuGet 本地源目录（git 里没有，见 apps/windows/NuGet.config 注释）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # NuGet.config 里有个本地源 packages\（打包机用它躲 nuget.org 超时）。
+          # 仓库里没有这个目录，先建空的，免得 restore 报源不存在。
+          New-Item -ItemType Directory -Force apps\windows\packages | Out-Null
+
+      - name: 编译 WPF 外壳（DvPlayer）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build apps\windows\DvPlayer\DvPlayer.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'DvPlayer 编译失败' }
+
+      - name: 编译 WPF 外壳（DvPlayer.Windows）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build apps\windows\DvPlayer.Windows\DvPlayer.Windows.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'DvPlayer.Windows 编译失败' }
+
+      - name: 跑 CollageTests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet run --project apps\windows\DvPlayer.CollageTests -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'CollageTests 失败' }
+
   build:
     name: Windows x64
+    # PR 触发时只跑上面的 shell-check；手动 / tag 才出完整安装包。
+    if: github.event_name != 'pull_request'
     runs-on: windows-2025
     # 自建 mpv 的冷缓存要现编 FFmpeg + mpv（4 核 runner 约 40-50 分钟），
     # 和 macos.yml 一样给到 180 分钟；缓存命中时整轮 10 分钟以内。

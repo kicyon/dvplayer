@@ -623,6 +623,18 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 读一个源的线路信息（类型 / 地址 / 当前）；不联网。
+    func inspectLines(_ config: SourceConfig) async -> [LineInfo] {
+        guard let core else { return [] }
+        return (try? await core.inspectLines(config)) ?? []
+    }
+
+    /// 逐条测速；失败返回 nil，界面显示「不可达」而不是弹错。
+    func probeLines(_ config: SourceConfig) async -> LineProbeReport? {
+        guard let core else { return nil }
+        return try? await core.probeLines(config)
+    }
+
     /// 手动切换某个源的线路：写回设置后整轮重连（当前播放不受影响）。
     func switchLine(_ id: String, to line: String) async {
         let target = line.trimmingCharacters(in: .whitespaces)
@@ -727,13 +739,16 @@ final class AppState: ObservableObject {
 
     // MARK: - 源管理
 
-    func saveSource(_ incoming: SourceConfig) async {
+    func saveSource(_ incoming: SourceConfig, collage: LibraryCollageOptions? = nil) async {
         var config = incoming
         // 本地 / 文件协议源一定要有 data_dir，否则进度只活在内存里。
         if (config.kind == "local" || MountSources.isMount(config.kind)),
            (config.dataDir ?? "").isEmpty {
             config.dataDir = AppSettings.directory.path
         }
+        let previous = settings.sources.first(where: { $0.id == config.id })
+        let previousCollage = settings.libraryCollages[config.id] ?? LibraryCollageOptions()
+        let appearanceOnly = previous == config && collage.map { $0 != previousCollage } == true
 
         // 地址或协议改了：旧挂载点先卸，connectAll 会按新地址重挂。
         if let old = settings.sources.first(where: { $0.id == config.id }),
@@ -748,16 +763,20 @@ final class AppState: ObservableObject {
         }
 
         settings.lastSourceId = config.id
+        if let collage { settings.libraryCollages[config.id] = collage }
         settings.save()
+        await LibraryCoverStore.shared.invalidate(sourceID: config.id)
 
         // 重连放后台：某个源登录特别慢（或干脆不返回）时，不能让
         // 「保存」按钮一直卡在「保存中…」，也不能把表单关不上。
-        Task { await connectAll() }
+        if !appearanceOnly { Task { await connectAll() } }
     }
 
     func removeSource(_ id: String) async {
         await releaseMount(id)
         settings.sources.removeAll { $0.id == id }
+        settings.libraryCollages[id] = nil
+        await LibraryCoverStore.shared.invalidate(sourceID: id)
         if settings.lastSourceId == id {
             settings.lastSourceId = settings.sources.first?.id
         }

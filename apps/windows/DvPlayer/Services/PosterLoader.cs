@@ -56,6 +56,7 @@ public static class PosterLoader
     private static readonly LinkedList<string> MemoryOrder = new();
     private static readonly Dictionary<string, Task<BitmapSource?>> Pending = new();
     private static readonly object Gate = new();
+    private static readonly SemaphoreSlim LibraryArtworkSlots = new(6, 6);
 
     /// <summary>
     /// 界面 DPI 比例（1 = 100%）。调用方传的是 DIP 宽度，实际解码 / 服务端
@@ -233,6 +234,10 @@ public static class PosterLoader
     /// 实际请求按 <see cref="DpiScale"/> 换成物理像素。
     /// </summary>
     public static Task<BitmapSource?> LoadAsync(string? posterPath, int width = 400)
+        => LoadScopedAsync(posterPath, width, AppServices.Instance.Core, null);
+
+    internal static Task<BitmapSource?> LoadScopedAsync(
+        string? posterPath, int width, MediaCore? core, string? cacheScope)
     {
         if (string.IsNullOrWhiteSpace(posterPath))
         {
@@ -243,7 +248,7 @@ public static class PosterLoader
 
         var scale = Math.Clamp(DpiScale, 0.5, 4);
         var pixels = Math.Max(1, (int)Math.Round(width * scale));
-        var key = $"{pixels}:{posterPath}";
+        var key = $"{cacheScope}:{pixels}:{posterPath}";
 
         lock (Gate)
         {
@@ -257,17 +262,19 @@ public static class PosterLoader
                 return running;
             }
 
-            var task = Task.Run(() => LoadCoreAsync(posterPath, key, pixels));
+            var task = Task.Run(() => LoadCoreAsync(posterPath, key, pixels, core, cacheScope));
             Pending[key] = task;
             return task;
         }
     }
 
-    private static async Task<BitmapSource?> LoadCoreAsync(string posterPath, string key, int width)
+    private static async Task<BitmapSource?> LoadCoreAsync(
+        string posterPath, string key, int width, MediaCore? core, string? cacheScope)
     {
+        var limited = cacheScope is not null;
+        if (limited) await LibraryArtworkSlots.WaitAsync().ConfigureAwait(false);
         try
         {
-            var core = AppServices.Instance.Core;
             if (core is null)
             {
                 return null;
@@ -294,9 +301,16 @@ public static class PosterLoader
                         Trace.Write($"poster local bad url {source.Data.Url}");
                         return null;
                     }
-                    var localBytes = await File.ReadAllBytesAsync(localPath)
-                        .ConfigureAwait(false);
-                    var localBitmap = Decode(localBytes, width);
+                    byte[] localBytes;
+                    if (cacheScope is not null)
+                    {
+                        await using var fileStream = File.OpenRead(localPath);
+                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                        localBytes = await LibraryCollagePolicy.ReadBoundedAsync(
+                            fileStream, LibraryCollagePolicy.MaxImageBytes, timeout.Token).ConfigureAwait(false);
+                    }
+                    else localBytes = await File.ReadAllBytesAsync(localPath).ConfigureAwait(false);
+                    var localBitmap = Decode(localBytes, width, cacheScope is null ? 0 : 1440);
                     if (localBitmap is not null)
                     {
                         Remember(key, localBitmap);
@@ -314,7 +328,10 @@ public static class PosterLoader
                 }
             }
 
-            var file = Path.Combine(CacheDir, Hash(source.Data.Url) + ".img");
+            var diskKey = cacheScope is null ? source.Data.Url
+                : System.Text.Json.JsonSerializer.Serialize(new object?[]
+                    { cacheScope, source.Data.Url, source.Data.Headers, source.Data.Proxy });
+            var file = Path.Combine(CacheDir, Hash(diskKey) + ".img");
             byte[] bytes;
             var fileGate = GateFor(file);
             await fileGate.WaitAsync().ConfigureAwait(false);
@@ -322,7 +339,14 @@ public static class PosterLoader
             {
                 if (File.Exists(file))
                 {
-                    bytes = await File.ReadAllBytesAsync(file).ConfigureAwait(false);
+                    if (cacheScope is not null)
+                    {
+                        await using var cachedStream = File.OpenRead(file);
+                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                        bytes = await LibraryCollagePolicy.ReadBoundedAsync(
+                            cachedStream, LibraryCollagePolicy.MaxImageBytes, timeout.Token).ConfigureAwait(false);
+                    }
+                    else bytes = await File.ReadAllBytesAsync(file).ConfigureAwait(false);
                 }
                 else
                 {
@@ -332,15 +356,24 @@ public static class PosterLoader
                         request.Headers.TryAddWithoutValidation(header.Name, header.Value);
                     }
 
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                     using var response = await ClientFor(source.Data.Proxy)
-                        .SendAsync(request).ConfigureAwait(false);
+                        .SendAsync(request, cacheScope is null ? HttpCompletionOption.ResponseContentRead
+                            : HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
                     if (!response.IsSuccessStatusCode)
                     {
                         Trace.Write($"poster http {(int)response.StatusCode} {posterPath}");
                         return null;
                     }
 
-                    bytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                    if (cacheScope is not null)
+                    {
+                        if (response.Content.Headers.ContentLength > LibraryCollagePolicy.MaxImageBytes) return null;
+                        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+                        bytes = await LibraryCollagePolicy.ReadBoundedAsync(
+                            stream, LibraryCollagePolicy.MaxImageBytes, timeout.Token).ConfigureAwait(false);
+                    }
+                    else bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
 
                     // 原子写：半截文件会被下一次 File.Exists 当成有效图，
                     // 解码失败后这张海报就永久空白。
@@ -354,7 +387,7 @@ public static class PosterLoader
                 fileGate.Release();
             }
 
-            var bitmap = Decode(bytes, width);
+            var bitmap = Decode(bytes, width, cacheScope is null ? 0 : 1440);
             if (bitmap is null)
             {
                 // 坏缓存（半截 / 不支持的格式）删掉，下次重新下载。
@@ -375,6 +408,7 @@ public static class PosterLoader
         }
         finally
         {
+            if (limited) LibraryArtworkSlots.Release();
             lock (Gate)
             {
                 Pending.Remove(key);
@@ -405,17 +439,18 @@ public static class PosterLoader
         return ("//" + rest).Replace('/', Path.DirectorySeparatorChar);
     }
 
-    private static BitmapSource? Decode(byte[] bytes, int width)
+    private static BitmapSource? Decode(byte[] bytes, int width, int maxHeight = 0)
     {
         try
         {
             // 原图比要求的小时不要放大解码：先糊一次再缩回去只会更软。
             int natural;
+            int naturalHeight;
             using (var probe = new MemoryStream(bytes))
             {
-                natural = BitmapFrame
-                    .Create(probe, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None)
-                    .PixelWidth;
+                var frame = BitmapFrame.Create(probe, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+                natural = frame.PixelWidth;
+                naturalHeight = frame.PixelHeight;
             }
 
             using var stream = new MemoryStream(bytes);
@@ -424,6 +459,12 @@ public static class PosterLoader
             image.CacheOption = BitmapCacheOption.OnLoad;
             image.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
             image.DecodePixelWidth = Math.Min(width, natural);
+            if (maxHeight > 0)
+            {
+                var scale = Math.Min(1, Math.Min((double)width / natural, (double)maxHeight / naturalHeight));
+                image.DecodePixelWidth = Math.Max(1, (int)(natural * scale));
+                image.DecodePixelHeight = Math.Max(1, (int)(naturalHeight * scale));
+            }
             image.StreamSource = stream;
             image.EndInit();
             image.Freeze();

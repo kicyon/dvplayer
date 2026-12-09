@@ -1,0 +1,73 @@
+package com.dvplayer.ui.phone.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LibraryCollageOptionsTest {
+    @Test
+    fun `collage is on by default and unknown styles fall back safely`() {
+        // 参考图 ref-my-media-collections.png 就是这个样式：默认开启，
+        // 关闭需要用户在设置里显式关掉（存 false）。
+        assertTrue(LibraryCollageOptions().enabled)
+        assertEquals(LibraryCollageStyle.Slice, LibraryCollageOptions().style)
+        assertEquals(LibraryCollageStyle.Slice, LibraryCollageStyle.fromStored(null))
+        assertEquals(LibraryCollageStyle.Slice, LibraryCollageStyle.fromStored("unsupported"))
+        assertEquals(LibraryCollageStyle.Tilt, LibraryCollageStyle.fromStored("tilt"))
+    }
+
+    @Test
+    fun `cover cache separates servers style content and connection generations`() {
+        val original = LibraryCoverKey("one", "movies", "电影", LibraryCollageStyle.Slice, listOf("poster"), 1, 0)
+        for (changed in listOf(
+            original.copy(sourceId = "two"),
+            original.copy(libraryId = "shows"),
+            original.copy(title = "新电影"),
+            original.copy(style = LibraryCollageStyle.Tilt),
+            original.copy(arts = listOf("new-poster")),
+            original.copy(revision = 2),
+            original.copy(refreshGeneration = 1),
+        )) {
+            assertNotEquals(original, changed)
+        }
+        assertEquals(original, original.copy())
+    }
+
+    @Test
+    fun `poster sampling is bounded distinct and preserves order`() {
+        assertEquals(emptyList<String>(), collageArtPaths(listOf("", " ")))
+        assertEquals(listOf("one"), collageArtPaths(listOf("one", "one")))
+        assertEquals((1..8).map { "$it" }, collageArtPaths(listOf(" ", "1") + (1..100).map { "$it" }))
+    }
+
+    @Test
+    fun `only a known server suffix is removed from the library name`() {
+        assertEquals("电影", libraryCoverTitle("电影 · Living Room", listOf("living room")))
+        assertEquals("电影 · 导演版", libraryCoverTitle("电影 · 导演版", listOf("Living Room")))
+        assertEquals("电影", libraryCoverTitle("电影", emptyList()))
+    }
+
+    @Test
+    fun `title fitting keeps surrogate pairs and combining characters intact`() {
+        val measure: (String) -> Float = { it.codePointCount(0, it.length).toFloat() }
+        assertEquals("电影", ellipsizeLibraryTitle("电影", 2f, measure))
+        assertEquals("🍿…", ellipsizeLibraryTitle("🍿电影", 2f, measure))
+        assertEquals("…", ellipsizeLibraryTitle("e\u0301abc", 2f, measure))
+        assertEquals("e\u0301…", ellipsizeLibraryTitle("e\u0301abc", 3f, measure))
+        assertEquals("", ellipsizeLibraryTitle("电影", 0f, measure))
+        assertEquals("", ellipsizeLibraryTitle("电影", 0.5f, measure))
+    }
+
+    @Test
+    fun `long titles are fitted with bounded measurement work`() {
+        var measurements = 0
+        val shown = ellipsizeLibraryTitle("电影".repeat(5000), 20f) {
+            measurements++
+            it.length.toFloat()
+        }
+        assertEquals(20, shown.length)
+        assertTrue(shown.endsWith("…"))
+        assertTrue(measurements < 20)
+    }
+}

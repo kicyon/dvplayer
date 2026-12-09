@@ -2280,26 +2280,38 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(400);
             }
 
-            // --inline-search <关键词>：截图时停在页内搜索结果。
+            // --inline-search <关键词>：截图时停在全局搜索结果。
+            // 「媒体 / 搜索 / 收藏」分段已随 #19 改版移除：搜索走顶栏搜索框
+            // （回填 → 防抖 → 切搜索页），这里直接喂给搜索页，不走防抖。
             var inlineQuery = ArgumentAfter("--inline-search");
-            if (inlineQuery is not null && ContentFrame.Content is LibrariesPage searchShot)
+            if (inlineQuery is not null)
             {
-                searchShot.ShowInlineSearchForShot(inlineQuery);
-                await Task.Delay(6000);
+                SetGlobalSearchText(inlineQuery);
+                if (ContentFrame.Content is SearchPage inlineSearch)
+                {
+                    inlineSearch.ApplyExternalQuery(inlineQuery);
+                }
+                else
+                {
+                    SelectNav("search");
+                    await Task.Delay(6000);
+                }
             }
 
-            // --favorites：截图时停在「收藏」分段，检查空态和顶栏。
+            // --favorites：截图时停在「收藏」。收藏分段在「记录」页
+            // （LibrariesPage 顶栏分段已移除），先导航过去。
             if (Environment.GetCommandLineArgs().Contains("--favorites"))
             {
-                if (ContentFrame.Content is LibrariesPage favPage)
+                if (ContentFrame.Content is not RecordsPage favPage)
                 {
-                    // 等真正的收藏请求回来再截：以前只等 600ms，慢源会截到空白。
-                    await favPage.ShowFavoritesForShotAsync().ConfigureAwait(true);
-                    await Task.Delay(600);
+                    SelectNav("records");
+                    await Task.Delay(1500);
+                    favPage = ContentFrame.Content as RecordsPage;
                 }
-                else if (ContentFrame.Content is RecordsPage recordsPage)
+
+                if (favPage is not null)
                 {
-                    recordsPage.ShowFavoritesForShot();
+                    favPage.ShowFavoritesForShot();
                     await Task.Delay(3000);
                 }
             }

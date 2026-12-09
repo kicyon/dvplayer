@@ -81,6 +81,26 @@ object DvCore {
         else CoreJson.format.encodeToString(ListSerializer(HttpHeader.serializer()), headers)
         return decodeEnvelopeOrNull(Native.probeDovi(url, headersJson, proxy.ifEmpty { null }))
     }
+
+    /**
+     * 一个源的全部线路：类型 / 协议 / 主机 / 端口 / 当前线路。不联网。
+     *
+     * 阻塞调用；界面在 IO 线程调。
+     */
+    fun inspectLines(config: SourceConfig): List<LineInfo> {
+        val json = CoreJson.format.encodeToString(SourceConfig.serializer(), config)
+        return decodeEnvelope<LineInfoList>(Native.linesInspect(json)).lines
+    }
+
+    /**
+     * 逐条测速（TCP 建连），返回可达性、延迟和最快线路。
+     *
+     * 阻塞调用，最长约 [timeoutMs]；界面在 IO 线程调。
+     */
+    fun probeLines(config: SourceConfig, timeoutMs: Int = 4000): LineProbeReport {
+        val json = CoreJson.format.encodeToString(SourceConfig.serializer(), config)
+        return decodeEnvelope(Native.linesProbe(json, timeoutMs))
+    }
 }
 
 /**

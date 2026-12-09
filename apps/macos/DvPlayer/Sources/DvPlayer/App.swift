@@ -32,6 +32,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Emby / Jellyfin 认证头要带设备名和应用版本：建源之前注入。
         Core.setClientInfo()
+        LibraryCoverStore.registerFonts()
+
+        // 离线自检：渲一张库封面写盘就退出（构图回归用，不影响正常启动）。
+        if let out = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST"],
+           let paths = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST_IMAGES"]?
+               .split(separator: ",").map(String.init) {
+            let style = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST_STYLE"] ?? "slice"
+            let title = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST_TITLE"] ?? "电影"
+            _ = LibraryCoverStore.renderTest(imagePaths: paths, title: title,
+                                             style: style, to: out)
+            NSApp.terminate(nil)
+            return
+        }
         // 外观：设置里的三选一；截图自检时 DVPLAYER_APPEARANCE 覆盖这一次运行。
         (Appearance.fromEnvironment ?? .current).apply()
         Appearance.scheduleSwitchFromEnvironment()
@@ -508,7 +521,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? await Task.sleep(nanoseconds: UInt64(extra * 1_000_000_000))
             }
 
-            Self.capture(to: shot)
+            if env["DVPLAYER_SHOT_PLAYER"] == "1",
+               let player = PlayerLauncher.shared.window {
+                Self.capture(to: shot, window: player)
+            } else {
+                Self.capture(to: shot)
+            }
+
+            // 截图巡检：`DVPLAYER_SHOT_POPOVER=1` 在真实点击打开浮层后，
+            // 单独把 popover 窗口截下来（诊断尺寸 / 内容是否被裁）。
+            // `DVPLAYER_SHOT_POPOVER_DELAY=<秒>` 控制点击后等多久再截。
+            if env["DVPLAYER_SHOT_POPOVER"] == "1" {
+                let delay = Double(env["DVPLAYER_SHOT_POPOVER_DELAY"] ?? "") ?? 0.8
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, delay) * 1_000_000_000))
+                let windows = NSApp.windows.filter { $0.isVisible && $0.contentView != nil }
+                for window in windows {
+                    NSLog("[Shot] window \"%@\" %.0fx%.0f", window.title,
+                          window.frame.width, window.frame.height)
+                }
+                let main = windows.max {
+                    $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+                }
+                if let popover = windows.filter({ $0 !== main }).min(by: {
+                    $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+                }) {
+                    let ext = (shot as NSString).pathExtension
+                    let base = (shot as NSString).deletingPathExtension
+                    let suffix = ext.isEmpty ? "-popover" : "-popover.\(ext)"
+                    Self.capture(to: base + suffix, window: popover)
+                }
+            }
+
+            // 截图巡检：`DVPLAYER_SHOT_LINES=1` 截完主窗口后打开线路选择器，
+            // 再把 popover 窗口单独截一张（浮层不在主窗口图层里）。
+            if env["DVPLAYER_SHOT_LINES"] == "1" {
+                NotificationCenter.default.post(name: .dvOpenLinePicker, object: nil)
+                try? await Task.sleep(nanoseconds: 5_500_000_000)
+                let main = NSApp.windows
+                    .filter { $0.isVisible && $0.contentView != nil }
+                    .max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+                if let popover = NSApp.windows.first(where: {
+                    $0 !== main && $0.isVisible && $0.contentView != nil
+                }) {
+                    let ext = (shot as NSString).pathExtension
+                    let base = (shot as NSString).deletingPathExtension
+                    let suffix = ext.isEmpty ? "-lines" : "-lines.\(ext)"
+                    Self.capture(to: base + suffix, window: popover)
+                }
+            }
 
             // 截图巡检：`DVPLAYER_SHOT_SHEET=1` 再截一张附着的 sheet
             // （选源框、确认框这类浮层不在主窗口的图层里）。
@@ -1337,7 +1397,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `DVPLAYER_SHOT_SCALE=2`。
     @MainActor
     static func capture(to path: String, window only: NSWindow? = nil) {
-        guard let window = only ?? NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }),
+        let visible = NSApp.windows.filter { $0.isVisible && $0.contentView != nil }
+        guard let window = only ?? visible.max(by: {
+                  $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+              }),
               let view = window.contentView else {
             NSLog("[DvPlayer] 截图失败：找不到窗口")
             return

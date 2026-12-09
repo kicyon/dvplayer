@@ -19,10 +19,24 @@ object Native {
     /// JNI 自检：证明 jniLibs 打包与 `System.loadLibrary` 这条链是通的。
     external fun version(): String
 
+    /// 三端共享的界面规格（尺寸 + 五级字号），转发到核心 `dv_ui_layout`。
+    ///
+    /// 启动时读一次；卡宽 / 字号一律取这里的值，别在 Compose 里另写一份。
+    external fun uiLayout(): String
+
     /// 启动时注入客户端标识（设备名 / 应用版本），转发到核心 `dv_set_client_info`。
     ///
     /// 各端在创建任何媒体源之前调一次；空串表示该项用编译期兜底。
     external fun setClientInfo(device: String, version: String)
+
+    // —— 线路（多地址） ——
+    // 类型 / 协议 / 端口 / 测速都在核心算，这里只转发 JSON。
+
+    /// 一个源的全部线路（类型 / 地址 / 当前），不联网。
+    external fun linesInspect(config: String): String
+
+    /// 逐条测速（TCP 建连），阻塞调用；`timeoutMs <= 0` 用默认 4000。
+    external fun linesProbe(config: String, timeoutMs: Int): String
 
     // —— 单源 ——
     external fun sourceKinds(): String
@@ -132,10 +146,17 @@ object Native {
     external fun coreVersion(): String
 
     // —— Plex 网页登录 ——
-    // 没有账号密码：授权只能在 Plex 官方页面完成。核心持有 PIN 流程，
-    // 这里只转发；返回的 JSON 由 [PlexLogin] 解析。
+    //
+    // Plex 没有「用户名 + 密码」接口：授权只能在 Plex 官方页面完成。核心持有
+    // PIN 流程，这里只转发；返回的 JSON 由 [PlexLogin] 解析。
+
+    /// 开始登录。`config` 是 `{"deviceName":"…"}`。
     external fun plexLoginStart(config: String): String
+
+    /// 轮询一次登录状态。
     external fun plexLoginPoll(session: String): String
+
+    /// 放弃会话（关掉登录界面时调），幂等。
     external fun plexLoginCancel(session: String): String
 }
 

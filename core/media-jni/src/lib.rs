@@ -95,6 +95,33 @@ pub extern "system" fn Java_com_dvplayer_core_Native_sourceKinds<'l>(
     unsafe { take(&mut env, core::dv_source_kinds()) }
 }
 
+/// `com.dvplayer.core.Native.linesInspect(config)`
+///
+/// 线路列表（类型 / 协议 / 主机 / 端口 / 当前），不联网。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_linesInspect<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+) -> jstring {
+    let json = read(&mut env, &config);
+    unsafe { take(&mut env, core::dv_lines_inspect(cstr(&json))) }
+}
+
+/// `com.dvplayer.core.Native.linesProbe(config, timeoutMs)`
+///
+/// 逐条测速；阻塞调用，Kotlin 侧放 IO 线程。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_linesProbe<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+    timeout_ms: jint,
+) -> jstring {
+    let json = read(&mut env, &config);
+    unsafe { take(&mut env, core::dv_lines_probe(cstr(&json), timeout_ms)) }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_dvplayer_core_Native_sourceCreate<'l>(
     mut env: JNIEnv<'l>,
@@ -806,3 +833,14 @@ pub extern "system" fn Java_com_dvplayer_core_Native_plexLoginCancel<'l>(
     let value = read(&mut env, &session);
     unsafe { take(&mut env, core::dv_plex_login_cancel(cstr(&value))) }
 }
+
+/// `dv_ui_layout` 的 JNI 版本：三端共享的界面规格（尺寸 + 五级字号）。
+/// Kotlin 侧只在启动时读一次，避免把 300×150 / 16 / 12.5 抄进 UI 代码。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_uiLayout<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+) -> jstring {
+    unsafe { take(&mut env, core::dv_ui_layout()) }
+}
+

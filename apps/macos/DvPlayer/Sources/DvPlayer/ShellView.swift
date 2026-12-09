@@ -23,7 +23,9 @@ struct ShellView: View {
                     .allowsHitTesting(false)
                 VStack(spacing: 0) {
                     // 顶栏是浮层：正文先让出它的高度（详情页没有顶栏，满高）。
-                    if topBarVisible {
+                    // 首页例外：hero 要一直铺到窗口顶（参考图的沉浸感），
+                    // 顶栏自带 scrim，压在大图上照样读得清。
+                    if topBarVisible && state.page != .home {
                         Spacer(minLength: Theme.topBarHeight)
                             .frame(height: Theme.topBarHeight)
                     }

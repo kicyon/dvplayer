@@ -34,10 +34,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -75,6 +75,8 @@ import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.pressScale
 import com.dvplayer.ui.phone.data.SourceAddress
+import com.dvplayer.ui.phone.data.LibraryCollageOptions
+import com.dvplayer.ui.phone.data.LibraryCollageStyle
 import com.dvplayer.ui.phone.data.sourceKindLabel
 import com.dvplayer.ui.phone.ui.DvPill
 import kotlinx.coroutines.Dispatchers
@@ -109,8 +111,9 @@ private val SourceKinds = listOf(
 @Composable
 fun AddSourceSheet(
     onDismiss: () -> Unit,
-    onConfirm: (SourceConfig) -> Unit,
+    onConfirm: (SourceConfig, LibraryCollageOptions) -> Unit,
     initial: SourceConfig? = null,
+    initialCollage: LibraryCollageOptions = LibraryCollageOptions(),
 ) {
     val p = DvTheme.palette
     val editing = initial != null
@@ -147,6 +150,8 @@ fun AddSourceSheet(
     var proxy by remember { mutableStateOf(initial?.proxy.orEmpty()) }
     // 默认沿用旧行为：接受自签名证书（mpv 的 tls-verify=no）。只有 https 源才显示。
     var allowSelfSigned by remember { mutableStateOf(initial?.allowSelfSigned ?: true) }
+    var collage by remember(initial?.id, initialCollage) { mutableStateOf(initialCollage) }
+    var collageStyleExpanded by remember { mutableStateOf(false) }
 
     // Plex 网页登录：会话、返回的服务器、选中项、状态行。
     var plexSession by remember { mutableStateOf<String?>(null) }
@@ -195,18 +200,17 @@ fun AddSourceSheet(
     val addressError = if (isLocal) null else SourceAddress.validate(host, portText)
     // 备用线路同样要能解析；任何一条不合法就不让提交，并就地标出来。
     val lineErrors = extraLines.map { SourceAddress.validate(it.host, it.port) }
-    // Plex 登录后由核心回报服务器名称；表单不强制先取名字。
-    val usesServerName = kind == "plex"
+    // Plex / Emby / Jellyfin 登录后会由核心回报服务器名；无需强迫用户填写占位名称。
+    val usesServerName = kind == "plex" || kind == "emby" || kind == "jellyfin"
     val canSubmit = (name.isNotBlank() || usesServerName) && host.isNotBlank() &&
         addressError == null && lineErrors.all { it == null }
 
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     // 0 = 完全收起，1 = 完全展开。拖动时直接改这个值，面板位置和蒙层透明度都跟着走。
     val progress = remember { Animatable(0f) }
     var sheetHeight by remember { mutableIntStateOf(0) }
     var closing by remember { mutableStateOf(false) }
-
-    val context = androidx.compose.ui.platform.LocalContext.current
 
     /** 按核心给的间隔轮询登录，直到授权 / 过期 / 关闭面板。 */
     fun pollPlex(session: String, firstDelayMs: Int = 2000) {
@@ -275,6 +279,7 @@ fun AddSourceSheet(
     fun dismiss(confirm: SourceConfig? = null) {
         if (closing) return
         closing = true
+        val confirmedCollage = collage
         scope.launch {
             // 和 macOS / Windows 对齐：关掉面板就把进行中的 Plex 登录会话丢掉。
             plexSession?.let { session ->
@@ -282,7 +287,7 @@ fun AddSourceSheet(
                 withContext(Dispatchers.IO) { PlexLogin.cancel(session) }
             }
             progress.animateTo(0f, tween(230, easing = FastOutLinearInEasing))
-            if (confirm != null) onConfirm(confirm) else onDismiss()
+            if (confirm != null) onConfirm(confirm, confirmedCollage) else onDismiss()
         }
     }
 
@@ -726,6 +731,53 @@ fun AddSourceSheet(
                             style = DvType.Micro,
                             color = p.faint,
                         )
+                    }
+                    // 和设置页的开关行同一套版式：左侧主文案 + 说明，右侧控件。
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("为此媒体库生成海报墙", style = DvType.Caption, color = p.text)
+                            Text(
+                                "用库里的海报拼成一张合成封面，替换服务器自带的封面图",
+                                style = DvType.Micro,
+                                color = p.faint,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        DvToggle(collage.enabled) { collage = collage.copy(enabled = it) }
+                    }
+                    if (collage.enabled) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("海报墙风格", style = DvType.Caption, color = p.text)
+                                Text(
+                                    "斜切是横条斜切；斜铺是整屏倾斜铺排",
+                                    style = DvType.Micro,
+                                    color = p.faint,
+                                )
+                            }
+                            Box {
+                                OutlinedButton(onClick = { collageStyleExpanded = true }) {
+                                    Text("${collage.style.label} ▾")
+                                }
+                                DropdownMenu(
+                                    expanded = collageStyleExpanded,
+                                    onDismissRequest = { collageStyleExpanded = false },
+                                ) {
+                                    LibraryCollageStyle.entries.forEach { style ->
+                                        DropdownMenuItem(
+                                            text = { Text(style.label) },
+                                            onClick = {
+                                                collage = collage.copy(style = style)
+                                                collageStyleExpanded = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

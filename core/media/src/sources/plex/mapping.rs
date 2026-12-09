@@ -132,6 +132,7 @@ impl MediaSource for PlexSource {
                 series_title:text(item,"grandparentTitle"), parent_id:identifier(&item["parentRatingKey"]),
                 series_id:identifier(&item["grandparentRatingKey"]), season_number:positive_int(item,"parentIndex"),
                 episode_number:positive_int(item,"index"), poster_path:text(item,"thumb"),
+                backdrop_path:text(item,"art"),
                 position_seconds:number(&item["viewOffset"]).unwrap_or(0) / 1000,
                 duration_seconds:number(&item["duration"]).unwrap_or(0) / 1000,
                 last_played:item["lastViewedAt"].as_i64() })

@@ -77,6 +77,13 @@
     <Resource Include="Assets\DvPlayer-256.png" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="Assets\Fonts\DouyinSansBold.ttf" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\..\assets\fonts\OFL.txt" Link="Assets\Fonts\OFL.txt"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <!-- 服务器图标：飞牛 / Emby / Jellyfin / 本地 / SMB / NFS / WebDAV，
        由 scripts/make-source-icons.py 生成（macOS 打包用仓库里同一份）。 -->
   <ItemGroup>

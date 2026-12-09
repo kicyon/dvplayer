@@ -211,20 +211,23 @@ object DvType {
         letterSpacing = (-0.8).sp,
     )
     val PageTitle = TextStyle(
-        fontSize = 26.sp,
-        lineHeight = 30.sp,
+        // 与 core 的 TypeScale.page (27) 同一档；-1sp 是 Android 字重更粗的补偿。
+        fontSize = 27.sp,
+        lineHeight = 32.sp,
         fontWeight = FontWeight.Bold,
         letterSpacing = (-0.7).sp,
     )
     val SectionTitle = TextStyle(
-        fontSize = 15.sp,
-        lineHeight = 19.sp,
+        // core TypeScale.section = 16
+        fontSize = 16.sp,
+        lineHeight = 20.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = (-0.2).sp,
     )
     val CardTitle = TextStyle(
-        fontSize = 13.sp,
-        lineHeight = 17.sp,
+        // core TypeScale.card = 14
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
         fontWeight = FontWeight.Medium,
     )
     val Body = TextStyle(
@@ -233,13 +236,15 @@ object DvType {
         fontWeight = FontWeight.Normal,
     )
     val Caption = TextStyle(
-        fontSize = 12.sp,
+        // core TypeScale.subtitle / meta = 12.5
+        fontSize = 12.5.sp,
         lineHeight = 16.sp,
         fontWeight = FontWeight.Normal,
     )
     val Micro = TextStyle(
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
+        // core TypeScale.badge = 11.5
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
         fontWeight = FontWeight.Medium,
         letterSpacing = 0.2.sp,
     )

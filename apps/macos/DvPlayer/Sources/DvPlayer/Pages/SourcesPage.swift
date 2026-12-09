@@ -20,6 +20,7 @@ struct SourcesPage: View {
     @State private var proxy = ""
     /// HTTP 服务器源的备用线路：当前地址连不上时按顺序自动试。
     @State private var spareLines: [String] = []
+    @State private var collage = LibraryCollageOptions()
     @State private var saving = false
 
     // —— Plex 网页登录 ——
@@ -39,8 +40,34 @@ struct SourcesPage: View {
     @State private var draggingId: String?
     /// 鼠标停在哪个源上：底色变亮 + 手型光标，提示整张卡片都能点进去。
     @State private var hoveredId: String?
+    /// 正在展开线路选择器的源 id（同一时刻只开一个 popover）。
+    @State private var linePickerId: String?
+    /// 打开前先取好的线路；popover 首帧就按最终行数定高，避免 NSPopover
+    /// 先按「加载中」的短内容定尺寸、之后不再扩展导致内容被裁。
+    @State private var linePickerLines: [LineInfo] = []
 
     private var isEditing: Bool { editing != nil }
+
+    /// 线路选择器的唯一入口：先把线路取回来，再呈现 popover。
+    ///
+    /// 不能先弹出再异步加载：NSPopover 会按「加载中」那一帧的短内容定高，
+    /// 列表到达后窗口高度不一定会跟着长，结果就是内容被裁、无法滚动。
+    private func openLinePicker(_ config: SourceConfig) {
+        Task {
+            let lines = await state.inspectLines(config)
+            linePickerLines = lines
+            linePickerId = config.id
+        }
+    }
+
+    /// 截图巡检：`DVPLAYER_SHOT_LINES=1` 时由 App 发通知，自动开第一个多线路源的
+    /// 线路选择器（和点卡片胶囊走同一个 popover）。
+    private func openLinePickerForScreenshot() {
+        guard linePickerId == nil,
+              let config = state.settings.sources.first(where: { $0.allLines.count > 1 })
+        else { return }
+        openLinePicker(config)
+    }
 
     /// 本地源去掉空行后的路径；其它类型不用。
     private var cleanedFolderPaths: [String] {
@@ -73,8 +100,11 @@ struct SourcesPage: View {
     /// 本地文件夹源：地址是一个目录（或单个视频 / ISO），没有账号密码。
     private var isFolder: Bool { kind == "local" }
 
-    /// Plex 登录后由核心回报服务器名称；表单不强制先取名字。
-    private var usesServerName: Bool { kind == "plex" }
+    /// Plex 登录后由核心回报服务器名称；Emby / Jellyfin 也是如此。
+    /// 留空名称无需阻塞添加或编辑。
+    private var usesServerName: Bool {
+        kind == "plex" || kind == "emby" || kind == "jellyfin"
+    }
 
     /// 卡片上的一行地址：多目录时显示数量 + 第一个路径；多线路时显示线路数。
     private func addressSummary(_ config: SourceConfig) -> String {
@@ -130,12 +160,21 @@ struct SourcesPage: View {
         case "smb", "cifs": return "smb://192.168.1.10/影视"
         case "nfs": return "nfs://192.168.1.10:/volume1/media"
         case "webdav": return "https://192.168.1.10:5006/dav"
+        case "plex": return "http://192.168.1.10:32400"
         default: return "http://192.168.1.10:8005"
         }
     }
 
     private var credentialsLabel: String {
-        kind == "emby" || kind == "jellyfin" ? "用户名（可留空，只用 API Key）" : "用户名"
+        switch kind {
+        case "emby", "jellyfin": return "用户名（可留空，只用 API Key）"
+        case "plex": return "账号（可留空）"
+        default: return "用户名"
+        }
+    }
+
+    private var passwordLabel: String {
+        kind == "plex" ? "X-Plex-Token" : "密码"
     }
 
     private var hint: String {
@@ -249,6 +288,9 @@ struct SourcesPage: View {
                 ) {}
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .dvOpenLinePicker)) { _ in
+            openLinePickerForScreenshot()
+        }
     }
 
     private var header: some View {
@@ -334,33 +376,6 @@ struct SourcesPage: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 2) {
-                    if config.allLines.count > 1 {
-                        Menu {
-                            ForEach(config.allLines, id: \.self) { line in
-                                Button {
-                                    Task { await state.switchLine(config.id, to: line) }
-                                } label: {
-                                    if line == config.base {
-                                        Label(line, systemImage: "checkmark")
-                                    } else {
-                                        Text(line)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "network")
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.muted)
-                                .frame(width: 30, height: 30)
-                                .background(Theme.surfaceHover,
-                                            in: RoundedRectangle(cornerRadius: 9))
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help("切换线路")
-                    }
-
                     Button {
                         beginEdit(config)
                     } label: {
@@ -396,11 +411,17 @@ struct SourcesPage: View {
                 }
             }
 
-            Text(addressSummary(config))
-                .font(.system(size: 12.5))
-                .foregroundStyle(Theme.muted)
-                .lineLimit(1)
-                .padding(.top, 14)
+            if config.allLines.count > 1 && Self.httpKinds.contains(config.kind) {
+                // 多线路：当前线路做成可点的胶囊，点开就是线路选择器。
+                lineChip(config)
+                    .padding(.top, 14)
+            } else {
+                Text(addressSummary(config))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .padding(.top, 14)
+            }
 
             Text(statusText(config, connection))
                 .font(.system(size: 12.5))
@@ -428,6 +449,67 @@ struct SourcesPage: View {
         }
         .animation(.easeOut(duration: 0.12), value: hoveredId)
         .help("打开「\(config.name)」")
+    }
+
+    /// 只有走 HTTP 的服务器有线路；挂载类源的 `base` 是路径，不能切。
+    private static let httpKinds: Set<String> = ["fnos", "feiniu", "emby", "jellyfin", "plex"]
+
+    /// 当前线路胶囊：点开线路选择器。类型 / 延迟等细节在核心解析，卡片上
+    /// 只显示当前地址和线路数，避免和列表里的信息重复。
+    private func lineChip(_ config: SourceConfig) -> some View {
+        Button {
+            openLinePicker(config)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "network")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(shortAddress(config.base))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("· \(config.allLines.count) 条线路")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.faint)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(Theme.faint)
+            }
+            .foregroundStyle(Theme.muted)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(Theme.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .help("切换线路")
+        .popover(
+            isPresented: Binding(
+                get: { linePickerId == config.id },
+                set: {
+                    if !$0 {
+                        linePickerId = nil
+                        linePickerLines = []
+                    }
+                }
+            ),
+            arrowEdge: .bottom
+        ) {
+            LinePicker(config: config, initialLines: linePickerLines)
+                .environmentObject(state)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// `https://host:port` → `host:port`；卡片上省掉重复的协议。
+    private func shortAddress(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespaces)
+        for prefix in ["https://", "http://"] where text.hasPrefix(prefix) {
+            text.removeFirst(prefix.count)
+        }
+        return text.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     /// 连上绿点、失败红点、还在连灰点、没试过灰点。
@@ -463,8 +545,8 @@ struct SourcesPage: View {
         (id: "fnos", label: "飞牛影视"),
         (id: "emby", label: "Emby"),
         (id: "jellyfin", label: "Jellyfin"),
-        (id: "local", label: "本地文件夹"),
         (id: "plex", label: "Plex"),
+        (id: "local", label: "本地文件夹"),
         (id: "smb", label: "SMB"),
         (id: "nfs", label: "NFS"),
         (id: "webdav", label: "WebDAV"),
@@ -616,7 +698,7 @@ struct SourcesPage: View {
                     FieldLabel(text: "备用线路（可选）")
                     ForEach(spareLines.indices, id: \.self) { index in
                         HStack(spacing: 8) {
-                            InputField(placeholder: "http://192.168.1.10:8005", text: $spareLines[index])
+                            InputField(placeholder: addressPlaceholder, text: $spareLines[index])
                             Button {
                                 spareLines.remove(at: index)
                             } label: {
@@ -646,8 +728,8 @@ struct SourcesPage: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        FieldLabel(text: "密码")
-                        InputField(placeholder: isExisting ? "留空表示不修改" : "密码",
+                        FieldLabel(text: passwordLabel)
+                        InputField(placeholder: isExisting ? "留空表示不修改" : passwordLabel,
                                    text: $password, secure: true)
                     }
                 }
@@ -660,6 +742,45 @@ struct SourcesPage: View {
                     Text("这个服务器的接口、海报和播放请求都会走这个代理。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.faint)
+                }
+            }
+
+            // 和设置页的开关行同一套版式：左侧主文案 + 说明，右侧控件。
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("为此媒体库生成海报墙")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.text)
+                    Text("用库里的海报拼成一张合成封面，替换服务器自带的封面图")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.faint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Toggle("", isOn: $collage.enabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+
+            if collage.enabled {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("海报墙风格")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.text)
+                        Text("斜切是横条斜切；斜铺是整屏倾斜铺排")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.faint)
+                    }
+                    Spacer(minLength: 0)
+                    Picker("", selection: $collage.style) {
+                        ForEach(LibraryCollageStyle.allCases, id: \.self) { style in
+                            Text(style.label).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 150)
                 }
             }
 
@@ -691,6 +812,7 @@ struct SourcesPage: View {
         password = ""
         proxy = ""
         spareLines = []
+        collage = LibraryCollageOptions()
     }
 
     private static func defaultName(for kind: String) -> String {
@@ -747,6 +869,7 @@ struct SourcesPage: View {
         password = config.password
         proxy = config.proxy ?? ""
         spareLines = (config.lines ?? []).filter { !$0.isEmpty }
+        collage = state.settings.libraryCollages[config.id] ?? LibraryCollageOptions()
     }
 
     private func save() {
@@ -775,13 +898,14 @@ struct SourcesPage: View {
         config.lines = needsProxy && !cleanedSpareLines.isEmpty ? cleanedSpareLines : nil
 
         saving = true
+        let savedCollage = collage
         Task {
-            await state.saveSource(config)
+            await state.saveSource(config, collage: savedCollage)
             // 连接在后台继续（可能被慢源拖很久），这里只负责把表单收起来。
             saving = false
             resetPlexLogin()
             editing = nil
-            state.showToast("已保存，正在连接…")
+            state.showToast("已保存")
         }
     }
 }
@@ -976,4 +1100,10 @@ struct SourceDropDelegate: DropDelegate {
         dropTargetId = nil
         return true
     }
+}
+
+
+extension Notification.Name {
+    /// 截图巡检用：App 截完主窗口后让服务器页打开线路选择器。
+    static let dvOpenLinePicker = Notification.Name("dv.openLinePicker")
 }
