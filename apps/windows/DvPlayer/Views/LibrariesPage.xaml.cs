@@ -775,6 +775,37 @@ public partial class LibrariesPage : Page
             System.Text.Json.JsonSerializer.Serialize(settings.CollageFor(sourceId)));
     }
 
+    private static string? SourceKind(string? sourceId) =>
+        AppServices.Instance.Connections.FirstOrDefault(c => c.Id == sourceId)?.Kind
+        ?? AppServices.Instance.Settings.Sources.FirstOrDefault(s => s.Id == sourceId)?.Kind;
+
+    /// <summary>Plex 关闭「生成海报墙」后的统一回退图；加载失败就让原封面兜底。</summary>
+    private static readonly Lazy<BitmapSource?> PlexFallbackCover = new(LoadPlexFallbackCover);
+
+    private static BitmapSource? LoadPlexFallbackCover()
+    {
+        try
+        {
+            var path = System.IO.Path.Combine(
+                AppContext.BaseDirectory, "Assets", "plex-library-fallback.png");
+            if (!System.IO.File.Exists(path)) return null;
+
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.UriSource = new Uri(path, UriKind.Absolute);
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.DecodePixelWidth = 640;
+            bitmap.EndInit();
+            bitmap.Freeze();
+            return bitmap;
+        }
+        catch (Exception ex)
+        {
+            Services.Trace.Write("plex fallback failed: " + ex.GetType().Name);
+            return null;
+        }
+    }
+
     private async Task ApplyLibraryArtworkAsync(IReadOnlyList<LibrarySnapshot> pages)
     {
         _artworkCancellation?.Cancel();
@@ -830,6 +861,14 @@ public partial class LibrariesPage : Page
                             card.ApplyGeneratedCover(collage);
                             continue;
                         }
+                    }
+
+                    if (!options.Enabled &&
+                        string.Equals(SourceKind(card.SourceId), "plex", StringComparison.OrdinalIgnoreCase) &&
+                        PlexFallbackCover.Value is { } plexFallback)
+                    {
+                        if (Current()) card.ApplyLibraryCover(plexFallback);
+                        continue;
                     }
 
                     // Empty libraries and failed images retain the existing cover/placeholder.
@@ -3640,14 +3679,20 @@ public partial class LibrariesPage : Page
         public string? PosterPath { get; init; }
 
         private bool _generated;
-        public Visibility TitleVisibility => _generated ? Visibility.Collapsed : Visibility.Visible;
-        public Visibility CollageVisibility => _generated || !string.IsNullOrWhiteSpace(PosterPath)
+        private bool _hasCover;
+        // 标题已移到卡片下方：用 Hidden 而不是 Collapsed 保留占位，
+        // 异步生成的封面到达时行高不跳（与 Android alpha=0、macOS opacity=0 同口径）。
+        public Visibility TitleVisibility => _generated ? Visibility.Hidden : Visibility.Visible;
+        // 已拿到单张封面（库封面 / Plex 回退图）后不再叠三张海报，
+        // 否则回退图会被拼图盖住。
+        public Visibility CollageVisibility => _generated || _hasCover || !string.IsNullOrWhiteSpace(PosterPath)
             ? Visibility.Collapsed : Visibility.Visible;
 
         public void ApplyGeneratedCover(BitmapSource bitmap)
         {
             ApplyBitmap(bitmap);
             _generated = true;
+            _hasCover = true;
             Raise(nameof(TitleVisibility));
             Raise(nameof(CollageVisibility));
         }
@@ -3656,6 +3701,7 @@ public partial class LibrariesPage : Page
         {
             ApplyBitmap(bitmap);
             _generated = false;
+            _hasCover = true;
             Raise(nameof(TitleVisibility));
             Raise(nameof(CollageVisibility));
         }

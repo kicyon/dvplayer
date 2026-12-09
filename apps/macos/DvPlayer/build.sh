@@ -113,6 +113,7 @@ fi
 cp "$ROOT/assets/branding/AppIcon.icns" "$APP/Contents/Resources/"
 # 品牌图：侧栏左上角和 Windows 的 exe 图标用同一份位图。
 cp "$ROOT/assets/branding/DvPlayer-256.png" "$APP/Contents/Resources/"
+cp "$ROOT/assets/branding/plex-library-fallback.png" "$APP/Contents/Resources/"
 cp "$ROOT/assets/fonts/DouyinSansBold.ttf" "$APP/Contents/Resources/"
 cp "$ROOT/assets/fonts/OFL.txt" "$APP/Contents/Resources/DouyinSans-OFL.txt"
 

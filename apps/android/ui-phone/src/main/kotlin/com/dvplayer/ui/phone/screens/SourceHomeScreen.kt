@@ -54,10 +54,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -78,6 +80,7 @@ import androidx.compose.ui.unit.sp
 import com.dvplayer.core.ListQuery
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaItem
+import com.dvplayer.ui.phone.R
 import com.dvplayer.core.MediaLibrary
 import com.dvplayer.core.PlayRecord
 import com.dvplayer.design.DvGlyph
@@ -93,6 +96,7 @@ import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.DvOnImage
 import com.dvplayer.ui.phone.data.HomeLibraryPrefs
 import com.dvplayer.ui.phone.data.PhoneRepository
+import com.dvplayer.ui.phone.data.usePlexLibraryFallback
 import com.dvplayer.ui.phone.ui.HeroBackdrop
 import com.dvplayer.ui.phone.ui.cleanTitle
 import com.dvplayer.ui.phone.ui.RemoteImage
@@ -1001,74 +1005,76 @@ private fun LibraryCard(
     LaunchedEffect(request) {
         cover = request?.let { repo.libraryCover(it) }
     }
-    Box(
+    // Plex 没有可用的库封面；关闭海报墙后统一用品牌回退图，库名画在下面。
+    // 判据与 macOS / Windows 一致：只看「拼贴未启用」。不能用「封面 key 为空」——
+    // connecting / reconnecting / 源未就绪时 key 也为空，拼贴开着也会闪过回退图。
+    val sourceKind = repo.configs.firstOrNull { it.id == library.sourceId }?.kind
+    val plexFallback = usePlexLibraryFallback(
+        repo.libraryCollagePrefs[library.sourceId].enabled, sourceKind,
+    )
+    Column(
         modifier = Modifier
-            // 2:1；宽高由 core 的 Metrics 换算（窄屏 2/3）。
             .width(cardWidth)
-            .height(cardHeight)
-            .clip(RoundedCornerShape(12.dp))
             .semantics(mergeDescendants = true) {
                 contentDescription = displayTitle?.takeIf { it.isNotBlank() } ?: library.title
             }
             .clickableNoRipple(onClick),
     ) {
-        val generated = cover
-        if (generated != null) {
-            Image(
-                bitmap = generated.asImageBitmap(),
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
-        } else if (!library.posterPath.isNullOrBlank()) {
-            RemoteImage(library.posterPath, Modifier.fillMaxSize())
-        } else Row(modifier = Modifier.fillMaxSize()) {
-            if (arts.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize().background(
-                        Brush.linearGradient(
-                            listOf(p.accent.copy(alpha = 0.20f), p.surfaceAlt),
-                        ),
-                    ),
+        Box(
+            modifier = Modifier
+                // 2:1；宽高由 core 的 Metrics 换算（窄屏 2/3）。
+                .fillMaxWidth()
+                .height(cardHeight)
+                .clip(RoundedCornerShape(12.dp)),
+        ) {
+            val generated = cover
+            if (generated != null) {
+                Image(
+                    bitmap = generated.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
                 )
-            } else {
-                arts.take(3).forEach { art ->
-                    RemoteImage(art, Modifier.weight(1f).fillMaxHeight())
+            } else if (plexFallback) {
+                Image(
+                    painter = painterResource(R.drawable.plex_library_fallback),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            } else if (!library.posterPath.isNullOrBlank()) {
+                RemoteImage(library.posterPath, Modifier.fillMaxSize())
+            } else Row(modifier = Modifier.fillMaxSize()) {
+                if (arts.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().background(
+                            Brush.linearGradient(
+                                listOf(p.accent.copy(alpha = 0.20f), p.surfaceAlt),
+                            ),
+                        ),
+                    )
+                } else {
+                    arts.take(3).forEach { art ->
+                        RemoteImage(art, Modifier.weight(1f).fillMaxHeight())
+                    }
                 }
             }
         }
 
-        // Generated covers already include their title and contrast treatment.
-        if (generated == null) {
-            Box(
-                Modifier.fillMaxSize().background(
-                    Brush.verticalGradient(
-                        0.52f to Color.Transparent,
-                        1f to Color.Black.copy(alpha = 0.80f),
-                    ),
-                ),
-            )
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .padding(start = cardWidth * 0.055f, end = cardWidth * 0.055f, bottom = cardHeight * 0.087f),
-            ) {
-                // 兜底封面（合集没生成出来）的库名：别名优先，字号只跟卡高走
-                // （0.19×H），与 LibraryCollage 画进图里的标题、mac / Windows 同一比例，
-                // 不随字数变化。
-                Text(
-                    displayTitle?.takeIf { it.isNotBlank() } ?: cleanTitle(library.title),
-                    fontSize = (cardHeight.value * 0.19f).sp,
-                    lineHeight = (cardHeight.value * 0.24f).sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = DvOnImage.Primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+        // 图上不再写库名；合集封面自身带标题，只有没生成合集时在下面补小标题。
+        // 别名优先（与 semantics、封面生成链路同一个名字）。
+        // alpha=0 也保留高度，生成封面后卡片高度不跳。
+        Text(
+            displayTitle?.takeIf { it.isNotBlank() } ?: cleanTitle(library.title),
+            fontSize = DvType.Caption.fontSize,
+            lineHeight = 16.sp,
+            color = p.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .padding(start = 2.dp, top = 7.dp, end = 2.dp)
+                .alpha(if (cover == null) 1f else 0f),
+        )
     }
 }
 

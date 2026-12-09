@@ -65,6 +65,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 显式列出，避免通配符在新构建缓存里漏掉 Plex 回退图
+Source: "{#SourceDir}\Assets\plex-library-fallback.png"; DestDir: "{app}\Assets"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\DVPlayer"; Filename: "{app}\DvPlayer.exe"
