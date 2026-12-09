@@ -241,6 +241,9 @@ public partial class MainWindow : FluentWindow
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        // 启动时就是最大化不会走 StateChanged：这里按当前状态再校一次内容边距。
+        UpdateMaximizedPadding();
+
         // 海报按物理像素请求：125% / 150% 缩放下载 / 解码得更大，显示不虚。
         PosterLoader.DpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
 
@@ -3867,6 +3870,56 @@ public partial class MainWindow : FluentWindow
         }
 
         UpdateMaximizeVisual();
+        UpdateMaximizedPadding();
+    }
+
+    /// <summary>
+    /// Windows 10 上 WPF-UI 会额外给窗口补一根 1 DIP 边框（#3A3A3A，
+    /// ClientAreaBorder.ApplyDefaultWindowBorder）。最大化时这根边框在屏幕外，
+    /// 但内容仍被它往里推 1 DIP；再叠加 ClientAreaBorder 按缩放边设的
+    /// 6.5 DIP 内边距，内容就比窗口外扩多 1 DIP，顶部 / 左右露出一条透明像素
+    /// （底部贴着任务栏不明显）。这里把内边距减掉边框厚度，内容正好贴住屏幕边。
+    /// Win11 的边框为 0，算出来就是原值，行为不变。
+    /// 必须晚于 WPF-UI 自己的 StateChanged —— 它先按缩放边把 Padding 设好。
+    /// </summary>
+    private void UpdateMaximizedPadding()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (WindowState != WindowState.Maximized ||
+                FindClientAreaBorder(this) is not { } area)
+            {
+                return;
+            }
+
+            var frame = area.WindowChromeNonClientFrameThickness;
+            var edge = BorderThickness;
+            area.SetCurrentValue(System.Windows.Controls.Border.PaddingProperty, new Thickness(
+                Math.Max(0, frame.Left - edge.Left),
+                Math.Max(0, frame.Top - edge.Top),
+                Math.Max(0, frame.Right - edge.Right),
+                Math.Max(0, frame.Bottom - edge.Bottom)));
+        }, DispatcherPriority.Loaded);
+    }
+
+    /// <summary>WPF-UI 模板根 AdornerDecorator 下就是 ClientAreaBorder，按类型找一层就够。</summary>
+    private static ClientAreaBorder? FindClientAreaBorder(DependencyObject root)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is ClientAreaBorder area)
+            {
+                return area;
+            }
+
+            if (FindClientAreaBorder(child) is { } found)
+            {
+                return found;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -4101,10 +4154,34 @@ public partial class MainWindow : FluentWindow
             // 没有旧日志就算了。
         }
 
+        // 内容左上角在屏幕上的位置 vs 窗口可见边（DWM 扩展帧）。
+        // 最大化时两者应当重合；不重合就是顶部 / 左右露出的那条缝。
+        // 注意 PointToScreen 给的是物理像素，窗口矩形也是物理像素。
+        void LogContentEdge(string label)
+        {
+            if (Content is not FrameworkElement root)
+            {
+                return;
+            }
+
+            var origin = root.PointToScreen(new Point(0, 0));
+            var handle = new WindowInteropHelper(this).Handle;
+            if (DwmGetWindowAttribute(handle, DwmwaExtendedFrameBounds, out var frame,
+                    Marshal.SizeOf<Win32Rect>()) != 0)
+            {
+                GetWindowRect(handle, out frame);
+            }
+
+            Log($"{label} state={WindowState} 内容原点={origin.X:0},{origin.Y:0} " +
+                $"屏幕边={frame.Left},{frame.Top} " +
+                $"缝隙={origin.X - frame.Left:0},{origin.Y - frame.Top:0}");
+        }
+
         await Task.Delay(800);
         var chrome = WindowChrome.GetWindowChrome(this);
         Log($"起始 state={WindowState} size={ActualWidth:0}x{ActualHeight:0} 工作区={SystemParameters.WorkArea} " +
             $"图标={(MaximizeGlyph.Text == "\uE923" ? "还原" : "最大化")} 提示={MaximizeButton.ToolTip}");
+        LogContentEdge("启动");
         // 启动时就是最大化的情况：先留一张图，确认右上角画的是「还原」。
         UiCapture.Save(this, Path.Combine(Path.GetDirectoryName(path)!, "window-test-start.png"));
 
@@ -4146,6 +4223,7 @@ public partial class MainWindow : FluentWindow
         await Task.Delay(900);
         Log($"点最大化 → state={WindowState} size={ActualWidth:0}x{ActualHeight:0} " +
             $"图标={(MaximizeGlyph.Text == "\uE923" ? "还原" : "最大化")} 提示={MaximizeButton.ToolTip}");
+        LogContentEdge("点按钮");
 
         // 最大化时窗口会比工作区大出系统边框的厚度；FluentWindow 的模板里
         // ClientAreaBorder 会用内边距把内容收回工作区。这里把两边都量出来，
@@ -4162,7 +4240,7 @@ public partial class MainWindow : FluentWindow
         if (Content is FrameworkElement contentRoot)
         {
             var origin = contentRoot.TransformToAncestor(this).Transform(new Point(0, 0));
-            Log($"内容原点={origin.X:0},{origin.Y:0} 尺寸={contentRoot.ActualWidth:0}x{contentRoot.ActualHeight:0}");
+            Log($"内容窗口内偏移={origin.X:0},{origin.Y:0} 尺寸={contentRoot.ActualWidth:0}x{contentRoot.ActualHeight:0}");
         }
 
         // 顺便把最大化时的界面存一张，看看按钮有没有被裁掉。
@@ -4172,6 +4250,7 @@ public partial class MainWindow : FluentWindow
         await Task.Delay(700);
         Log($"再点一次 → state={WindowState} " +
             $"图标={(MaximizeGlyph.Text == "\uE923" ? "还原" : "最大化")}");
+        LogContentEdge("再点");
 
         // 最大化 → 最小化 → 从托盘唤回：应回到最大化，不能掉成普通窗口。
         WindowState = WindowState.Maximized;
@@ -4182,6 +4261,7 @@ public partial class MainWindow : FluentWindow
         await Task.Delay(800);
         Log($"托盘唤回 → state={WindowState} " +
             $"图标={(MaximizeGlyph.Text == "\uE923" ? "还原" : "最大化")}");
+        LogContentEdge("托盘唤回");
 
         Log("点关闭 → 这行之后进程应该直接退出");
         CloseButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
@@ -4203,4 +4283,11 @@ public partial class MainWindow : FluentWindow
 
     [DllImport("user32.dll")]
     private static extern bool GetClientRect(IntPtr hwnd, out Win32Rect rect);
+
+    /// <summary>DWMWA_EXTENDED_FRAME_BOUNDS：屏幕上看得见的窗口边，不含被裁到屏幕外的缩放边。</summary>
+    private const int DwmwaExtendedFrameBounds = 9;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(
+        IntPtr hwnd, int attribute, out Win32Rect value, int size);
 }
