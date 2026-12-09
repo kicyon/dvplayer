@@ -18,10 +18,7 @@ fi
 [ -x "$ZIPALIGN" ] || { echo "找不到 zipalign" >&2; exit 2; }
 
 echo "==> $APK"
-"$ZIPALIGN" -c -P 16 -v 4 "$APK" | grep -E '\.so|Verification' || true
-
-echo "--- native 库（方法 / 大小 / 路径）"
-unzip -lv "$APK" | awk 'NR > 3 && $NF ~ /\.so$/ { printf "%-6s %10s  %s\n", $2, $1, $NF }'
+"$ZIPALIGN" -c -P 16 -v 4 "$APK"
 
 # zipalign 只保证「APK 内的偏移」，还要确认 ELF 自己的 PT_LOAD 按 0x4000
 # 对齐——16KB 页设备上 dlopen 读的是后者。
@@ -32,27 +29,67 @@ for candidate in \
     [ -x "$candidate" ] && READELF=$candidate && break
 done
 if [ -z "$READELF" ]; then
-    echo "⚠ 找不到 llvm-readelf，跳过 ELF 对齐检查" >&2
-    exit 0
+    echo "找不到 llvm-readelf，无法验证 ELF 对齐" >&2
+    exit 2
 fi
 
 tmp=$(mktemp -d)
-unzip -q "$APK" 'lib/*' -d "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+# Verify compression before extraction; zipalign alone also accepts compressed .so files.
+python3 - "$APK" "$tmp" <<'PY'
+from pathlib import Path, PurePosixPath
+import shutil
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    libraries = [info for info in apk.infolist()
+                 if info.filename.startswith("lib/") and info.filename.endswith(".so")]
+    if not libraries:
+        raise SystemExit("APK 中没有 native 库，无法验证")
+    seen = set()
+    for info in libraries:
+        name = PurePosixPath(info.filename)
+        if (len(name.parts) != 3 or ".." in name.parts or str(name) != info.filename
+                or any(ord(char) < 32 for char in info.filename) or info.filename in seen):
+            raise SystemExit("APK 包含无效或重复的 native 库路径")
+        seen.add(info.filename)
+        if info.compress_type != zipfile.ZIP_STORED:
+            raise SystemExit(f"native 库必须未压缩：{info.filename}")
+        target = Path(sys.argv[2]) / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with apk.open(info) as source, target.open("wb") as destination:
+            shutil.copyfileobj(source, destination)
+        print(f"Stored {info.file_size:10d}  {info.filename}")
+PY
+
 status=0
 while IFS= read -r so; do
-    bad=$("$READELF" -lW "$so" | awk '$1 == "LOAD" { print $NF }' | while read -r align; do
-        python3 - "$align" <<'PY'
-import sys
-if int(sys.argv[1], 16) < 0x4000:
-    print(sys.argv[1])
-PY
-    done)
-    if [ -n "$bad" ]; then
-        echo "✗ $(basename "$so") 的 LOAD 段没按 16KB 对齐：$bad" >&2
+    if ! "$READELF" -lW "$so" > "$tmp/program-headers"; then
+        echo "✗ 无法读取 ELF：$so" >&2
         status=1
-    else
-        echo "✓ $(basename "$so") LOAD 全部 ≥ 0x4000"
+        continue
     fi
-done < <(find "$tmp/lib" -name '*.so' 2>/dev/null)
-rm -rf "$tmp"
+    if python3 - "$tmp/program-headers" <<'PY'
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    loads = [line.split() for line in source if line.split()[:1] == ["LOAD"]]
+if not loads:
+    raise SystemExit("ELF 没有 LOAD 段")
+for load in loads:
+    try:
+        alignment = int(load[-1], 16)
+    except ValueError:
+        raise SystemExit("ELF LOAD 对齐值无效")
+    if len(load) < 8 or alignment < 0x4000 or alignment & (alignment - 1):
+        raise SystemExit("ELF LOAD 对齐必须是至少 0x4000 的 2 次幂")
+PY
+    then
+        echo "✓ $(basename "$so") LOAD 全部 ≥ 0x4000"
+    else
+        echo "✗ $(basename "$so") 的 ELF 对齐检查失败" >&2
+        status=1
+    fi
+done < <(find "$tmp/lib" -type f -name '*.so')
 exit $status
