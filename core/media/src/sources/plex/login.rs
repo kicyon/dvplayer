@@ -231,6 +231,13 @@ impl Login {
             }
         };
 
+        // 2.5) 锁外轮询期间会话可能已被取消（用户关掉了登录窗口）：不再做资源
+        // 发现，也不把 authorized 报给界面——否则用户关闭窗口后还会看到
+        // 「登录成功」并填上服务器。
+        if !self.session_exists(session) {
+            return Ok(poll_reply(Phase::Expired, Vec::new(), 0));
+        }
+
         // 3) 仍在锁外：拿到 token 就地换成服务器列表；失败则保留 token 语义上
         // 已授权，让 UI 看到明确的错误而不是「还在等」。
         let resources = http.resources(device.client_id(), &token)?;
@@ -241,12 +248,16 @@ impl Login {
             (b.online, b.owned, &a.name).cmp(&(a.online, a.owned, &b.name))
         });
 
-        // 4) 锁内写回。若锁外期间会话已被取消，结果直接丢弃，不复活会话。
+        // 4) 锁内写回。若锁外期间会话已被取消，结果直接丢弃，不复活会话，
+        // 也不报 authorized（同 2.5：取消后界面不该再显示登录成功）。
         let mut sessions = self.lock()?;
-        if let Some(item) = sessions.get_mut(session) {
-            item.servers = Some(servers.clone());
+        match sessions.get_mut(session) {
+            Some(item) => {
+                item.servers = Some(servers.clone());
+                Ok(poll_reply(Phase::Authorized, servers, 0))
+            }
+            None => Ok(poll_reply(Phase::Expired, Vec::new(), 0)),
         }
-        Ok(poll_reply(Phase::Authorized, servers, 0))
     }
 
     /// 放弃一个会话（用户关掉登录窗口时调）。
@@ -254,6 +265,11 @@ impl Login {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(session);
         }
+    }
+
+    /// 会话是否还在表里（锁外网络 I/O 前后各查一次，判断期间有没有被取消）。
+    fn session_exists(&self, session: &str) -> bool {
+        self.sessions.lock().map(|sessions| sessions.contains_key(session)).unwrap_or(false)
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, Session>>, ApiError> {
@@ -455,9 +471,11 @@ mod tests {
 
     /// poll 里阻塞到测试放行；用来验证在途轮询不会挡住 cancel / start / 其它轮询。
     /// Transport 要求 Sync：mpsc 的 Sender / Receiver 都不是 Sync，各用 Mutex 包一层。
+    /// `token` 非空时，放行后返回该 token（模拟「阻塞期间用户完成授权」）。
     struct BlockingTransport {
         entered: Mutex<mpsc::Sender<()>>,
         release: Mutex<mpsc::Receiver<()>>,
+        token: Mutex<Option<String>>,
     }
 
     impl Transport for BlockingTransport {
@@ -468,7 +486,7 @@ mod tests {
             let _ = self.entered.lock().unwrap().send(());
             // 上限 10s：即使测试提前死掉，这里也不会永远挂着。
             let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(10));
-            Ok(None)
+            Ok(self.token.lock().unwrap().clone())
         }
         fn account(&self, _: &DeviceKey, _: &str) -> Result<Account, AuthError> {
             unreachable!("BlockingTransport 只用于 poll")
@@ -572,7 +590,11 @@ mod tests {
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let blocking = BlockingTransport { entered: Mutex::new(entered_tx), release: Mutex::new(release_rx) };
+        let blocking = BlockingTransport {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            token: Mutex::new(None),
+        };
         let polled = session_a.clone();
         std::thread::scope(|scope| {
             let poller = scope.spawn(|| login.poll_with(&blocking, &polled));
@@ -601,6 +623,37 @@ mod tests {
             Ok(_) => panic!("被取消的会话不该在 poll 结束后复活"),
         }
         assert!(login.sessions.lock().unwrap().contains_key(&session_b));
+    }
+
+    /// C 回归：会话在锁外 poll 期间被取消后，即使 token 回来了，也不做资源
+    /// 发现、不回填服务器、不把 authorized 报给界面——否则用户关掉登录窗口
+    /// 后还会看到「登录成功」。
+    #[test]
+    fn cancel_during_poll_never_reports_authorized() {
+        let login = Login::default();
+        let setup = FakeTransport::new();
+        setup.push_pin(Ok(test_pin(9)));
+        let (session, _) = login.start_with(&setup, "A").unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocking = BlockingTransport {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            token: Mutex::new(Some("TEST_TOKEN".into())),
+        };
+        let polled = session.clone();
+        let reply = std::thread::scope(|scope| {
+            let poller = scope.spawn(|| login.poll_with(&blocking, &polled));
+            entered_rx.recv_timeout(Duration::from_secs(5)).expect("poll 应已进入网络 I/O");
+            // 用户在浏览器授权完成前关掉了登录窗口。
+            login.cancel(&session);
+            release_tx.send(()).unwrap();
+            poller.join().unwrap().unwrap()
+        });
+        assert_eq!(reply["phase"], "expired", "已取消的会话不该再报 authorized");
+        assert!(reply["servers"].as_array().unwrap().is_empty(), "不该回填服务器列表");
+        assert!(login.sessions.lock().unwrap().is_empty());
     }
 
     // —— L1：ServerChoice 排序 ——
