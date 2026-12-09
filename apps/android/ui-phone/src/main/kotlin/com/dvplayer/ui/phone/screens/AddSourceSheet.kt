@@ -78,7 +78,9 @@ import com.dvplayer.ui.phone.data.LibraryCollageOptions
 import com.dvplayer.ui.phone.data.LibraryCollageStyle
 import com.dvplayer.ui.phone.data.sourceKindLabel
 import com.dvplayer.ui.phone.ui.DvPill
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private val SourceKinds = listOf(
@@ -208,7 +210,8 @@ fun AddSourceSheet(
                 // 只有会话失效 / 需要重新授权才结束（和 mac `isFatalForLogin` 同一条）。
                 val fatalCodes = setOf("SESSION_UNKNOWN", "NEEDS_AUTH", "INVALID_ARGUMENT")
                 val poll = try {
-                    PlexLogin.poll(session)
+                    // PlexLogin 的所有方法都是阻塞 JNI 调用，必须离开主线程。
+                    withContext(Dispatchers.IO) { PlexLogin.poll(session) }
                 } catch (err: Exception) {
                     val code = (err as? PlexLoginException)?.code
                     if (code !in fatalCodes) {
@@ -225,6 +228,9 @@ fun AddSourceSheet(
                 if (poll.isAuthorized) {
                     plexServers = poll.servers
                     plexSession = null
+                    // 和 macOS / Windows 对齐：授权成功后把核心会话也丢掉，
+                    // 服务器列表已经拿到，不再留着让核心白轮询。
+                    withContext(Dispatchers.IO) { PlexLogin.cancel(session) }
                     plexStatus = if (poll.servers.isEmpty()) {
                         "登录成功，但这个账号没有可见的 Plex 服务器。"
                     } else {
@@ -262,6 +268,11 @@ fun AddSourceSheet(
         closing = true
         val confirmedCollage = collage
         scope.launch {
+            // 和 macOS / Windows 对齐：关掉面板就把进行中的 Plex 登录会话丢掉。
+            plexSession?.let { session ->
+                plexSession = null
+                withContext(Dispatchers.IO) { PlexLogin.cancel(session) }
+            }
             progress.animateTo(0f, tween(230, easing = FastOutLinearInEasing))
             if (confirm != null) onConfirm(confirm, confirmedCollage) else onDismiss()
         }
@@ -598,7 +609,9 @@ fun AddSourceSheet(
                                 onSignIn = {
                                     scope.launch {
                                         plexStatus = null
-                                        runCatching { PlexLogin.start() }
+                                        // PlexLogin.start 是阻塞调用（向 plex.tv 申请 PIN，
+                                        // 最长 ~15s）：必须在工作线程，不能压着主线程。
+                                        runCatching { withContext(Dispatchers.IO) { PlexLogin.start() } }
                                             .onSuccess { begun ->
                                                 plexSession = begun.session
                                                 // 只打开核心给出的官方地址。
@@ -621,11 +634,16 @@ fun AddSourceSheet(
                                     }
                                 },
                                 onCancel = {
-                                    plexSession?.let { PlexLogin.cancel(it) }
-                                    plexSession = null
-                                    plexServers = emptyList()
-                                    plexSelected = ""
-                                    plexStatus = null
+                                    // cancel 同为 JNI 调用：一并放到工作线程。
+                                    scope.launch {
+                                        plexSession?.let { session ->
+                                            plexSession = null
+                                            withContext(Dispatchers.IO) { PlexLogin.cancel(session) }
+                                        }
+                                        plexServers = emptyList()
+                                        plexSelected = ""
+                                        plexStatus = null
+                                    }
                                 },
                                 onSelect = { machineId ->
                                     plexSelected = machineId
