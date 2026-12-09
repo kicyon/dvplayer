@@ -1,7 +1,7 @@
 //! Plex 播放源解析。
 //!
 //! 上游的 `MediaSource::play_source(item_id)` 只按条目取一条可播地址：这里选
-//! 服务器的第一个可播媒体版本（多版本时倾向直接播放且体积合理的那条），
+//! 服务器的第一个单文件可播媒体版本，
 //! 把 part 的直链连同 `X-Plex-Token` 交给播放器。
 //!
 //! 从 v2 的同名模块精简而来：v2 还带版本选择（edition / version / part）和
@@ -21,7 +21,11 @@ pub(crate) struct Played {
     pub token: String,
     pub duration_ms: Option<u64>,
     pub start_ms: Option<u64>,
-    pub container: Option<String>,
+    pub title: String,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
 }
 
 struct Catalog<'a> {
@@ -41,20 +45,26 @@ impl<'a> Catalog<'a> {
         Ok(Self { item, media })
     }
 
-    /// 选第一个含可播 part 的媒体版本。
-    ///
-    /// Plex 多版本时顺序不保证「最适合本机」：优先挑 part 齐全、时长已知的，
-    /// 都满足就按服务器顺序取第一个——比猜测更可预测。
+    /// v1 PlaySource represents one URL. Never silently play only part 1 of a
+    /// stacked movie or seek an item-global offset inside that first part.
     fn select(&self) -> Result<(&'a Value, &'a Value), ApiError> {
+        let mut multipart = false;
         for media in self.media {
             let parts = rows(media, "Part").map_err(provider_error)?;
-            if let Some(part) = parts.first() {
+            if parts.len() > 1 {
+                multipart = true;
+                continue;
+            }
+            if let Some(part) = parts.first().filter(|part| {
+                required(part, "key").is_some_and(|key| key.starts_with("/library/parts/") && !key.contains('?'))
+            }) {
                 return Ok((media, part));
             }
         }
         Err(ApiError::new(
             "UNSUPPORTED_CAPABILITY",
-            "Plex returned no playable part for this item",
+            if multipart { "Multipart Plex media requires a playback queue, which this player does not support yet" }
+            else { "Plex returned no playable part for this item" },
         ))
     }
 
@@ -93,7 +103,11 @@ pub(crate) fn resolve(routes: &Routes, item_id: &str) -> Result<Played, ApiError
         token,
         duration_ms: number(&media["duration"]).or_else(|| number(&item["duration"])),
         start_ms: catalog.resume_ms(),
-        container: media["container"].as_str().map(str::to_string),
+        title: required(item, "title").unwrap_or(item_id).to_owned(),
+        overview: required(item, "summary").map(str::to_owned),
+        poster_path: required(item, "thumb").map(str::to_owned),
+        video_codec: required(media, "videoCodec").map(str::to_owned),
+        audio_codec: required(media, "audioCodec").map(str::to_owned),
     })
 }
 
@@ -133,6 +147,29 @@ mod tests {
         let item = detail_item(&container, "1").unwrap();
         let catalog = Catalog::read(item).unwrap();
         assert!(catalog.select().is_err());
+    }
+
+    #[test]
+    fn multipart_movie_is_not_silently_truncated_to_its_first_part() {
+        let container = item_with(json!([{ "id": "1", "Part": [
+            { "key": "/library/parts/1/part1.mkv" },
+            { "key": "/library/parts/2/part2.mkv" },
+        ] }]));
+        let item = detail_item(&container, "1").unwrap();
+        let error = Catalog::read(item).unwrap().select().err().unwrap();
+        assert_eq!(error.code, "UNSUPPORTED_CAPABILITY");
+    }
+
+    #[test]
+    fn invalid_or_multipart_versions_do_not_hide_a_playable_single_file() {
+        let container = item_with(json!([
+            { "id": "1", "Part": [{ "file": "missing-key.mkv" }] },
+            { "id": "2", "Part": [{ "key": "/library/parts/1/a" }, { "key": "/library/parts/2/b" }] },
+            { "id": "3", "Part": [{ "key": "/library/parts/3/file.mkv" }] },
+        ]));
+        let item = detail_item(&container, "1").unwrap();
+        let (media, _) = Catalog::read(item).unwrap().select().unwrap();
+        assert_eq!(media["id"], "3");
     }
 
     #[test]

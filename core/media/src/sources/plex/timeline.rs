@@ -142,6 +142,7 @@ impl Report {
         let mut parameters = vec![
             ("key", self.key.clone()),
             ("ratingKey", self.rating_key.clone()),
+            ("identifier", "com.plexapp.plugins.library".to_owned()),
             ("state", self.state.to_owned()),
             ("time", self.time_ms.to_string()),
         ];

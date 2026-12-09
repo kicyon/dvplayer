@@ -35,7 +35,7 @@ struct SourceIcon: View {
         switch kind {
         case "feiniu": return "fnos"
         case "cifs": return "smb"
-        case "fnos", "emby", "jellyfin", "local", "smb", "nfs", "webdav": return kind
+        case "fnos", "emby", "jellyfin", "plex", "local", "smb", "nfs", "webdav": return kind
         default: return "local"
         }
     }

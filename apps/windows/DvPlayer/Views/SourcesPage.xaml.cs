@@ -27,6 +27,13 @@ public partial class SourcesPage : Page
     /// <summary>正在编辑的源；null 表示是新增。</summary>
     private string? _editingId;
 
+    /// <summary>进行中的 Plex 登录会话；null 表示没在登录。</summary>
+    private string? _plexSession;
+    /// <summary>本轮登录拿到的服务器；选中后回填地址与令牌。</summary>
+    private List<PlexServerDto> _plexServers = new();
+    /// <summary>登录轮询的取消源；关窗口或重新登录时取消。</summary>
+    private CancellationTokenSource? _plexPolling;
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         AppServices.Instance.ConnectionChanged -= OnConnectionChanged;
@@ -56,6 +63,7 @@ public partial class SourcesPage : Page
         KindFnos.IsEnabled = kinds.Contains("fnos");
         KindEmby.IsEnabled = kinds.Contains("emby");
         KindJellyfin.IsEnabled = kinds.Contains("jellyfin");
+        KindPlex.IsEnabled = kinds.Contains("plex");
 
         // 本地文件夹和文件协议源都走核心的 local 扫描，核心支持 local 就能用。
         var folder = kinds.Contains("local");
@@ -75,6 +83,10 @@ public partial class SourcesPage : Page
         else if (KindJellyfin.IsEnabled)
         {
             KindJellyfin.IsChecked = true;
+        }
+        else if (KindPlex.IsEnabled)
+        {
+            KindPlex.IsChecked = true;
         }
     }
 
@@ -132,22 +144,40 @@ public partial class SourcesPage : Page
         var kind = SelectedKind();
         var local = kind == "local";
         // 飞牛影视也要账号密码（原来漏了，加文件协议源时把凭据面板一起藏掉了）。
-        // Plex 也要 token（登录后写进密码框），所以凭据面板同样显示。
+        // Plex 例外：它没有账号密码，走官方网页登录，凭据面板换成登录面板。
+        var plex = kind == "plex";
         var needsCredentials =
-            kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "plex" or "smb" or "cifs" or "webdav";
+            kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "smb" or "cifs" or "webdav";
 
         CredentialPanel.Visibility = needsCredentials ? Visibility.Visible : Visibility.Collapsed;
+        if (plex && UserBox is not null && PassBox is not null)
+        {
+            // 凭据面板在 Plex 下是收起的：切过来先把账号密码清掉，
+            // 免得把上一种类型残留的密码当成 Plex 令牌存进源里。
+            UserBox.Text = string.Empty;
+            PassBox.Password = string.Empty;
+        }
+        if (PlexLoginPanel is not null)
+        {
+            PlexLoginPanel.Visibility = plex ? Visibility.Visible : Visibility.Collapsed;
+            if (!plex)
+            {
+                ResetPlexLogin();
+            }
+        }
         Services.Trace.Write($"source form kind={kind} credentials={CredentialPanel.Visibility}");
         // 只有走 HTTP 的服务器才有代理 / 多线路：本地目录、SMB / NFS / WebDAV 是系统挂载。
         var http = kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "plex";
         ProxyPanel.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
-        LinePanel.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
-        AddressPanel.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
+        // Plex 的地址与线路由登录后自动带出，不再让用户手填。
+        LinePanel.Visibility = http && !plex ? Visibility.Visible : Visibility.Collapsed;
+        AddressPanel.Visibility = local || plex ? Visibility.Collapsed : Visibility.Visible;
         LocalPathsPanel.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
         if (local)
         {
             EnsureLocalPathRows();
         }
+        BaseLabel.Visibility = plex ? Visibility.Collapsed : Visibility.Visible;
         BaseLabel.Text = kind switch
         {
             "local" => "文件夹 / ISO（可以加多个）",
@@ -165,20 +195,18 @@ public partial class SourcesPage : Page
             "webdav" => "Windows 需要启用「WebClient」服务（默认关闭），服务器要支持 WebDAV。",
             "emby" => "Emby 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。",
             "jellyfin" => "Jellyfin 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。",
-            "plex" => "Plex 填服务器地址，密码框里放 X-Plex-Token（Plex 网页版「账户 → 授权设备」可查）。",
+            "plex" => "点「登录 Plex」在官方页面授权，登录后自动列出服务器、地址和线路。",
             _ => "飞牛影视用账号密码登录。",
         };
 
         UserLabel.Text = kind switch
         {
             "emby" or "jellyfin" => "用户名（可留空，只用 API Key）",
-            "plex" => "账号（可留空）",
             _ => "用户名",
         };
         PassLabel.Text = kind switch
         {
             "emby" or "jellyfin" => "密码 / API Key",
-            "plex" => "X-Plex-Token",
             _ => "密码",
         };
 
@@ -885,7 +913,259 @@ public partial class SourcesPage : Page
         UserBox.Text = string.Empty;
         PassBox.Password = string.Empty;
         ProxyBox.Text = string.Empty;
+        ResetPlexLogin();
         SelectKind("fnos");
+    }
+
+    // —— Plex 网页登录 ——
+
+    /// <summary>
+    /// 登录 Plex：向核心要一个 PIN，打开官方页面，然后轮询到授权成功。
+    /// 地址与令牌由核心给出，界面不拼接。
+    /// </summary>
+    private async void OnPlexSignInClick(object sender, RoutedEventArgs e)
+    {
+        if (_plexSession is not null)
+        {
+            // 再点一次就是取消：先让核心丢掉会话，再清界面。
+            ResetPlexLogin();
+            PlexSignInButton.Content = "登录 Plex";
+            SetPlexStatus("已取消登录。");
+            return;
+        }
+
+        PlexSignInButton.IsEnabled = false;
+        var start = MediaCore.PlexLoginStart("DV Player");
+        PlexSignInButton.IsEnabled = true;
+        if (!start.Ok || start.Data is not { } begun)
+        {
+            SetPlexStatus("无法开始登录：" + (start.Error ?? "未知错误"), error: true);
+            return;
+        }
+
+        _plexSession = begun.Session;
+        PlexSignInButton.Content = "取消登录";
+        SetPlexStatus("已在浏览器打开 Plex 授权页，请在网页上确认后回到这里。");
+
+        // 只打开核心给出的官方地址，不做任何改写或拼接。
+        OpenBrowser(begun.AuthUrl);
+        await PollPlexLoginAsync(begun.Session, Math.Max(begun.PollAfterMs, 1000));
+    }
+
+    /// <summary>按核心给的间隔轮询，直到授权、过期或用户取消。</summary>
+    private async Task PollPlexLoginAsync(string session, int firstDelayMs)
+    {
+        _plexPolling?.Cancel();
+        _plexPolling?.Dispose();
+        _plexPolling = new CancellationTokenSource();
+        var token = _plexPolling.Token;
+
+        var delay = firstDelayMs;
+        while (!token.IsCancellationRequested && _plexSession == session)
+        {
+            try
+            {
+                await Task.Delay(delay, token).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (_plexSession != session)
+            {
+                return;
+            }
+
+            var poll = MediaCore.PlexLoginPoll(session);
+            if (!poll.Ok || poll.Data is not { } state)
+            {
+                // 一次网络抖动不该让整次登录作废：PIN 有 5 分钟，退避重试。
+                // 只有会话失效 / 需要重新授权才结束（和 mac 的 isFatalForLogin 同一条）。
+                var error = poll.Error ?? "未知错误";
+                if (!IsFatalPlexError(error))
+                {
+                    SetPlexStatus("网络暂时不可用，正在重试…", error: false);
+                    delay = Math.Clamp(delay * 2, 1500, 5000);
+                    continue;
+                }
+
+                SetPlexStatus("登录状态读取失败：" + error, error: true);
+                EndPlexSession();
+                return;
+            }
+
+            if (state.IsAuthorized)
+            {
+                // 授权是在浏览器里点的：把窗口拉回前台，等同于「验证后跳回程序」。
+                Window.GetWindow(this)?.Activate();
+                FillPlexServers(state.Servers);
+                EndPlexSession();
+                return;
+            }
+
+            if (state.IsExpired)
+            {
+                SetPlexStatus("登录已超时，请重新点「登录 Plex」。", error: true);
+                EndPlexSession();
+                return;
+            }
+
+            delay = Math.Clamp(state.PollAfterMs, 1000, 30000);
+        }
+    }
+
+    /// <summary>
+    /// 轮询错误里哪些是致命的：会话失效 / 需要重新授权 / 参数错误。
+    /// 其余（超时、网络、限流、上游 5xx）都继续等，和 mac `isFatalForLogin` 一致。
+    /// </summary>
+    private static bool IsFatalPlexError(string error) =>
+        error.StartsWith("SESSION_UNKNOWN", StringComparison.Ordinal)
+        || error.StartsWith("NEEDS_AUTH", StringComparison.Ordinal)
+        || error.StartsWith("INVALID_ARGUMENT", StringComparison.Ordinal);
+
+    /// <summary>登录成功：填下拉框并选第一台在线服务器。</summary>
+    private void FillPlexServers(List<PlexServerDto> servers)
+    {
+        _plexServers = servers ?? new List<PlexServerDto>();
+        PlexServerBox.Items.Clear();
+        foreach (var server in _plexServers)
+        {
+            var label = server.Name;
+            if (!server.Online)
+            {
+                label += "（离线）";
+            }
+            if (!server.Owned)
+            {
+                label += "（共享）";
+            }
+            // 「名称 · N 条线路」：选之前就能看出这台服务器给了几个可用地址。
+            label += $" · {PlexLines(server).Count} 条线路";
+            PlexServerBox.Items.Add(new ComboBoxItem { Content = label, Tag = server });
+        }
+
+        if (_plexServers.Count == 0)
+        {
+            PlexServerPanel.Visibility = Visibility.Collapsed;
+            SetPlexStatus("登录成功，但这个账号没有可见的 Plex 服务器。", error: true);
+            return;
+        }
+
+        PlexServerPanel.Visibility = Visibility.Visible;
+        var preferred = _plexServers.FindIndex(server => server.Online);
+        PlexServerBox.SelectedIndex = preferred >= 0 ? preferred : 0;
+        SetPlexStatus($"已登录，找到 {_plexServers.Count} 台服务器。");
+    }
+
+    /// <summary>选服务器就把地址、令牌和备用线路写进表单。</summary>
+    private void OnPlexServerChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (PlexServerBox?.SelectedItem is not ComboBoxItem { Tag: PlexServerDto server })
+        {
+            return;
+        }
+
+        BaseBox.Text = server.Base;
+        // 令牌走密码框：保存逻辑不用第二份，界面也不给它单独的输入框。
+        PassBox.Password = server.Token;
+        // 备用线路整排重建：LinePanel 在 Plex 下是收起的，但保存时 CollectLines
+        // 照样会把这里填的行写进源配置，所以一次登录就把全部线路落盘。
+        LineList.Children.Clear();
+        foreach (var line in PlexLines(server))
+        {
+            if (!string.Equals(line, server.Base, StringComparison.OrdinalIgnoreCase))
+            {
+                AddLineRow(line);
+            }
+        }
+    }
+
+    /// <summary>这台服务器的全部地址：主地址在前，备用线路去空去重。</summary>
+    private static List<string> PlexLines(PlexServerDto server)
+    {
+        var lines = new List<string>();
+        if (!string.IsNullOrWhiteSpace(server.Base))
+        {
+            lines.Add(server.Base);
+        }
+        foreach (var line in server.Lines ?? new List<string>())
+        {
+            if (!string.IsNullOrWhiteSpace(line) &&
+                !lines.Contains(line, StringComparer.OrdinalIgnoreCase))
+            {
+                lines.Add(line);
+            }
+        }
+        return lines;
+    }
+
+    private void SetPlexStatus(string message, bool error = false)
+    {
+        if (PlexStatus is null)
+        {
+            return;
+        }
+        PlexStatus.Text = message;
+        PlexStatus.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
+        PlexStatus.Foreground = error
+            ? (Brush)(TryFindResource("DangerBrush") ?? Brushes.OrangeRed)
+            : (Brush)(TryFindResource("MutedBrush") ?? Brushes.Gray);
+    }
+
+    /// <summary>结束当前登录（不动界面上的服务器选择，用户可能还要用）。</summary>
+    private void EndPlexSession()
+    {
+        if (_plexSession is { } session)
+        {
+            MediaCore.PlexLoginCancel(session);
+        }
+        _plexPolling?.Cancel();
+        _plexPolling?.Dispose();
+        _plexPolling = null;
+        _plexSession = null;
+        PlexSignInButton.Content = "登录 Plex";
+    }
+
+    /// <summary>彻底复位：取消登录、清服务器列表、清状态行。</summary>
+    private void ResetPlexLogin()
+    {
+        EndPlexSession();
+        _plexServers = new List<PlexServerDto>();
+        if (PlexServerBox is not null)
+        {
+            PlexServerBox.Items.Clear();
+        }
+        if (PlexServerPanel is not null)
+        {
+            PlexServerPanel.Visibility = Visibility.Collapsed;
+        }
+        SetPlexStatus(string.Empty);
+    }
+
+    /// <summary>用系统浏览器打开核心给出的登录页；失败时给提示而不是静默。</summary>
+    private static void OpenBrowser(string url)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url)
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception)
+        {
+            // 打不开浏览器不算致命：页面地址仍可从状态行提示，用户可以手动打开。
+        }
+    }
+
+    /// <summary>截图巡检用：打开「添加服务器」并选中 Plex（只有登录按钮的表单）。</summary>
+    public void ShowPlexAddFormForShot()
+    {
+        ResetAddPanel();
+        AddPanel.Visibility = Visibility.Visible;
+        SelectKind("plex");
+        UpdateKindUi();
     }
 
     /// <summary>截图巡检用：打开第一个源的编辑表单。</summary>
@@ -958,8 +1238,8 @@ public partial class SourcesPage : Page
         {
             AddLineRow(line);
         }
-        // NFS 没有密码框，别留一句「密码留空」让人找。
-        AddStatus.Text = SelectedKind() == "nfs" ? string.Empty : "密码留空表示不修改。";
+        // NFS 与 Plex 没有密码框，别留一句「密码留空」让人找。
+        AddStatus.Text = SelectedKind() is "nfs" or "plex" ? string.Empty : "密码留空表示不修改。";
 
         NameBox.Focus();
         if (scrollIntoView)

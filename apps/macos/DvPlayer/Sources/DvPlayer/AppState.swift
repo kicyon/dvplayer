@@ -572,7 +572,7 @@ final class AppState: ObservableObject {
             let config = settings.sources[index]
             // 只有 HTTP 服务器源有线路：挂载类源的 `base` 在连接时已经被换成
             // 本地挂载点，绝不能把那个路径写回设置。
-            guard ["fnos", "feiniu", "emby", "jellyfin"].contains(config.kind) else { continue }
+            guard ["fnos", "feiniu", "emby", "jellyfin", "plex"].contains(config.kind) else { continue }
             guard attemptedBase[config.id] == config.base else { continue }
             guard config.allLines.contains(active) else { continue }
             guard config.base != active else { continue }
@@ -618,6 +618,7 @@ final class AppState: ObservableObject {
         switch source.kind {
         case "emby": return name.lowercased() == "emby"
         case "jellyfin": return name.lowercased() == "jellyfin"
+        case "plex": return name.lowercased() == "plex"
         default: return false
         }
     }
@@ -627,7 +628,7 @@ final class AppState: ObservableObject {
         let target = line.trimmingCharacters(in: .whitespaces)
         guard let index = settings.sources.firstIndex(where: { $0.id == id }) else { return }
         let config = settings.sources[index]
-        guard ["fnos", "feiniu", "emby", "jellyfin"].contains(config.kind),
+        guard ["fnos", "feiniu", "emby", "jellyfin", "plex"].contains(config.kind),
               config.allLines.contains(target), config.base != target
         else { return }
         settings.sources[index] = config.withActiveLine(target)

@@ -65,6 +65,8 @@ struct Health {
 #[derive(Default)]
 struct RouteState {
     generation: u64,
+    bound_machine: Option<String>,
+    server_name: Option<String>,
     preferred: Option<String>,
     strict: bool,
     allow_http: bool,
@@ -91,12 +93,38 @@ impl Routes {
         // 换成 HTTP/1.1 立即通过）。其余接口两者都可用，统一走 1.1 最稳。
         let http = Client::builder()
             .redirect(Policy::none())
+            .user_agent(format!("DVPlayer/{}", crate::sources::client_version()))
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(15))
             .http1_only()
             .build()
             .map_err(|_| ApiError::internal())?;
         Ok(Self { machine, client_id, token, candidates, https_required, http, state: Mutex::default() })
+    }
+
+    /// A manual URL is trusted by the user, but its client/source ID is not a
+    /// PMS machineIdentifier. Bind the server identity after authentication.
+    pub(crate) fn manual(client_id: String, token: &str, address: &str, proxy: &str) -> Result<Self, ApiError> {
+        let route = Candidate::manual(&client_id, address)?;
+        let https_required = route.secure();
+        let mut routes = Self::new(String::new(), client_id, token, vec![route], https_required)?;
+        if !proxy.trim().is_empty() {
+            let proxy = crate::sources::normalize_proxy(proxy)
+                .ok_or_else(|| ApiError::invalid("proxy"))?;
+            routes.http = Client::builder()
+                .redirect(Policy::none())
+                .user_agent(format!("DVPlayer/{}", crate::sources::client_version()))
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(15))
+                .http1_only()
+                .proxy(reqwest::Proxy::all(&proxy).map_err(|_| ApiError::invalid("proxy"))?)
+                .build().map_err(|_| ApiError::internal())?;
+        }
+        Ok(routes)
+    }
+
+    pub(crate) fn server_name(&self) -> Result<Option<String>, ApiError> {
+        Ok(self.state()?.server_name.clone())
     }
 
     pub(crate) fn machine(&self) -> &str { &self.machine }
@@ -204,13 +232,25 @@ impl Routes {
         Ok((url.into(), self.token.clone()))
     }
 
+    /// The v1 MediaSource interface represents one active player per source.
+    /// PMS requires the client ID; a separate session ID is optional.
+    pub(crate) fn timeline(&self, parameters: &[(&str, String)]) -> Result<(), ApiError> {
+        let generation = self.generation()?;
+        let route = self.pick(false)?;
+        self.ensure_generation(generation)?;
+        let response = self.send(&route, reqwest::Method::POST, "/:/timeline", parameters, None)
+            .map_err(Failure::into_error)?;
+        self.ensure_generation(generation)?;
+        validate_status(&response).map_err(Failure::into_error)
+    }
+
     pub(crate) fn timeline_at(&self, route: &Candidate,
         parameters: &[(&str, String)], session_identifier: &str,
     ) -> Result<(), ApiError> {
         {
             let state = self.state()?;
             if !self.candidates.iter().chain(&state.manual).any(|candidate| candidate.id == route.id)
-                || (!route.secure() && (!state.allow_http || self.https_required))
+                || priority(route, &state, self.https_required).is_none()
             {
                 return Err(Failure::Cancelled.into_error());
             }
@@ -228,22 +268,15 @@ impl Routes {
         session: Option<&str>,
     ) -> Result<Response, Failure> {
         let mut url = route.endpoint(path).map_err(|_| Failure::Invalid)?;
-        // Plex 的 decision 把 `path` 当作服务器端路径直接解析：`/library/metadata/12`
-        // 必须是原样斜杠。reqwest 的 .query() 会把 `/` 编成 `%2F`，Plex 因此回 400。
-        // 参数值本身来自我们自己构造的 id / 数字，不含 `&`、`=`、`#`，可以直接拼。
+        // Values include user-entered search text. Encode them as query values;
+        // never assert on punctuation or rewrite percent escapes in the URL.
         if !parameters.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (name, value) in parameters {
-                debug_assert!(!value.contains('&') && !value.contains('=') && !value.contains('#'));
-                pairs.append_pair(name, value);
-            }
-            drop(pairs);
-            let raw = url.as_str().replace("%2F", "/").replace("%3A", ":");
-            url = raw.parse().map_err(|_| Failure::Invalid)?;
+            url.query_pairs_mut().extend_pairs(parameters.iter().map(|(name, value)| (*name, value.as_str())));
         }
         let request = self.http.request(method,url.clone())
             .header(ACCEPT, "application/json").header("X-Plex-Product", "DVPlayer")
-            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+            .header("X-Plex-Version", crate::sources::client_version())
+            .header("X-Plex-Device-Name", crate::sources::client_device())
             .header("X-Plex-Client-Identifier", &self.client_id)
             .header("X-Plex-Token", self.token.clone());
         let request = if let Some(session) = session {
@@ -350,24 +383,39 @@ impl Routes {
 
     fn probe_identity(&self, route: &Candidate, budget: Duration) -> Result<u64, Failure> {
         let started = Instant::now();
-        // The official /identity endpoint does not require authorization. Do
-        // not send the resource token until the expected machine has answered.
+        // /identity is public. Verify known identities before sending credentials.
         let response = self.http.get(route.endpoint("/identity").map_err(|_| Failure::Invalid)?)
             .timeout(budget).header(ACCEPT, "application/json")
             .send().map_err(|error| network(&error, route.secure()))?;
         let identity = read_json(response)?;
-        self.check_machine(&identity)?;
+        let machine = identity["MediaContainer"]["machineIdentifier"].as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
+            .ok_or(Failure::Invalid)?;
+        self.check_machine(machine)?;
         let remaining = budget.saturating_sub(started.elapsed());
         if remaining.is_zero() { return Err(Failure::Unreachable); }
-        // 第二步证明「这条线路就是这台服务器、且 token 有效」。
-        // `/` 是 Plex 的惯用握手路径（最小 PMS 也支持），但真实服务器有时
-        // 302→web 或直接回 HTML；那种情况改用 `/library/sections`（稳定 JSON、
-        // 且必须鉴权）。两者都不成立才算线路不可用。
+        // The root normally contains both authentication proof and friendlyName.
+        // A reverse proxy may serve HTML/redirect at /. /library/sections is an
+        // authenticated fallback but does NOT normally contain machineIdentifier.
         let mut proof = self.authed_get(route, "/", remaining);
         if matches!(proof, Err(Failure::Invalid) | Err(Failure::NotFound)) {
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() { return Err(Failure::Unreachable); }
             proof = self.authed_get(route, "/library/sections", remaining);
         }
-        self.check_machine(&proof?)?;
+        let proof = proof?;
+        let data = proof.get("MediaContainer").filter(|value| value.is_object()).ok_or(Failure::Invalid)?;
+        if let Some(proof_machine) = data.get("machineIdentifier") {
+            if proof_machine.as_str() != Some(machine) { return Err(Failure::Mismatch); }
+        }
+        let mut state = self.state.lock().map_err(|_| Failure::Invalid)?;
+        if state.bound_machine.as_deref().is_some_and(|bound| bound != machine) {
+            return Err(Failure::Mismatch);
+        }
+        state.bound_machine = Some(machine.to_owned());
+        if let Some(name) = data["friendlyName"].as_str().map(str::trim).filter(|name| !name.is_empty()) {
+            state.server_name = Some(name.to_owned());
+        }
         Ok(started.elapsed().as_millis() as u64)
     }
 
@@ -381,11 +429,13 @@ impl Routes {
         read_json(response)
     }
 
-    fn check_machine(&self, response: &Value) -> Result<(), Failure> {
-        match response["MediaContainer"]["machineIdentifier"].as_str() {
-            Some(machine) if machine == self.machine => Ok(()),
-            Some(_) => Err(Failure::Mismatch),
-            None => Err(Failure::Invalid),
+    fn check_machine(&self, machine: &str) -> Result<(), Failure> {
+        if !self.machine.is_empty() && self.machine != machine { return Err(Failure::Mismatch); }
+        let state = self.state.lock().map_err(|_| Failure::Invalid)?;
+        if state.bound_machine.as_deref().is_some_and(|bound| bound != machine) {
+            Err(Failure::Mismatch)
+        } else {
+            Ok(())
         }
     }
 

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,8 @@ pub(crate) struct PlexSource {
     pub principal: String,
     pub routes: Arc<Routes>,
     search_cache: Mutex<Option<SearchCache>>,
+    init_error: Option<ApiError>,
+    proxy: String,
 }
 
 struct SearchCache {
@@ -32,14 +35,23 @@ struct SearchEntry {
 impl MediaSource for PlexSource {
     fn kind(&self) -> &'static str { "plex" }
     fn name(&self) -> &str { &self.name }
-    fn login(&mut self) -> Result<()> { self.routes.pick(false).map(|_| ()).map_err(ApiError::into_media) }
+    fn login(&mut self) -> Result<()> {
+        if let Some(error) = self.init_error.clone() { return Err(error.into_media()); }
+        self.routes.pick(false).map_err(ApiError::into_media)?;
+        if crate::sources::is_placeholder_name(&self.name, "Plex") {
+            if let Some(name) = self.routes.server_name().map_err(ApiError::into_media)? {
+                self.name = name;
+            }
+        }
+        Ok(())
+    }
 
     fn libraries(&self) -> Result<Vec<MediaLibrary>> {
         let response = self.get("/library/sections", &[])?;
         Ok(rows(container(&response)?, "Directory")?.iter().filter_map(|value| {
             let category = match value["type"].as_str()? { "movie" => "movie", "show" => "tv", _ => return None };
             Some(MediaLibrary { id: identifier(&value["key"])?, title: required(value, "title")?.into(),
-                source_id: self.id.clone(), poster_path: text(value, "thumb"), category: category.into() })
+                source_id: self.id.clone(), poster_path: text(value, "composite").or_else(|| text(value, "thumb")), category: category.into() })
         }).collect())
     }
 
@@ -126,9 +138,12 @@ impl MediaSource for PlexSource {
         }).collect())
     }
 
-    fn report_progress(&self, _: &str, _: i64, _: i64) -> Result<()> {
-        // Plex progress is only accepted through a version-scoped v2 playback session.
-        Err(ApiError::new("UNSUPPORTED_CAPABILITY", "Plex progress requires an active Plex playback session").into_media())
+    fn report_progress(&self, item_id: &str, position: i64, duration: i64) -> Result<()> {
+        self.report_timeline(item_id, position, duration, "playing")
+    }
+
+    fn report_stopped(&self, item_id: &str, position: i64, duration: i64) -> Result<()> {
+        self.report_timeline(item_id, position, duration, "stopped")
     }
 
     fn play_source(&self, item_id: &str) -> Result<PlaySource> {
@@ -137,7 +152,7 @@ impl MediaSource for PlexSource {
         let position = played.start_ms.unwrap_or(0) / 1000;
         Ok(PlaySource {
             item_id: item_id.to_string(),
-            title: self.name.clone(),
+            title: played.title,
             url: played.url,
             headers: vec![HttpHeader { name: "X-Plex-Token".into(), value: played.token }],
             is_direct: true,
@@ -148,84 +163,68 @@ impl MediaSource for PlexSource {
             subtitle_guid: None,
             position_seconds: position,
             duration_seconds: duration,
-            overview: None,
-            poster_path: None,
+            overview: played.overview,
+            poster_path: played.poster_path,
             resolution: None,
             color_range: None,
             dolby_vision: false,
-            video_codec: played.container,
-            audio_codec: None,
+            video_codec: played.video_codec,
+            audio_codec: played.audio_codec,
             audio_streams: Vec::new(),
             subtitle_streams: Vec::new(),
-            proxy: String::new(),
+            proxy: self.proxy.clone(),
         })
     }
 
     fn image_source(&self, path: &str) -> Result<ImageSource> {
-        if !path.starts_with("/library/") && !path.starts_with("/photo/") {
+        if !path.starts_with("/library/") && !path.starts_with("/photo/") && !path.starts_with("/:/resources/") {
             return Err(ApiError::invalid("image_path").into_media());
         }
         let route = self.routes.pick(false).map_err(ApiError::into_media)?;
         let (url, token) = self.routes.plan_url(&route, path).map_err(ApiError::into_media)?;
-        Ok(ImageSource { url, headers:vec![HttpHeader { name:"X-Plex-Token".into(), value:token.to_str().map_err(|_| invalid())?.into() }], proxy:String::new() })
+        Ok(ImageSource { url, headers:vec![HttpHeader { name:"X-Plex-Token".into(), value:token.to_str().map_err(|_| invalid())?.into() }], proxy:self.proxy.clone() })
     }
 }
 
-/// 按 [`SourceConfig`] 造一个 Plex 适配器。
-///
-/// 配置约定（与飞牛 / Emby 对齐，界面不用为 Plex 单开一套字段）：
-/// - `base`：服务器地址（用户在「添加服务器」里填的，账号令牌由 Plex 登录写回）
-/// - `password`：X-Plex-Token（登录成功后由界面存回来；API Key 模式也用它）
-/// - `username`：Plex 账号的 principal（用于区分同服务器上的不同成员）
-///
-/// 没填地址就返回 None，交给上层报「未配置」，和别的源一致。
+/// Existing v1 UI supplies an explicit PMS URL and token. Cloud login/resource
+/// discovery remains a separate, currently unconnected v2 capability.
+/// SourceConfig.id identifies the local card, not the PMS machineIdentifier.
 pub(crate) fn create(config: &crate::sources::SourceConfig) -> PlexSource {
-    let token = config.password.trim();
-    let candidates = if config.base.trim().is_empty() {
-        Vec::new()
-    } else {
-        super::discovery::Candidate::manual(config.id.as_str(), config.base.trim())
-            .map(|route| vec![route])
-            .unwrap_or_default()
+    let routes = Routes::manual(config.id.clone(), config.password.trim(), config.base.trim(), &config.proxy);
+    let (routes, init_error) = match routes {
+        Ok(routes) => (routes, None),
+        Err(error) => (
+            Routes::new(String::new(), config.id.clone(), "invalid", Vec::new(), false)
+                .expect("an empty route set with a valid placeholder token is valid"),
+            Some(error),
+        ),
     };
-    let https_required = candidates.first().is_some_and(|route| route.secure());
-    let routes = super::routes::Routes::new(
-        config.id.clone(),
-        config.id.clone(),
-        token,
-        candidates,
-        https_required,
-    );
-    match routes {
-        Ok(routes) => PlexSource::new(
-            config.id.clone(),
-            config.name.clone(),
-            config.username.clone(),
-            std::sync::Arc::new(routes),
-        ),
-        // token 非法（空 / 超长 / 含控制字符）：留着空 routes，登录时报 NEEDS_AUTH，
-        // 比在构造期 panic 好——界面还能显示这张卡片并让用户重新登录。
-        Err(_) => PlexSource::new(
-            config.id.clone(),
-            config.name.clone(),
-            config.username.clone(),
-            std::sync::Arc::new(
-                super::routes::Routes::new(
-                    config.id.clone(),
-                    config.id.clone(),
-                    "invalid",
-                    Vec::new(),
-                    false,
-                )
-                .expect("empty candidate list never fails"),
-            ),
-        ),
-    }
+    let mut source = PlexSource::new(config.id.clone(), config.name.clone(), config.username.clone(), Arc::new(routes));
+    source.init_error = init_error;
+    source.proxy = config.proxy.clone();
+    source
 }
 
 impl PlexSource {
     pub(crate) fn new(id: String, name: String, principal: String, routes: Arc<Routes>) -> Self {
-        Self { id, name, principal, routes, search_cache: Mutex::new(None) }
+        Self { id, name, principal, routes, search_cache: Mutex::new(None), init_error: None, proxy: String::new() }
+    }
+
+    fn report_timeline(&self, item_id: &str, position: i64, duration: i64, state: &'static str) -> Result<()> {
+        let item_id = path_id(item_id)?;
+        let milliseconds = |seconds: i64| (seconds.max(0) as u64).checked_mul(1000)
+            .ok_or_else(|| ApiError::invalid("position_or_duration").into_media());
+        let report = super::timeline::Report {
+            session_id: self.id.clone(),
+            key: format!("/library/metadata/{item_id}"),
+            rating_key: item_id.to_owned(),
+            state,
+            time_ms: milliseconds(position)?,
+            duration_ms: if duration > 0 { Some(milliseconds(duration)?) } else { None },
+            offline: false,
+            updated_ms: None,
+        };
+        self.routes.timeline(&report.parameters()).map_err(ApiError::into_media)
     }
 
     fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
@@ -264,26 +263,80 @@ impl PlexSource {
     }
 
     fn fetch_search_catalog(&self) -> Result<Vec<SearchEntry>> {
+        const PAGE_SIZE: usize = 200;
+        const MAX_ROWS: usize = 20_000;
+        const MAX_REQUESTS: usize = 200;
+
         let libraries = self.libraries()?;
         let mut entries = Vec::new();
+        // Both budgets cover the complete refresh, including rows that cannot
+        // be mapped and empty pages used to confirm the end of a library.
+        let mut fetched_rows = 0;
+        let mut requests = 0;
         for library in libraries {
             let kind = if library.category == "movie" { "1" } else { "2" };
-            let mut offset = 0i64;
+            let mut offset = 0usize;
+            let mut total: Option<u64> = None;
+            let mut seen_items = HashSet::new();
             loop {
+                if fetched_rows == MAX_ROWS || requests == MAX_REQUESTS {
+                    return Err(ApiError::new("PROVIDER_RESPONSE_INVALID",
+                        "Plex search catalog did not finish within the refresh budget").into_media());
+                }
+                let size = PAGE_SIZE.min(MAX_ROWS - fetched_rows);
+                requests += 1;
                 let response = self.get(
                     &format!("/library/sections/{}/all", library.id),
                     &[
                         ("type", kind.to_owned()),
                         ("sort", "titleSort:asc".to_owned()),
                         ("X-Plex-Container-Start", offset.to_string()),
-                        ("X-Plex-Container-Size", "500".to_owned()),
+                        ("X-Plex-Container-Size", size.to_string()),
                     ],
                 )?;
                 let data = container(&response)?;
                 let raw = rows(data, "Metadata")?;
+                let reported = |field: &str| -> Result<Option<u64>> {
+                    data.get(field).map(|value| number(value).ok_or_else(invalid)).transpose()
+                };
+                if reported("offset")?.is_some_and(|actual| actual != offset as u64) {
+                    return Err(ApiError::new("PROVIDER_RESPONSE_INVALID",
+                        "Plex returned a search page for a different offset").into_media());
+                }
+                if raw.len() > size {
+                    return Err(ApiError::new("PROVIDER_RESPONSE_INVALID",
+                        "Plex returned more search items than requested").into_media());
+                }
+                if let Some(reported_total) = reported("totalSize")? {
+                    if total.is_some_and(|previous| previous != reported_total) {
+                        return Err(ApiError::new("PROVIDER_RESPONSE_INVALID",
+                            "Plex changed the search catalog total during pagination").into_media());
+                    }
+                    total = Some(reported_total);
+                }
+                let end = offset + raw.len();
+                if total.is_some_and(|total| end as u64 > total
+                    || (raw.is_empty() && (offset as u64) < total))
+                {
+                    return Err(ApiError::new("PROVIDER_RESPONSE_INVALID",
+                        "Plex search page contradicts the catalog total").into_media());
+                }
                 if raw.is_empty() {
                     break;
                 }
+                // A replay can be shorter or reordered. Require at least one
+                // new identity per page, but keep the existing behavior of
+                // skipping malformed rows, including repeated ones on a new page.
+                let page_ids: Vec<_> = raw.iter().map(|row| {
+                    identifier(&row["ratingKey"])
+                        .map(|id| format!("id:{id}"))
+                        .unwrap_or_else(|| format!("row:{row}"))
+                }).collect();
+                if !page_ids.iter().any(|identity| !seen_items.contains(identity)) {
+                    return Err(ApiError::new("PROVIDER_RESPONSE_INVALID",
+                        "Plex repeated items while paging the search catalog").into_media());
+                }
+                seen_items.extend(page_ids);
                 for row in raw {
                     let Some(item) = item(&self.id, row) else { continue; };
                     let title = required(row, "title")
@@ -296,9 +349,11 @@ impl PlexSource {
                         sort_norm: normalize(&sort),
                     });
                 }
-                offset += raw.len() as i64;
-                let total = number(&data["totalSize"]).and_then(|value| i64::try_from(value).ok());
-                if raw.len() < 500 || total.is_some_and(|total| offset >= total) || offset >= 20_000 {
+                fetched_rows += raw.len();
+                offset = end;
+                // A short page is not an end marker. Without a known total,
+                // only a subsequent empty page can confirm completion.
+                if total == Some(offset as u64) {
                     break;
                 }
             }
@@ -372,7 +427,8 @@ fn item(source_id: &str, row: &Value) -> Option<MediaItem> {
         Some(MediaItem { id:identifier(&row["ratingKey"])?, title:required(row,"title")?.into(), kind,
             source_id:source_id.into(), poster_path:text(row,"thumb"), parent_id:identifier(&row["parentRatingKey"]),
             parent_title:text(row,"parentTitle"), year:positive_int(row,"year"), runtime_seconds:duration.map(|ms| ms / 1000),
-            progress, is_favorite:false, overview:text(row,"summary"), resolution:None, last_played:row["lastViewedAt"].as_i64(),
+            progress, is_favorite:false, is_watched:number(&row["viewCount"]).map(|count| count > 0),
+            overview:text(row,"summary"), resolution:None, last_played:row["lastViewedAt"].as_i64(),
             season_number:if kind == MediaKind::Season { positive_int(row,"index") } else { positive_int(row,"parentIndex") },
             episode_number:if kind == MediaKind::Episode { positive_int(row,"index") } else { None },
             episode_count:positive_int(row,"leafCount"), local_episode_count:None,
@@ -420,7 +476,7 @@ fn normalize(value: &str) -> String {
         .collect()
 }
 
-/// 0 = 完全相等，1 = 前缀，2 = 子串，3 = 按顺序的子序列。输入必须已 normalize。
+/// 0 = 完全相等，1 = 前缀，2 = 子串。输入必须已 normalize。
 fn match_score(needle: &str, title: &str, sort: &str) -> Option<u8> {
     if needle.is_empty() {
         return None;
@@ -436,6 +492,10 @@ fn match_score(needle: &str, title: &str, sort: &str) -> Option<u8> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "search_catalog_tests.rs"]
+mod search_catalog_tests;
 
 #[cfg(test)]
 mod search_tests {

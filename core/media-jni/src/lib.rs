@@ -768,3 +768,41 @@ pub extern "system" fn Java_com_dvplayer_core_Native_coreVersion<'l>(
 ) -> jstring {
     unsafe { take(&mut env, core::dv_version()) }
 }
+
+// —— Plex 网页登录 ——
+//
+// 和桌面端一样：核心持有 PIN 流程，这里只转发。三个函数都返回 JSON 字符串，
+// Kotlin 侧解析；错误码是字符串（`SESSION_UNKNOWN` / `RATE_LIMITED`…）。
+
+/// `Native.plexLoginStart(config)`：开始登录，返回 session 与 authUrl。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_plexLoginStart<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &config);
+    unsafe { take(&mut env, core::dv_plex_login_start(cstr(&value))) }
+}
+
+/// `Native.plexLoginPoll(session)`：轮询一次登录状态。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_plexLoginPoll<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    session: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &session);
+    unsafe { take(&mut env, core::dv_plex_login_poll(cstr(&value))) }
+}
+
+/// `Native.plexLoginCancel(session)`：放弃会话，幂等。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_plexLoginCancel<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    session: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &session);
+    unsafe { take(&mut env, core::dv_plex_login_cancel(cstr(&value))) }
+}

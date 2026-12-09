@@ -98,12 +98,23 @@ impl Candidate {
 
     pub(crate) fn secure(&self) -> bool { self.uri.scheme() == "https" }
 
+    /// 登录选服务器时回填到「添加源」的地址（`scheme://host:port`，不带路径）。
+    pub(crate) fn origin(&self) -> String {
+        let mut endpoint = self.uri.clone();
+        endpoint.set_path("");
+        endpoint.set_query(None);
+        endpoint.as_str().trim_end_matches('/').to_owned()
+    }
+
     pub(crate) fn endpoint(&self, path: &str) -> Result<Url, ApiError> {
         if !path.starts_with('/') || path.starts_with("//") || path.contains(['\\', '#']) {
             return Err(ApiError::invalid("provider_path"));
         }
         let (path, extra) = path.split_once('?').map_or((path, None), |(path, query)| (path, Some(query)));
-        if path.split('/').any(|segment| matches!(segment, "." | "..")) {
+        if path.split('/').any(|segment| {
+            let decoded = segment.replace("%2e", ".").replace("%2E", ".");
+            matches!(decoded.as_str(), "." | "..")
+        }) {
             return Err(ApiError::invalid("provider_path"));
         }
         let mut url = self.uri.clone();

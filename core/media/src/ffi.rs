@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::MediaError;
 use crate::hub::MediaHub;
@@ -969,6 +969,88 @@ pub extern "C" fn dv_hub_image_source(
 #[no_mangle]
 pub extern "C" fn dv_version() -> *mut c_char {
     write_json(&Envelope::ok(env!("CARGO_PKG_VERSION")))
+}
+
+// —— Plex 网页登录 ——
+//
+// Plex 没有「用户名 + 密码」接口，账号授权只能在 Plex 官方页面完成。这三个
+// 函数把 PIN 流程封在核心：`dv_plex_login_start` 给出浏览器地址，UI 打开它、
+// 然后按 `poll_after_ms` 反复调 `dv_plex_login_poll`，授权成功后一次拿到
+// 账号可见的服务器（地址 + token），直接拼成普通的 Plex 源配置。
+//
+// 设备密钥只在进程内存里，不落盘：进程重启就重新登录一次，不存在「本机残留
+// 密钥被当成已登录」的状态。
+
+/// 进程内唯一的登录会话表。
+fn plex_login() -> &'static crate::sources::plex::login::Login {
+    static LOGIN: std::sync::LazyLock<crate::sources::plex::login::Login> =
+        std::sync::LazyLock::new(Default::default);
+    &LOGIN
+}
+
+/// Plex 登录的错误码是字符串（`SESSION_UNKNOWN` / `RATE_LIMITED`…），而通用
+/// `Envelope::code` 是 i64。这三个接口单独输出，把 code 作为字符串带给界面，
+/// 不改动其它 `dv_*` 调用的既有语义。
+fn plex_reply(result: Result<serde_json::Value, crate::sources::plex::error::ApiError>) -> *mut c_char {
+    let text = match result {
+        Ok(data) => serde_json::json!({"ok": true, "data": data}),
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "error": error.message(),
+            "code": error.code,
+            "retryable": error.is_retryable(),
+        }),
+    };
+    CString::new(text.to_string())
+        .map(|value| value.into_raw())
+        .unwrap_or(ptr::null_mut())
+}
+
+/// 开始登录。参数 `{"deviceName":"DV Player"}`，返回 `{"session":"…","authUrl":"…"}`。
+#[no_mangle]
+pub extern "C" fn dv_plex_login_start(config: *const c_char) -> *mut c_char {
+    guard("dv_plex_login_start", || {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Start {
+            #[serde(default = "default_device_name")]
+            device_name: String,
+        }
+        fn default_device_name() -> String { "DV Player".to_owned() }
+
+        let device = match read_cstr(config) {
+            Some(json) => match serde_json::from_str::<Start>(&json) {
+                Ok(parsed) => parsed.device_name,
+                Err(_) => "".to_owned(),
+            },
+            None => default_device_name(),
+        };
+        plex_reply(plex_login().start(&device).map(|(session, auth_url)| {
+            serde_json::json!({"session":session,"authUrl":auth_url,"pollAfterMs":2000})
+        }))
+    })
+}
+
+/// 轮询一次。返回 `{"phase":"awaiting_user|authorized|expired","servers":[…],"pollAfterMs":N}`。
+#[no_mangle]
+pub extern "C" fn dv_plex_login_poll(session: *const c_char) -> *mut c_char {
+    guard("dv_plex_login_poll", || {
+        let Some(session) = read_cstr(session) else {
+            return plex_reply(Err(crate::sources::plex::error::ApiError::invalid("session")));
+        };
+        plex_reply(plex_login().poll(&session))
+    })
+}
+
+/// 放弃一个登录会话（用户关掉登录窗口时调）。幂等。
+#[no_mangle]
+pub extern "C" fn dv_plex_login_cancel(session: *const c_char) -> *mut c_char {
+    guard("dv_plex_login_cancel", || {
+        if let Some(session) = read_cstr(session) {
+            plex_login().cancel(&session);
+        }
+        write_json(&Envelope::ok(true))
+    })
 }
 
 // 让编译器检查反序列化辅助没被误删（各端 DTO 不需要，保留占位）。

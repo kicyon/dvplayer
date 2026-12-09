@@ -1,5 +1,7 @@
 package com.dvplayer.ui.phone.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
@@ -32,6 +34,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -60,6 +65,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dvplayer.core.PlexLogin
+import com.dvplayer.core.PlexLoginException
+import com.dvplayer.core.PlexServer
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
@@ -136,6 +144,13 @@ fun AddSourceSheet(
     // 默认沿用旧行为：接受自签名证书（mpv 的 tls-verify=no）。只有 https 源才显示。
     var allowSelfSigned by remember { mutableStateOf(initial?.allowSelfSigned ?: true) }
 
+    // Plex 网页登录：会话、返回的服务器、选中项、状态行。
+    var plexSession by remember { mutableStateOf<String?>(null) }
+    var plexServers by remember { mutableStateOf<List<PlexServer>>(emptyList()) }
+    var plexSelected by remember { mutableStateOf("") }
+    var plexStatus by remember { mutableStateOf<String?>(null) }
+    var plexStatusIsError by remember { mutableStateOf(false) }
+
     // 编辑一个不在四档里的源（SMB / NFS 之类）时，把当前种类也列出来，别把选中态弄丢。
     val kinds = remember(initialKind) {
         if (initialKind != null && SourceKinds.none { it.first == initialKind }) {
@@ -146,6 +161,8 @@ fun AddSourceSheet(
     }
 
     val isLocal = kind == "local"
+    // Plex 没有账号密码，也不让手填地址：登录后由核心带出主地址和全部线路。
+    val isPlex = kind == "plex"
     // 拼成核心要的完整 URL；本地源直接用目录原文。
     //
     // 新建时端口留空按类型补默认端口（Emby 8096、FnOS 8005）；编辑已有源时
@@ -163,7 +180,9 @@ fun AddSourceSheet(
     val addressError = if (isLocal) null else SourceAddress.validate(host, portText)
     // 备用线路同样要能解析；任何一条不合法就不让提交，并就地标出来。
     val lineErrors = extraLines.map { SourceAddress.validate(it.host, it.port) }
-    val canSubmit = name.isNotBlank() && host.isNotBlank() &&
+    // Plex 登录后由核心回报服务器名称；表单不强制先取名字。
+    val usesServerName = kind == "plex"
+    val canSubmit = (name.isNotBlank() || usesServerName) && host.isNotBlank() &&
         addressError == null && lineErrors.all { it == null }
 
     val scope = rememberCoroutineScope()
@@ -171,6 +190,68 @@ fun AddSourceSheet(
     val progress = remember { Animatable(0f) }
     var sheetHeight by remember { mutableIntStateOf(0) }
     var closing by remember { mutableStateOf(false) }
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    /** 按核心给的间隔轮询登录，直到授权 / 过期 / 关闭面板。 */
+    fun pollPlex(session: String, firstDelayMs: Int = 2000) {
+        scope.launch {
+            var delay = firstDelayMs.coerceAtLeast(1000)
+            while (plexSession == session) {
+                kotlinx.coroutines.delay(delay.toLong())
+                if (plexSession != session) return@launch
+                // 一次网络抖动不该让整次登录作废：PIN 有 5 分钟，退避重试。
+                // 只有会话失效 / 需要重新授权才结束（和 mac `isFatalForLogin` 同一条）。
+                val fatalCodes = setOf("SESSION_UNKNOWN", "NEEDS_AUTH", "INVALID_ARGUMENT")
+                val poll = try {
+                    PlexLogin.poll(session)
+                } catch (err: Exception) {
+                    val code = (err as? PlexLoginException)?.code
+                    if (code !in fatalCodes) {
+                        plexStatus = "网络暂时不可用，正在重试…"
+                        plexStatusIsError = false
+                        delay = (delay * 2).coerceIn(1500, 5000)
+                        continue
+                    }
+                    plexStatus = "登录状态读取失败：${err.message}"
+                    plexStatusIsError = true
+                    plexSession = null
+                    return@launch
+                }
+                if (poll.isAuthorized) {
+                    plexServers = poll.servers
+                    plexSession = null
+                    plexStatus = if (poll.servers.isEmpty()) {
+                        "登录成功，但这个账号没有可见的 Plex 服务器。"
+                    } else {
+                        "已登录，找到 ${poll.servers.size} 台服务器。"
+                    }
+                    plexStatusIsError = poll.servers.isEmpty()
+                    val preferred = poll.servers.indexOfFirst { it.online }.let {
+                        if (it >= 0) it else 0
+                    }
+                    poll.servers.getOrNull(preferred)?.let { server ->
+                        plexSelected = server.machineId
+                        SourceAddress.parse(server.base)?.let { parts ->
+                            scheme = parts.scheme
+                            host = parts.host
+                            portText = parts.port?.toString().orEmpty()
+                        }
+                        pass = server.token
+                        extraLines = server.lines.map(::lineDraftOf)
+                    }
+                    return@launch
+                }
+                if (poll.isExpired) {
+                    plexStatus = "登录已超时，请重新点「登录 Plex」。"
+                    plexStatusIsError = true
+                    plexSession = null
+                    return@launch
+                }
+                delay = poll.pollAfterMs.coerceIn(1000, 30_000)
+            }
+        }
+    }
 
     fun dismiss(confirm: SourceConfig? = null) {
         if (closing) return
@@ -336,7 +417,12 @@ fun AddSourceSheet(
                             color = p.text,
                         )
                         Text(
-                            if (editing) "只改要改的，密码留空表示不修改" else "填服务器地址和账号",
+                            when {
+                                editing -> "只改要改的，密码留空表示不修改"
+                                // Plex 没有地址 / 密码可填：只有登录按钮。
+                                isPlex -> "登录 Plex 后自动带出服务器与线路"
+                                else -> "填服务器地址和账号"
+                            },
                             style = DvType.Micro,
                             color = p.faint,
                             modifier = Modifier.padding(top = 2.dp),
@@ -371,10 +457,10 @@ fun AddSourceSheet(
                         }
                     }
 
-                    Field("名称", name, { name = it }, "客厅 Emby")
+                    Field("名称", name, { name = it }, if (usesServerName) "留空使用服务器名称" else "名称")
                     if (isLocal) {
                         Field("目录", host, { host = it }, "/sdcard/Movies")
-                    } else {
+                    } else if (!isPlex) {
                         // 地址拆成「协议 / 主机 / 端口」：
                         // - 主机栏可以只写 `192.168.1.10`，也可以整段粘
                         //   `https://media.example.com:8096/web`，自动拆开；
@@ -452,7 +538,7 @@ fun AddSourceSheet(
                                 .padding(vertical = 6.dp, horizontal = 2.dp),
                         )
                     }
-                    if (!isLocal) {
+                    if (!isLocal && !isPlex) {
                         BackupLines(
                             lines = extraLines,
                             errors = lineErrors,
@@ -496,16 +582,69 @@ fun AddSourceSheet(
                         )
                     }
                     if (!isLocal) {
-                        // Plex 只用 X-Plex-Token（放在密码框里），账号可以留空。
-                        val plex = kind.lowercase() == "plex"
-                        Field(if (plex) "账号" else "用户名", userName, { userName = it }, "可留空")
-                        Field(
-                            if (plex) "X-Plex-Token" else "密码",
-                            pass,
-                            { pass = it },
-                            if (editing) "留空表示不修改" else "",
-                            isSecret = true,
-                        )
+                        // Plex 没有账号密码：授权只能在官方页面完成，这里换成登录行。
+                        if (isPlex) {
+                            PlexLoginRow(
+                                session = plexSession,
+                                servers = plexServers,
+                                selected = plexSelected,
+                                status = plexStatus,
+                                statusIsError = plexStatusIsError,
+                                onSignIn = {
+                                    scope.launch {
+                                        plexStatus = null
+                                        runCatching { PlexLogin.start() }
+                                            .onSuccess { begun ->
+                                                plexSession = begun.session
+                                                // 只打开核心给出的官方地址。
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(Intent.ACTION_VIEW, Uri.parse(begun.authUrl))
+                                                    )
+                                                }
+                                                plexStatus = "已在浏览器打开 Plex 授权页，确认后回到这里。"
+                                                plexStatusIsError = false
+                                                pollPlex(
+                                                    session = begun.session,
+                                                    firstDelayMs = begun.pollAfterMs,
+                                                )
+                                            }
+                                            .onFailure { err ->
+                                                plexStatus = "无法开始登录：${err.message}"
+                                                plexStatusIsError = true
+                                            }
+                                    }
+                                },
+                                onCancel = {
+                                    plexSession?.let { PlexLogin.cancel(it) }
+                                    plexSession = null
+                                    plexServers = emptyList()
+                                    plexSelected = ""
+                                    plexStatus = null
+                                },
+                                onSelect = { machineId ->
+                                    plexSelected = machineId
+                                    plexServers.firstOrNull { it.machineId == machineId }?.let { server ->
+                                        SourceAddress.parse(server.base)?.let { parts ->
+                                            scheme = parts.scheme
+                                            host = parts.host
+                                            portText = parts.port?.toString().orEmpty()
+                                        }
+                                        pass = server.token
+                                        extraLines = server.lines.map(::lineDraftOf)
+                                    }
+                                },
+                            )
+                        } else {
+                            Field("用户名", userName, { userName = it }, "可留空")
+                            Field(
+                                "密码",
+                                pass,
+                                { pass = it },
+                                if (editing) "留空表示不修改" else "",
+                                isSecret = true,
+                            )
+                        }
                         Field(
                             "HTTP 代理（可选）",
                             proxy,
@@ -543,6 +682,7 @@ fun AddSourceSheet(
                                 "本地目录直接读文件系统，不需要账号。"
                             }
                             "fnos" -> "FnOS 影视接口一般走 http://主机:8005（也有 15666）。"
+                            "plex" -> "点「登录 Plex」在官方页面授权，登录后自动列出服务器，并带出主地址和全部备用线路。"
                             else -> "地址填服务器根地址，不要带 /web 后缀。"
                         },
                         style = DvType.Micro,
@@ -947,6 +1087,95 @@ private fun LineAction(label: String, enabled: Boolean, onClick: () -> Unit) {
             .then(if (enabled) Modifier.clickableNoRipple(onClick) else Modifier)
             .padding(horizontal = 8.dp, vertical = 10.dp),
     )
+}
+
+/**
+ * Plex 登录行：账号状态 + 登录按钮，登录成功后展开服务器下拉。
+ *
+ * Plex 没有账号密码，授权只能在官方页面完成，所以这里不放输入框。
+ */
+@Composable
+private fun PlexLoginRow(
+    session: String?,
+    servers: List<PlexServer>,
+    selected: String,
+    status: String?,
+    statusIsError: Boolean,
+    onSignIn: () -> Unit,
+    onCancel: () -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    val p = DvTheme.palette
+    var expanded by remember { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Plex 账号", style = DvType.Caption, color = p.text)
+                Text(
+                    when {
+                        session != null -> "已在浏览器打开授权页，确认后回到这里"
+                        servers.isNotEmpty() -> "已登录，找到 ${servers.size} 台服务器" +
+                            (servers.sumOf { it.lines.size }.takeIf { it > servers.size }
+                                ?.let { "，共 $it 条线路" } ?: "")
+                        else -> "登录后自动列出这个账号能访问的服务器"
+                    },
+                    style = DvType.Micro,
+                    color = p.faint,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(onClick = if (session != null) onCancel else onSignIn) {
+                Text(if (session != null) "取消登录" else "登录 Plex", style = DvType.Caption)
+            }
+        }
+
+        if (servers.isNotEmpty()) {
+            Box {
+                OutlinedButton(
+                    onClick = { expanded = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                ) {
+                    Text(
+                        servers.firstOrNull { it.machineId == selected }?.let(::plexServerLabel)
+                            ?: "选择服务器",
+                        style = DvType.Caption,
+                    )
+                }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    servers.forEach { server ->
+                        DropdownMenuItem(
+                            text = { Text(plexServerLabel(server), style = DvType.Caption) },
+                            onClick = {
+                                expanded = false
+                                onSelect(server.machineId)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (status != null) {
+            Text(
+                status,
+                style = DvType.Micro,
+                color = if (statusIsError) p.danger else p.faint,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+private fun plexServerLabel(server: PlexServer): String = buildString {
+    append(server.name)
+    if (!server.online) append("（离线）")
+    if (!server.owned) append("（共享）")
+    // 登录后核心会把本地 / 远程 / relay 线路一起带出来：显示条数，
+    // 用户知道「地址不用自己填」到底带回了什么。
+    if (server.lines.size > 1) append(" · ${server.lines.size} 条线路")
 }
 
 @Composable

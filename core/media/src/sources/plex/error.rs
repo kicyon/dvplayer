@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::error::MediaError;
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct ApiError {
     pub(crate) code: &'static str,
     message: &'static str,
@@ -40,6 +40,11 @@ impl ApiError {
         self.details.insert(key.to_owned(), value);
         self
     }
+
+    /// 面向界面的错误文本。`message` 私有，FFI 层要靠它输出 `error` 字段。
+    pub(crate) fn message(&self) -> &'static str { self.message }
+
+    pub(crate) fn is_retryable(&self) -> bool { self.retryable }
 
     pub(crate) fn into_media(self) -> MediaError {
         MediaError::Provider {
