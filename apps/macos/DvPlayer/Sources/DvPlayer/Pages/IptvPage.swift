@@ -786,6 +786,12 @@ private actor IptvLogoLoader {
 
     /// 下载并解码；网络 / 状态码 / 超限 / 解码任何一步失败都返回 nil。
     private func fetch(url: URL) async -> NSImage? {
+        // 先 HEAD 预检 Content-Length：超限的直接不下载。整包拉回来再查大小，
+        // 带宽已经耗掉了，只省了个解码（3 MB 的大图尤其亏）。HEAD 不被支持 /
+        // 没给长度时退回 GET，由下面的限长检查兜底。
+        if await Self.overSize(url: url) {
+            return nil
+        }
         guard let (data, response) = try? await URLSession.shared.data(from: url),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
@@ -795,6 +801,21 @@ private actor IptvLogoLoader {
             return nil
         }
         return image
+    }
+
+    /// HEAD 预检：Content-Length 明确超过限长才返回 true；
+    /// HEAD 失败 / 非 2xx / 没给长度都返回 false（交给 GET 兜底）。
+    private static func overSize(url: URL) async -> Bool {
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let length = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init)
+        else {
+            return false
+        }
+        return length > Self.maxBytes
     }
 
     private func remember(url: URL, image: NSImage?) {
