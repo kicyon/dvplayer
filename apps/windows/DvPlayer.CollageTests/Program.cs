@@ -177,6 +177,15 @@ var tests = new (string Name, Action Run)[]
         var shown = HeroResumeMatch.ShownIds(new[] { episode, movie });
         Require(shown.SetEquals(new[] { "ep-1", "season-1", "series-1", "movie-1" }));
     }),
+    ("editing keeps the existing source kind", () =>
+    {
+        // 编辑已有源：界面选的类型不起作用，保存沿用原类型（含旧别名）。
+        Require(SourceTypeLock.EffectiveKind("plex", "local") == "plex");
+        Require(SourceTypeLock.EffectiveKind("cifs", "webdav") == "cifs");
+        // 新增：没有原类型，用界面选的。
+        Require(SourceTypeLock.EffectiveKind(null, "emby") == "emby");
+        Require(SourceTypeLock.EffectiveKind("", "nfs") == "nfs");
+    }),
 };
 
 foreach (var (name, run) in tests)
