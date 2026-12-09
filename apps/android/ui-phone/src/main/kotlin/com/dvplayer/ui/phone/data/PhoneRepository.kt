@@ -563,6 +563,7 @@ internal object SourceNames {
         return when (kind.lowercase()) {
             "emby" -> trimmed.equals("Emby", ignoreCase = true)
             "jellyfin" -> trimmed.equals("Jellyfin", ignoreCase = true)
+            "plex" -> trimmed.equals("Plex", ignoreCase = true)
             else -> false
         }
     }

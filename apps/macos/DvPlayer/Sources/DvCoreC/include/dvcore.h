@@ -62,6 +62,13 @@ char *dv_version(void);
 /// 注入客户端标识（设备名 / 应用版本），各端启动时调一次；空串用编译期兜底。
 void dv_set_client_info(const char *device, const char *version);
 
+/* Plex 网页登录：核心持有 PIN 流程，UI 打开 auth_url 后按 poll_after_ms 轮询。
+   start 的 config 是 {"deviceName":"…"}，返回 {"session":"…","authUrl":"…"}；
+   poll 返回 {"phase":"awaiting_user|authorized|expired","servers":[…]}。 */
+char *dv_plex_login_start(const char *config);
+char *dv_plex_login_poll(const char *session);
+char *dv_plex_login_cancel(const char *session);
+
 void dv_string_free(char *text);
 
 #endif

@@ -72,6 +72,100 @@ public sealed class MediaCore : IDisposable
         }
     }
 
+    // —— Plex 网页登录 ——
+    //
+    // Plex 没有「用户名 + 密码」接口：授权只能在 Plex 官方页面完成。核心持有
+    // PIN 流程，这里只把「浏览器地址 → 轮询 → 服务器列表」转成强类型对象。
+
+    /// <summary>开始一次 Plex 网页登录，返回会话 id 与浏览器地址。</summary>
+    public static ApiResult<PlexLoginStartDto> PlexLoginStart(string deviceName)
+    {
+        try
+        {
+            var config = JsonSerializer.Serialize(new { deviceName }, Json);
+            return ReadPlex<PlexLoginStartDto>(dv_plex_login_start(config));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<PlexLoginStartDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>轮询一次登录状态；<c>Phase == "authorized"</c> 时 <c>Servers</c> 可写进源配置。</summary>
+    public static ApiResult<PlexLoginPollDto> PlexLoginPoll(string session)
+    {
+        try
+        {
+            return ReadPlex<PlexLoginPollDto>(dv_plex_login_poll(session));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<PlexLoginPollDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>放弃登录会话（关掉窗口时调）。幂等，失败也不影响界面。</summary>
+    public static void PlexLoginCancel(string session)
+    {
+        try
+        {
+            var ptr = dv_plex_login_cancel(session);
+            if (ptr != IntPtr.Zero)
+            {
+                dv_string_free(ptr);
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 读 Plex 登录返回的 JSON 外壳。这三条接口的错误里带机器可读的 code，
+    /// 界面要按 code 区分「等授权」和「失败」，所以不走忽略错误的 ReadEnvelope。
+    /// </summary>
+    private static ApiResult<T> ReadPlex<T>(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero)
+        {
+            return ApiResult<T>.Fail("native call returned null");
+        }
+
+        try
+        {
+            var text = Marshal.PtrToStringUTF8(ptr);
+            if (string.IsNullOrEmpty(text))
+            {
+                return ApiResult<T>.Fail("empty native response");
+            }
+
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            var ok = root.TryGetProperty("ok", out var okProp) && okProp.ValueKind == JsonValueKind.True;
+            if (!ok)
+            {
+                var error = root.TryGetProperty("error", out var e) ? e.GetString() : "unknown error";
+                var code = root.TryGetProperty("code", out var c) ? c.GetString() : null;
+                return ApiResult<T>.Fail(string.IsNullOrEmpty(code) ? error ?? "unknown error" : $"{code}: {error}");
+            }
+
+            if (!root.TryGetProperty("data", out var data) || data.ValueKind == JsonValueKind.Null)
+            {
+                return ApiResult<T>.Fail("missing data");
+            }
+
+            return ApiResult<T>.Success(data.Deserialize<T>(Json)!);
+        }
+        catch (JsonException ex)
+        {
+            return ApiResult<T>.Fail("bad json: " + ex.Message);
+        }
+        finally
+        {
+            dv_string_free(ptr);
+        }
+    }
+
     /// <summary>新建一个空聚合句柄；随后用 <see cref="Add"/> 逐个接源。</summary>
     public static MediaCore? Create()
     {
@@ -578,6 +672,18 @@ public sealed class MediaCore : IDisposable
     [DllImport(Lib, EntryPoint = "dv_version", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_version();
 
+    [DllImport(Lib, EntryPoint = "dv_plex_login_start", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_plex_login_start(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config);
+
+    [DllImport(Lib, EntryPoint = "dv_plex_login_poll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_plex_login_poll(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string session);
+
+    [DllImport(Lib, EntryPoint = "dv_plex_login_cancel", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_plex_login_cancel(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string session);
+
     [DllImport(Lib, EntryPoint = "dv_hub_search", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_hub_search(
         HubHandle handle,
@@ -928,6 +1034,28 @@ public sealed record PlaySourceDto(
     List<SubtitleTrackDto> SubtitleStreams,
     /// <summary>服务器设的 HTTP 代理；空 = 直连。播放请求也走它。</summary>
     string? Proxy = null);
+
+/// <summary>Plex 网页登录开始：会话 id + 要打开的官方登录页。</summary>
+public sealed record PlexLoginStartDto(string Session, string AuthUrl, int PollAfterMs = 2000);
+
+/// <summary>该 Plex 账号可见的一台服务器。Base 与 Token 可直接拼成源配置。</summary>
+public sealed record PlexServerDto(
+    string MachineId,
+    string Name,
+    string Base,
+    string Token,
+    bool Owned,
+    bool Online,
+    bool HttpsRequired,
+    string? ProductVersion,
+    List<string> Lines);
+
+/// <summary>一次登录轮询的结果。Phase: awaiting_user / authorized / expired。</summary>
+public sealed record PlexLoginPollDto(string Phase, List<PlexServerDto> Servers, int PollAfterMs)
+{
+    public bool IsAuthorized => string.Equals(Phase, "authorized", StringComparison.Ordinal);
+    public bool IsExpired => string.Equals(Phase, "expired", StringComparison.Ordinal);
+}
 
 public readonly record struct ApiResult<T>(bool Ok, T? Data, string? Error)
 {

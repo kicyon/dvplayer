@@ -22,6 +22,17 @@ struct SourcesPage: View {
     @State private var spareLines: [String] = []
     @State private var saving = false
 
+    // —— Plex 网页登录 ——
+    /// 进行中的登录会话；nil 表示没在登录。
+    @State private var plexSession: String?
+    /// 本轮登录拿到的服务器；选中后回填地址与令牌。
+    @State private var plexServers: [PlexServer] = []
+    @State private var plexSelectedServer: String = ""
+    @State private var plexStatus: String?
+    @State private var plexStatusIsError = false
+    /// 轮询任务；关表单或重新登录时取消。
+    @State private var plexTask: Task<Void, Never>?
+
     /// 拖动时鼠标下的目标源，用来画落点高亮。
     @State private var dropTargetId: String?
     /// 正在拖的源。经过别的卡片时就让它让位（不是松手才换）。
@@ -39,7 +50,8 @@ struct SourcesPage: View {
     }
 
     private var currentAddressMissing: Bool {
-        isFolder ? cleanedFolderPaths.isEmpty : base.trimmingCharacters(in: .whitespaces).isEmpty
+        if needsPlexLogin { return false }  // 地址由登录回填，未登录时点击保存会给出提示
+        return isFolder ? cleanedFolderPaths.isEmpty : base.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     /// 备用线路：去空、去重，也不重复当前地址。
@@ -61,6 +73,9 @@ struct SourcesPage: View {
     /// 本地文件夹源：地址是一个目录（或单个视频 / ISO），没有账号密码。
     private var isFolder: Bool { kind == "local" }
 
+    /// Plex 登录后由核心回报服务器名称；表单不强制先取名字。
+    private var usesServerName: Bool { kind == "plex" }
+
     /// 卡片上的一行地址：多目录时显示数量 + 第一个路径；多线路时显示线路数。
     private func addressSummary(_ config: SourceConfig) -> String {
         let paths = config.paths?.filter { !$0.isEmpty } ?? []
@@ -74,13 +89,17 @@ struct SourcesPage: View {
     }
 
     /// 需要「用户名 / 密码」的类型（飞牛影视也要，别只把文件协议算进来）。
+    /// Plex 例外：它没有账号密码，走官方网页登录，表单换成登录面板。
     private var needsCredentials: Bool {
         ["fnos", "feiniu", "emby", "jellyfin", "smb", "cifs", "webdav"].contains(kind)
     }
 
+    /// Plex 走官方网页授权，登录后由核心列服务器。
+    private var needsPlexLogin: Bool { kind == "plex" }
+
     /// 走 HTTP 的服务器才有代理；本地目录、SMB / NFS / WebDAV 是系统挂载。
     private var needsProxy: Bool {
-        ["fnos", "feiniu", "emby", "jellyfin"].contains(kind)
+        ["fnos", "feiniu", "emby", "jellyfin", "plex"].contains(kind)
     }
 
     private static func typeNoun(_ kind: String) -> String {
@@ -89,6 +108,7 @@ struct SourcesPage: View {
         case "smb", "cifs": return "SMB"
         case "nfs": return "NFS"
         case "webdav": return "WebDAV"
+        case "plex": return "Plex"
         default: return "服务器"
         }
     }
@@ -132,6 +152,8 @@ struct SourcesPage: View {
             return "Emby 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。"
         case "jellyfin":
             return "Jellyfin 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。"
+        case "plex":
+            return "点「登录 Plex」在官方页面授权，登录后自动列出服务器、地址和线路。"
         default:
             return "飞牛影视用账号密码登录。"
         }
@@ -442,6 +464,7 @@ struct SourcesPage: View {
         (id: "emby", label: "Emby"),
         (id: "jellyfin", label: "Jellyfin"),
         (id: "local", label: "本地文件夹"),
+        (id: "plex", label: "Plex"),
         (id: "smb", label: "SMB"),
         (id: "nfs", label: "NFS"),
         (id: "webdav", label: "WebDAV"),
@@ -501,9 +524,11 @@ struct SourcesPage: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 FieldLabel(text: "名称")
-                InputField(placeholder: "飞牛影视", text: $name)
+                InputField(placeholder: usesServerName ? "留空使用服务器名称" : "名称", text: $name)
             }
 
+            // Plex 的地址与线路由登录后自动带出，不再让用户手填。
+            if !needsPlexLogin {
             VStack(alignment: .leading, spacing: 6) {
                 FieldLabel(text: isFolder ? "文件夹 / ISO（可以加多个）" : addressLabel)
                 if isFolder {
@@ -539,8 +564,54 @@ struct SourcesPage: View {
                     }
                 }
             }
+            }
 
-            if needsProxy {
+            if needsPlexLogin {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Plex 账号")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.text)
+                            Text(plexAccountLine)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.faint)
+                        }
+                        Spacer(minLength: 0)
+                        Button(plexSession == nil ? "登录 Plex" : "取消登录") {
+                            plexSession == nil ? startPlexLogin() : resetPlexLogin()
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                    }
+
+                    if !plexServers.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            FieldLabel(text: "选择服务器")
+                            Picker("", selection: $plexSelectedServer) {
+                                ForEach(plexServers) { server in
+                                    Text(plexServerLabel(server)).tag(server.machineId)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .onChange(of: plexSelectedServer) { id in
+                                applyPlexServer(id)
+                            }
+                            Text("选中后会自动带出这个服务器的主地址和全部备用线路。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.faint)
+                        }
+                    }
+
+                    if let plexStatus {
+                        Text(plexStatus)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(plexStatusIsError ? Theme.danger : Theme.faint)
+                    }
+                }
+            }
+
+            if needsProxy && !needsPlexLogin {
                 VStack(alignment: .leading, spacing: 6) {
                     FieldLabel(text: "备用线路（可选）")
                     ForEach(spareLines.indices, id: \.self) { index in
@@ -595,9 +666,12 @@ struct SourcesPage: View {
             HStack(spacing: 10) {
                 Button(saving ? "保存中…" : (isExisting ? "保存" : "添加并连接")) { save() }
                     .buttonStyle(PrimaryButtonStyle())
-                    .disabled(saving || name.isEmpty || currentAddressMissing)
+                    .disabled(saving || (!usesServerName && name.trimmingCharacters(in: .whitespaces).isEmpty) || currentAddressMissing)
 
-                Button("取消") { editing = nil }
+                Button("取消") {
+                    resetPlexLogin()
+                    editing = nil
+                }
                     .buttonStyle(SecondaryButtonStyle())
             }
             .padding(.top, 4)
@@ -633,7 +707,7 @@ struct SourcesPage: View {
 
     /// 表单曾经的默认名：用户没真的取过名字的迹象（与核心 has_placeholder_name 对齐）。
     private static let defaultNames: Set<String> = [
-        "飞牛影视", "Emby", "Jellyfin", "SMB", "NFS", "WebDAV", "本地文件夹", "本地文件", "服务器",
+        "飞牛影视", "Emby", "Jellyfin", "Plex", "SMB", "NFS", "WebDAV", "本地文件夹", "本地文件", "服务器",
     ]
 
     /// 选目录或单个 ISO / 视频文件；可以一次选多个。
@@ -705,9 +779,172 @@ struct SourcesPage: View {
             await state.saveSource(config)
             // 连接在后台继续（可能被慢源拖很久），这里只负责把表单收起来。
             saving = false
+            resetPlexLogin()
             editing = nil
             state.showToast("已保存，正在连接…")
         }
+    }
+}
+
+// MARK: - Plex 网页登录
+
+extension SourcesPage {
+    /// 账号行文案：登录后显示服务器数量。
+    var plexAccountLine: String {
+        if plexSession != nil {
+            return "已打开授权页，授权后会自动带回服务器。"
+        }
+        if !plexServers.isEmpty {
+            let lines = plexServers.reduce(0) { $0 + $1.lines.count }
+            let lineNote = lines > plexServers.count ? "，共 \(lines) 条线路" : ""
+            return "已登录，找到 \(plexServers.count) 台服务器\(lineNote)。"
+        }
+        return "登录后自动列出这个账号能访问的服务器。"
+    }
+
+    func plexServerLabel(_ server: PlexServer) -> String {
+        var label = server.name
+        if !server.online { label += "（离线）" }
+        if !server.owned { label += "（共享）" }
+        // 多条线路数：登录后核心会把本地 / 远程 / relay 一起带出来。
+        if server.lines.count > 1 { label += " · \(server.lines.count) 条线路" }
+        return label
+    }
+
+    /// 开始登录：核心给 PIN 与官方地址，浏览器打开后轮询到授权成功。
+    func startPlexLogin() {
+        plexStatus = nil
+        plexStatusIsError = false
+        // PlexLogin.start 是阻塞调用（向 plex.tv 申请 PIN，最长 ~15s）：
+        // 挪到后台线程，回来再在主线程更新界面并开轮询。
+        Task.detached(priority: .userInitiated) {
+            let begun: Result<PlexLoginStart, Error>
+            do {
+                begun = .success(try PlexLogin.start())
+            } catch {
+                begun = .failure(error)
+            }
+            await MainActor.run {
+                switch begun {
+                case .success(let begun):
+                    plexSession = begun.session
+                    // 只打开核心给出的官方地址，不做任何改写或拼接。
+                    if let url = URL(string: begun.authUrl) {
+                        NSWorkspace.shared.open(url)
+                    }
+                    // 浏览器抢焦点后，本进程仍在轮询；授权一完成就把窗口拉回前台，
+                    // 不需要用户自己切回来。
+                    plexStatus = "已打开 Plex 授权页，授权后会自动完成，无需手动返回。"
+                    plexStatusIsError = false
+                    pollPlexLogin(session: begun.session, delayMs: max(begun.pollAfterMs, 1000))
+                case .failure(let error):
+                    plexStatus = "无法开始登录：\(error.localizedDescription)"
+                    plexStatusIsError = true
+                }
+            }
+        }
+    }
+
+    /// 按核心给的间隔轮询，直到授权、过期或用户取消。
+    ///
+    /// 整个循环跑在主 actor 上：@State 的读写和 NSApp 调用都在主线程（Swift 5
+    /// 模式不强制，但后台改 @State 不严谨）；阻塞的 `PlexLogin.poll` 是同步
+    /// 网络调用，跳到后台线程执行，结果回主 actor 处理。
+    func pollPlexLogin(session: String, delayMs: Int) {
+        plexTask?.cancel()
+        plexTask = Task { @MainActor in
+            var delay = delayMs
+            while !Task.isCancelled, plexSession == session {
+                try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+                if Task.isCancelled || plexSession != session { return }
+
+                let poll: PlexLoginPoll
+                do {
+                    poll = try await Task.detached(priority: .userInitiated) {
+                        try PlexLogin.poll(session: session)
+                    }.value
+                } catch {
+                    // 一次网络抖动不该把整次登录作废：Plex 的 PIN 有 5 分钟，
+                    // 期间继续按退避重试。只有会话失效 / 需要重新授权才结束。
+                    if let plexError = error as? PlexLoginError,
+                       !plexError.isFatalForLogin,
+                       plexError.retryable || plexError.code == "PROVIDER_RESPONSE_INVALID" {
+                        NSLog("[PlexLogin] 轮询暂时失败（将继续重试）：\(plexError.code) \(plexError.message)")
+                        // 把 code 直接显示出来：卡住时用户能一次说清是超时还是别的。
+                        plexStatus = "网络暂时不可用（\(plexError.code)），正在重试…"
+                        plexStatusIsError = false
+                        delay = min(max(delay * 2, 1500), 5000)
+                        continue
+                    }
+                    NSLog("[PlexLogin] 致命错误，结束会话：\(error.localizedDescription)")
+                    plexStatus = "登录状态读取失败：\(error.localizedDescription)"
+                    plexStatusIsError = true
+                    endPlexSession()
+                    return
+                }
+
+                // 阻塞 poll 期间会话可能已被取消（用户关窗口 / 重新开始登录）：
+                // 不再按 poll 结果走——否则主动取消会被误报成「登录已超时」，
+                // 旧循环还会 endPlexSession() 误伤新一轮登录。
+                if Task.isCancelled || plexSession != session { return }
+
+                if poll.isAuthorized {
+                    // 用户刚才在浏览器里点的授权：把程序自己带回前台，
+                    // 等同于「验证成功后跳转回程序」。
+                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.windows.first(where: { $0.contentView != nil })?.makeKeyAndOrderFront(nil)
+                    plexServers = poll.servers
+                    plexStatus = poll.servers.isEmpty
+                        ? "登录成功，但这个账号没有可见的 Plex 服务器。"
+                        : nil
+                    plexStatusIsError = poll.servers.isEmpty
+                    let preferred = poll.servers.firstIndex { $0.online } ?? 0
+                    if poll.servers.indices.contains(preferred) {
+                        plexSelectedServer = poll.servers[preferred].machineId
+                        applyPlexServer(poll.servers[preferred].machineId)
+                    }
+                    endPlexSession()
+                    return
+                }
+
+                if poll.isExpired {
+                    plexStatus = "登录已超时，请重新点「登录 Plex」。"
+                    plexStatusIsError = true
+                    endPlexSession()
+                    return
+                }
+
+                delay = min(max(poll.pollAfterMs, 1000), 30_000)
+            }
+        }
+    }
+
+    /// 选中服务器就把地址、令牌和备用线路写进表单。
+    func applyPlexServer(_ machineId: String) {
+        guard let server = plexServers.first(where: { $0.machineId == machineId }) else { return }
+        base = server.base
+        // 令牌走密码字段：和手动填 X-Plex-Token 是同一条通路，保存逻辑不用第二份。
+        password = server.token
+        spareLines = server.lines
+    }
+
+    /// 结束当前登录（保留已选服务器，用户可能还要用）。
+    func endPlexSession() {
+        if let session = plexSession {
+            PlexLogin.cancel(session: session)
+        }
+        plexTask?.cancel()
+        plexTask = nil
+        plexSession = nil
+    }
+
+    /// 彻底复位：取消登录、清服务器列表、清状态行。
+    func resetPlexLogin() {
+        endPlexSession()
+        plexServers = []
+        plexSelectedServer = ""
+        plexStatus = nil
+        plexStatusIsError = false
     }
 }
 

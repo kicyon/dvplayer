@@ -8,6 +8,7 @@
 | fnos（飞牛）        | 品牌蓝底 + 飞牛官方牛头（从官方 logo 抠出来的白色剪影） |
 | emby                | Emby 官方 app 图标（绿菱形 + 白三角），直接用官方位图 |
 | jellyfin            | Jellyfin 官方标志（紫 → 青三角），从官方 SVG 渲染 |
+| plex                | Plex 官方双尖角（金色，从官方 SVG 按颜色抠出，去掉「PLEX」字样） |
 | local               | 石板灰 | 文件夹 |
 | smb / cifs          | 深蓝 | 共享（三点连线） |
 | nfs                 | 琥珀橙 | 硬盘 |
@@ -52,6 +53,8 @@ WINDOWS = ROOT / "apps" / "windows" / "DvPlayer" / "Assets" / "sources"
 LOGO_URL = "https://static2.fnnas.com/official/fnos-logo.png"
 EMBY_URL = "https://emby.media/android-chrome-192x192.png"
 JELLYFIN_URL = "https://jellyfin.org/images/logo.svg"
+# 官方横版 wordmark：「PLEX」字样 + 中间的金色双尖角。只抠金色那块当图标。
+PLEX_URL = "https://www.plex.tv/wp-content/themes/plex/assets/img/plex-logo.svg"
 
 SIZE = 128
 SS = 4  # 超采样倍数：先按 512 画，最后 LANCZOS 缩到 128，边缘才干净。
@@ -209,13 +212,16 @@ def fetch(url: str, cache_name: str) -> bytes | None:
 
 
 def official_mark(kind: str) -> Image.Image | None:
-    """Emby / Jellyfin 的官方图标（透明背景，自己带颜色）。"""
+    """Emby / Jellyfin / Plex 的官方图标（透明背景，自己带颜色）。"""
     if kind == "emby":
         data = fetch(EMBY_URL, ".emby-official.png")
         if not data:
             return None
         icon = Image.open(io.BytesIO(data)).convert("RGBA")
         return icon
+
+    if kind == "plex":
+        return plex_mark()
 
     if kind != "jellyfin":
         return None
@@ -237,6 +243,42 @@ def official_mark(kind: str) -> Image.Image | None:
     wordmark = Image.open(raw).convert("RGBA")
     side = int(wordmark.height)
     return wordmark.crop((0, 0, side, side))  # 252:72 -> 标志占 72×72
+
+
+def plex_mark() -> Image.Image | None:
+    """Plex 官方双尖角(金色)。从横版 wordmark 里按颜色抠出来，去掉「PLEX」字样。"""
+    if not fetch(PLEX_URL, ".plex-logo.svg"):
+        return None
+
+    source = SHARED / ".plex-logo.svg"
+    raw = SHARED / ".plex-logo.png"
+    try:
+        # 8 倍渲染，抠图有足够像素；金色是纯平涂，放大不损边缘。
+        subprocess.run(["rsvg-convert", "-w", "1184", "-h", "546", str(source), "-o", str(raw)],
+                       check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        print("没装 rsvg-convert，Plex 改用自己画的三角", file=sys.stderr)
+        return None
+
+    wordmark = Image.open(raw).convert("RGBA")
+    # st1 的填充色是 #EBAF00：只留金色像素，「PLEX」白字和它周围的抗锯齿边都丢掉。
+    keep = Image.new("L", wordmark.size, 0)
+    keep.putdata([
+        255 if (r > 170 and g > 110 and b < 100 and r - b > 80) else 0
+        for r, g, b, _ in wordmark.getdata()
+    ])
+    box = keep.getbbox()
+    if not box:
+        return None
+    # 只按包围盒裁，alpha 沿用官方渲染的抗锯齿边（不能二值化，否则缩小后是锯齿）。
+    mark = wordmark.crop(box)
+    alpha = mark.getchannel("A")
+    keep = keep.crop(box)
+    # 边缘过渡像素也算：alpha 乘上「是否金色」，白字一个字都不会被带进来。
+    alpha = Image.composite(alpha, Image.new("L", mark.size, 0), keep.point(lambda v: 255 if v else 0))
+    gold = Image.new("RGBA", mark.size, (0xEB, 0xAF, 0x00, 255))
+    gold.putalpha(alpha)
+    return gold
 
 
 def fit_centered(image: Image.Image, size: int, ratio: float = 0.86) -> Image.Image:
@@ -266,6 +308,8 @@ def build() -> list[Path]:
         ("fnos", "#2F6BF6", None, None),               # 飞牛：品牌蓝 + 官方牛头
         ("emby", "#52B54B", None, "triangle"),
         ("jellyfin", "#8B5CF6", "#00A4DC", "triangle"),
+        # Plex 用官方金色双尖角（scripts 里从官方 SVG 抠出来），不再自己画三角。
+        ("plex", "#E5A00D", None, "triangle"),
         ("local", "#4A5568", None, "folder"),
         ("smb", "#2B6CB0", None, "share"),
         ("nfs", "#C05621", None, "disk"),
@@ -273,11 +317,13 @@ def build() -> list[Path]:
     ]
 
     for kind, color, second, mark_kind in specs:
-        # Emby / Jellyfin 直接用官方图标（圆角方块是给剩下几种的）。
-        if kind in ("emby", "jellyfin"):
+        # Emby / Jellyfin / Plex 直接用官方图标（圆角方块是给剩下几种的）。
+        if kind in ("emby", "jellyfin", "plex"):
             official = official_mark(kind)
             # Jellyfin 的三角本身四周就留白，撑满 128；Emby 的菱形顶到边，留一点。
-            icon = (fit_centered(official, SIZE, 0.92 if kind == "emby" else 1.0)
+            # Plex 的金色尖角又高又窄，撑满会顶到边；留一圈和 Emby 差不多的空。
+            ratio = {"emby": 0.92, "plex": 0.80}.get(kind, 1.0)
+            icon = (fit_centered(official, SIZE, ratio)
                     if official is not None
                     else finish(rounded_plate(color, second), _triangle_mark(big)))
         else:

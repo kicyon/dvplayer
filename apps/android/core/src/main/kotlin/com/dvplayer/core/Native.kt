@@ -130,6 +130,13 @@ object Native {
 
     /// 核心库版本（`dv_version`，走 JSON 外壳）。
     external fun coreVersion(): String
+
+    // —— Plex 网页登录 ——
+    // 没有账号密码：授权只能在 Plex 官方页面完成。核心持有 PIN 流程，
+    // 这里只转发；返回的 JSON 由 [PlexLogin] 解析。
+    external fun plexLoginStart(config: String): String
+    external fun plexLoginPoll(session: String): String
+    external fun plexLoginCancel(session: String): String
 }
 
 /**
