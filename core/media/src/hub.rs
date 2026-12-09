@@ -220,10 +220,11 @@ struct QualifiedLibrary {
 ///
 /// 只测走 HTTP 的源（本地目录没有「延迟」）；3 秒超时、拿不到响应就返回 None。
 /// 用与适配器相同的客户端构造，所以源的代理设置同样生效。
+/// Plex 源卡同样显示延迟：探针只是对 base 发一次 GET，有没有 401 都算有响应。
 fn probe_latency(config: &SourceConfig) -> Option<u64> {
     if !matches!(
         config.kind.as_str(),
-        "fnos" | "feiniu" | "emby" | "jellyfin" | "webdav"
+        "fnos" | "feiniu" | "emby" | "jellyfin" | "webdav" | "plex"
     ) {
         return None;
     }

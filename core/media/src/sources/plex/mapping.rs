@@ -233,23 +233,33 @@ impl PlexSource {
 
     /// 本地模糊搜索：title + titleSort。Plex 的 /hubs/search 不索引 titleSort，
     /// 所以拼音首字母（用户写在排序标题里）只能在这里匹配。
+    ///
+    /// 锁纪律：`search_cache` 只在「查缓存」和「写回」时短暂持有；缓存未命中 /
+    /// 过期时的全目录抓取（逐页最多 ~200 个 HTTP 请求）在锁外做。旧实现在持锁
+    /// 期间抓取，并发搜索会被串行阻塞到分钟级。两个线程同时错过缓存时会各抓
+    /// 一份、后写覆盖先写——可接受，重复抓取远好于全局排队。
     fn local_search(&self, query: &str) -> Result<Vec<MediaItem>> {
         let needle = normalize(query);
         if needle.is_empty() {
             return Ok(Vec::new());
         }
-        let mut cache = self.search_cache.lock().map_err(|_| invalid())?;
-        let refresh = cache.as_ref().is_none_or(|value| {
-            value.fetched.elapsed() >= Duration::from_secs(300)
-        });
-        if refresh {
-            let entries = self.fetch_search_catalog()?;
-            *cache = Some(SearchCache { fetched: Instant::now(), entries });
-        }
-        let mut matched: Vec<(u8, MediaItem)> = cache
+        let fresh = self
+            .search_cache
+            .lock()
+            .map_err(|_| invalid())?
             .as_ref()
-            .map(|value| value.entries.as_slice())
-            .unwrap_or(&[])
+            .is_some_and(|value| value.fetched.elapsed() < Duration::from_secs(300));
+        if !fresh {
+            let entries = self.fetch_search_catalog()?;
+            *self.search_cache.lock().map_err(|_| invalid())? =
+                Some(SearchCache { fetched: Instant::now(), entries });
+        }
+        let cache = self.search_cache.lock().map_err(|_| invalid())?;
+        let Some(cache) = cache.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut matched: Vec<(u8, MediaItem)> = cache
+            .entries
             .iter()
             .filter_map(|entry| {
                 match_score(&needle, &entry.title_norm, &entry.sort_norm)
