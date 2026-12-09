@@ -106,7 +106,7 @@ impl JellyfinSource {
             token: None,
             user_id: None,
             legacy: false,
-            http: super::http_client(&proxy),
+            http: super::authenticated_http_client(&proxy),
             proxy,
             play: Mutex::new(None),
         }
@@ -151,7 +151,8 @@ impl JellyfinSource {
             .header("Authorization", client)
             .header("Content-Type", "application/json")
             .body(body.to_string())
-            .send()?;
+            .send()
+            .map_err(super::http_error)?;
         super::ensure_same_host(&response, &self.base)?;
 
         // 401 时把请求地址、状态码和最终地址一起写进错误：反代把 http 301 到
@@ -1160,7 +1161,7 @@ impl JellyfinSource {
                 .body(body.to_string());
         }
 
-        let response = request.send()?;
+        let response = request.send().map_err(super::http_error)?;
         super::ensure_same_host(&response, &self.base)?;
         self.read_body(response)
     }

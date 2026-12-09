@@ -155,7 +155,7 @@ impl FnOsSource {
             media_cache: Mutex::new(HashMap::new()),
             play_cache: Mutex::new(PlayCache::default()),
             play_idle: Condvar::new(),
-            http: super::http_client(&proxy),
+            http: super::authenticated_http_client(&proxy),
             proxy,
         }
     }
