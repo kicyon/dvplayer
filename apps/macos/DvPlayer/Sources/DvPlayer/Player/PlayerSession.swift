@@ -81,6 +81,9 @@ struct LocalPlayback {
     var startSeconds: Double?
     /// 盘内菜单：`url` 是 `bd://`，要带 `bluray-device` + `disc-menu`。
     var discMenuIso: String?
+    /// 直播 / 直链的请求头与代理（IPTV 订阅头、UA、Referer）。
+    var headers: [String: String] = [:]
+    var proxy: String?
 }
 
 /// 一张挂载中的原盘：播放器右侧「标题」面板靠它切标题。
@@ -740,7 +743,7 @@ final class PlayerSession: ObservableObject {
         }
 
         ignoringStalePositions = true
-        mpv.loadURL(local.url, headers: [:], start: start)
+        mpv.loadURL(local.url, headers: local.headers, start: start, proxy: local.proxy)
         startReporting()
         startLoadTimeout(token: token)
     }

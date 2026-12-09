@@ -158,6 +158,14 @@ object Native {
 
     /// 放弃会话（关掉登录界面时调），幂等。
     external fun plexLoginCancel(session: String): String
+
+    // —— 直播（IPTV）——
+    //
+    // 订阅解析 / 请求头 / EPG / 刷新 / 播放计划都在 Rust core，Android 只搬运
+    // JSON。`op` 与 `payload` 的约定见 core/media/src/iptv/mod.rs。
+
+    /// IPTV 统一入口：返回 `{"ok":…,"data":…}`。
+    external fun iptvCall(op: String, payload: String): String
 }
 
 /**

@@ -13,6 +13,7 @@ final class AppState: ObservableObject {
         case daily
         case records
         case search
+        case iptv
         case settings
     }
 
@@ -138,6 +139,7 @@ final class AppState: ObservableObject {
         case "daily": return .daily
         case "records": return .records
         case "search": return .search
+        case "iptv": return .iptv
         case "settings": return .settings
         default: return .sources
         }
@@ -269,6 +271,7 @@ final class AppState: ObservableObject {
         case "daily": page = .daily
         case "records": page = .records
         case "search": page = .search
+        case "iptv": page = .iptv
         case "settings": page = .settings
         case "sources": page = .sources
         default: break

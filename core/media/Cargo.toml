@@ -27,6 +27,8 @@ serde_json = "1"
 md-5 = "0.10"
 thiserror = "2"
 dolby_vision = "3.4"
+# IPTV 节目单常见 .xml.gz：miniz_oxide 纯 Rust，Android 交叉编译不需要 C 工具链。
+flate2 = "1"
 
 # —— Plex 适配器需要 ——
 # Plex 2025 起的登录走设备 JWT：客户端用自己的 Ed25519 密钥签名，

@@ -13,6 +13,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.Toast
+import org.json.JSONArray
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,6 +35,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.dvplayer.core.HttpHeader
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaHub
 import com.dvplayer.core.SourceConfig
@@ -58,6 +60,7 @@ import com.dvplayer.ui.phone.player.PlayerErrorScreen
 import com.dvplayer.ui.phone.player.PlayerLoadingScreen
 import com.dvplayer.ui.phone.player.PlayerEpisode
 import com.dvplayer.ui.phone.player.PlayerPanel
+import com.dvplayer.ui.phone.player.PlayerUiModelFactory
 import com.dvplayer.ui.phone.player.PlayerScreen
 import com.dvplayer.ui.phone.player.SkipMarker
 import com.dvplayer.ui.phone.player.SkipMarkerStore
@@ -66,7 +69,6 @@ import com.dvplayer.ui.phone.player.skipMarkerKey
 import com.dvplayer.ui.phone.ui.LocalStillLoader
 import com.dvplayer.ui.phone.ui.runtimeLabel
 import com.dvplayer.ui.phone.player.PlayerUiModel
-import com.dvplayer.ui.phone.player.PlayerUiModelFactory
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
@@ -167,6 +169,10 @@ class PlaybackActivity : ComponentActivity() {
         val noHide = intent.getBooleanExtra("no_hide", false)
         val menuOpen = mode == "menu" || intent.getBooleanExtra("menu", false)
         val itemId = intent.getStringExtra("item")?.takeIf { it.isNotBlank() }
+        // IPTV 直播：直链 + 订阅请求头，不经过媒体库 core。
+        val liveUrl = intent.getStringExtra("live_url")?.takeIf { it.isNotBlank() }
+        val liveTitle = intent.getStringExtra("live_title")?.takeIf { it.isNotBlank() } ?: "直播"
+        val liveProxy = intent.getStringExtra("live_proxy").orEmpty()
 
         setContent {
             // 播放页固定深色，但强调色跟着设置走（进度条、选中 chip 都由调色板取色）。
@@ -175,7 +181,20 @@ class PlaybackActivity : ComponentActivity() {
                 CompositionLocalProvider(
                     LocalStillLoader provides { path -> PhoneRepoHolder.repo?.bitmap(path) },
                 ) {
-                    if (itemId == null) {
+                    if (liveUrl != null) {
+                        LivePlayback(
+                            url = liveUrl,
+                            title = liveTitle,
+                            headers = liveHeaders(intent.getStringExtra("live_headers")),
+                            proxy = liveProxy,
+                            panel = panel,
+                            menuOpen = menuOpen,
+                            autoHide = !noHide,
+                            onBack = { finish() },
+                            onRotate = ::rotateScreen,
+                            onPip = ::enterPip,
+                        )
+                    } else if (itemId == null) {
                         PlayerScreen(
                             model = when (demo) {
                                 "episode" -> PlayerDemo.episode
@@ -358,6 +377,76 @@ class PlaybackActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) applySystemBars(hide = true)
+    }
+
+    /** IPTV 直播：把直链和请求头交给同一个播放页，不读媒体库。 */
+    @Composable
+    private fun LivePlayback(
+        url: String,
+        title: String,
+        headers: List<HttpHeader>,
+        proxy: String,
+        panel: PlayerPanel,
+        menuOpen: Boolean,
+        autoHide: Boolean,
+        onBack: () -> Unit,
+        onRotate: () -> Unit,
+        onPip: () -> Unit,
+    ) {
+        val play = remember(url, headers) {
+            PlaySource(
+                itemId = "live:$url",
+                title = title,
+                url = url,
+                headers = headers,
+                isDirect = true,
+            )
+        }
+        val model = remember(url, title) {
+            PlayerUiModelFactory.from(
+                detail = null,
+                play = play,
+                info = null,
+                sourceName = "直播",
+                sourceKind = "iptv",
+                engine = "mpv",
+            )
+        }
+        RealPlayerScreen(
+            model = model,
+            play = play,
+            engineId = EngineId.MPV,
+            dvProfile = null,
+            proxy = proxy,
+            allowSelfSigned = true,
+            mediaInfo = null,
+            markerKey = "live:$url",
+            danmakuTitle = null,
+            danmakuEpisode = null,
+            panel = panel,
+            menuOpen = menuOpen,
+            autoHide = autoHide,
+            onBack = onBack,
+            onRotate = onRotate,
+            onPip = onPip,
+            onPlayEpisode = {},
+        )
+    }
+
+    /** 直播请求头：`[{name,value}]`；解析失败就当没有。 */
+    private fun liveHeaders(raw: String?): List<HttpHeader> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { index ->
+                val item = array.optJSONObject(index) ?: return@mapNotNull null
+                val name = item.optString("name")
+                val value = item.optString("value")
+                if (name.isBlank()) null else HttpHeader(name, value)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     // —— 真实条目 ——

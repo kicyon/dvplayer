@@ -123,6 +123,8 @@ struct ShellView: View {
             RecordsPage()
         case .search:
             SearchPage()
+        case .iptv:
+            IptvPage()
         case .settings:
             SettingsPage()
         }
@@ -326,6 +328,8 @@ private struct RailView: View {
                      selected: state.page == .records) { state.page = .records }
             railItem(icon: "magnifyingglass", title: "搜索",
                      selected: state.page == .search) { state.page = .search }
+            railItem(icon: "dot.radiowaves.left.and.right", title: "直播",
+                     selected: state.page == .iptv) { state.page = .iptv }
             railItem(icon: "server.rack", title: "服务器",
                      selected: state.page == .sources) { state.page = .sources }
             railItem(icon: "gearshape", title: "设置",

@@ -1118,6 +1118,23 @@ pub extern "C" fn dv_plex_login_cancel(session: *const c_char) -> *mut c_char {
     })
 }
 
+/// IPTV 单一入口：`op` 是操作名，`payload` 是 JSON。
+///
+/// 为什么不像其它接口那样一操作一个函数：直播有 13 个操作（订阅 CRUD、刷新、
+/// 频道、EPG、测速、播放计划），每个都加一套 C ABI + JNI + 三端绑定会重复四遍。
+/// 这里保持**同一份 `crate::iptv::call` 分发**，三端只包一层薄字符串调用，
+/// 字段与行为自然一致。返回仍是统一的 `{ok,data,error}`。
+#[no_mangle]
+pub extern "C" fn dv_iptv_call(op: *const c_char, payload: *const c_char) -> *mut c_char {
+    guard("dv_iptv_call", || {
+        let Some(op) = read_cstr(op) else {
+            return reply::<()>(Err(MediaError::Other("null op".into())));
+        };
+        let payload = read_cstr(payload).unwrap_or_else(|| "{}".to_owned());
+        reply(crate::iptv::call(&op, &payload).map_err(MediaError::Other))
+    })
+}
+
 // 让编译器检查反序列化辅助没被误删（各端 DTO 不需要，保留占位）。
 #[allow(dead_code)]
 fn _assert_deserialize<T: DeserializeOwned>() {}

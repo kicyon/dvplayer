@@ -2001,7 +2001,7 @@ public partial class MainWindow : FluentWindow
     {
         var args = Environment.GetCommandLineArgs();
         var index = Array.IndexOf(args, "--screenshot");
-        var known = new[] { "libraries", "sources", "daily", "records", "search", "settings" };
+        var known = new[] { "libraries", "sources", "daily", "records", "search", "iptv", "settings" };
         if (index < 0 || index + 2 >= args.Length)
         {
             return known;
@@ -2272,6 +2272,15 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(600);
             }
 
+            // --plex-form：服务器页打开「添加服务器」并选中 Plex，
+            // 验证表单只剩「登录 Plex」按钮（没有地址 / 线路 / 密码）。
+            if (Environment.GetCommandLineArgs().Contains("--plex-form") &&
+                ContentFrame.Content is SourcesPage plexPage)
+            {
+                plexPage.ShowPlexAddFormForShot();
+                await Task.Delay(500);
+            }
+
             // --edit-source：服务器页打开第一个源的编辑表单。
             if (Environment.GetCommandLineArgs().Contains("--edit-source") &&
                 ContentFrame.Content is SourcesPage sourcesPage)
@@ -2396,7 +2405,81 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(800);
             }
 
+            if (tag == "iptv" && ArgumentAfter("--iptv-edit") is { Length: > 0 } editSpec &&
+                ContentFrame.Content is IptvPage iptvPage)
+            {
+                iptvPage.OpenEditorForShot(editSpec);
+                await Task.Delay(1400);
+                UiCapture.Save(this, Path.Combine(dir, "iptv-edit.png"));
+                iptvPage.CloseEditorForShot();
+                await Task.Delay(300);
+            }
+
+            if (tag == "iptv" && ArgumentAfter("--iptv-play") is { Length: > 0 } playName &&
+                ContentFrame.Content is IptvPage playPage)
+            {
+                try
+                {
+                    var player = await playPage.PlayForShotAsync(playName);
+                    Trace.Write("iptv play window=" + (player is null ? "null" : "ok"));
+                    if (player is not null)
+                    {
+                        await Task.Delay(8000);
+                        var shotPath = Path.Combine(dir, "iptv-play.png");
+                        var before = Directory.GetFiles(dir, "*.png").ToHashSet();
+                        player.CaptureLiveFrame(shotPath);
+                        await Task.Delay(2500);
+                        if (!File.Exists(shotPath))
+                        {
+                            var newest = Directory.GetFiles(dir, "*.png")
+                                .Where(file => !before.Contains(file))
+                                .OrderByDescending(File.GetLastWriteTimeUtc)
+                                .FirstOrDefault();
+                            if (newest is not null) File.Move(newest, shotPath, overwrite: true);
+                        }
+                        Trace.Write("iptv play shot exists=" + File.Exists(shotPath));
+                        await Task.Delay(500);
+                        player.Close();
+                    }
+                }
+                catch (Exception error)
+                {
+                    Trace.Write("iptv play fail " + error.GetType().Name + " " + error.Message);
+                }
+            }
+
             UiCapture.Save(this, Path.Combine(dir, tag + ".png"));
+
+            // --lines：服务器页的线路选择器单独渲染一张（Popup 不在主窗口图层里）。
+            if (tag == "sources" &&
+                Environment.GetCommandLineArgs().Contains("--lines") &&
+                ContentFrame.Content is SourcesPage lineShot)
+            {
+                lineShot.ShowLinePickerForShot();
+                await Task.Delay(6500);
+                lineShot.CaptureLinePickerForShot(Path.Combine(dir, "sources-lines.png"));
+                lineShot.CloseLinePickerForShot();
+            }
+
+            // --lines-cycles：连续打开 / 关闭 7 次，再截最后一张，验证 Popup
+            // 不会像 macOS 的旧 popover 那样把首帧短内容的高度定死。
+            if (tag == "sources" &&
+                Environment.GetCommandLineArgs().Contains("--lines-cycles") &&
+                ContentFrame.Content is SourcesPage cyclePage)
+            {
+                for (var cycle = 0; cycle < 7; cycle++)
+                {
+                    cyclePage.ShowLinePickerForShot(probe: false);
+                    await Task.Delay(400);
+                    cyclePage.CloseLinePickerForShot();
+                    await Task.Delay(200);
+                }
+
+                cyclePage.ShowLinePickerForShot();
+                await Task.Delay(5500);
+                cyclePage.CaptureLinePickerForShot(Path.Combine(dir, "sources-lines-cycles.png"));
+                cyclePage.CloseLinePickerForShot();
+            }
         }
 
         // --browse：再进第一个库的网格，验证库内列表 / 过滤器。
@@ -2737,6 +2820,7 @@ public partial class MainWindow : FluentWindow
             DailyPage => "daily",
             RecordsPage => "records",
             SearchPage => "search",
+            IptvPage => "iptv",
             SettingsPage => "settings",
             _ => null,
         };
@@ -3337,6 +3421,7 @@ public partial class MainWindow : FluentWindow
             "daily" => new DailyPage(),
             "records" => new RecordsPage(),
             "search" => new SearchPage(),
+            "iptv" => new IptvPage(),
             "settings" => new SettingsPage(),
             _ => new LibrariesPage(),
         };
