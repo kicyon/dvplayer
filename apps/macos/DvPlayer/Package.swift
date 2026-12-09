@@ -51,6 +51,11 @@ let package = Package(
             dependencies: ["DvCore"],
             path: "Tests/DvCoreTests"
         ),
+        .testTarget(
+            name: "DvPlayerTests",
+            dependencies: ["DvPlayer"],
+            path: "Tests/DvPlayerTests"
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

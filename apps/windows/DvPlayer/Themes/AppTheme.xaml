@@ -172,6 +172,12 @@
             <Trigger Property="IsMouseOver" Value="True">
               <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceHoverBrush}" />
             </Trigger>
+            <!-- 自定义模板不会自动变灰：禁用态（如全部源视图下的「恢复默认」）
+                 手动压暗，避免看起来还能点。 -->
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Bd" Property="Opacity" Value="0.45" />
+              <Setter Property="Cursor" Value="Arrow" />
+            </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
