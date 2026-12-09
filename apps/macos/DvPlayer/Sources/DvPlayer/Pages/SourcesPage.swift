@@ -1007,6 +1007,11 @@ extension SourcesPage {
                     return
                 }
 
+                // 阻塞 poll 期间会话可能已被取消（用户关窗口 / 重新开始登录）：
+                // 不再按 poll 结果走——否则主动取消会被误报成「登录已超时」，
+                // 旧循环还会 endPlexSession() 误伤新一轮登录。
+                if Task.isCancelled || plexSession != session { return }
+
                 if poll.isAuthorized {
                     // 用户刚才在浏览器里点的授权：把程序自己带回前台，
                     // 等同于「验证成功后跳转回程序」。
