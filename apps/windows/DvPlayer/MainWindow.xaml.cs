@@ -2311,7 +2311,10 @@ public partial class MainWindow : FluentWindow
             // （LibrariesPage 顶栏分段已移除），先导航过去。
             if (Environment.GetCommandLineArgs().Contains("--favorites"))
             {
-                if (ContentFrame.Content is not RecordsPage favPage)
+                // 显式声明为可空：as 的结果可能为 null，原先 is not RecordsPage favPage
+                // 的模式变量不可空，赋给它会报 CS8600。语义不变：不在记录页就先导航，再取一次。
+                RecordsPage? favPage = ContentFrame.Content as RecordsPage;
+                if (favPage is null)
                 {
                     SelectNav("records");
                     await Task.Delay(1500);
