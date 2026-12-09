@@ -40,6 +40,10 @@ public partial class IptvPage : Page
     /// （普通 Dictionary 并发读写会直接损坏）。</summary>
     private static readonly Dictionary<string, BitmapImage?> LogoCache = new();
     private static readonly object LogoCacheGate = new();
+    /// <summary>在途去重：同一 URL 共享一个下载任务。缓存要等下载完成才写入，
+    /// 不去重的话连续触发的多批 LoadLogosAsync 会把同一台标并发重复下载
+    /// （和 macOS 首屏台标风暴同一个问题）。</summary>
+    private static readonly Dictionary<string, Task<BitmapImage?>> LogoInFlight = new();
 
     private static bool TryGetCachedLogo(string url, out BitmapImage? image)
     {
@@ -61,6 +65,73 @@ public partial class IptvPage : Page
             LogoCache[url] = image;
         }
     }
+
+    /// <summary>取（或创建）这个 URL 的下载任务：并发同 URL 共享一个，避免重复下载。</summary>
+    private static Task<BitmapImage?> LoadLogoAsync(string url)
+    {
+        lock (LogoCacheGate)
+        {
+            // 缓存命中 / 在途判断 / 登记必须在同一把锁里完成：否则「查 miss →
+            // 登记」之间别的调用刚好下载完写了缓存，这里又会发起一次重复下载。
+            if (LogoCache.TryGetValue(url, out var cached))
+            {
+                return Task.FromResult(cached);
+            }
+            if (LogoInFlight.TryGetValue(url, out var running))
+            {
+                return running;
+            }
+            var task = DownloadLogoAsync(url);
+            LogoInFlight[url] = task;
+            return task;
+        }
+    }
+
+    private static async Task<BitmapImage?> DownloadLogoAsync(string url)
+    {
+        try
+        {
+            // 限长读取：台标是图标，超过 2 MB 的一律当坏地址丢弃。
+            using var response = await LogoHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new HttpRequestException($"status {(int)response.StatusCode}");
+            }
+
+            if (response.Content.Headers.ContentLength > MaxLogoBytes)
+            {
+                throw new InvalidDataException("logo too large");
+            }
+
+            await using var body = await response.Content.ReadAsStreamAsync();
+            using var bounded = new MemoryStream();
+            await LibraryCollagePolicy.ReadBoundedAsync(body, MaxLogoBytes, default);
+            var bytes = bounded.ToArray();
+            using var stream = new MemoryStream(bytes);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+            RememberLogo(url, image);
+            return image;
+        }
+        catch (Exception error)
+        {
+            RememberLogo(url, null);
+            Trace.Write("iptv logo fail " + error.GetType().Name);
+            return null;
+        }
+        finally
+        {
+            lock (LogoCacheGate)
+            {
+                LogoInFlight.Remove(url);
+            }
+        }
+    }
+
     private string _epgLoadedFor = "";
     private bool _busy;
     private bool _dueChecked;
@@ -249,39 +320,8 @@ public partial class IptvPage : Page
                     results.Add((row, cached));
                     continue;
                 }
-                try
-                {
-                    // 限长读取：台标是图标，超过 2 MB 的一律当坏地址丢弃。
-                    using var response = await LogoHttp.GetAsync(row.LogoUrl, HttpCompletionOption.ResponseHeadersRead);
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        throw new HttpRequestException($"status {(int)response.StatusCode}");
-                    }
-
-                    if (response.Content.Headers.ContentLength > MaxLogoBytes)
-                    {
-                        throw new InvalidDataException("logo too large");
-                    }
-
-                    await using var body = await response.Content.ReadAsStreamAsync();
-                    using var bounded = new MemoryStream();
-                    await LibraryCollagePolicy.ReadBoundedAsync(body, MaxLogoBytes, default);
-                    var bytes = bounded.ToArray();
-                    using var stream = new MemoryStream(bytes);
-                    var image = new BitmapImage();
-                    image.BeginInit();
-                    image.CacheOption = BitmapCacheOption.OnLoad;
-                    image.StreamSource = stream;
-                    image.EndInit();
-                    image.Freeze();
-                    RememberLogo(row.LogoUrl!, image);
-                    results.Add((row, image));
-                }
-                catch (Exception error)
-                {
-                    RememberLogo(row.LogoUrl!, null);
-                    Trace.Write("iptv logo fail " + error.GetType().Name);
-                }
+                // 在途去重：同 URL 已有下载在跑就等它的结果，不再发起第二次。
+                results.Add((row, await LoadLogoAsync(row.LogoUrl!)));
             }
             return results;
         });

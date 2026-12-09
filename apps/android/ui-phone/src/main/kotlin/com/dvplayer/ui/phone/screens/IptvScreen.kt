@@ -764,6 +764,12 @@ private fun RemoteLogo(url: String?) {
 private val logoCache: MutableMap<String, Bitmap?> =
     java.util.Collections.synchronizedMap(HashMap())
 
+/// 在途去重：同一 URL 的并发加载共享一个下载。缓存要等下载完成才写入，
+/// 不去重的话首屏每个频道都会对同一台标各发一次请求（和 macOS / Windows
+/// 的台标缓存风暴同一个问题）。先登记者负责下载，其余等它的结果。
+private val logoInFlight: MutableMap<String, kotlinx.coroutines.CompletableDeferred<Bitmap?>> =
+    java.util.Collections.synchronizedMap(HashMap())
+
 /// 台标字节上限：图标都是小图，超限一律当坏地址，别把带宽吃光。
 private const val MAX_LOGO_BYTES = 2 * 1024 * 1024
 
@@ -787,28 +793,51 @@ private fun rememberLogo(url: String): Bitmap? {
     var bitmap by remember(url) { mutableStateOf(synchronized(logoCache) { logoCache[url] }) }
     LaunchedEffect(url) {
         if (synchronized(logoCache) { logoCache.containsKey(url) }) return@LaunchedEffect
-        val loaded = withContext(Dispatchers.IO) {
-            try {
-                val connection = URL(url).openConnection() as java.net.HttpURLConnection
-                connection.connectTimeout = 8000
-                connection.readTimeout = 8000
-                connection.connect()
-                if (!connection.responseCode.toString().startsWith("2")) {
-                    null
-                } else {
-                    connection.inputStream.use { stream ->
-                        readBounded(stream, MAX_LOGO_BYTES)
-                            ?.let { bytes -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
-                    }
-                }
-            } catch (_: Exception) {
-                null
+        // 在途去重：先登记者负责下载，并发同 URL 等它的结果，不再各发一次请求。
+        val registration = synchronized(logoInFlight) {
+            logoInFlight[url]?.let { it to false } ?: run {
+                val created = kotlinx.coroutines.CompletableDeferred<Bitmap?>()
+                logoInFlight[url] = created
+                created to true
             }
         }
-        synchronized(logoCache) {
-            // 频道最多 5 万个，台标位图不能无限囤：超量整表清空重来。
-            if (logoCache.size > 512) logoCache.clear()
-            logoCache[url] = loaded
+        val (deferred, owner) = registration
+        var loaded: Bitmap? = null
+        if (owner) {
+            try {
+                loaded = withContext(Dispatchers.IO) {
+                    try {
+                        val connection = URL(url).openConnection() as java.net.HttpURLConnection
+                        connection.connectTimeout = 8000
+                        connection.readTimeout = 8000
+                        connection.connect()
+                        if (!connection.responseCode.toString().startsWith("2")) {
+                            null
+                        } else {
+                            connection.inputStream.use { stream ->
+                                readBounded(stream, MAX_LOGO_BYTES)
+                                    ?.let { bytes -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                synchronized(logoCache) {
+                    // 频道最多 5 万个，台标位图不能无限囤：超量整表清空重来。
+                    if (logoCache.size > 512) logoCache.clear()
+                    logoCache[url] = loaded
+                }
+            } finally {
+                // 唤醒等待者：owner 协程中途被取消时 loaded 还是 null，等待者
+                // 拿到空台标；缓存不写，后续组合会重试。
+                deferred.complete(loaded)
+                synchronized(logoInFlight) {
+                    if (logoInFlight[url] === deferred) logoInFlight.remove(url)
+                }
+            }
+        } else {
+            loaded = deferred.await()
         }
         bitmap = loaded
     }

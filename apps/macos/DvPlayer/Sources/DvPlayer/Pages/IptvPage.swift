@@ -759,22 +759,46 @@ private actor IptvLogoLoader {
 
     /// 失败也记 null：坏地址不反复重试。
     private var cache: [URL: NSImage?] = [:]
+    /// 在途去重：同一 URL 的并发请求共享一个下载 Task。缓存要等下载完成
+    /// 才写入，不去重的话首屏几十个 RemoteLogo 同时进来会全部 miss，把同一
+    /// 张图并发重复下载（实测 23 次 ≈ 72MB 带宽）；订阅刷新重建列表时同一批
+    /// URL 撞上的那波在途下载，也在这里收敛成同一个任务。
+    private var inFlight: [URL: Task<NSImage?, Never>] = [:]
 
     func image(url: URL) async -> NSImage? {
         if let entry = cache[url] {
             return entry
         }
+        if let task = inFlight[url] {
+            return await task.value
+        }
+        let task = Task<NSImage?, Never> { [weak self] in
+            guard let self else { return nil }
+            let image = await self.fetch(url: url)
+            await self.remember(url: url, image: image)
+            return image
+        }
+        inFlight[url] = task
+        let image = await task.value
+        inFlight[url] = nil
+        return image
+    }
+
+    /// 下载并解码；网络 / 状态码 / 超限 / 解码任何一步失败都返回 nil。
+    private func fetch(url: URL) async -> NSImage? {
         guard let (data, response) = try? await URLSession.shared.data(from: url),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               data.count <= Self.maxBytes,
               let image = NSImage(data: data)
         else {
-            cache[url] = nil
             return nil
         }
-        cache[url] = image
         return image
+    }
+
+    private func remember(url: URL, image: NSImage?) {
+        cache[url] = image
     }
 }
 
