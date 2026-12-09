@@ -304,6 +304,35 @@ fn failed_refresh_does_not_cache_partial_entries_and_can_retry() {
     assert_eq!(pms.recorded().iter().map(|r| r.offset).collect::<Vec<_>>(), [0, 1, 0, 1]);
 }
 
+/// M3 回归：缓存未命中时的全目录抓取必须在 `search_cache` 锁外进行。
+/// 旧实现持锁抓取（逐页最多 ~200 个请求），并发搜索被串行阻塞到分钟级。
+#[test]
+fn search_cache_lock_is_not_held_while_the_catalog_is_fetched() {
+    let (fetching_tx, fetching_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pms = CatalogPms::start(&[("1", "movie")], move |request| {
+        if request.offset == 0 {
+            // 第一页「在路上」时通知主线程，然后扣住响应，让抓取停在半程。
+            let _ = fetching_tx.send(());
+            let _ = release_rx.recv();
+        }
+        (200, page(request, 0, Some(0)))
+    });
+    let source = std::sync::Arc::new(pms.source());
+    let searching = {
+        let source = source.clone();
+        std::thread::spawn(move || source.local_search("title"))
+    };
+    fetching_rx.recv().unwrap();
+    assert!(
+        source.search_cache.try_lock().is_ok(),
+        "抓取期间 search_cache 必须可加锁：网络 I/O 不能持锁"
+    );
+    let _ = release_tx.send(());
+    searching.join().unwrap().unwrap();
+    assert!(source.search_cache.lock().unwrap().is_some());
+}
+
 #[test]
 fn item_identity_tracking_is_scoped_to_each_library() {
     let pms = CatalogPms::start(&[("1", "movie"), ("2", "show")], |request| {
