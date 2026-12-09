@@ -2286,12 +2286,39 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(400);
             }
 
-            // --favorites：截图时停在「收藏」。首页不再有分段，收藏统一在「记录」页。
-            if (Environment.GetCommandLineArgs().Contains("--favorites") &&
-                ContentFrame.Content is RecordsPage recordsPage)
+            // --inline-search <关键词>：截图时停在全局搜索结果。
+            // 「媒体 / 搜索 / 收藏」分段已随首页改版移除：搜索走顶栏搜索框，
+            // 这里直接喂给搜索页，不走防抖。
+            var inlineQuery = ArgumentAfter("--inline-search");
+            if (inlineQuery is not null)
             {
-                recordsPage.ShowFavoritesForShot();
-                await Task.Delay(3000);
+                SetGlobalSearchText(inlineQuery);
+                if (ContentFrame.Content is SearchPage inlineSearch)
+                {
+                    inlineSearch.ApplyExternalQuery(inlineQuery);
+                }
+                else
+                {
+                    SelectNav("search");
+                    await Task.Delay(6000);
+                }
+            }
+
+            // --favorites：截图时停在「收藏」。首页不再有分段，收藏统一在「记录」页；
+            // 截图入口可能还停在别的页，先导航过去再截。
+            if (Environment.GetCommandLineArgs().Contains("--favorites"))
+            {
+                if (ContentFrame.Content is not RecordsPage favPage)
+                {
+                    SelectNav("records");
+                    await Task.Delay(1500);
+                }
+
+                if (ContentFrame.Content is RecordsPage recordsPage)
+                {
+                    recordsPage.ShowFavoritesForShot();
+                    await Task.Delay(3000);
+                }
             }
 
             // --records-general-fav：停在「通用」，再让收藏数据晚到一次。

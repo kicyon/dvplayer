@@ -1008,22 +1008,8 @@ public sealed record AudioInfoDto(
     bool IsDefault,
     bool IsExternal);
 
-public sealed record PlayRecordDto(
-    string ItemId,
-    string Title,
-    string SourceId,
-    string? SeriesTitle,
-    string? ParentId,
-    /// <summary>单集所属剧集 id：续播时用它打开剧集页并跨季拼选集。</summary>
-    string? SeriesId,
-    int? SeasonNumber,
-    int? EpisodeNumber,
-    string? PosterPath,
-    /// <summary>横版剧照：继续观看卡铺满画面用（与 macOS 同图源）。</summary>
-    string? BackdropPath,
-    long PositionSeconds,
-    long DurationSeconds,
-    long? LastPlayed);
+// PlayRecordDto 拆到 Services/PlayRecordDto.cs：hero 续播匹配（HeroResumeMatch）
+// 要在测试工程里引用它，那个工程不能拖上整个 P/Invoke 的 MediaCore。
 
 public sealed record HttpHeaderDto(string Name, string Value);
 
