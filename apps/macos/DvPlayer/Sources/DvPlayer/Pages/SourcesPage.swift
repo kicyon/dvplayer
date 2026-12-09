@@ -970,9 +970,13 @@ extension SourcesPage {
     }
 
     /// 按核心给的间隔轮询，直到授权、过期或用户取消。
+    ///
+    /// 整个循环跑在主 actor 上：@State 的读写和 NSApp 调用都在主线程（Swift 5
+    /// 模式不强制，但后台改 @State 不严谨）；阻塞的 `PlexLogin.poll` 是同步
+    /// 网络调用，跳到后台线程执行，结果回主 actor 处理。
     func pollPlexLogin(session: String, delayMs: Int) {
         plexTask?.cancel()
-        plexTask = Task {
+        plexTask = Task { @MainActor in
             var delay = delayMs
             while !Task.isCancelled, plexSession == session {
                 try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
@@ -980,7 +984,9 @@ extension SourcesPage {
 
                 let poll: PlexLoginPoll
                 do {
-                    poll = try PlexLogin.poll(session: session)
+                    poll = try await Task.detached(priority: .userInitiated) {
+                        try PlexLogin.poll(session: session)
+                    }.value
                 } catch {
                     // 一次网络抖动不该把整次登录作废：Plex 的 PIN 有 5 分钟，
                     // 期间继续按退避重试。只有会话失效 / 需要重新授权才结束。
