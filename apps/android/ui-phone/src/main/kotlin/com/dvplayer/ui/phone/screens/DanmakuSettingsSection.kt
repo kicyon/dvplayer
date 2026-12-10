@@ -82,9 +82,9 @@ fun DanmakuSettingsSection(prefs: DanmakuPrefs) {
     Column(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("弹幕", color = p.text, fontSize = DvType.Body.fontSize)
+                Text("启用弹幕", color = p.text, fontSize = DvType.Body.fontSize)
                 Text(
-                    "弹弹play · 按「剧名 + 集号」自动匹配",
+                    "总开关；关闭后播放器不显示弹幕按钮，也不会加载弹幕",
                     color = p.faint,
                     fontSize = DvType.Micro.fontSize,
                 )

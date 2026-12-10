@@ -263,6 +263,9 @@ public struct DanmakuSettings: Codable, Equatable, Sendable {
         sources.first { $0.url == activeSourceUrl }?.name ?? DanmakuSource.builtIn.name
     }
 
+    /// 实际是否显示：设置页总开关 && 播放页本集开关。
+    public func isVisible(itemEnabled: Bool) -> Bool { enabled && itemEnabled }
+
     /// 某一类弹幕是否显示（类型筛选在「固定转浮动」之前判定）。
     public func showsMode(_ mode: Int) -> Bool {
         switch mode {
@@ -349,5 +352,31 @@ public struct DanmakuSettings: Codable, Equatable, Sendable {
             .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
         copy.sourceUrl = trimmed.isEmpty ? DanmakuSource.builtInURL : trimmed
         return copy
+    }
+}
+
+/// 一次弹幕请求的鉴权方式。
+public enum DanmakuAccess: Equatable, Sendable {
+    /// 照常发请求；appId / appSecret 为空表示不带签名头。
+    case send(appId: String, appSecret: String)
+    /// 当前生效的是内置源，但构建里没注入内置凭据：跳过并提示。
+    case skipMissingBuiltInCredential
+}
+
+/// 按「当前生效的源」决定是否需要内置凭据。
+///
+/// 自定义源（如自建 LogVar danmu_api）自带地址 token，不依赖内置 AppId / Secret；
+/// 即使构建里有内置凭据也不混用。选中的自定义源被停用 / 删除时
+/// `activeSourceUrl` 会回落到内置源，这里按回落后的值判断。
+public enum DanmakuAccessPolicy {
+    public static func resolve(settings: DanmakuSettings, appId: String, appSecret: String)
+        -> DanmakuAccess {
+        guard settings.activeSourceUrl == DanmakuSource.builtInURL else {
+            return .send(appId: "", appSecret: "")
+        }
+        guard !appId.isEmpty, !appSecret.isEmpty else {
+            return .skipMissingBuiltInCredential
+        }
+        return .send(appId: appId, appSecret: appSecret)
     }
 }

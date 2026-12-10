@@ -171,6 +171,9 @@ public sealed class DanmakuSettings
         Sources.FirstOrDefault(source => source.Url == ActiveSourceUrl)?.Name
         ?? DanmakuSource.BuiltIn.Name;
 
+    /// <summary>实际是否显示：设置页总开关 &amp;&amp; 播放页本集开关。</summary>
+    public bool IsVisible(bool itemEnabled) => Enabled && itemEnabled;
+
     /// <summary>某一类弹幕是否显示（类型筛选在「固定转浮动」之前判定）。</summary>
     public bool ShowsMode(int mode) => mode switch
     {
@@ -304,5 +307,31 @@ public sealed class DanmakuSettings
         };
         mutate?.Invoke(copy);
         return copy;
+    }
+}
+
+/// <summary>一次弹幕请求的鉴权凭据；空串表示不带签名头。</summary>
+public readonly record struct DanmakuCredentials(string AppId, string AppSecret);
+
+/// <summary>
+/// 按「当前生效的源」决定是否需要内置凭据。
+///
+/// 自定义源（如自建 LogVar danmu_api）自带地址 token，不依赖内置 AppId / Secret；
+/// 即使构建里有内置凭据也不混用。选中的自定义源被停用 / 删除时
+/// <see cref="DanmakuSettings.ActiveSourceUrl"/> 会回落到内置源，这里按回落值判断。
+/// </summary>
+public static class DanmakuAccessPolicy
+{
+    public static DanmakuCredentials? Resolve(DanmakuSettings settings, string appId,
+                                               string appSecret)
+    {
+        if (settings.ActiveSourceUrl != DanmakuSource.BuiltInUrl)
+        {
+            return new DanmakuCredentials("", "");
+        }
+
+        return string.IsNullOrWhiteSpace(appId) || string.IsNullOrWhiteSpace(appSecret)
+            ? null
+            : new DanmakuCredentials(appId, appSecret);
     }
 }

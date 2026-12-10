@@ -1275,10 +1275,15 @@ public partial class SettingsPage : Page
         // 「关闭时最小化到托盘」开关：立刻让托盘图标跟着出现 / 消失。
         (Window.GetWindow(this) as MainWindow)?.SyncTrayIcon();
 
-        // 播放窗还开着的话，亮度参考立刻生效，不用等下一次播放。
+        // 播放窗还开着的话，亮度参考立刻生效；弹幕总开关同样即时同步。
+        var danmakuChanged = ReferenceEquals(sender, DanmakuSwitch);
         foreach (var window in Application.Current.Windows.OfType<PlayWindow>())
         {
             window.ApplyHdrPeakFromSettings();
+            if (danmakuChanged)
+            {
+                window.ApplyDanmakuSettings();
+            }
         }
     }
 
@@ -1687,8 +1692,8 @@ public partial class SettingsPage : Page
 
         var settings = AppServices.Instance.Settings;
         DanmakuHint.Text = DanmakuCredential.IsConfigured
-            ? "已内置：播放页打开弹幕时会按「剧名 + 集号」自动匹配。"
-            : "这个构建没有内置弹幕凭据（开发版）：打开弹幕不会联网。";
+            ? "已内置：内置源会按「剧名 + 集号」自动匹配。"
+            : "这个构建没有内置弹幕凭据：内置源不会联网；自定义源不受影响。";
 
         var hasSubtitle = !string.IsNullOrWhiteSpace(settings.OpenSubtitlesApiKey);
         SubtitleHint.Text = hasSubtitle

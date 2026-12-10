@@ -1,5 +1,7 @@
 using System.Linq;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using DvPlayer.Player;
 using DvPlayer.Services;
@@ -549,6 +551,90 @@ var tests = new (string Name, Action Run)[]
         Require(SourceTypeLock.EffectiveKind(null, "emby") == "emby");
         Require(SourceTypeLock.EffectiveKind("", "nfs") == "nfs");
     }),
+    ("danmaku access policy needs builtin credentials only", () =>
+    {
+        var builtIn = new DanmakuSettings();
+        Require(DanmakuAccessPolicy.Resolve(builtIn, "", "") is null);
+        var creds = DanmakuAccessPolicy.Resolve(builtIn, "app", "secret");
+        Require(creds.HasValue);
+        Require(creds.Value.AppId == "app" && creds.Value.AppSecret == "secret");
+
+        var custom = new DanmakuSource("自建", "http://10.0.0.2:9321/TOKEN");
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { custom },
+            SourceUrl = custom.Url,
+        };
+        // 自定义源即使构建里有凭据也不混用签名。
+        var customCreds = DanmakuAccessPolicy.Resolve(settings, "app", "secret");
+        Require(customCreds.HasValue);
+        Require(customCreds.Value.AppId.Length == 0 && customCreds.Value.AppSecret.Length == 0);
+
+        // 自定义源停用后回落到内置源，仍要求内置凭据。
+        settings.CustomSources[0] = custom with { Enabled = false };
+        Require(settings.ActiveSourceUrl == DanmakuSource.BuiltInUrl);
+        Require(DanmakuAccessPolicy.Resolve(settings, "", "") is null);
+
+        Require(new DanmakuSettings { Enabled = true }.IsVisible(true));
+        Require(!new DanmakuSettings { Enabled = true }.IsVisible(false));
+        Require(!new DanmakuSettings().IsVisible(true));
+    }),
+    ("danmaku custom source keeps token path and omits signature headers", () =>
+    {
+        using var server = new MockDanmakuServer("{\"animes\":[]}");
+        var custom = new DanmakuSource("自建", server.BaseUrl + "/TOKEN");
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { custom },
+            SourceUrl = custom.Url,
+        };
+        var service = new DanmakuService(new HttpClient());
+        var results = service.SearchResultsAsync("某剧", 1, null, settings, "", "",
+                CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Require(results.Count == 0);
+        Require(server.Path == "/TOKEN/api/v2/search/episodes");
+        Require(!server.Headers.ContainsKey("x-appid"));
+        Require(!server.Headers.ContainsKey("x-timestamp"));
+        Require(!server.Headers.ContainsKey("x-signature"));
+        Require(server.Headers["accept"] == "application/json");
+        Require(server.Headers["user-agent"] == "DVPlayer/1.0");
+    }),
+    ("danmaku custom source trailing slash still keeps token", () =>
+    {
+        using var server = new MockDanmakuServer("{\"animes\":[]}");
+        var custom = new DanmakuSource("自建", server.BaseUrl + "/TOKEN/");
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { custom },
+            SourceUrl = custom.Url,
+        };
+        var service = new DanmakuService(new HttpClient());
+        service.SearchResultsAsync("某剧", 1, null, settings, "", "", CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Require(server.Path == "/TOKEN/api/v2/search/episodes");
+    }),
+    ("danmaku builtin source signs with credentials", () =>
+    {
+        using var server = new MockDanmakuServer("{\"animes\":[]}");
+        var services = new DanmakuSettings();
+        var previous = Environment.GetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE");
+        Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", server.BaseUrl);
+        try
+        {
+            var service = new DanmakuService(new HttpClient());
+            service.SearchResultsAsync("某剧", 1, null, services, "app", "secret",
+                    CancellationToken.None)
+                .GetAwaiter().GetResult();
+            Require(server.Headers["x-appid"] == "app");
+            Require(server.Headers.ContainsKey("x-timestamp"));
+            Require(server.Headers.ContainsKey("x-signature"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", previous);
+        }
+    }),
 };
 
 foreach (var (name, run) in tests)
@@ -561,4 +647,75 @@ Console.WriteLine($"{tests.Length} passed");
 static void Require(bool condition)
 {
     if (!condition) throw new InvalidOperationException("Assertion failed");
+}
+
+/// <summary>只回一次请求的本地 HTTP mock，验证 URL 与请求头，不访问外网。</summary>
+sealed class MockDanmakuServer : IDisposable
+{
+    private readonly TcpListener _listener;
+    private readonly string _body;
+    private readonly Task _serve;
+
+    public int Port { get; }
+    public string BaseUrl => $"http://127.0.0.1:{Port}";
+    public string? Path { get; private set; }
+    public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public MockDanmakuServer(string body)
+    {
+        _body = body;
+        _listener = new TcpListener(IPAddress.Loopback, 0);
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _serve = Task.Run(ServeOnce);
+    }
+
+    private void ServeOnce()
+    {
+        using var client = _listener.AcceptTcpClient();
+        using var stream = client.GetStream();
+        using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024,
+            leaveOpen: true);
+        var requestLine = reader.ReadLine() ?? "";
+        var parts = requestLine.Split(' ');
+        if (parts.Length >= 2)
+        {
+            Path = parts[1].Split('?')[0];
+        }
+
+        while (true)
+        {
+            var line = reader.ReadLine();
+            if (string.IsNullOrEmpty(line))
+            {
+                break;
+            }
+
+            var index = line.IndexOf(':');
+            if (index > 0)
+            {
+                Headers[line[..index].Trim()] = line[(index + 1)..].Trim();
+            }
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(_body);
+        var head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                   + $"Content-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+        stream.Write(Encoding.ASCII.GetBytes(head));
+        stream.Write(bytes);
+        stream.Flush();
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            _serve.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (AggregateException)
+        {
+        }
+
+        _listener.Stop();
+    }
 }

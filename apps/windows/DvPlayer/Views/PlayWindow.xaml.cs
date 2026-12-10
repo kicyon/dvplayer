@@ -262,9 +262,12 @@ public partial class PlayWindow : Window
     private double? _pendingIntroSkip;
     private string? _danmakuFile;
     private int _danmakuCount;
-    private bool _danmakuEnabled;
-    /// <summary>弹幕设置（开关 / 显示 / 源 / 关键词）：设置页与播放页面板共用一份。</summary>
+    /// <summary>本集运行时开关：只影响这次播放，不写设置页总开关。</summary>
+    private bool _danmakuEnabled = true;
+    /// <summary>弹幕设置（总开关 / 显示 / 源 / 关键词）：设置页与播放页面板共用一份。</summary>
     private DanmakuSettings _danmakuSettings = new();
+    /// <summary>实际是否显示 = 设置页总开关 &amp;&amp; 本集开关。</summary>
+    private bool DanmakuOn => _danmakuSettings.IsVisible(_danmakuEnabled);
     /// <summary>加载状态 / 失败原因，面板里显示。</summary>
     private string? _danmakuStatus;
     /// <summary>这份弹幕是不是本地导入的（导入后改设置只重排，不重新联网覆盖）。</summary>
@@ -282,7 +285,6 @@ public partial class PlayWindow : Window
         var normalized = next.Normalized();
         var old = _danmakuSettings;
         _danmakuSettings = normalized;
-        _danmakuEnabled = normalized.Enabled;
         var appSettings = AppServices.Instance.Settings;
         appSettings.Danmaku = normalized;
         SaveDanmakuSettings(debounceSave);
@@ -290,26 +292,31 @@ public partial class PlayWindow : Window
 
         if (old.Enabled != normalized.Enabled)
         {
-            SetDanmaku(normalized.Enabled, persist: false);
-            return;
-        }
-
-        if (!normalized.Enabled)
-        {
+            ApplyDanmakuMasterState();
             return;
         }
 
         // 换源 / 换简繁：已经拿到的弹幕是按旧参数取的，作废重取。
+        // 本集开关关着时也要清缓存，否则重新打开会拿旧源的弹幕重排。
         if (old.ActiveSourceUrl != normalized.ActiveSourceUrl || old.Convert != normalized.Convert)
         {
             _danmakuCommentsCache.Clear();
             _danmakuEpisodeId = 0;
             _danmakuImported = false;
-            _ = LoadDanmakuAsync(manual: true);
+            if (DanmakuOn)
+            {
+                _ = LoadDanmakuAsync(manual: true);
+            }
+
             return;
         }
 
-        ApplyDanmakuSettings();
+        if (!DanmakuOn)
+        {
+            return;
+        }
+
+        ScheduleDanmakuReload();
     }
 
     private void PersistDanmakuSettings()
@@ -441,7 +448,7 @@ public partial class PlayWindow : Window
         var settings = AppServices.Instance.Settings;
         _aspect = PlayerAspectExtensions.Parse(settings.VideoAspect);
         _danmakuSettings = settings.EffectiveDanmaku;
-        _danmakuEnabled = _danmakuSettings.Enabled;
+        _danmakuEnabled = true;
         _sourceDurationSeconds = source.DurationSeconds;
         _traktEnabled = settings.TraktEnabled ?? true;
         _audioPassthrough = settings.AudioPassthrough;
@@ -1091,7 +1098,7 @@ public partial class PlayWindow : Window
 
         // 续播入口的选集是晚到的：开窗时只有剧名没有集号，弹幕走的是「剧场版」
         // 那条路（或者直接放弃）。现在知道是哪一集了，重来一次。
-        if (_danmakuEnabled && !_danmakuByEpisode && EpisodeNumber() is not null)
+        if (DanmakuOn && !_danmakuByEpisode && EpisodeNumber() is not null)
         {
             _ = LoadDanmakuAsync();
         }
@@ -1327,7 +1334,7 @@ public partial class PlayWindow : Window
         Volume.Visibility = tools;
         AudioButton.Visibility = tools;
         SubtitleButton.Visibility = tools;
-        DanmakuButton.Visibility = tools;
+        SyncDanmakuButton();
         SpeedButton.Visibility = tools;
         FullscreenButton.Visibility = tools;
 
@@ -2882,7 +2889,7 @@ public partial class PlayWindow : Window
         if (danmaku is not null)
         {
             _danmakuTrackId = danmaku.Id;
-            if (!_danmakuEnabled)
+            if (!DanmakuOn)
             {
                 // 关弹幕早于 track-list 回报时，RemoveDanmakuTrack 还没拿到 id；
                 // 这里补删幽灵轨，别让它留在 mpv / 字幕菜单里。
@@ -2893,7 +2900,7 @@ public partial class PlayWindow : Window
             {
                 Trace.Write("danmaku skipped: secondary subtitle holds the slot");
             }
-            else if (_danmakuEnabled && danmaku.Id != _danmakuBoundTrack)
+            else if (DanmakuOn && danmaku.Id != _danmakuBoundTrack)
             {
                 _danmakuBoundTrack = danmaku.Id;
                 // 换集后 mpv 的选项还留着上一集的辅字幕样式（字号 / 位置 /
@@ -4103,7 +4110,7 @@ public partial class PlayWindow : Window
 
         // 弹幕占着第二字幕槽时不要推 secondary：它被 ResetSecondarySubtitleStyle
         // 还原成 1 / 100 才不会被缩小，等辅字幕重新选上时再按设置摆好。
-        if (_danmakuEnabled && _danmakuBoundTrack > 0)
+        if (DanmakuOn && _danmakuBoundTrack > 0)
         {
             return;
         }
@@ -4431,7 +4438,7 @@ public partial class PlayWindow : Window
 
             _secondarySubtitleId = -1;
             // 弹幕开着的话，关辅字幕不该顺手把弹幕也关掉——重新挂回弹幕轨。
-            if (_danmakuEnabled && _danmakuBoundTrack > 0)
+            if (DanmakuOn && _danmakuBoundTrack > 0)
             {
                 _ipc?.Command("set_property", "secondary-sid", _danmakuBoundTrack);
                 ResetSecondarySubtitleStyle();
@@ -4456,10 +4463,10 @@ public partial class PlayWindow : Window
         }
 
         // 后开的赢：辅字幕要占 `secondary-sid`，弹幕先让位。
-        if (_danmakuEnabled)
+        if (DanmakuOn)
         {
-            // 自动恢复不算用户关弹幕，别把全局弹幕开关顺手写掉。
-            SetDanmaku(false, persist: record);
+            // 自动恢复不算用户关弹幕，只改本集开关。
+            SetDanmaku(false);
             if (!quiet)
             {
                 ShowToast("弹幕已关闭：辅字幕要占用同一条字幕槽");
@@ -4735,21 +4742,25 @@ public partial class PlayWindow : Window
     /// <summary>控制条 / 窄窗更多菜单里的弹幕开关：关→开才弹设置面板，边看边调。</summary>
     private void ToggleDanmakuFromControl()
     {
-        var turningOn = !_danmakuEnabled;
+        var turningOn = !DanmakuOn;
         SetDanmaku(turningOn);
-        if (turningOn)
+        if (turningOn && DanmakuOn)
         {
             ShowDanmakuPanel();
         }
     }
 
-    /// <summary>弹幕按钮跟着开关走：开着用强调色，提示也换个说法。</summary>
+    /// <summary>弹幕按钮跟着实际显示状态走；总开关关闭时按钮整个隐藏。</summary>
     private void SyncDanmakuButton()
     {
-        DanmakuGlyph.Foreground = _danmakuEnabled
+        var on = DanmakuOn;
+        DanmakuGlyph.Foreground = on
             ? (Brush)FindResource("AccentBrush")
             : new SolidColorBrush(Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF));
-        ToolTipService.SetToolTip(DanmakuButton, _danmakuEnabled ? "弹幕：开" : "弹幕：关");
+        ToolTipService.SetToolTip(DanmakuButton, on ? "弹幕：开" : "弹幕：关");
+        DanmakuButton.Visibility = _danmakuSettings.Enabled && !_compactChrome
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     private ContextMenu OpenMoreMenu()
@@ -4772,9 +4783,9 @@ public partial class PlayWindow : Window
             () => OpenSleepMenu()));
 
         // 弹幕开关平时在控制条上（字幕后面），只有窄窗收进「更多」时才列在这里。
-        if (_compactChrome)
+        if (_compactChrome && _danmakuSettings.Enabled)
         {
-            choices.Add((_danmakuEnabled ? "弹幕：开" : "弹幕：关", _danmakuEnabled,
+            choices.Add((DanmakuOn ? "弹幕：开" : "弹幕：关", DanmakuOn,
                 ToggleDanmakuFromControl));
         }
 
@@ -4805,7 +4816,10 @@ public partial class PlayWindow : Window
 
         choices.Add(("搜索字幕…", false, () => _ = SearchSubtitlesAsync()));
         choices.Add(("字幕样式…", false, ToggleSubtitleStyle));
-        choices.Add(("弹幕设置…", false, ToggleDanmakuPanel));
+        if (_danmakuSettings.Enabled)
+        {
+            choices.Add(("弹幕设置…", false, ToggleDanmakuPanel));
+        }
         choices.Add(($"音频输出（{AudioOutputLabel()}）", false, () => OpenAudioOutputMenu()));
 
         // 窄窗口控制条只留传输 + 进度，这些工具都收到这里。
@@ -4988,7 +5002,7 @@ public partial class PlayWindow : Window
 
     // —— 画面比例 / 定时关闭 / 片头片尾 / 弹幕 / 在线字幕 ——
 
-    private bool DanmakuActive => _danmakuEnabled && _danmakuFile is not null;
+    private bool DanmakuActive => DanmakuOn && _danmakuFile is not null;
 
     /// <summary>标记按剧记；电影没有剧名，就用条目 id（只对这部片生效）。</summary>
     private void ResetMarkerKey()
@@ -5382,20 +5396,18 @@ public partial class PlayWindow : Window
         filename is not null &&
         filename.Contains("DVPlayer-danmaku", StringComparison.OrdinalIgnoreCase);
 
-    private void SetDanmaku(bool enabled, bool persist = true)
+    /// <summary>
+    /// 开关本集弹幕：只影响这次播放，不写设置页总开关。
+    /// 再次打开时优先用内存里的原弹幕重挂，不重新联网。
+    /// </summary>
+    private void SetDanmaku(bool enabled)
     {
         _danmakuEnabled = enabled;
-        _danmakuSettings.Enabled = enabled;
-
-        if (persist)
-        {
-            PersistDanmakuSettings();
-        }
 
         // 让位时弹的是「辅字幕已关闭…」，别再被常规提示盖掉。
         var yielded = false;
 
-        if (enabled)
+        if (DanmakuOn)
         {
             Trace.Write("danmaku enabled");
             // 后开的赢：弹幕要占 `secondary-sid`，辅字幕先让位。
@@ -5448,10 +5460,52 @@ public partial class PlayWindow : Window
 
         if (!yielded)
         {
-            ShowToast(enabled ? "弹幕：开" : "弹幕：关");
+            ShowToast(DanmakuOn ? "弹幕：开" : "弹幕：关");
         }
         UpdateChips();
         SyncDanmakuButton();
+        RefreshDanmakuPanel();
+        ShowChrome();
+    }
+
+    /// <summary>设置页总开关变化：停止 / 恢复加载，不改本集开关。</summary>
+    private void ApplyDanmakuMasterState()
+    {
+        if (!_danmakuSettings.Enabled)
+        {
+            _danmakuCts?.Cancel();
+            _danmakuReloadCts?.Cancel();
+            _danmakuReloadTimer.Stop();
+            _ipc?.Command("set_property", "secondary-sid", "no");
+            RemoveDanmakuTrack();
+            SetDanmakuStatus(null);
+            DanmakuPanel.Visibility = Visibility.Collapsed;
+            if (_sidBeforeDanmaku > 0)
+            {
+                _ipc?.Command("set_property", "sid", _sidBeforeDanmaku);
+            }
+        }
+        else if (_danmakuEnabled)
+        {
+            if (_danmakuTrackId > 0)
+            {
+                _danmakuBoundTrack = _danmakuTrackId;
+                _ipc?.Command("set_property", "secondary-sid", _danmakuTrackId);
+            }
+            else if (_danmakuEpisodeId > 0 &&
+                     _danmakuCommentsCache.TryGetValue(_danmakuEpisodeId, out var cached))
+            {
+                _ = ReloadDanmakuAsync(cached);
+            }
+            else
+            {
+                _ = LoadDanmakuAsync(manual: true);
+            }
+        }
+
+        UpdateChips();
+        SyncDanmakuButton();
+        RefreshDanmakuPanel();
         ShowChrome();
     }
 
@@ -5671,7 +5725,7 @@ public partial class PlayWindow : Window
         _danmakuReloadCts?.Cancel();
         _danmakuReloadTimer.Stop();
 
-        if (!_danmakuEnabled)
+        if (!DanmakuOn)
         {
             return;
         }
@@ -5691,9 +5745,9 @@ public partial class PlayWindow : Window
             return;
         }
 
-        var appId = DanmakuCredential.AppId;
-        var secret = DanmakuCredential.AppSecret;
-        if (string.IsNullOrWhiteSpace(appId) || string.IsNullOrWhiteSpace(secret))
+        var access = DanmakuAccessPolicy.Resolve(
+            _danmakuSettings, DanmakuCredential.AppId, DanmakuCredential.AppSecret);
+        if (access is null)
         {
             Trace.Write("danmaku skipped: 这个构建没有内置弹幕凭据");
             if (!_danmakuNoticeShown)
@@ -5704,6 +5758,8 @@ public partial class PlayWindow : Window
 
             return;
         }
+
+        var (appId, secret) = access.Value;
 
         var item = _itemId;
         var cts = new CancellationTokenSource();
@@ -5757,15 +5813,15 @@ public partial class PlayWindow : Window
             {
                 match = await DanmakuService.Shared
                     .MatchEpisodeAsync(series!, season, number, absolute, _seriesYear,
-                        _danmakuSettings, appId!, secret!, cts.Token)
+                        _danmakuSettings, appId, secret, cts.Token)
                     .ConfigureAwait(true);
                 episodeId = match.EpisodeId;
             }
             else
             {
                 episodeId = await DanmakuService.Shared
-                    .MovieEpisodeIdAsync(series!, _seriesYear, _danmakuSettings, appId!,
-                        secret!, cts.Token)
+                    .MovieEpisodeIdAsync(series!, _seriesYear, _danmakuSettings, appId,
+                        secret, cts.Token)
                     .ConfigureAwait(true);
             }
 
@@ -5777,7 +5833,7 @@ public partial class PlayWindow : Window
                             : $"anime={match.AnimeTitle} ep={match.EpisodeTitle} episodeId={episodeId}"));
 
             var comments = await DanmakuService.Shared
-                .CommentsAsync(episodeId, _danmakuSettings, appId!, secret!, cts.Token)
+                .CommentsAsync(episodeId, _danmakuSettings, appId, secret, cts.Token)
                 .ConfigureAwait(true);
 
             if (cts.IsCancellationRequested || _closed || _itemId != item)
@@ -5976,7 +6032,7 @@ public partial class PlayWindow : Window
     /// </summary>
     private async Task ReloadDanmakuAsync(List<DanmakuComment> comments)
     {
-        if (!_danmakuEnabled || _ipc is null)
+        if (!DanmakuOn || _ipc is null)
         {
             return;
         }
@@ -5993,7 +6049,7 @@ public partial class PlayWindow : Window
             var path = await Task.Run(
                 () => DanmakuAss.Write(comments, episodeId, layout), cts.Token)
                 .ConfigureAwait(true);
-            if (cts.IsCancellationRequested || _closed || _itemId != item || !_danmakuEnabled)
+            if (cts.IsCancellationRequested || _closed || _itemId != item || !DanmakuOn)
             {
                 return;
             }
@@ -6031,6 +6087,11 @@ public partial class PlayWindow : Window
     /// <summary>关→开弹幕时自动弹出；同时只留一个右侧面板。</summary>
     private void ShowDanmakuPanel()
     {
+        if (!_danmakuSettings.Enabled)
+        {
+            return;
+        }
+
         EpisodePanel.Visibility = Visibility.Collapsed;
         MediaInfoPanel.Visibility = Visibility.Collapsed;
         SubtitleStylePanel.Visibility = Visibility.Collapsed;
@@ -6057,6 +6118,17 @@ public partial class PlayWindow : Window
     private void OnCloseDanmakuPanelClick(object sender, RoutedEventArgs e) =>
         DanmakuPanel.Visibility = Visibility.Collapsed;
 
+    /// <summary>面板顶部的本集开关：只影响这次播放，不写设置页总开关。</summary>
+    private void OnDanmakuPanelSwitchChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_danmakuPanelReady || _danmakuPanelSyncing)
+        {
+            return;
+        }
+
+        SetDanmaku(DanmakuPanelSwitch.IsChecked == true);
+    }
+
     /// <summary>用当前设置回填源 / 字体 / 类型 / 关键词 / 加减行（不触发用户改动）。</summary>
     private void RefreshDanmakuPanel()
     {
@@ -6071,6 +6143,7 @@ public partial class PlayWindow : Window
         try
         {
             var settings = _danmakuSettings;
+            DanmakuPanelSwitch.IsChecked = _danmakuEnabled;
             DanmakuStatusText.Text = _danmakuStatus ?? "";
 
             DanmakuSourceBox.Items.Clear();
@@ -6338,14 +6411,20 @@ public partial class PlayWindow : Window
             return;
         }
 
-        var appId = DanmakuCredential.AppId;
-        var secret = DanmakuCredential.AppSecret;
-        if (string.IsNullOrWhiteSpace(appId) || string.IsNullOrWhiteSpace(secret))
+        if (!_danmakuSettings.Enabled)
+        {
+            return;
+        }
+
+        var access = DanmakuAccessPolicy.Resolve(
+            _danmakuSettings, DanmakuCredential.AppId, DanmakuCredential.AppSecret);
+        if (access is null)
         {
             DanmakuSearchHint.Text = "这个构建没有内置弹幕凭据";
             return;
         }
 
+        var (appId, secret) = access.Value;
         var episode = ParseOptionalInt(DanmakuSearchEpisodeBox);
         var year = ParseOptionalInt(DanmakuSearchYearBox);
         _danmakuSearchCts?.Cancel();
@@ -6411,14 +6490,21 @@ public partial class PlayWindow : Window
             return;
         }
 
-        var appId = DanmakuCredential.AppId;
-        var secret = DanmakuCredential.AppSecret;
-        if (string.IsNullOrWhiteSpace(appId) || string.IsNullOrWhiteSpace(secret))
+        if (!_danmakuSettings.Enabled)
+        {
+            return;
+        }
+
+        var access = DanmakuAccessPolicy.Resolve(
+            _danmakuSettings, DanmakuCredential.AppId, DanmakuCredential.AppSecret);
+        if (access is null)
         {
             SetDanmakuStatus("这个构建没有内置弹幕凭据");
             return;
         }
 
+        var (appId, secret) = access.Value;
+        _danmakuEnabled = true;
         _danmakuCts?.Cancel();
         var cts = new CancellationTokenSource();
         _danmakuCts = cts;
@@ -6445,6 +6531,7 @@ public partial class PlayWindow : Window
             }
 
             AttachDanmaku(path, comments.Count);
+            SyncDanmakuButton();
             SetDanmakuStatus($"弹幕 {comments.Count}");
             if (_danmakuSettings.SaveHistory)
             {
@@ -6490,16 +6577,16 @@ public partial class PlayWindow : Window
                 return;
             }
 
-            var bytes = await File.ReadAllBytesAsync(dialog.FileName);
-            var comments = await Task.Run(() => DanmakuImport.Parse(dialog.FileName, bytes));
             if (!_danmakuSettings.Enabled)
             {
-                // 导入后直接显示：用户已经明确要这份弹幕了。
-                _danmakuSettings.Enabled = true;
-                _danmakuEnabled = true;
-                PersistDanmakuSettings();
-                SyncDanmakuButton();
+                return;
             }
+
+            var bytes = await File.ReadAllBytesAsync(dialog.FileName);
+            var comments = await Task.Run(() => DanmakuImport.Parse(dialog.FileName, bytes));
+            // 导入后直接显示：只打开本集开关，不写设置页总开关。
+            _danmakuEnabled = true;
+            SyncDanmakuButton();
 
             _danmakuEpisodeId = 0;
             _danmakuImported = true;
@@ -6519,8 +6606,6 @@ public partial class PlayWindow : Window
             ShowToast(ex.Message);
         }
     }
-
-    private void OnDanmakuCloseClick(object sender, RoutedEventArgs e) => SetDanmaku(false);
 
     /// <summary>只把显示类设置恢复默认，不动开关 / 源 / 搜索记录 / 关键词。</summary>
     private void OnDanmakuResetClick(object sender, RoutedEventArgs e)
@@ -6586,12 +6671,48 @@ public partial class PlayWindow : Window
     }
 
     /// <summary>
-    /// 设置页 / 面板改了显示设置：复用音量 / 字幕那套同步机制，但这里做 350ms 去抖，
-    /// 连续加减不会每帧都重新生成 ASS。只改外观，用缓存的原弹幕重新生成，不会重新联网。
+    /// 设置页改了弹幕设置：同步总开关 / 显示项到这里，再按需重载 ASS。
+    /// 总开关关闭时停止加载并隐藏入口；打开时按本集开关决定是否恢复。
+    /// 只改外观时做 350ms 去抖，连续加减不会每帧都重新生成 ASS，也不会重新联网。
     /// </summary>
     public void ApplyDanmakuSettings()
     {
-        if (!_danmakuEnabled || !_danmakuCommentsCache.ContainsKey(_danmakuEpisodeId))
+        var master = AppServices.Instance.Settings.EffectiveDanmaku;
+        var masterChanged = master.Enabled != _danmakuSettings.Enabled;
+        var sourceChanged = master.ActiveSourceUrl != _danmakuSettings.ActiveSourceUrl
+                            || master.Convert != _danmakuSettings.Convert;
+        _danmakuSettings = master;
+        if (sourceChanged)
+        {
+            _danmakuCommentsCache.Clear();
+            _danmakuEpisodeId = 0;
+            _danmakuImported = false;
+        }
+
+        RefreshDanmakuPanel();
+
+        if (masterChanged)
+        {
+            ApplyDanmakuMasterState();
+            return;
+        }
+
+        if (sourceChanged)
+        {
+            if (DanmakuOn)
+            {
+                _ = LoadDanmakuAsync(manual: true);
+            }
+
+            return;
+        }
+
+        ScheduleDanmakuReload();
+    }
+
+    private void ScheduleDanmakuReload()
+    {
+        if (!DanmakuOn || !_danmakuCommentsCache.ContainsKey(_danmakuEpisodeId))
         {
             return;
         }
@@ -6603,7 +6724,7 @@ public partial class PlayWindow : Window
     private void OnDanmakuReloadTick(object? sender, EventArgs e)
     {
         _danmakuReloadTimer.Stop();
-        if (!_danmakuEnabled ||
+        if (!DanmakuOn ||
             !_danmakuCommentsCache.TryGetValue(_danmakuEpisodeId, out var comments))
         {
             return;
@@ -6978,6 +7099,9 @@ public partial class PlayWindow : Window
         _pendingIntroSkip = null;
         _danmakuFile = null;
         _danmakuCount = 0;
+        // 切到下一集：本集开关恢复为开，实际显示仍看设置页总开关。
+        _danmakuEnabled = true;
+        SyncDanmakuButton();
         _danmakuBoundTrack = -1;
         _danmakuTrackId = -1;
         _danmakuEpisodeId = 0;

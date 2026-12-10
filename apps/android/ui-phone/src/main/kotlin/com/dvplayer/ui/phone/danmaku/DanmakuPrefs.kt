@@ -32,6 +32,18 @@ class DanmakuPrefs(context: Context) {
 
     fun reset() = update(DanmakuSettings())
 
+    /**
+     * 监听其它 [DanmakuPrefs] 实例（设置页）写入的改动，返回注销函数。
+     * 播放页会话持有自己的设置副本，总开关 / 换源要即时同步过去。
+     */
+    fun observeChanges(onChange: (DanmakuSettings) -> Unit): () -> Unit {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            onChange(load())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
     private fun load(): DanmakuSettings {
         val values = runCatching { prefs.all }.getOrDefault(emptyMap())
         return DanmakuSettingsCodec.decode(values)

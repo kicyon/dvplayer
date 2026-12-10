@@ -419,17 +419,19 @@ class DanmakuService(
     }
 
     private fun headers(path: String, appId: String, appSecret: String): Map<String, String> {
-        val timestamp = (System.currentTimeMillis() / 1000).toString()
-        val raw = appId + timestamp + path + appSecret
-        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
-        val signature = Base64.getEncoder().encodeToString(digest)
-        return mapOf(
-            "X-AppId" to appId,
-            "X-Timestamp" to timestamp,
-            "X-Signature" to signature,
+        val out = linkedMapOf(
             "Accept" to "application/json",
             "User-Agent" to "DVPlayer/1.0",
         )
+        // 自定义源没有内置凭据：只发通用头，不要把内置凭据签进请求。
+        if (appId.isBlank() || appSecret.isBlank()) return out
+        val timestamp = (System.currentTimeMillis() / 1000).toString()
+        val raw = appId + timestamp + path + appSecret
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        out["X-AppId"] = appId
+        out["X-Timestamp"] = timestamp
+        out["X-Signature"] = Base64.getEncoder().encodeToString(digest)
+        return out
     }
 
     private fun java.io.InputStream.readLimited(limit: Long): String {
@@ -442,5 +444,34 @@ class DanmakuService(
             out.write(buffer, 0, read)
         }
         return out.toString("UTF-8")
+    }
+}
+
+/** 一次弹幕请求的鉴权方式。 */
+sealed interface DanmakuAccess {
+    /** 照常发请求；appId / appSecret 为空表示不带签名头。 */
+    data class Send(val appId: String, val appSecret: String) : DanmakuAccess
+
+    /** 当前生效的是内置源，但构建里没注入内置凭据：跳过并提示。 */
+    data object SkipMissingBuiltInCredential : DanmakuAccess
+}
+
+/**
+ * 按「当前生效的源」决定是否需要内置凭据。
+ *
+ * 自定义源（如自建 LogVar danmu_api）自带地址 token，不依赖内置 AppId / Secret；
+ * 即使构建里有内置凭据也不混用，避免把凭据签给第三方地址。选中的自定义源被
+ * 停用 / 删除时 [DanmakuSettings.activeSourceUrl] 会回落到内置源，按回落值判断。
+ */
+object DanmakuAccessPolicy {
+    fun resolve(settings: DanmakuSettings, appId: String, appSecret: String): DanmakuAccess {
+        if (settings.activeSourceUrl != DanmakuSettings.BUILT_IN_URL) {
+            return DanmakuAccess.Send("", "")
+        }
+        return if (appId.isBlank() || appSecret.isBlank()) {
+            DanmakuAccess.SkipMissingBuiltInCredential
+        } else {
+            DanmakuAccess.Send(appId, appSecret)
+        }
     }
 }

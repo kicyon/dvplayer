@@ -98,8 +98,10 @@ fun PlayerScreen(
     subtitleStyle: com.dvplayer.core.SubtitleStyle = com.dvplayer.core.SubtitleStyle(),
     onSubtitleStyleChange: ((com.dvplayer.core.SubtitleStyle) -> Unit)? = null,
     onResetSubtitleStyle: (() -> Unit)? = null,
-    /** 弹幕设置（开关 / 显示设置 / 源 / 关键词），播放页与设置页共用。 */
+    /** 弹幕设置（总开关 / 显示设置 / 源 / 关键词），播放页与设置页共用。 */
     danmakuSettings: com.dvplayer.core.DanmakuSettings = com.dvplayer.core.DanmakuSettings(),
+    /** 本集运行时开关：只影响这次播放，不写设置。 */
+    danmakuItemEnabled: Boolean = true,
     /** 弹幕排版，由 App 按播放时间画，两个内核共用。 */
     danmakuPlan: DanmakuAss.Plan? = null,
     /** 当前是否可用（预览可关）。 */
@@ -190,6 +192,12 @@ fun PlayerScreen(
     var locked by remember { mutableStateOf(false) }
     var chromeVisible by remember { mutableStateOf(true) }
     var panel by remember { mutableStateOf(initialPanel) }
+    // 总开关关掉后播放器不再有弹幕入口；已经打开的面板一并收起。
+    LaunchedEffect(danmakuSettings.enabled) {
+        if (!danmakuSettings.enabled && panel == PlayerPanel.Danmaku) {
+            panel = PlayerPanel.None
+        }
+    }
     var menuOpen by remember { mutableStateOf(initialMenuOpen) }
     var scrubbing by remember { mutableStateOf(false) }
     var seekPreviewMs by remember(model) { mutableStateOf(model.positionMs) }
@@ -641,11 +649,15 @@ fun PlayerScreen(
                 onBack = onBack,
                 onPip = onPip,
                 onCast = onCast,
-                onDanmaku = onDanmakuToggle?.let {
-                    {
-                        menuOpen = false
-                        panel = PlayerPanel.Danmaku
+                onDanmaku = if (danmakuSettings.enabled) {
+                    onDanmakuToggle?.let {
+                        {
+                            menuOpen = false
+                            panel = PlayerPanel.Danmaku
+                        }
                     }
+                } else {
+                    null
                 },
                 onSettings = {
                     panel = PlayerPanel.None
@@ -860,6 +872,7 @@ fun PlayerScreen(
         ) {
             PlayerDanmakuMenu(
                 settings = danmakuSettings,
+                itemEnabled = danmakuItemEnabled,
                 available = danmakuAvailable,
                 status = danmakuStatus,
                 searching = danmakuSearching,
@@ -927,13 +940,17 @@ fun PlayerScreen(
                     menuOpen = false
                     panel = PlayerPanel.Ratio
                 },
-                onDanmaku = onDanmakuToggle?.let {
-                    {
-                        menuOpen = false
-                        panel = PlayerPanel.Danmaku
+                onDanmaku = if (danmakuSettings.enabled) {
+                    onDanmakuToggle?.let {
+                        {
+                            menuOpen = false
+                            panel = PlayerPanel.Danmaku
+                        }
                     }
+                } else {
+                    null
                 },
-                danmakuEnabled = danmakuSettings.enabled,
+                danmakuEnabled = danmakuSettings.isVisible(danmakuItemEnabled),
                 danmakuAvailable = danmakuAvailable,
                 marker = marker,
                 onMarkers = {

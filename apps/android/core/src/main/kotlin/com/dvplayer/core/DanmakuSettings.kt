@@ -87,9 +87,29 @@ data class DanmakuSettings(
     fun effectiveMode(mode: Int): Int =
         if (fixedToScroll && (mode == 4 || mode == 5)) 1 else mode
 
-    /** 视频时长是否短到不自动加载。 */
+    /** 短视频是否短到不自动加载。 */
     fun skipsShortVideo(durationSeconds: Double): Boolean =
         skipShortVideos && durationSeconds > 0 && durationSeconds < SKIP_SHORT_SECONDS
+
+    /** 实际是否显示：设置页总开关 && 播放页本集开关。 */
+    fun isVisible(itemEnabled: Boolean): Boolean = enabled && itemEnabled
+
+    /** 只把显示类设置恢复默认，不动总开关 / 源 / 搜索记录 / 关键词。 */
+    fun resetDisplay(): DanmakuSettings = copy(
+        areaPercent = 50,
+        fontPercent = 100,
+        speedPercent = 100,
+        opacityPercent = 100,
+        strokeWidth = 2,
+        lineSpacingPercent = 100,
+        delaySeconds = 0,
+        lanes = 0,
+        font = DanmakuFont.SYSTEM,
+        showFloating = true,
+        showTop = true,
+        showBottom = true,
+        fixedToScroll = false,
+    )
 
     /** 记一条搜索记录：去重、最新在前、最多 [MAX_HISTORY] 条。 */
     fun addingHistory(entry: DanmakuHistoryEntry): DanmakuSettings {

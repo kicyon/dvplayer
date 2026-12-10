@@ -234,6 +234,42 @@ final class DanmakuSettingsTests: XCTestCase {
         XCTAssertEqual(danmaku.areaPercent, 90)
         XCTAssertEqual(danmaku.strokeWidth, 2)
     }
+
+    func testVisibilityNeedsBothMasterAndItemSwitch() {
+        var master = DanmakuSettings()
+        master.enabled = true
+        XCTAssertTrue(master.isVisible(itemEnabled: true))
+        XCTAssertFalse(master.isVisible(itemEnabled: false))
+        var masterOff = DanmakuSettings()
+        masterOff.enabled = false
+        XCTAssertFalse(masterOff.isVisible(itemEnabled: true))
+    }
+
+    func testAccessPolicyOnlyRequiresBuiltInCredential() {
+        var builtIn = DanmakuSettings()
+        builtIn.enabled = true
+        XCTAssertEqual(DanmakuAccessPolicy.resolve(settings: builtIn, appId: "", appSecret: ""),
+                       .skipMissingBuiltInCredential)
+        XCTAssertEqual(DanmakuAccessPolicy.resolve(settings: builtIn, appId: "app",
+                                                   appSecret: "secret"),
+                       .send(appId: "app", appSecret: "secret"))
+
+        let custom = DanmakuSource(name: "自建", url: "http://10.0.0.2:9321/TOKEN")
+        var customSettings = builtIn
+        customSettings.customSources = [custom]
+        customSettings.sourceUrl = custom.url
+        // 自定义源即使构建里有凭据也不混用签名。
+        XCTAssertEqual(DanmakuAccessPolicy.resolve(settings: customSettings, appId: "app",
+                                                   appSecret: "secret"),
+                       .send(appId: "", appSecret: ""))
+
+        // 自定义源被停用后回落到内置源，仍要求内置凭据。
+        customSettings.customSources = [custom.withEnabled(false)]
+        XCTAssertEqual(customSettings.activeSourceUrl, DanmakuSource.builtInURL)
+        XCTAssertEqual(DanmakuAccessPolicy.resolve(settings: customSettings, appId: "",
+                                                   appSecret: ""),
+                       .skipMissingBuiltInCredential)
+    }
 }
 
 private extension DanmakuSource {

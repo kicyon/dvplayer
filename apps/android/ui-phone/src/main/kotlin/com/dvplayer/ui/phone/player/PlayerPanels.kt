@@ -315,16 +315,17 @@ fun PlayerRatioMenu(
 }
 
 /**
- * 弹幕面板：开关 / 源 / 搜索 / 导入 / 显示设置 / 关键词 / 关闭。
+ * 弹幕面板：本集开关 / 源 / 搜索 / 导入 / 显示设置 / 关键词。
  *
- * 设置和会话共用同一份 [DanmakuSettings]：面板里改任何一项都由外面写回会话，
- * 播放中只重排、不重新联网（换源 / 换简繁除外）。搜索是手动的，结果按
- * 「片名 × 集」列出，点一条就把那一集的弹幕换上来。
+ * 顶部的开关只控制这一次播放，不写设置页总开关；显示设置与设置页共用同一份
+ * [DanmakuSettings]，播放中只重排、不重新联网（换源 / 换简繁除外）。搜索是
+ * 手动的，结果按「片名 × 集」列出，点一条就把那一集的弹幕换上来。
  */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun PlayerDanmakuMenu(
     settings: com.dvplayer.core.DanmakuSettings,
+    itemEnabled: Boolean,
     available: Boolean,
     status: String?,
     searching: Boolean,
@@ -372,7 +373,7 @@ fun PlayerDanmakuMenu(
                     )
                 }
                 Switch(
-                    checked = settings.enabled && available,
+                    checked = itemEnabled && available,
                     onCheckedChange = onToggle,
                     enabled = available,
                 )
@@ -392,9 +393,6 @@ fun PlayerDanmakuMenu(
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PanelAction("导入") { onImport() }
-                if (settings.enabled) {
-                    PanelAction("关闭弹幕") { onToggle(false) }
-                }
             }
 
             SectionDivider()
@@ -555,7 +553,7 @@ fun PlayerDanmakuMenu(
                 DanmakuSettingsEditor(
                     settings = settings,
                     onChange = onChange,
-                    onResetAll = { onChange(com.dvplayer.core.DanmakuSettings()) },
+                    onResetAll = { onChange(settings.resetDisplay()) },
                 )
 
                 Spacer(Modifier.height(8.dp))

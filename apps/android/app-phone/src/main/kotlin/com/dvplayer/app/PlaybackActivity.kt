@@ -207,6 +207,10 @@ class PlaybackActivity : ComponentActivity() {
                             onPip = ::enterPip,
                         )
                     } else if (itemId == null) {
+                        // 演示 / 截图：读本地弹幕设置，总开关的文案与面板状态跟真实入口一致。
+                        val demoDanmaku = remember {
+                            com.dvplayer.ui.phone.danmaku.DanmakuPrefs(this@PlaybackActivity)
+                        }
                         PlayerScreen(
                             model = when (demo) {
                                 "episode" -> PlayerDemo.episode
@@ -215,6 +219,7 @@ class PlaybackActivity : ComponentActivity() {
                             },
                             onBack = { finish() },
                             onRotate = ::rotateScreen,
+                            danmakuSettings = demoDanmaku.settings,
                             initialPanel = panel,
                             initialMenuOpen = menuOpen,
                             autoHide = !noHide,
@@ -681,6 +686,7 @@ class PlaybackActivity : ComponentActivity() {
         val playbackError by session.error.collectAsState()
         // 弹幕：设置 / 排版 / 搜索状态都由会话持有，UI 只读最新的并回调改它。
         val danmakuSettings by session.danmakuSettings.collectAsState()
+        val danmakuItemEnabled by session.danmakuItemEnabled.collectAsState()
         val danmakuPlan by session.danmakuPlan.collectAsState()
         val danmakuStatus by session.danmakuStatus.collectAsState()
         val danmakuSearching by session.danmakuSearching.collectAsState()
@@ -935,6 +941,7 @@ class PlaybackActivity : ComponentActivity() {
                 onSubtitleStyleChange = ::updateSubtitleStyle,
                 onResetSubtitleStyle = { updateSubtitleStyle(SubtitleStyle()) },
                 danmakuSettings = danmakuSettings,
+                danmakuItemEnabled = danmakuItemEnabled,
                 danmakuPlan = danmakuPlan,
                 danmakuAvailable = session.danmakuSupported,
                 danmakuStatus = danmakuStatus,

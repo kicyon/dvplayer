@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import DvCore
@@ -331,10 +332,14 @@ final class PlayerSession: ObservableObject {
     @Published var showSkipOutro = false
 
     // —— 弹幕 ——
-    /// 弹幕设置（开关 / 显示 / 源 / 关键词）：设置页与播放页面板共用一份。
+    /// 弹幕设置（总开关 / 显示 / 源 / 关键词）：设置页与播放页面板共用一份。
     @Published private(set) var danmakuSettings: DanmakuSettings
-    /// 开关（UI 少写一层 `danmakuSettings`，改动仍走 `danmakuSettings` 的发布）。
-    var danmakuEnabled: Bool { danmakuSettings.enabled }
+    /// 本集运行时开关：只影响这一次播放，不写设置。
+    @Published private(set) var danmakuItemEnabled = true
+    /// 实际是否显示 = 设置页总开关 && 本集开关。
+    var danmakuEnabled: Bool { danmakuSettings.isVisible(itemEnabled: danmakuItemEnabled) }
+    /// 设置页改了总开关：同步到已经开着的播放窗。
+    private var danmakuSettingsObserver: AnyCancellable?
     @Published private(set) var danmakuStatus: String?
     /// 手动搜索：进行中 / 结果 / 失败原因。
     @Published private(set) var danmakuSearching = false
@@ -498,6 +503,14 @@ final class PlayerSession: ObservableObject {
         wire(engine)
         // MpvEngine 用全局值起播；这里把按影片覆盖补推过去（不写回全局）。
         applySubtitleStyle()
+        // 设置页是另一个窗口：总开关变化要即时反映到正在播放的播放器。
+        danmakuSettingsObserver = AppState.shared.$settings
+            .map { $0.effectiveDanmaku.enabled }
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self, self.danmakuSettings.enabled != enabled else { return }
+                self.applyDanmakuMasterEnabled(enabled)
+            }
     }
 
     /// 把回调和 mpv 实例接上。进程退出后重试会换一个新实例，所以单独拿出来。
@@ -722,6 +735,8 @@ final class PlayerSession: ObservableObject {
         danmakuImported = false
         danmakuEpisodeId = nil
         danmakuStatus = nil
+        // 切到下一集 / 新开播放：本集开关恢复为开，实际显示仍看设置页总开关。
+        danmakuItemEnabled = true
 
         source = nil
         localSource = local
@@ -821,6 +836,8 @@ final class PlayerSession: ObservableObject {
         danmakuImported = false
         danmakuEpisodeId = nil
         danmakuStatus = nil
+        // 切到下一集 / 新开播放：本集开关恢复为开，实际显示仍看设置页总开关。
+        danmakuItemEnabled = true
 
         NSLog("[Play] open \(itemId) playlist=\(playlist.count) start=\(startSeconds.map { String($0) } ?? "resume")")
 
@@ -1681,9 +1698,9 @@ final class PlayerSession: ObservableObject {
         }
 
         // 后开的赢：辅字幕要占 `secondary-sid`，弹幕先让位。
-        // 自动恢复只是借用槽位，不算用户关弹幕，别改全局开关。
+        // 自动恢复只是借用槽位，不算用户关弹幕，只改本集开关。
         if trackId != 0 && danmakuEnabled {
-            setDanmaku(enabled: false, persist: remember)
+            setDanmaku(enabled: false)
             toast("弹幕已关闭：辅字幕要占用同一条字幕槽")
         }
 
@@ -2279,24 +2296,18 @@ final class PlayerSession: ObservableObject {
         return Int(digits)
     }
 
-    /// 开关弹幕（播放页「弹」按钮 / 自检）。[persist] 为 false 时只改本次会话，
-    /// 用于辅字幕抢占槽位这种自动让位。
-    func setDanmaku(enabled: Bool, persist: Bool = true) {
-        var next = danmakuSettings
-        next.enabled = enabled
-        let changed = next != danmakuSettings
-        danmakuSettings = next.normalized()
-        if persist {
-            persistDanmaku(danmakuSettings)
-        }
+    /// 开关本集弹幕：只影响这一次播放，不写设置页总开关。
+    /// 播放页「弹」按钮 / 自检都走这里。
+    func setDanmaku(enabled: Bool) {
+        guard danmakuItemEnabled != enabled else { return }
+        danmakuItemEnabled = enabled
         // 还没触发的区域重载别在开关后冒出来覆盖新状态。
         danmakuAreaTask?.cancel()
-        guard changed else { return }
 
         var yielded = false
-        if enabled {
+        if enabled && danmakuSettings.enabled {
             NSLog("[Danmaku] enabled")
-            if !DanmakuCredential.isConfigured {
+            if case .skipMissingBuiltInCredential = danmakuAccess() {
                 toast("这个构建没有内置弹幕凭据")
             }
             // 后开的赢：弹幕要占 `secondary-sid`，辅字幕先让位。
@@ -2315,7 +2326,33 @@ final class PlayerSession: ObservableObject {
             mpv.removeDanmakuTrack()
         }
         if !yielded {
-            toast(enabled ? "弹幕：开" : "弹幕：关")
+            toast(danmakuEnabled ? "弹幕：开" : "弹幕：关")
+        }
+        showChrome()
+    }
+
+    /// 按当前生效的源决定请求鉴权；内置源缺凭据时返回 nil。
+    private func danmakuAccess() -> DanmakuAccess {
+        DanmakuAccessPolicy.resolve(settings: danmakuSettings,
+                                    appId: DanmakuCredential.appId,
+                                    appSecret: DanmakuCredential.appSecret)
+    }
+
+    /// 设置页总开关变化：停止 / 恢复加载，不改本集开关。
+    /// 调用方保证 `danmakuSettings.enabled` 和目标值不同。
+    private func applyDanmakuMasterEnabled(_ enabled: Bool) {
+        danmakuSettings.enabled = enabled
+        danmakuAreaTask?.cancel()
+        if !enabled {
+            danmakuTask?.cancel()
+            danmakuSearchTask?.cancel()
+            danmakuSearching = false
+            danmakuSearchResults = []
+            danmakuSearchError = nil
+            danmakuStatus = nil
+            mpv.removeDanmakuTrack()
+        } else if danmakuItemEnabled {
+            loadDanmakuIfNeeded(manual: true)
         }
         showChrome()
     }
@@ -2333,27 +2370,19 @@ final class PlayerSession: ObservableObject {
         danmakuAreaTask?.cancel()
 
         if next.enabled != old.enabled {
-            if next.enabled {
-                if !DanmakuCredential.isConfigured {
-                    toast("这个构建没有内置弹幕凭据")
-                }
-                loadDanmakuIfNeeded(manual: true)
-            } else {
-                danmakuTask?.cancel()
-                danmakuStatus = nil
-                mpv.removeDanmakuTrack()
-            }
+            applyDanmakuMasterEnabled(next.enabled)
             return
         }
-        guard next.enabled else { return }
         // 换源 / 换简繁：已经拿到的弹幕是按旧参数取的，作废重取。
+        // 本集开关关着时也要清缓存，否则重新打开会拿旧源的弹幕重排。
         if next.activeSourceUrl != old.activeSourceUrl || next.convert != old.convert {
             danmakuCommentsCache.removeAll()
             danmakuEpisodeId = nil
             danmakuImported = false
-            loadDanmakuIfNeeded(manual: true)
+            if danmakuEnabled { loadDanmakuIfNeeded(manual: true) }
             return
         }
+        guard danmakuEnabled else { return }
         scheduleDanmakuReload()
     }
 
@@ -2364,13 +2393,13 @@ final class PlayerSession: ObservableObject {
     }
 
     /// 按「剧名 + 集号」去弹弹play 找弹幕，写成 ASS 交给 mpv 当第二字幕。
-    /// 打包时没注入凭据（开发版）就安静跳过，日志里留一行，不打扰观看。
+    /// 内置源没注入凭据（开发版）就安静跳过；自定义源照常请求。
     ///
     /// [manual] 为 false 时是「打开播放页自动加载」，受「短视频不自动加载」限制。
     private func loadDanmakuIfNeeded(manual: Bool = false) {
         danmakuTask?.cancel()
         let settings = danmakuSettings
-        guard settings.enabled else { return }
+        guard danmakuEnabled else { return }
         if !manual && settings.skipsShortVideo(durationSeconds: duration) {
             danmakuStatus = "视频不足 10 分钟，未自动加载弹幕"
             return
@@ -2390,9 +2419,8 @@ final class PlayerSession: ObservableObject {
             NSLog("[Danmaku] 没有集号，按剧场版查找 series=\(series)")
         }
 
-        let appId = DanmakuCredential.appId
-        let secret = DanmakuCredential.appSecret
-        guard !appId.isEmpty, !secret.isEmpty else {
+        let access = danmakuAccess()
+        guard case let .send(appId, secret) = access else {
             NSLog("[Danmaku] 这个构建没有内置弹幕凭据")
             return
         }
@@ -2439,13 +2467,13 @@ final class PlayerSession: ObservableObject {
 
     /// 手动搜索：结果列在播放页面板里，选中后走 [loadDanmakuResult]。
     func searchDanmaku(title: String, episode: Int?, year: Int?) {
-        let appId = DanmakuCredential.appId
-        let secret = DanmakuCredential.appSecret
-        guard !appId.isEmpty, !secret.isEmpty else {
+        let settings = danmakuSettings
+        guard settings.enabled else { return }
+        let access = danmakuAccess()
+        guard case let .send(appId, secret) = access else {
             danmakuSearchError = "这个构建没有内置弹幕凭据"
             return
         }
-        let settings = danmakuSettings
         danmakuSearchTask?.cancel()
         danmakuSearching = true
         danmakuSearchError = nil
@@ -2478,13 +2506,14 @@ final class PlayerSession: ObservableObject {
 
     /// 选中一条搜索结果：取这一集的弹幕，替换当前弹幕。
     func loadDanmakuResult(_ result: DanmakuSearchResult) {
-        let appId = DanmakuCredential.appId
-        let secret = DanmakuCredential.appSecret
-        guard !appId.isEmpty, !secret.isEmpty else {
+        let settings = danmakuSettings
+        guard settings.enabled else { return }
+        let access = danmakuAccess()
+        guard case let .send(appId, secret) = access else {
             danmakuStatus = "这个版本没有内置弹幕凭据"
             return
         }
-        let settings = danmakuSettings
+        danmakuItemEnabled = true
         danmakuTask?.cancel()
         danmakuStatus = "加载弹幕…"
         danmakuTask = Task { [weak self] in
@@ -2513,6 +2542,8 @@ final class PlayerSession: ObservableObject {
 
     /// 导入本地 xml / json / ass：只影响本次播放，不写设置、不联网。
     func importDanmaku(fileName: String, data: Data) {
+        guard danmakuSettings.enabled else { return }
+        danmakuItemEnabled = true
         danmakuTask?.cancel()
         let settings = danmakuSettings
         danmakuTask = Task { [weak self] in
@@ -2522,13 +2553,6 @@ final class PlayerSession: ObservableObject {
                 }.value
                 try Task.checkCancellation()
                 guard let self else { return }
-                if !self.danmakuSettings.enabled {
-                    // 导入后直接显示：用户已经明确要这份弹幕了。
-                    var next = self.danmakuSettings
-                    next.enabled = true
-                    self.danmakuSettings = next.normalized()
-                    self.persistDanmaku(self.danmakuSettings)
-                }
                 self.danmakuCommentsCache[0] = comments
                 self.danmakuEpisodeId = 0
                 self.danmakuImported = true
@@ -2569,7 +2593,7 @@ final class PlayerSession: ObservableObject {
 
     /// 显示设置任一变化都走这里：防抖 350ms，只重生成一次 ASS。
     private func scheduleDanmakuReload() {
-        guard danmakuSettings.enabled else { return }
+        guard danmakuEnabled else { return }
         danmakuAreaTask?.cancel()
         danmakuAreaTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
@@ -2582,7 +2606,7 @@ final class PlayerSession: ObservableObject {
     /// `addSecondarySubtitle` 会先移除旧轨。
     private func reloadDanmaku() async {
         let settings = danmakuSettings
-        guard settings.enabled,
+        guard danmakuEnabled,
               let episodeId = danmakuEpisodeId,
               let comments = danmakuCommentsCache[episodeId] else {
             // 弹幕还在解析中：走正常加载，生成的 ASS 用的是最新设置。

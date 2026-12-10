@@ -759,10 +759,11 @@
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel>
-                  <TextBlock Text="打开播放页时默认开弹幕" FontSize="14"
+                  <TextBlock Text="启用弹幕" FontSize="14"
                              Foreground="{DynamicResource TextBrush}" />
-                  <TextBlock Text="关掉后每集都要手动点开" FontSize="12.5"
-                             Foreground="{DynamicResource FaintBrush}" Margin="0,4,0,0" />
+                  <TextBlock Text="总开关；关闭后播放器不显示弹幕按钮，也不会加载弹幕"
+                             FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
+                             Margin="0,4,0,0" TextWrapping="Wrap" />
                 </StackPanel>
                 <ToggleButton x:Name="DanmakuSwitch" Grid.Column="1"
                               Style="{StaticResource Switch}" VerticalAlignment="Center"

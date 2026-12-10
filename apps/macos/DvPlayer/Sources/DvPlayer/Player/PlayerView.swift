@@ -508,7 +508,9 @@ struct PlayerView: View {
 
             audioMenu
             subtitleMenu
-            danmakuButton
+            if session.danmakuSettings.enabled {
+                danmakuButton
+            }
             speedMenu
 
             PlayerBarButton(icon: session.isFullscreen
@@ -821,7 +823,9 @@ struct PlayerView: View {
             Divider()
             Button("搜索字幕…") { session.openSubtitleSearch() }
             Button("字幕样式…") { session.togglePanel(.subtitleStyle) }
-            Button("弹幕设置（\(areaLabel)）…") { session.togglePanel(.danmakuArea) }
+            if session.danmakuSettings.enabled {
+                Button("弹幕设置（\(areaLabel)）…") { session.togglePanel(.danmakuArea) }
+            }
 
             if isCompact {
                 // 窄窗口控制条上放不下的工具，收到这里。
@@ -831,10 +835,12 @@ struct PlayerView: View {
                 Button("音量 −10") { session.setVolume(session.volume - 10) }
                 Menu("音轨") { audioMenuItems }
                 Menu("字幕") { subtitleMenuItems }
-                Button(session.danmakuEnabled ? "弹幕：开" : "弹幕：关") {
-                    toggleDanmakuFromControls()
+                if session.danmakuSettings.enabled {
+                    Button(session.danmakuEnabled ? "弹幕：开" : "弹幕：关") {
+                        toggleDanmakuFromControls()
+                    }
+                    Button("弹幕设置（\(areaLabel)）…") { session.togglePanel(.danmakuArea) }
                 }
-                Button("弹幕设置（\(areaLabel)）…") { session.togglePanel(.danmakuArea) }
                 Menu("倍速") { speedMenuItems }
             }
 
@@ -1064,7 +1070,7 @@ struct PlayerView: View {
                     .foregroundStyle(Theme.text)
                 Spacer()
                 Toggle("", isOn: Binding(
-                    get: { session.danmakuEnabled },
+                    get: { session.danmakuItemEnabled },
                     set: { session.setDanmaku(enabled: $0) }))
                     .labelsHidden()
                     .toggleStyle(DvSwitchStyle())
@@ -1104,16 +1110,6 @@ struct PlayerView: View {
                             .background(RoundedRectangle(cornerRadius: 6)
                                 .fill(Color.white.opacity(0.07)))
                             .foregroundStyle(Theme.accentInk)
-                        Button("关闭弹幕") { session.setDanmaku(enabled: false) }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11.5))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(RoundedRectangle(cornerRadius: 6)
-                                .fill(Color.white.opacity(0.07)))
-                            .foregroundStyle(Theme.accentInk)
-                            .disabled(!session.danmakuEnabled)
-                            .opacity(session.danmakuEnabled ? 1 : 0.45)
                         Spacer()
                         Menu {
                             ForEach(session.danmakuSettings.sources) { source in

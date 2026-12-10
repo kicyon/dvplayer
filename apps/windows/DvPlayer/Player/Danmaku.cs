@@ -45,7 +45,12 @@ public sealed class DanmakuService
 {
     public static DanmakuService Shared { get; } = new();
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(20) };
+    private readonly HttpClient _http;
+
+    public DanmakuService(HttpClient? http = null)
+    {
+        _http = http ?? new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+    }
 
     /// <summary>搜索响应上限；弹幕体上限放宽到 8 MB，连通检测只读 64 KB。</summary>
     private const long SearchLimit = 512 * 1024;
@@ -58,27 +63,37 @@ public sealed class DanmakuService
         var selected = settings.ActiveSourceUrl;
         if (selected != DanmakuSource.BuiltInUrl)
         {
-            return selected;
+            return selected.TrimEnd('/');
         }
 
         var overridden = Environment.GetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE");
-        return string.IsNullOrWhiteSpace(overridden) ? selected : overridden;
+        var value = string.IsNullOrWhiteSpace(overridden) ? selected : overridden;
+        return value.TrimEnd('/');
     }
 
-    /// <summary>签名 = Base64(SHA256(AppId + Timestamp + Path + AppSecret))。</summary>
+    /// <summary>
+    /// 签名 = Base64(SHA256(AppId + Timestamp + Path + AppSecret))。
+    /// 自定义源没有内置凭据时只发通用头，不把内置凭据签给第三方地址。
+    /// </summary>
     private static Dictionary<string, string> Headers(string path, string appId, string appSecret)
     {
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
-        var raw = appId + timestamp + path + appSecret;
-        var signature = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
-        return new Dictionary<string, string>
+        var headers = new Dictionary<string, string>
         {
-            ["X-AppId"] = appId,
-            ["X-Timestamp"] = timestamp,
-            ["X-Signature"] = signature,
             ["Accept"] = "application/json",
             ["User-Agent"] = "DVPlayer/1.0",
         };
+        if (string.IsNullOrWhiteSpace(appId) || string.IsNullOrWhiteSpace(appSecret))
+        {
+            return headers;
+        }
+
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+        var raw = appId + timestamp + path + appSecret;
+        headers["X-AppId"] = appId;
+        headers["X-Timestamp"] = timestamp;
+        headers["X-Signature"] =
+            Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+        return headers;
     }
 
     private async Task<string> GetAsync(string url, string path, string appId, string appSecret,

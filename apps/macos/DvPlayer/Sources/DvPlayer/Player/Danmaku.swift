@@ -184,11 +184,15 @@ final class DanmakuService {
     private let commentLimit = 8 * 1024 * 1024
     private let pingLimit = 64 * 1024
 
-    init() {
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+            return
+        }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
-        session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config)
     }
 
     /// 内置源允许用环境变量指到本地 mock（自检 / 调试）；自定义源用用户填的地址。
@@ -199,22 +203,24 @@ final class DanmakuService {
            override.hasPrefix("http") {
             return override
         }
-        return selected
+        return selected.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
     }
 
     /// 鉴权三件套：`X-AppId` / `X-Timestamp` / `X-Signature`。
+    /// 自定义源没有内置凭据时只发通用头，不把内置凭据签给第三方地址。
     private func headers(path: String, appId: String, appSecret: String) -> [String: String] {
-        let timestamp = String(Int(Date().timeIntervalSince1970))
-        let raw = appId + timestamp + path + appSecret
-        let digest = SHA256.hash(data: Data(raw.utf8))
-        let signature = Data(digest).base64EncodedString()
-        return [
-            "X-AppId": appId,
-            "X-Timestamp": timestamp,
-            "X-Signature": signature,
+        var headers = [
             "Accept": "application/json",
             "User-Agent": "DVPlayer/1.0",
         ]
+        guard !appId.isEmpty, !appSecret.isEmpty else { return headers }
+        let timestamp = String(Int(Date().timeIntervalSince1970))
+        let raw = appId + timestamp + path + appSecret
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        headers["X-AppId"] = appId
+        headers["X-Timestamp"] = timestamp
+        headers["X-Signature"] = Data(digest).base64EncodedString()
+        return headers
     }
 
     private func searchAnimes(anime: String, episode: Int, settings: DanmakuSettings,

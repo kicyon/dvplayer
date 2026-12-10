@@ -30,10 +30,10 @@ struct DanmakuSettingsCard: View {
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("打开播放页时默认开弹幕")
+                    Text("启用弹幕")
                         .font(.system(size: 14))
                         .foregroundStyle(Theme.text)
-                    Text("关掉后每集都要在播放页手动点开")
+                    Text("总开关；关闭后播放器不显示弹幕按钮，也不会加载弹幕")
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.faint)
                 }
@@ -307,8 +307,8 @@ struct DanmakuSettingsCard: View {
 
     private var danmakuHint: String {
         DanmakuCredential.isConfigured
-            ? "已内置：播放页打开弹幕时会按「剧名 + 集号」自动匹配。"
-            : "这个构建没有内置弹幕凭据（开发版）：打开弹幕不会联网。"
+            ? "已内置：内置源会按「剧名 + 集号」自动匹配。"
+            : "这个构建没有内置弹幕凭据（开发版）：内置源不会联网；自定义源不受影响。"
     }
 
     /// 写设置：设置页先落盘，播放窗开着就同步过去（内部防抖 350ms 重排）。

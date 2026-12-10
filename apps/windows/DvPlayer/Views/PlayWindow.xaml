@@ -377,6 +377,11 @@
           <Grid Margin="0,0,0,8">
             <TextBlock Text="弹幕设置" FontSize="14" FontWeight="SemiBold"
                        Foreground="{DynamicResource TextBrush}" />
+            <ToggleButton x:Name="DanmakuPanelSwitch" HorizontalAlignment="Right"
+                          Margin="0,0,38,0" VerticalAlignment="Center"
+                          Style="{StaticResource Switch}"
+                          Checked="OnDanmakuPanelSwitchChanged"
+                          Unchecked="OnDanmakuPanelSwitchChanged" />
             <Button Click="OnCloseDanmakuPanelClick" Style="{StaticResource PlayerButton}"
                     Width="30" Height="30" HorizontalAlignment="Right" ToolTip="关闭">
               <TextBlock Text="&#xE711;" FontFamily="{StaticResource IconFont}" FontSize="13"
@@ -405,9 +410,6 @@
               <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                 <Button Content="导入本地文件…" Click="OnDanmakuImportClick"
                         Style="{StaticResource GhostButton}" Padding="10,6" FontSize="12" />
-                <Button Content="关闭弹幕" Click="OnDanmakuCloseClick"
-                        Style="{StaticResource GhostButton}" Padding="10,6" FontSize="12"
-                        Margin="8,0,0,0" />
               </StackPanel>
 
               <TextBlock x:Name="DanmakuStatusText" FontSize="11.5"
