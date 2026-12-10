@@ -13,8 +13,7 @@ use reqwest::header::{HeaderMap, SET_COOKIE};
 use serde_json::{json, Value};
 use zeroize::Zeroize;
 
-use super::error::{json_scalar, json_str, now_secs};
-use super::{CloudError, CloudErrorKind, CloudResult};
+use crate::cloud::{json_scalar, json_str, now_secs, CloudError, CloudErrorKind, CloudResult};
 
 const AUTH_COOKIES: [&str; 3] = ["__pus", "__puus", "ctoken"];
 
@@ -300,13 +299,23 @@ pub fn parse_cookie_string(raw: &str) -> Vec<(String, String)> {
             {
                 continue;
             }
-            // Netscape 的第一列是域名（以 . 开头），名字在第 6 列；
-            // Chrome DevTools 的表格是 Name / Value / Domain...，名字在前两列。
-            if parts.len() >= 7 && parts[0].starts_with('.') {
+            // Netscape 的第一列是域名（`.quark.cn` 或精确 host 如
+            // `drive-pc.quark.cn`），名字在第 6 列；Chrome DevTools 的表格是
+            // Name / Value / Domain...，名字在前两列、域在第 3 列。Cookie 名
+            // 不会含 `.`，所以第一列带点的一律按 Netscape 域名行处理（含精确
+            // host——原来只认前导点，精确 host 行会掉进表格分支被 bad_key
+            // 的 `.` 过滤静默丢弃）。
+            if parts.len() >= 7 && parts[0].contains('.') {
                 if domain_allowed(parts[0]) {
                     push_pair(&mut fields, parts[5], parts[6]);
                 }
             } else if parts.len() >= 2 && !parts[1].is_empty() {
+                // 表格分支也要过域检查：多域表格导出（某些 Cookie 管理工具的
+                // 全浏览器导出）会把其它站点的 Cookie 混进来。标准 DevTools
+                // 布局第 3 列是 Domain；没有域列的表格无从判断，保持放行。
+                if parts.len() >= 3 && !domain_allowed(parts[2]) {
+                    continue;
+                }
                 if !fields.iter().any(|(key, _)| key == parts[0]) {
                     push_pair(&mut fields, parts[0], parts[1]);
                 }
@@ -544,6 +553,44 @@ mod tests {
         assert_eq!(fields[0], ("__puus".into(), "one".into()));
         let devtools = "Name\tValue\tDomain\tPath\tExpires\tSize\tHttpOnly\n__pus\tone\t.quark.cn\t/\t0\t1\ttrue";
         let fields = parse_cookie_string(devtools);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0], ("__pus".into(), "one".into()));
+    }
+
+    #[test]
+    fn devtools_table_filters_other_domains() {
+        // 多域表格导出（某些 Cookie 管理工具的全浏览器导出）：只保留夸克域
+        // 条目，其它站点的 Cookie 不得混入 Credential。
+        let table = concat!(
+            "Name\tValue\tDomain\tPath\tExpires\tSize\tHttpOnly\n",
+            "__pus\tone\t.quark.cn\t/\t0\t1\ttrue\n",
+            "BDUSS\ttwo\t.baidu.com\t/\t0\t1\ttrue\n",
+            "__puus\tthree\tquark.cn\t/\t0\t1\ttrue\n",
+            "sessionid\tfour\t.example.org\t/\t0\t1\ttrue\n",
+        );
+        let fields = parse_cookie_string(table);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0], ("__pus".into(), "one".into()));
+        assert_eq!(fields[1], ("__puus".into(), "three".into()));
+    }
+
+    #[test]
+    fn parses_exact_host_netscape_entries() {
+        // 精确 host 域条目（无前导点）也是 Netscape 行：原来会掉进表格分支
+        // 被 bad_key 的 `.` 过滤静默丢弃，全精确 host 的 cookies.txt 解析为空。
+        let raw = concat!(
+            "drive-pc.quark.cn\tTRUE\t/\tTRUE\t0\t__puus\tone\n",
+            "pan.quark.cn\tTRUE\t/\tTRUE\t0\tctoken\ttwo\n",
+            "#HttpOnly_uop.quark.cn\tTRUE\t/\tTRUE\t0\t__pus\tthree\n",
+        );
+        let fields = parse_cookie_string(raw);
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0], ("__puus".into(), "one".into()));
+        assert_eq!(fields[1], ("ctoken".into(), "two".into()));
+        assert_eq!(fields[2], ("__pus".into(), "three".into()));
+        // 精确 host 也要过域检查：其它站点的精确 host 条目照旧丢弃。
+        let mixed = "drive-pc.quark.cn\tTRUE\t/\tTRUE\t0\t__pus\tone\nevil.com\tTRUE\t/\tTRUE\t0\t__pus\ttwo";
+        let fields = parse_cookie_string(mixed);
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0], ("__pus".into(), "one".into()));
     }

@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::models::HttpHeader;
 
-use super::error::{
+use crate::cloud::{
     json_bool, json_i64, json_scalar, json_str, json_u64, CloudError, CloudErrorKind, CloudResult,
 };
 use super::{provider_changed, trusted_quark_url, Quark, MAX_PAGE_SIZE, REFERER_QUARK};
@@ -533,9 +533,10 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::cloud::quark::error::RateLimiter;
-    use crate::cloud::quark::test_http::{MockServer, Reply};
-    use crate::cloud::quark::{Credential, QuarkEndpoints, QuarkOptions, RetryPolicy};
+    use crate::cloud::test_http::{MockServer, Reply};
+    use crate::cloud::quark::{Credential, QuarkEndpoints, QuarkOptions};
+    use crate::cloud::{RateLimiter, RetryPolicy};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn options(server: &MockServer) -> QuarkOptions {
         QuarkOptions {
@@ -682,7 +683,7 @@ mod tests {
             200,
             r#"{"status":200,"code":0,"data":[{"fid":"f1","download_url":"https://cdn.quark.cn/file?sign=abc"}]}"#,
         )
-        .with_set_cookie("__puus=rotated; Path=/")]);
+        .with_headers(&[("Set-Cookie", "__puus=rotated; Path=/")])]);
         let client = client(&server);
         let link = client.play_url("f1").unwrap();
         assert_eq!(link.url, "https://cdn.quark.cn/file?sign=abc");
@@ -834,6 +835,113 @@ mod tests {
     }
 
     #[test]
+    fn http_429_penalizes_the_real_limiter() {
+        // 真实限速器（非 unlimited）：429 分支应触发 penalize 冷却，之后的
+        // acquire 必须被压住。quark 集成测试此前全用 RateLimiter::unlimited()，
+        // penalize 生产参数路径零覆盖——冷却失效（旧 bug：冷却写在 `last` 里
+        // 被 acquire 覆盖）正是这样漏网的。
+        let limiter = Arc::new(RateLimiter::new(2.0, 4.0));
+        let server = MockServer::start(vec![Reply::text(429, "slow down")]);
+        let mut opts = options(&server);
+        opts.limiter = Some(limiter.clone());
+        opts.retry.max_attempts = 1;
+        let client = Quark::with_credential(
+            Credential::parse("__puus=old; __pus=keep").unwrap(),
+            opts,
+        )
+        .unwrap();
+        let error = client
+            .list_dir("0", 1, 100, QuarkSort::UpdatedAt, false, EntryFilter::All)
+            .unwrap_err();
+        assert_eq!(error.code(), "RATE_LIMITED");
+        assert_eq!(error.api_code(), Some(429));
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let shared = limiter.clone();
+        std::thread::spawn(move || {
+            shared.acquire();
+            flag.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "429 后限速器应仍处于 penalize 冷却中"
+        );
+    }
+
+    #[test]
+    fn http_429_exhausts_attempts_and_returns_rate_limited() {
+        // 连续 429 直到 max_attempts：返回 RATE_LIMITED 且保留 HTTP 429 的
+        // api_code（评审 #8：原实现丢 api_code），重试次数正好用满。
+        let server = MockServer::start(vec![
+            Reply::text(429, "slow down"),
+            Reply::text(429, "slow down"),
+            Reply::text(429, "slow down"),
+        ]);
+        let mut opts = options(&server);
+        opts.retry.max_attempts = 3;
+        let client = Quark::with_credential(
+            Credential::parse("__puus=old; __pus=keep").unwrap(),
+            opts,
+        )
+        .unwrap();
+        let error = client
+            .list_dir("0", 1, 100, QuarkSort::UpdatedAt, false, EntryFilter::All)
+            .unwrap_err();
+        assert_eq!(error.code(), "RATE_LIMITED");
+        assert_eq!(error.api_code(), Some(429));
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[test]
+    fn http_429_drain_stops_at_size_limit() {
+        // 超大正文的 429：排空在 max_json_bytes 处停手（原实现 response.bytes()
+        // 无界读入内存），不影响重试衔接与最终错误。
+        let body = "x".repeat(64 * 1024);
+        let server = MockServer::start(vec![
+            Reply::text(429, &body),
+            Reply::text(429, &body),
+        ]);
+        let mut opts = options(&server);
+        opts.max_json_bytes = 1024;
+        opts.retry.max_attempts = 2;
+        let client = Quark::with_credential(
+            Credential::parse("__puus=old; __pus=keep").unwrap(),
+            opts,
+        )
+        .unwrap();
+        let error = client
+            .list_dir("0", 1, 100, QuarkSort::UpdatedAt, false, EntryFilter::All)
+            .unwrap_err();
+        assert_eq!(error.code(), "RATE_LIMITED");
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn http_5xx_drain_stops_at_size_limit() {
+        // 超大正文的 5xx：同样走有界排空，重试耗尽后返回服务不可用。
+        let body = "x".repeat(64 * 1024);
+        let server = MockServer::start(vec![
+            Reply::text(503, &body),
+            Reply::text(503, &body),
+        ]);
+        let mut opts = options(&server);
+        opts.max_json_bytes = 1024;
+        opts.retry.max_attempts = 2;
+        let client = Quark::with_credential(
+            Credential::parse("__puus=old; __pus=keep").unwrap(),
+            opts,
+        )
+        .unwrap();
+        let error = client
+            .list_dir("0", 1, 100, QuarkSort::UpdatedAt, false, EntryFilter::All)
+            .unwrap_err();
+        assert_eq!(error.code(), "NETWORK_UNAVAILABLE");
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
     fn timeout_oversize_and_non_json_are_classified() {
         let server = MockServer::start(vec![Reply::json(200, "{}").delayed(Duration::from_millis(300))]);
         let mut opts = options(&server);
@@ -911,7 +1019,7 @@ mod tests {
     fn cookie_rotation_updates_next_request() {
         let body = list_body(0, "");
         let server = MockServer::start(vec![
-            Reply::json(200, &body).with_set_cookie("__puus=new; Path=/; HttpOnly"),
+            Reply::json(200, &body).with_headers(&[("Set-Cookie", "__puus=new; Path=/; HttpOnly")]),
             Reply::json(200, &body),
         ]);
         let client = client(&server);

@@ -20,22 +20,18 @@
 //! - QuarkPan（MIT，<https://github.com/lich0821/QuarkPan>）：扫码状态码与
 //!   `account/info` 换 Cookie 流程；
 //! - 同项目 115 分支的 `cloud/p115`：错误分类、限速器、响应边界与 mock 服务器
-//!   的等价实现（本分支先内联，合并后提升到 `cloud/mod.rs`）。
+//!   的等价实现——已按 PR #31 评审决议提升到 `cloud/mod.rs` 共享层，本模块
+//!   不再自带拷贝。
 //!
 //! 以上均按接口事实重写，没有逐行复制；如后续转写具体函数，在源文件头保留
 //! 原版权与 MIT 声明，并在 PR 正文列出。
 
 mod client;
 mod cookie;
-mod error;
 mod login;
-
-#[cfg(test)]
-mod test_http;
 
 pub use client::{CloudEntry, DirPage, EntryFilter, PlayLink, QuarkSort};
 pub use cookie::{parse_cookie_string, Credential};
-pub use error::{CloudError, CloudErrorKind, CloudResult, RateLimiter, RetryPolicy};
 pub use login::{check_login_cookie, LoginAccount, QrSession, QrState, QrStatus};
 
 use std::collections::HashMap;
@@ -47,8 +43,10 @@ use reqwest::header::{ACCEPT, COOKIE, LOCATION, ORIGIN, REFERER, USER_AGENT};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 
-use error::{
-    default_limiter, json_bool, json_i64, json_str, network_error, read_limited, sanitize_detail,
+use super::{
+    default_limiter, drain_bounded, json_bool, json_i64, json_str, json_u64, network_error,
+    read_limited, sanitize_detail, CloudError, CloudErrorKind, CloudResult, RateLimiter,
+    RetryPolicy,
 };
 use login::LoginState;
 
@@ -364,20 +362,22 @@ impl Quark {
                 request = request.header(COOKIE, value);
             }
             match request.send() {
-                Ok(response) => {
+                Ok(mut response) => {
                     let status = response.status().as_u16();
                     if status == 429 {
-                        // 先把响应体读干净，避免连接池把半读的连接留给下一次重试。
-                        let _ = response.bytes();
+                        // 先把响应体有界排空（与 read_limited 同一上限），
+                        // 避免连接池把半读的连接留给下一次重试，也避免无界
+                        // 读入超大正文。
+                        drain_bounded(&mut response, self.http.options.max_json_bytes);
                         self.http.limiter.penalize(Duration::from_secs(30));
                         if attempt < max_attempts {
                             std::thread::sleep(self.http.options.retry.delay(attempt));
                             continue;
                         }
-                        return Err(rate_limited(None, ""));
+                        return Err(rate_limited(Some(429), ""));
                     }
                     if (500..=599).contains(&status) {
-                        let _ = response.bytes();
+                        drain_bounded(&mut response, self.http.options.max_json_bytes);
                         if attempt < max_attempts {
                             std::thread::sleep(self.http.options.retry.delay(attempt));
                             continue;
@@ -620,7 +620,7 @@ fn optional_str<'a>(payload: &'a Map<String, Value>, field: &str) -> Option<&'a 
 fn optional_u64(payload: &Map<String, Value>, field: &str) -> Option<u64> {
     payload
         .get(field)
-        .and_then(|value| error::json_u64(Some(value)))
+        .and_then(|value| json_u64(Some(value)))
 }
 
 fn internal_json(_error: serde_json::Error) -> CloudError {
@@ -822,7 +822,6 @@ pub(crate) fn looks_like_risk(text: &str) -> bool {
         "risk",
         "captcha",
         "security check",
-        "verify",
     ]
     .iter()
     .any(|needle| lower.contains(needle))

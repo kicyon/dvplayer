@@ -20,11 +20,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use url::Url;
 
-use super::error::{
-    json_bool, json_i64, json_scalar, json_str, sanitize_detail, CloudError, CloudErrorKind,
-    CloudResult,
-};
 use super::{auth_error, looks_like_risk, provider_changed, risk_error, Credential, Quark};
+use crate::cloud::{
+    json_bool, json_i64, json_scalar, json_str, sanitize_detail, now_secs, CloudError,
+    CloudErrorKind, CloudResult,
+};
 
 const QR_SUCCESS: i64 = 2_000_000;
 const QR_WAITING: i64 = 50_004_001;
@@ -34,7 +34,7 @@ const QR_CANCELED: i64 = 50_004_004;
 const MAX_REDIRECTS: usize = 5;
 
 /// 二维码扫码会话。二维码图片由 UI 层根据 `url` 渲染；核心只给文本。
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QrSession {
     /// 核心侧登录会话 id，后续 `qr_poll` / `qr_exchange` / `qr_cancel` 带回。
@@ -45,6 +45,17 @@ pub struct QrSession {
     pub hint: String,
     /// 客户端侧会话有效期建议：5 分钟。二维码自身过期以轮询状态为准。
     pub expires_in_seconds: u64,
+}
+
+/// `url` 里带扫码 token、`session` 能驱动 `qr_poll` / `qr_cancel`：与
+/// [`Credential`] / [`LoginState`] 一致，Debug 只输出非敏感字段。
+impl std::fmt::Debug for QrSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrSession")
+            .field("has_qr_url", &!self.url.is_empty())
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 扫码状态。JSON 用 snake_case，与调研文档 §5.3 的 FFI 语义一致。
@@ -96,7 +107,7 @@ impl LoginSession {
             "member_type": self.account.member_type,
             "is_vip": self.account.is_vip,
             "avatar_url": self.account.avatar_url,
-            "saved_at": super::error::now_secs(),
+            "saved_at": now_secs(),
         })
     }
 }
@@ -593,9 +604,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::cloud::quark::error::RateLimiter;
-    use crate::cloud::quark::test_http::{MockServer, Reply};
+    use crate::cloud::test_http::{MockServer, Reply};
     use crate::cloud::quark::{QuarkEndpoints, QuarkOptions};
+    use crate::cloud::{RateLimiter, RetryPolicy};
 
     fn options(server: &MockServer) -> QuarkOptions {
         QuarkOptions {
@@ -604,7 +615,7 @@ mod tests {
                 pan: server.base().to_owned(),
                 drive: server.base().to_owned(),
             },
-            retry: crate::cloud::quark::error::RetryPolicy {
+            retry: RetryPolicy {
                 max_attempts: 1,
                 base_delay: Duration::from_millis(1),
                 max_delay: Duration::from_millis(2),
@@ -785,22 +796,22 @@ mod tests {
     #[test]
     fn exchange_collects_cookies_across_redirect_and_hosts() {
         let pan = MockServer::start(vec![
-            Reply::redirect_with_cookies(
+            Reply::redirect(
                 302,
                 "/login/landing",
-                &["__pus=pus-one; Path=/; HttpOnly"],
+                &[("Set-Cookie", "__pus=pus-one; Path=/; HttpOnly")],
             ),
             Reply::json(
                 200,
                 r#"{"success":true,"code":"OK","data":{"user_id":123,"nickname":"阿夸","member_type":"VIP"}}"#,
             )
-            .with_set_cookie("__puus=puus-one; Path=/"),
+            .with_headers(&[("Set-Cookie", "__puus=puus-one; Path=/")]),
         ]);
         let drive = MockServer::start(vec![Reply::json(
             200,
             r#"{"status":200,"code":0,"message":"ok","data":{"list":[]}}"#,
         )
-        .with_set_cookie("ctoken=ctoken-one; Path=/")]);
+        .with_headers(&[("Set-Cookie", "ctoken=ctoken-one; Path=/")])]);
         let mut opts = options(&pan);
         opts.endpoints.pan = pan.base().to_owned();
         opts.endpoints.drive = drive.base().to_owned();
@@ -946,7 +957,7 @@ mod tests {
                 200,
                 r#"{"status":200,"code":0,"data":{"list":[]},"metadata":{"_total":0}}"#,
             )
-            .with_set_cookie("__puus=session; Path=/"),
+            .with_headers(&[("Set-Cookie", "__puus=session; Path=/")]),
         ]);
         let client = client(&server);
         let session = client.start_qr().unwrap();
@@ -962,10 +973,10 @@ mod tests {
 
     #[test]
     fn exchange_rejects_untrusted_redirect() {
-        let server = MockServer::start(vec![Reply::redirect_with_cookies(
+        let server = MockServer::start(vec![Reply::redirect(
             302,
             "https://evil.test/landing",
-            &["__pus=leak; Path=/"],
+            &[("Set-Cookie", "__pus=leak; Path=/")],
         )]);
         let client = client(&server);
         let state = LoginState {
@@ -1032,6 +1043,23 @@ mod tests {
         let server = MockServer::start(vec![]);
         let error = check_login_cookie("no auth=1", options(&server)).unwrap_err();
         assert_eq!(error.code(), "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn qr_session_debug_never_prints_token_or_session() {
+        // QrSession 的 url 带扫码 token、session 能驱动 qr_poll / qr_cancel：
+        // Debug 不得输出（评审 #6，对齐 Credential / LoginState 的脱敏约定）。
+        let session = QrSession {
+            session: "SESS-SECRET-1".to_owned(),
+            url: "https://su.quark.cn/4_eMHBJ?token=TOKEN-SECRET-2".to_owned(),
+            hint: "hint".to_owned(),
+            expires_in_seconds: 300,
+        };
+        let text = format!("{session:?}");
+        assert!(!text.contains("TOKEN-SECRET-2"));
+        assert!(!text.contains("su.quark.cn"));
+        assert!(!text.contains("SESS-SECRET-1"));
+        assert!(text.contains("expires_in_seconds"));
     }
 
 }
