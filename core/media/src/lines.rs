@@ -475,6 +475,7 @@ mod tests {
             proxy: String::new(),
             lines: lines.iter().map(|line| (*line).to_owned()).collect(),
             line_names: Default::default(),
+            ..SourceConfig::default()
         }
     }
 

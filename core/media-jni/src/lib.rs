@@ -865,6 +865,43 @@ pub extern "system" fn Java_com_dvplayer_core_Native_plexLoginCancel<'l>(
     unsafe { take(&mut env, core::dv_plex_login_cancel(cstr(&value))) }
 }
 
+// —— 网盘扫码登录 ——
+//
+// 115 / 夸克都只能扫码或粘贴 Cookie；会话表在核心，三端按 pollAfterMs 轮询。
+
+/// `Native.cloudLoginStart(options)`：开始登录，返回二维码矩阵或已授权凭据。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_cloudLoginStart<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    options: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &options);
+    unsafe { take(&mut env, core::dv_cloud_login_start(cstr(&value))) }
+}
+
+/// `Native.cloudLoginPoll(session)`：轮询一次扫码状态。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_cloudLoginPoll<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    session: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &session);
+    unsafe { take(&mut env, core::dv_cloud_login_poll(cstr(&value))) }
+}
+
+/// `Native.cloudLoginCancel(session)`：放弃会话，幂等。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_cloudLoginCancel<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    session: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &session);
+    unsafe { take(&mut env, core::dv_cloud_login_cancel(cstr(&value))) }
+}
+
 /// `dv_ui_layout` 的 JNI 版本：三端共享的界面规格（尺寸 + 五级字号）。
 /// Kotlin 侧只在启动时读一次，避免把 300×150 / 16 / 12.5 抄进 UI 代码。
 #[no_mangle]

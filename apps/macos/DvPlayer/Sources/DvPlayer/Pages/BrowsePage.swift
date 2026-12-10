@@ -8,6 +8,8 @@ struct BrowseView: View {
     var isLibrary: Bool = true
     let onBack: () -> Void
     let onOpen: (String) -> Void
+    /// 目录卡片：有回调时进下一层；没有时保持旧行为（当普通条目打开）。
+    var onOpenFolder: ((MediaItem) -> Void)?
     /// 详情页关掉后 +1：重新拉一遍已加载的页（观看进度、收藏状态会变），
     /// 但不重置分类 / 排序 / 分页和滚动位置。
     var refreshToken: Int = 0
@@ -31,23 +33,27 @@ struct BrowseView: View {
     private let pageSize = 60
 
     init(library: MediaLibrary, onBack: @escaping () -> Void,
-         onOpen: @escaping (String) -> Void) {
+         onOpen: @escaping (String) -> Void,
+         onOpenFolder: ((MediaItem) -> Void)? = nil) {
         scopeId = library.id
         title = MediaText.clean(library.title)
         isLibrary = true
         self.onBack = onBack
         self.onOpen = onOpen
+        self.onOpenFolder = onOpenFolder
     }
 
     init(scopeId: String, title: String, isLibrary: Bool,
          refreshToken: Int = 0,
-         onBack: @escaping () -> Void, onOpen: @escaping (String) -> Void) {
+         onBack: @escaping () -> Void, onOpen: @escaping (String) -> Void,
+         onOpenFolder: ((MediaItem) -> Void)? = nil) {
         self.scopeId = scopeId
         self.title = title
         self.isLibrary = isLibrary
         self.refreshToken = refreshToken
         self.onBack = onBack
         self.onOpen = onOpen
+        self.onOpenFolder = onOpenFolder
     }
 
     private var columns: [GridItem] {
@@ -77,7 +83,13 @@ struct BrowseView: View {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
                     ForEach(items) { item in
                         // 库内 Grid 开「已看」角标（技术方案 §4.4-2 / D6）。
-                        PosterCard(item: item, width: 168, showsWatchedBadge: true) { onOpen(item.id) }
+                        PosterCard(item: item, width: 168, showsWatchedBadge: true) {
+                            if item.kind == "folder", let onOpenFolder {
+                                onOpenFolder(item)
+                            } else {
+                                onOpen(item.id)
+                            }
+                        }
                             .onAppear { autoLoadMore(after: item) }
                     }
                 }

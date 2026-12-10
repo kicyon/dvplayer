@@ -2,6 +2,7 @@ package com.dvplayer.core.config
 
 import android.content.Context
 import com.dvplayer.core.SourceConfig
+import com.dvplayer.core.credential.CredentialStore
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
@@ -21,6 +22,8 @@ class SourceStore(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
+    private val credentials = CredentialStore(context)
+
     private val json = jsonFormat
 
     /** 已保存的源；坏数据跳过，不让一条脏记录毁掉整个列表。 */
@@ -28,12 +31,13 @@ class SourceStore(context: Context) {
         val raw = prefs.getString(KEY_SOURCES, null) ?: return emptyList()
         return runCatching {
             json.decodeFromString(ListSerializer(SourceConfig.serializer()), raw)
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList()).map(::withCredential)
     }
 
     fun save(sources: List<SourceConfig>) {
+        val stored = sources.map(::storeCredential)
         prefs.edit()
-            .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), sources))
+            .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), stored))
             .apply()
     }
 
@@ -46,12 +50,34 @@ class SourceStore(context: Context) {
     }
 
     fun remove(id: String) {
+        credentials.removeSecret(cloudScope(id))
         save(load().filterNot { it.id == id })
     }
 
     fun clear() {
         prefs.edit().remove(KEY_SOURCES).apply()
     }
+
+    /// 网盘源的凭据从 Keystore 加密存储读回内存；普通配置里没有 Cookie。
+    private fun withCredential(config: SourceConfig): SourceConfig {
+        if (!isCloud(config.kind)) return config
+        val secret = credentials.loadSecret(cloudScope(config.id)) ?: return config
+        return config.copy(credential = secret)
+    }
+
+    /// 写普通配置前把凭据剥离，先写进 Keystore；返回的副本可以安全落盘。
+    private fun storeCredential(config: SourceConfig): SourceConfig {
+        if (!isCloud(config.kind)) return config
+        if (config.credential.isNotEmpty()) {
+            credentials.saveSecret(cloudScope(config.id), config.credential)
+        }
+        return config.copy(credential = "")
+    }
+
+    private fun isCloud(kind: String): Boolean =
+        kind.equals("p115", true) || kind.equals("quark", true)
+
+    private fun cloudScope(id: String) = "cloud://$id"
 
     companion object {
         private const val PREF_NAME = "dv_sources"

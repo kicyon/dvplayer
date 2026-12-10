@@ -511,7 +511,8 @@ final class AppState: ObservableObject {
 
         // 每个源先以「正在连接」出现在列表里：谁先连完谁先变状态，
         // 不用等最慢的那个（以前是全部完成才一次性写结果）。
-        let configs = settings.sources
+        // 网盘凭据从 Keychain 注入；settings.json 里只有非机密配置。
+        let configs = settings.sources.map(cloudConfigWithCredential)
         pendingConnections = Set(configs.map(\.id))
         connections = configs.map {
             SourceConnection(id: $0.id, name: $0.name, kind: $0.kind,
@@ -835,13 +836,27 @@ final class AppState: ObservableObject {
 
     // MARK: - 源管理
 
+    /// 连接前把网盘凭据从 Keychain 注入；其它类型原样返回。
+    private func cloudConfigWithCredential(_ config: SourceConfig) -> SourceConfig {
+        guard ["p115", "quark"].contains(config.kind) else { return config }
+        var copy = config
+        copy.credential = CloudCredentialStore.load(sourceId: config.id)
+        return copy
+    }
+
     func saveSource(_ incoming: SourceConfig, collage: LibraryCollageOptions? = nil) async {
         var config = incoming
-        // 本地 / 文件协议源一定要有 data_dir，否则进度只活在内存里。
-        if (config.kind == "local" || MountSources.isMount(config.kind)),
+        // 本地 / 文件协议 / 网盘源一定要有 data_dir，否则进度只活在内存里。
+        let cloud = ["p115", "quark"].contains(config.kind)
+        if (config.kind == "local" || MountSources.isMount(config.kind) || cloud),
            (config.dataDir ?? "").isEmpty {
             config.dataDir = AppSettings.directory.path
         }
+        // 网盘凭据进 Keychain，普通配置里只留账号名。
+        if cloud, let credential = config.credential, !credential.isEmpty {
+            _ = CloudCredentialStore.save(sourceId: config.id, credential: credential)
+        }
+        config.credential = nil
         let previous = settings.sources.first(where: { $0.id == config.id })
         let previousCollage = settings.libraryCollages[config.id] ?? LibraryCollageOptions()
         let appearanceOnly = previous == config && collage.map { $0 != previousCollage } == true
@@ -870,6 +885,7 @@ final class AppState: ObservableObject {
 
     func removeSource(_ id: String) async {
         await releaseMount(id)
+        CloudCredentialStore.delete(sourceId: id)
         settings.sources.removeAll { $0.id == id }
         settings.libraryCollages[id] = nil
         settings.homeLibraries.removeValue(forKey: id)

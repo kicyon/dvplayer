@@ -9,11 +9,11 @@ class SourceKindCatalogTest {
     @Test
     fun addableKindsKeepThreeEndOrder() {
         assertEquals(
-            listOf("local", "fnos", "emby", "jellyfin", "plex", "iptv"),
+            listOf("local", "p115", "quark", "fnos", "emby", "jellyfin", "plex", "iptv"),
             SourceKindCatalog.entries.map { it.id },
         )
         assertEquals(
-            listOf("本地文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV"),
+            listOf("本地文件夹", "115 网盘", "夸克网盘", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV"),
             SourceKindCatalog.entries.map { it.label },
         )
     }
@@ -25,7 +25,7 @@ class SourceKindCatalogTest {
             SourceKindGroup.entries.map { it.title },
         )
         assertEquals(
-            listOf("local"),
+            listOf("local", "p115", "quark"),
             SourceKindCatalog.entries(SourceKindGroup.Storage).map { it.id },
         )
         assertEquals(
@@ -37,7 +37,7 @@ class SourceKindCatalogTest {
 
     @Test
     fun unimplementedKindsStayHidden() {
-        listOf("115", "quark", "webdav", "smb", "nfs", "sftp").forEach {
+        listOf("115", "webdav", "smb", "nfs", "sftp").forEach {
             assertNull(it, SourceKindCatalog.entry(it))
         }
     }

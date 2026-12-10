@@ -2530,6 +2530,7 @@ mod tests {
             proxy: String::new(),
             lines: vec![live.clone()],
             line_names: Default::default(),
+            ..SourceConfig::default()
         };
 
         let results = connect_many(&[config], |_, _, _| {});
@@ -2565,6 +2566,7 @@ mod tests {
             proxy: String::new(),
             lines: vec![second],
             line_names: Default::default(),
+            ..SourceConfig::default()
         };
 
         let results = connect_many(&[config], |_, _, _| {});

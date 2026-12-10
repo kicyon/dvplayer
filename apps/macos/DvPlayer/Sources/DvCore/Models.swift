@@ -29,11 +29,18 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
     /// 线路的自定义显示名，键是配置里原样的 URL。缺省 = 用核心的默认名
     /// （单线路「主线路」，多线路「线路 N」）。
     public var lineNames: [String: String]?
+    /// 网盘凭据的不透明 JSON。只在连接前从 Keychain 注入，不写 settings.json。
+    public var credential: String?
+    /// 登录后拿到的账号显示名；卡片副标题用，非机密。
+    public var account: String?
+    /// 网盘根目录 id，默认 0。界面暂不暴露。
+    public var rootId: String?
 
     public init(id: String = UUID().uuidString, name: String, kind: String = "fnos",
                 base: String, username: String = "", password: String = "",
                 dataDir: String? = nil, paths: [String]? = nil, proxy: String? = nil,
-                lines: [String]? = nil, lineNames: [String: String]? = nil) {
+                lines: [String]? = nil, lineNames: [String: String]? = nil,
+                credential: String? = nil, account: String? = nil, rootId: String? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -45,6 +52,9 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
         self.proxy = proxy
         self.lines = lines
         self.lineNames = lineNames
+        self.credential = credential
+        self.account = account
+        self.rootId = rootId
     }
 
     /// 所有线路：当前地址在前，其余按保存顺序，去空去重。

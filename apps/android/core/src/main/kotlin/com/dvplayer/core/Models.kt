@@ -61,6 +61,15 @@ data class SourceConfig(
      * （单线路「主线路」，多线路「线路 N」）。
      */
     val lineNames: Map<String, String> = emptyMap(),
+    /**
+     * 网盘凭据的不透明 JSON。只由 [com.dvplayer.core.config.SourceStore] 从
+     * Keystore 加密存储注入；落普通配置前会被剥离，不会明文写 SharedPreferences。
+     */
+    val credential: String = "",
+    /** 登录后拿到的账号显示名；卡片副标题用，非机密。 */
+    val account: String = "",
+    /** 网盘根目录 id，默认 0。界面暂不暴露。 */
+    val rootId: String = "",
 ) {
     /** 所有线路：当前地址在前，其余按保存顺序，去空去重。 */
     val allLines: List<String>

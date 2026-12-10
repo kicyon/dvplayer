@@ -106,6 +106,58 @@ public sealed class MediaCore : IDisposable
         }
     }
 
+    // —— 网盘扫码登录 ——
+    //
+    // 115 / 夸克没有账号密码接口：核心持有二维码矩阵与 Cookie 兑换，这里只转发。
+
+    /// <summary>开始网盘登录；cookie 非空时直接校验并返回 authorized。</summary>
+    public static ApiResult<CloudLoginStartDto> CloudLoginStart(
+        string kind, string app = "", string cookie = "", string proxy = "")
+    {
+        try
+        {
+            var payload = JsonSerializer.Serialize(new { kind, app, cookie, proxy }, Json);
+            return ReadPlex<CloudLoginStartDto>(dv_cloud_login_start(payload));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<CloudLoginStartDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>轮询一次扫码状态；authorized 时凭据只出现这一次。</summary>
+    public static ApiResult<CloudLoginPollDto> CloudLoginPoll(string session)
+    {
+        try
+        {
+            return ReadPlex<CloudLoginPollDto>(dv_cloud_login_poll(session));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<CloudLoginPollDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>取消登录会话，幂等。</summary>
+    public static void CloudLoginCancel(string session)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(session))
+            {
+                return;
+            }
+            var ptr = dv_cloud_login_cancel(session);
+            if (ptr != IntPtr.Zero)
+            {
+                dv_string_free(ptr);
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+        }
+    }
+
     /// <summary>放弃登录会话（关掉窗口时调）。幂等，失败也不影响界面。</summary>
     public static void PlexLoginCancel(string session)
     {
@@ -768,6 +820,18 @@ public sealed class MediaCore : IDisposable
     private static extern IntPtr dv_plex_login_cancel(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string session);
 
+    [DllImport(Lib, EntryPoint = "dv_cloud_login_start", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_cloud_login_start(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string options);
+
+    [DllImport(Lib, EntryPoint = "dv_cloud_login_poll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_cloud_login_poll(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string session);
+
+    [DllImport(Lib, EntryPoint = "dv_cloud_login_cancel", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_cloud_login_cancel(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string session);
+
     [DllImport(Lib, EntryPoint = "dv_hub_search", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_hub_search(
         HubHandle handle,
@@ -839,7 +903,13 @@ public sealed record SourceConfig(
     List<string>? Lines = null,
     /// <summary>线路的自定义显示名，键是配置里原样的 URL；缺省 = 核心默认名。</summary>
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    Dictionary<string, string>? LineNames = null)
+    Dictionary<string, string>? LineNames = null,
+    /// <summary>网盘凭据的不透明 JSON；存盘时由 AppSettings 走 DPAPI，不写明文。</summary>
+    string? Credential = null,
+    /// <summary>登录后拿到的账号显示名；非机密。</summary>
+    string? Account = null,
+    /// <summary>网盘根目录 id，默认 0。界面暂不暴露。</summary>
+    string? RootId = null)
 {
     /// <summary>所有线路：当前地址在前，其余按保存顺序，去空去重。</summary>
     [JsonIgnore]
@@ -1182,6 +1252,47 @@ public sealed record PlexServerDto(
     bool HttpsRequired,
     string? ProductVersion,
     List<string> Lines);
+
+public sealed record CloudQrDto(int Size, List<string> Rows);
+
+public sealed record CloudLoginAppDto(string Id, string Label, bool Recommended);
+
+public sealed record CloudAccountDto(
+    string UserId,
+    string UserName,
+    bool IsVip,
+    string? MemberType,
+    string? AvatarUrl);
+
+/// <summary>开始网盘登录的结果；Credential 只在 Cookie 直登时出现。</summary>
+public sealed record CloudLoginStartDto(
+    string Session,
+    string Kind,
+    string State,
+    CloudQrDto? Qr,
+    string Hint,
+    int PollAfterMs,
+    long ExpiresInMs,
+    string App,
+    string AppLabel,
+    List<CloudLoginAppDto> Apps,
+    CloudAccountDto? Account,
+    string? Credential)
+{
+    public bool IsAuthorized => string.Equals(State, "authorized", StringComparison.Ordinal);
+}
+
+/// <summary>一次扫码轮询；authorized 时 Credential 只出现这一次。</summary>
+public sealed record CloudLoginPollDto(
+    string State,
+    string Message,
+    int PollAfterMs,
+    CloudAccountDto? Account,
+    string? Credential)
+{
+    public bool IsAuthorized => string.Equals(State, "authorized", StringComparison.Ordinal);
+    public bool IsTerminal => State is "expired" or "canceled" or "failed";
+}
 
 /// <summary>一次登录轮询的结果。Phase: awaiting_user / authorized / expired。</summary>
 public sealed record PlexLoginPollDto(string Phase, List<PlexServerDto> Servers, int PollAfterMs)

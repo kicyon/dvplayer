@@ -314,6 +314,9 @@ def build() -> list[Path]:
         ("smb", "#2B6CB0", None, "share"),
         ("nfs", "#C05621", None, "disk"),
         ("webdav", "#0E7490", None, "cloud"),
+        # 网盘：同一朵云，两种品牌蓝；115 偏深，夸克偏亮紫蓝。
+        ("p115", "#1F5FBF", None, "cloud"),
+        ("quark", "#4F46E5", None, "cloud"),
     ]
 
     for kind, color, second, mark_kind in specs:

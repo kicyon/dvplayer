@@ -47,6 +47,7 @@ import com.dvplayer.data.DvRepository
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.ScreenHeader
 import com.dvplayer.ui.phone.ui.PosterCard
+import com.dvplayer.ui.phone.screens.cloud.CloudFolderScreen
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -130,6 +131,12 @@ fun CategoryScreen(
     var loading by remember(libraryId) { mutableStateOf(true) }
     var hasMore by remember(libraryId) { mutableStateOf(false) }
     var error by remember(libraryId) { mutableStateOf<String?>(null) }
+    // 网盘源：点目录进入云端文件浏览器，不冒充「剧集详情」。
+    val sourceKind = remember(sourceId) {
+        repo.configs.firstOrNull { it.id == sourceId }?.kind.orEmpty()
+    }
+    val isCloud = sourceKind == "p115" || sourceKind == "quark"
+    var cloudFolder by remember(libraryId) { mutableStateOf<Pair<String, String>?>(null) }
 
     val kinds = when (category) {
         "剧集" -> listOf("tv", "series")
@@ -188,6 +195,18 @@ fun CategoryScreen(
             }
             loading = false
         }
+    }
+
+    val folder = cloudFolder
+    if (isCloud && folder != null) {
+        CloudFolderScreen(
+            repo = repo,
+            parentId = folder.first,
+            title = folder.second,
+            onBack = { cloudFolder = null },
+            onOpenDetail = onOpenDetail,
+        )
+        return
     }
 
     LazyVerticalGrid(
@@ -300,7 +319,13 @@ fun CategoryScreen(
             itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
                 PosterCard(
                     item = item,
-                    onClick = { onOpenDetail(item.id) },
+                    onClick = {
+                        if (isCloud && item.kind == "folder") {
+                            cloudFolder = item.id to item.title
+                        } else {
+                            onOpenDetail(item.id)
+                        }
+                    },
                     // 首屏逐张淡入（每张晚 26ms），滚回来不重播。
                     modifier = Modifier.appearStagger(index),
                     fillWidth = true,

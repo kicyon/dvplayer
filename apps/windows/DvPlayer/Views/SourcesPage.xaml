@@ -3,6 +3,7 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:controls="clr-namespace:DvPlayer.Controls"
       xmlns:local="clr-namespace:DvPlayer.Views"
+      xmlns:cloud="clr-namespace:DvPlayer.Views.Cloud"
       Background="Transparent">
 
   <Page.Resources>
@@ -172,6 +173,7 @@
         </StackPanel>
 
         <!-- 添加表单：从工具条的「添加媒体源」展开 -->
+
 
 
       </StackPanel>

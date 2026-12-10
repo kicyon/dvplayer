@@ -2840,6 +2840,21 @@ public partial class LibrariesPage : Page
             return;
         }
 
+        // 网盘 / 文件浏览器：目录卡片进下一层，视频卡片直接起播。
+        var entryCard = _allCards.FirstOrDefault(item => item.Id == id);
+        if (entryCard?.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            _stack.Add((_parentId ?? _libraryId ?? "", BrowseTitle.Text));
+            await LoadAsync(id, entryCard.Title, children: true).ConfigureAwait(true);
+            return;
+        }
+        if (entryCard?.Kind.Equals("video", StringComparison.OrdinalIgnoreCase) == true
+            && IsCloudItem(id))
+        {
+            await PlayWindow.OpenAsync(Window.GetWindow(this), id).ConfigureAwait(true);
+            return;
+        }
+
         // 网格卡片、库分组海报、搜索结果、继续观看卡片共用这个处理器。
         // 按卡片类型判断，不能按 id 查「是否在继续观看里」——搜索同一部片
         // 时也会命中，结果点搜索结果就变成直接起播了。
@@ -3678,9 +3693,21 @@ public partial class LibrariesPage : Page
 
         if (inFolder)
         {
-            var trail = string.Join("  ›  ", _stack.Select(s => s.Title));
-            BreadcrumbText.Text = $"{_libraryTitle}  ›  {trail}";
+            // 父链从库根之后开始；再把当前这一层接上，用户能看到完整路径。
+            var trail = string.Join("  ›  ", _stack.Skip(1).Select(s => s.Title)
+                .Append(BrowseTitle.Text));
+            BreadcrumbText.Text = string.IsNullOrEmpty(trail)
+                ? $"{_libraryTitle}"
+                : $"{_libraryTitle}  ›  {trail}";
         }
+    }
+
+    /// <summary>条目 id 的源前缀 → 这个源是不是网盘。</summary>
+    private static bool IsCloudItem(string qualifiedId)
+    {
+        var sourceId = qualifiedId.Split(':', 2)[0];
+        return AppServices.Instance.Settings.Sources.Any(source =>
+            source.Id == sourceId && source.Kind is "p115" or "quark");
     }
 
     // —— 横向滚动 ——
