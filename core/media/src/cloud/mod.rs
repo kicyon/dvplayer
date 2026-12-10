@@ -200,6 +200,9 @@ pub struct RateLimiter {
 struct Bucket {
     tokens: f64,
     last: Instant,
+    /// [`RateLimiter::penalize`] 设置的冷却截止时刻：在此之前 [`RateLimiter::acquire`]
+    /// 不消耗令牌。与 `last`（令牌补充基准）分开记录，避免冷却被普通 acquire 抹掉。
+    cooldown_until: Option<Instant>,
 }
 
 impl std::fmt::Debug for RateLimiter {
@@ -225,6 +228,7 @@ impl RateLimiter {
             bucket: Mutex::new(Bucket {
                 tokens: burst,
                 last: Instant::now(),
+                cooldown_until: None,
             }),
         }
     }
@@ -237,11 +241,15 @@ impl RateLimiter {
             bucket: Mutex::new(Bucket {
                 tokens: 1.0,
                 last: Instant::now(),
+                cooldown_until: None,
             }),
         }
     }
 
     /// 取一个令牌；不够就睡到够为止。
+    ///
+    /// 处于 [`Self::penalize`] 冷却期内时不消耗令牌，只睡到冷却结束；冷却期间
+    /// 令牌仍按正常速率补充，冷却结束后按速率恢复。
     pub fn acquire(&self) {
         if self.rate_per_sec <= 0.0 {
             return;
@@ -259,17 +267,28 @@ impl RateLimiter {
                     .as_secs_f64();
                 bucket.tokens = (bucket.tokens + elapsed * self.rate_per_sec).min(self.burst);
                 bucket.last = now;
-                if bucket.tokens >= 1.0 {
-                    bucket.tokens -= 1.0;
-                    return;
+                let cooldown_left = match bucket.cooldown_until {
+                    Some(until) if now < until => until.saturating_duration_since(now),
+                    _ => Duration::ZERO,
+                };
+                if cooldown_left.is_zero() {
+                    bucket.cooldown_until = None;
+                    if bucket.tokens >= 1.0 {
+                        bucket.tokens -= 1.0;
+                        return;
+                    }
                 }
-                (1.0 - bucket.tokens) / self.rate_per_sec
+                // 等待时长取「下一个令牌的等待」与「冷却剩余」的较大者。
+                ((1.0 - bucket.tokens) / self.rate_per_sec).max(cooldown_left.as_secs_f64())
             };
             std::thread::sleep(Duration::from_secs_f64(wait.max(0.001)));
         }
     }
 
     /// 被 115 限流后主动冷却一段时间。
+    ///
+    /// 令牌清零并记录冷却截止：冷却期内 [`Self::acquire`] 不消耗令牌；
+    /// 重复 penalize 取更晚的截止，不会缩短正在生效的冷却。
     pub fn penalize(&self, duration: Duration) {
         if self.rate_per_sec <= 0.0 {
             return;
@@ -279,7 +298,11 @@ impl RateLimiter {
             Err(poisoned) => poisoned.into_inner(),
         };
         bucket.tokens = bucket.tokens.min(0.0);
-        bucket.last = Instant::now() + duration;
+        let until = Instant::now() + duration;
+        bucket.cooldown_until = Some(match bucket.cooldown_until {
+            Some(previous) => previous.max(until),
+            None => until,
+        });
     }
 }
 
@@ -450,6 +473,50 @@ mod tests {
             limiter.acquire();
         }
         assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn penalize_blocks_acquire_for_the_cooldown() {
+        // 回归测试：冷却截止曾写在 `last` 里被下一次 acquire 覆盖，penalize(3s)
+        // 实际只压住 ~0.5s。这里要求下一次 acquire 实打实被压住冷却时长。
+        let limiter = RateLimiter::new(2.0, 4.0);
+        limiter.penalize(Duration::from_secs(3));
+        let start = Instant::now();
+        limiter.acquire();
+        let held = start.elapsed();
+        assert!(
+            held >= Duration::from_millis(2_500),
+            "penalize 冷却未生效：仅压住 {held:?}"
+        );
+        assert!(
+            held <= Duration::from_secs(8),
+            "penalize 冷却超出预期：压住 {held:?}"
+        );
+    }
+
+    #[test]
+    fn tokens_recover_at_rate_after_cooldown() {
+        // 20/秒、突发 4：200ms 冷却足够把令牌补回突发；冷却结束后前 4 个
+        // 立即通过，第 5 个要等 ~50ms 补一个新令牌。
+        let limiter = RateLimiter::new(20.0, 4.0);
+        limiter.penalize(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(250));
+        let start = Instant::now();
+        for _ in 0..4 {
+            limiter.acquire();
+        }
+        let burst = start.elapsed();
+        assert!(
+            burst < Duration::from_millis(150),
+            "冷却结束后令牌应已恢复到突发：{burst:?}"
+        );
+        let start = Instant::now();
+        limiter.acquire();
+        let token = start.elapsed();
+        assert!(
+            token >= Duration::from_millis(30),
+            "突发用尽后应按正常速率等待令牌：{token:?}"
+        );
     }
 
     #[test]

@@ -504,12 +504,15 @@ fn validate_pickcode(raw: &str) -> CloudResult<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
     use crate::cloud::p115::tests::test_options;
     use crate::cloud::p115::Credential;
     use crate::cloud::test_http::{MockServer, Reply};
+    use crate::cloud::RateLimiter;
 
     fn credential() -> Credential {
         Credential::parse("UID=1; CID=2; SEID=3; KID=4").unwrap()
@@ -965,6 +968,93 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "NETWORK_UNAVAILABLE");
         assert_eq!(server.requests().len(), 3);
+    }
+
+    #[test]
+    fn http_429_retries_then_succeeds() {
+        // HTTP 429（不是 JSON body 里的 errno=911）：排空响应、退避后重试应成功。
+        let server = MockServer::start(vec![
+            Reply::text(429, "slow down"),
+            Reply::json(200, r#"{"state":true,"count":0,"data":[]}"#),
+        ]);
+        let mut options = test_options(server.base());
+        options.retry.max_attempts = 3;
+        options.retry.base_delay = Duration::from_millis(1);
+        options.retry.max_delay = Duration::from_millis(2);
+        let page = client_with(&server, options)
+            .list_dir("0", 0, 500, P115Sort::UpdateTime, false, EntryFilter::All)
+            .unwrap();
+        assert!(page.entries.is_empty());
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn http_429_exhausts_attempts_and_returns_rate_limited() {
+        // 连续 429 直到 max_attempts：返回 RATE_LIMITED，重试次数正好用满。
+        let server = MockServer::start(vec![
+            Reply::text(429, "slow down"),
+            Reply::text(429, "slow down"),
+            Reply::text(429, "slow down"),
+        ]);
+        let mut options = test_options(server.base());
+        options.retry.max_attempts = 3;
+        options.retry.base_delay = Duration::from_millis(1);
+        options.retry.max_delay = Duration::from_millis(2);
+        let error = client_with(&server, options)
+            .list_dir("0", 0, 500, P115Sort::UpdateTime, false, EntryFilter::All)
+            .unwrap_err();
+        assert_eq!(error.code(), "RATE_LIMITED");
+        assert_eq!(error.api_code(), Some(429));
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[test]
+    fn http_429_penalizes_the_shared_limiter() {
+        // 真实限速器：429 分支应触发 30s 冷却，之后的新请求必须被压住。
+        // 若冷却失效（旧 bug：冷却写在 `last` 里被 acquire 覆盖），acquire 约
+        // 0.5s 就返回，下面的断言会失败。
+        let limiter = Arc::new(RateLimiter::new(2.0, 4.0));
+        let server = MockServer::start(vec![Reply::text(429, "slow down")]);
+        let mut options = test_options(server.base());
+        options.limiter = Some(limiter.clone());
+        options.retry.max_attempts = 1;
+        let error = client_with(&server, options)
+            .list_dir("0", 0, 500, P115Sort::UpdateTime, false, EntryFilter::All)
+            .unwrap_err();
+        assert_eq!(error.code(), "RATE_LIMITED");
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let shared = limiter.clone();
+        std::thread::spawn(move || {
+            shared.acquire();
+            flag.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "429 后限速器应仍处于 penalize 冷却中"
+        );
+    }
+
+    #[test]
+    fn http_429_drain_stops_at_size_limit() {
+        // 超大正文的 429：排空在 max_json_bytes 处停手，不影响重试衔接与最终错误。
+        let body = "x".repeat(64 * 1024);
+        let server = MockServer::start(vec![
+            Reply::text(429, &body),
+            Reply::text(429, &body),
+        ]);
+        let mut options = test_options(server.base());
+        options.max_json_bytes = 1024;
+        options.retry.max_attempts = 2;
+        options.retry.base_delay = Duration::from_millis(1);
+        options.retry.max_delay = Duration::from_millis(2);
+        let error = client_with(&server, options)
+            .list_dir("0", 0, 500, P115Sort::UpdateTime, false, EntryFilter::All)
+            .unwrap_err();
+        assert_eq!(error.code(), "RATE_LIMITED");
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]

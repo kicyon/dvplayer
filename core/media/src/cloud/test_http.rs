@@ -117,6 +117,13 @@ impl MockServer {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // macOS/BSD 上从非阻塞 listener accept 出的 socket 会继承
+                        // O_NONBLOCK，read_request 首次 read 立刻拿到 EAGAIN 并被
+                        // 当作致命错误，连接线程提前退出（客户端表现为 Connection
+                        // reset）。这里设回阻塞模式；读侧另有 2s 超时兜底。
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
                         // 每条连接单独处理：客户端连接池里可能同时存在多条连接，
                         // 串行 accept 会让后面的请求排在慢连接后面。
                         let queue = queue.clone();
