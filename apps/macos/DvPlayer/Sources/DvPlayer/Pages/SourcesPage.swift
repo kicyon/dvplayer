@@ -7,6 +7,10 @@ struct SourcesPage: View {
     @EnvironmentObject private var state: AppState
 
     @State private var editing: SourceConfig?
+    /// 表单以弹层呈现：新增时从类型弹框翻转过来，编辑时直接弹出。
+    @State private var formOpen = false
+    /// 翻转角度：90 = 刚翻起，0 = 正面。
+    @State private var formFlip = 0.0
     @State private var kind = "fnos"
     /// 留空 = 用服务器自己的名字（Emby / Jellyfin 从 /System/Info/Public 读）。
     /// 不预填「飞牛影视」：切换类型时它会被当成用户取的名字存下来，
@@ -314,10 +318,6 @@ struct SourcesPage: View {
                     }
                 }
 
-                if isEditing {
-                    form
-                }
-
                 if let error = state.coreError {
                     Text(error)
                         .font(.system(size: 12.5))
@@ -333,6 +333,14 @@ struct SourcesPage: View {
             // 内容铺满窗口宽度：卡片按可用宽度自动分列，不再收在 900 里。
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        // 添加 / 编辑表单以弹层盖在页面上，不再是页面里的一段。
+        .overlay {
+            if formOpen {
+                formOverlay
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: formOpen)
         // 截图巡检：直接把确认卡片弹出来看样式。
         .task {
             // 截图巡检：`DVPLAYER_ADD=1` 启动就展开添加表单，`DVPLAYER_ADD_KIND=local` 切到本地文件夹。
@@ -890,8 +898,7 @@ struct SourcesPage: View {
                     .disabled(saving || (!usesServerName && name.trimmingCharacters(in: .whitespaces).isEmpty) || currentAddressMissing)
 
                 Button("取消") {
-                    resetPlexLogin()
-                    editing = nil
+                    closeForm()
                 }
                     .buttonStyle(SecondaryButtonStyle())
             }
@@ -902,9 +909,40 @@ struct SourcesPage: View {
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.radiusCard))
     }
 
+    /// 表单弹层：新增时从类型弹框翻转进来，编辑直接出现。
+    private var formOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.42)
+                .ignoresSafeArea()
+                .onTapGesture { closeForm() }
+
+            ScrollView {
+                form
+                    .padding(12)
+            }
+            .scrollIndicators(.hidden)
+            .frame(maxWidth: 540, maxHeight: 820)
+            .rotation3DEffect(.degrees(formFlip), axis: (x: 0, y: 1, z: 0),
+                              perspective: 0.35)
+            .opacity(formFlip > 80 ? 0 : 1)
+        }
+    }
+
+    private func closeForm() {
+        withAnimation(.easeOut(duration: 0.16)) { formOpen = false }
+        formFlip = 90
+        resetPlexLogin()
+        editing = nil
+    }
+
     /// 类型由「添加」弹框选定；表单里不再放类型切换，编辑也沿用原类型。
     private func beginAdd(kind requested: String) {
         let selected = SourceKindCatalog.normalize(requested)
+        formFlip = 90
+        formOpen = true
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.32)) { formFlip = 0 }
+        }
         editing = SourceConfig(name: "", kind: selected, base: "")
         kind = selected
         name = selected == "local" ? Self.defaultName(for: selected) : ""
@@ -957,6 +995,8 @@ struct SourcesPage: View {
     }
 
     private func beginEdit(_ config: SourceConfig) {
+        formFlip = 0
+        formOpen = true
         editing = config
         kind = config.kind
         name = config.name
@@ -1015,8 +1055,7 @@ struct SourcesPage: View {
             await state.saveSource(config, collage: savedCollage)
             // 连接在后台继续（可能被慢源拖很久），这里只负责把表单收起来。
             saving = false
-            resetPlexLogin()
-            editing = nil
+            closeForm()
             state.showToast("已保存")
         }
     }

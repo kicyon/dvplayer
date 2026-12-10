@@ -3270,6 +3270,50 @@ public partial class MainWindow : FluentWindow
         }, DispatcherPriority.Loaded);
     }
 
+    /// <summary>侧边栏右键：把当前源上移 / 下移一位。</summary>
+    private void OnSourceMoveUp(object sender, RoutedEventArgs e) => MoveSourceRelative(sender, -1);
+
+    private void OnSourceMoveDown(object sender, RoutedEventArgs e) => MoveSourceRelative(sender, 1);
+
+    /// <summary>侧边栏右键：置顶 / 置底。</summary>
+    private void OnSourceMoveTop(object sender, RoutedEventArgs e) => MoveSourceToEdge(sender, top: true);
+
+    private void OnSourceMoveBottom(object sender, RoutedEventArgs e) => MoveSourceToEdge(sender, top: false);
+
+    private void MoveSourceRelative(object sender, int delta)
+    {
+        if (sender is not System.Windows.Controls.MenuItem { Tag: string id })
+        {
+            return;
+        }
+        var sources = AppServices.Instance.Settings.Sources;
+        var index = sources.FindIndex(s => s.Id == id);
+        var target = index + delta;
+        if (index < 0 || target < 0 || target >= sources.Count)
+        {
+            return;
+        }
+        MoveSourceOrder(id, sources[target].Id);
+    }
+
+    private void MoveSourceToEdge(object sender, bool top)
+    {
+        if (sender is not System.Windows.Controls.MenuItem { Tag: string id })
+        {
+            return;
+        }
+        var sources = AppServices.Instance.Settings.Sources;
+        if (sources.Count < 2 || sources.All(s => s.Id != id))
+        {
+            return;
+        }
+        var target = top ? sources[0].Id : sources[^1].Id;
+        if (target != id)
+        {
+            MoveSourceOrder(id, target);
+        }
+    }
+
     /// <summary>给设置页用：加完本地源直接跳到它的首页。</summary>
     public void OpenSourceById(string id) => OpenSource(id);
 

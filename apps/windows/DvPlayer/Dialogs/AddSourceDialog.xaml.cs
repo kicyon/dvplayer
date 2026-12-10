@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using DvPlayer.Views;
 
@@ -116,13 +117,28 @@ public partial class AddSourceDialog : Window
         return button;
     }
 
-    private void OnKindClick(object sender, RoutedEventArgs e)
+    private async void OnKindClick(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: string id })
+        if (sender is not Button { Tag: string id })
         {
-            SelectedKind = id;
-            DialogResult = true;
+            return;
         }
+
+        SelectedKind = id;
+        // 选中后弹框先横向翻走，再由调用页把表单翻转进来。
+        if (Content is FrameworkElement root)
+        {
+            root.RenderTransformOrigin = new Point(0.5, 0.5);
+            var scale = new ScaleTransform(1, 1);
+            root.RenderTransform = scale;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty,
+                new DoubleAnimation(1, 0.02, TimeSpan.FromMilliseconds(150))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn },
+                });
+            await Task.Delay(160);
+        }
+        DialogResult = true;
     }
 
     private void OnCancelClick(object sender, RoutedEventArgs e) => DialogResult = false;

@@ -163,7 +163,6 @@
                     Opacity="0.92" />
           </Canvas>
         </Grid>
-
         <!-- 空态：没有源时给一个明确的入口 -->
         <StackPanel x:Name="EmptyState" Margin="0,60,0,0" Visibility="Collapsed">
           <TextBlock Text="&#xE774;" Style="{StaticResource EmptyIcon}" />
@@ -173,161 +172,8 @@
         </StackPanel>
 
         <!-- 添加表单：从工具条的「添加媒体源」展开 -->
-        <Border x:Name="AddPanel" Style="{StaticResource PanelCard}" Width="480"
-                HorizontalAlignment="Left" Visibility="Collapsed" Margin="0,4,0,0">
-          <StackPanel>
-            <TextBlock x:Name="AddTitle" Text="添加服务器" Style="{StaticResource SectionTitle}" />
-            <TextBlock x:Name="FormHint" Text="飞牛影视用账号密码登录。"
-                       Style="{StaticResource Caption}" Margin="0,5,0,0" TextWrapping="Wrap" />
 
 
-            <TextBlock Text="名称" Style="{StaticResource FieldLabel}" />
-            <!-- 留空就用服务器自己的名字（Emby / Jellyfin 从 /System/Info/Public 读）；
-                 别预填「飞牛影视」，否则切换类型时会被当成用户取的名字锁住。 -->
-            <TextBox x:Name="NameBox" Style="{StaticResource Input}"
-                     ToolTip="留空则使用服务器自己的名字" />
-
-            <TextBlock x:Name="BaseLabel" Text="服务器地址" Style="{StaticResource FieldLabel}" />
-            <Grid x:Name="AddressPanel">
-              <TextBox x:Name="BaseBox" Text="http://192.168.1.10:8005" Style="{StaticResource Input}" />
-            </Grid>
-
-            <!-- HTTP 服务器：当前地址连不上时按顺序试这里的备用线路 -->
-            <StackPanel x:Name="LinePanel" Visibility="Collapsed">
-              <TextBlock Text="线路别名（可选）" Style="{StaticResource FieldLabel}" />
-              <Grid Margin="0,0,0,8">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="Auto" />
-                  <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="主线路" Style="{StaticResource Caption}"
-                           VerticalAlignment="Center" Margin="0,0,8,0" />
-                <TextBox x:Name="MainLineNameBox" Grid.Column="1" Width="126"
-                         Style="{StaticResource Input}" ToolTip="留空时单线路叫「主线路」，多线路叫「线路 N」" />
-              </Grid>
-              <StackPanel x:Name="LineList" />
-              <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
-                <Button Content="+ 添加线路" Click="OnAddLineRow"
-                        Style="{StaticResource GhostButton}" />
-              </StackPanel>
-              <TextBlock Text="别名显示在卡片和线路选择器上；当前地址连不上时会按顺序自动尝试备用线路。"
-                         Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
-            </StackPanel>
-
-            <!-- 本地文件夹：一个源可以加多个目录 -->
-            <StackPanel x:Name="LocalPathsPanel" Visibility="Collapsed">
-              <StackPanel x:Name="LocalPathList" />
-              <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
-                <Button x:Name="BrowseButton" Content="选择文件夹…" Click="OnBrowseClick"
-                        Style="{StaticResource GhostButton}" />
-                <Button Content="+ 添加一个" Click="OnAddPathRow" Margin="8,0,0,0"
-                        Style="{StaticResource GhostButton}" />
-              </StackPanel>
-            </StackPanel>
-
-            <StackPanel x:Name="CredentialPanel">
-              <TextBlock x:Name="UserLabel" Text="用户名" Style="{StaticResource FieldLabel}" />
-              <TextBox x:Name="UserBox" Style="{StaticResource Input}" />
-
-              <TextBlock x:Name="PassLabel" Text="密码 / API Key" Style="{StaticResource FieldLabel}" />
-              <PasswordBox x:Name="PassBox" Style="{StaticResource InputPassword}" />
-            </StackPanel>
-
-            <!-- Plex 表单只留三样：登录/取消登录、服务器下拉、状态文案。
-                 授权只能在 Plex 官方页面完成；地址、令牌、备用线路都由登录结果带出，
-                 所以这里不摆地址 / 线路 / 账号密码输入框，也不提密码和 token。 -->
-            <StackPanel x:Name="PlexLoginPanel" Visibility="Collapsed" Margin="0,14,0,0">
-              <Button x:Name="PlexSignInButton" Content="登录 Plex"
-                      HorizontalAlignment="Left"
-                      Style="{StaticResource AccentButton}" Padding="16,7"
-                      Click="OnPlexSignInClick" />
-
-              <StackPanel x:Name="PlexServerPanel" Visibility="Collapsed" Margin="0,16,0,0">
-                <TextBlock Text="选择服务器" Style="{StaticResource FieldLabel}" Margin="0,0,0,6" />
-                <ComboBox x:Name="PlexServerBox" Style="{StaticResource Select}"
-                          HorizontalAlignment="Stretch" Height="34"
-                          SelectionChanged="OnPlexServerChanged" />
-                <TextBlock Text="选中后会自动填好地址和全部线路。"
-                           Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
-              </StackPanel>
-
-              <TextBlock x:Name="PlexStatus" Style="{StaticResource Caption}"
-                         Margin="0,10,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
-            </StackPanel>
-
-            <StackPanel x:Name="ProxyPanel">
-              <TextBlock Text="HTTP 代理（可选）" Style="{StaticResource FieldLabel}" />
-              <TextBox x:Name="ProxyBox" Style="{StaticResource Input}"
-                       ToolTip="例如 http://127.0.0.1:7890；只写 127.0.0.1:7890 也可以。留空表示直连。" />
-              <TextBlock Text="这个服务器的接口、海报和播放请求都会走这个代理。"
-                         Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
-            </StackPanel>
-
-            <!-- 海报墙：和设置页的开关行同一套版式（主文案 + 说明 + 右侧控件），
-                 不再用裸 CheckBox + 未套 Select 样式的下拉框。 -->
-            <Grid Margin="0,20,0,0">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-              </Grid.ColumnDefinitions>
-              <StackPanel>
-                <TextBlock Text="为此媒体库生成海报墙" FontSize="14"
-                           Foreground="{DynamicResource TextBrush}" />
-                <TextBlock Text="用库里的海报拼成一张合成封面，替换服务器自带的封面图"
-                           FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
-                           Margin="0,4,0,0" TextWrapping="Wrap" />
-              </StackPanel>
-              <ToggleButton x:Name="LibraryCollageSwitch" Grid.Column="1"
-                            Style="{StaticResource Switch}" VerticalAlignment="Center"
-                            Checked="OnCollageEnabledChanged" Unchecked="OnCollageEnabledChanged" />
-            </Grid>
-
-            <Grid x:Name="LibraryCollageStylePanel" Visibility="Collapsed" Margin="0,18,0,0">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-              </Grid.ColumnDefinitions>
-              <StackPanel>
-                <TextBlock Text="海报墙风格" FontSize="14"
-                           Foreground="{DynamicResource TextBrush}" />
-                <TextBlock Text="17 款构图，按服务器分别保存"
-                           FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
-                           Margin="0,4,0,0" TextWrapping="Wrap" />
-              </StackPanel>
-              <ComboBox x:Name="LibraryCollageStyleBox" Grid.Column="1" Width="150" Height="34"
-                        Style="{StaticResource Select}" VerticalAlignment="Center"
-                        SelectedIndex="0">
-                <ComboBoxItem Content="斜切色幕" Tag="slice" />
-                <ComboBoxItem Content="经典斜影" Tag="tilt" />
-                <ComboBoxItem Content="光影长廊" Tag="cinemaGallery" />
-                <ComboBoxItem Content="锋芒" Tag="diagonalHero" />
-                <ComboBoxItem Content="流光叠影" Tag="auroraFan" />
-                <ComboBoxItem Content="银幕裂变" Tag="cinemaSlash" />
-                <ComboBoxItem Content="电影杂志" Tag="editorialCinema" />
-                <ComboBoxItem Content="无限长廊" Tag="infinityWall" />
-                <ComboBoxItem Content="胶片时代" Tag="vintageFilm" />
-                <ComboBoxItem Content="镜面影院" Tag="mirrorCinema" />
-                <ComboBoxItem Content="三联巨幕" Tag="tripleScreen" />
-                <ComboBoxItem Content="时光相册" Tag="memoryAlbum" />
-                <ComboBoxItem Content="漫画分镜" Tag="comicPanels" />
-                <ComboBoxItem Content="典藏书架" Tag="collectorStack" />
-                <ComboBoxItem Content="蜂巢万象" Tag="hexaMosaic" />
-                <ComboBoxItem Content="星环影院" Tag="orbitCinema" />
-                <ComboBoxItem Content="等距画廊" Tag="isometricGrid" />
-              </ComboBox>
-            </Grid>
-
-            <StackPanel Orientation="Horizontal" Margin="0,20,0,0">
-              <Button x:Name="AddSubmitButton" Content="添加并连接" Click="OnAddClick"
-                      Style="{StaticResource AccentButton}" />
-              <Button Content="取消" Click="OnCancelAddClick" Margin="10,0,0,0"
-                      Style="{StaticResource GhostButton}" />
-            </StackPanel>
-
-            <TextBlock x:Name="AddStatus" Style="{StaticResource Caption}" Margin="0,12,0,0"
-                       TextWrapping="Wrap" />
-          </StackPanel>
-        </Border>
       </StackPanel>
     </ScrollViewer>
 
@@ -491,5 +337,174 @@
         </StackPanel>
       </Border>
     </Popup>
+
+    <!-- 添加 / 编辑表单：弹层覆盖整页，选中类型后从弹框翻转进来 -->
+    <Grid x:Name="FormOverlay" Grid.RowSpan="2" Visibility="{Binding ElementName=AddPanel, Path=Visibility}">
+      <Border Background="#73000000" MouseLeftButtonDown="OnFormScrimClick" />
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                    MaxHeight="{Binding ActualHeight, RelativeSource={RelativeSource AncestorType=Grid}}">
+        <Grid Margin="0,32">
+    <Border x:Name="AddPanel" Style="{StaticResource PanelCard}" Width="480"
+            HorizontalAlignment="Center" VerticalAlignment="Top"
+            Visibility="Collapsed" Margin="0,32,0,32">
+      <StackPanel>
+        <TextBlock x:Name="AddTitle" Text="添加服务器" Style="{StaticResource SectionTitle}" />
+        <TextBlock x:Name="FormHint" Text="飞牛影视用账号密码登录。"
+                   Style="{StaticResource Caption}" Margin="0,5,0,0" TextWrapping="Wrap" />
+
+
+        <TextBlock Text="名称" Style="{StaticResource FieldLabel}" />
+        <!-- 留空就用服务器自己的名字（Emby / Jellyfin 从 /System/Info/Public 读）；
+             别预填「飞牛影视」，否则切换类型时会被当成用户取的名字锁住。 -->
+        <TextBox x:Name="NameBox" Style="{StaticResource Input}"
+                 ToolTip="留空则使用服务器自己的名字" />
+
+        <!-- 网盘：扫码 / 粘贴 Cookie，登录后凭据进 SourceConfig，存盘走 DPAPI。 -->
+        <cloud:CloudLoginPanel x:Name="CloudLoginPanel" Visibility="Collapsed" Margin="0,10,0,0" />
+
+        <TextBlock x:Name="BaseLabel" Text="服务器地址" Style="{StaticResource FieldLabel}" />
+        <Grid x:Name="AddressPanel">
+          <TextBox x:Name="BaseBox" Text="http://192.168.1.10:8005" Style="{StaticResource Input}" />
+        </Grid>
+
+        <!-- HTTP 服务器：当前地址连不上时按顺序试这里的备用线路 -->
+        <StackPanel x:Name="LinePanel" Visibility="Collapsed">
+          <TextBlock Text="线路别名（可选）" Style="{StaticResource FieldLabel}" />
+          <Grid Margin="0,0,0,8">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="主线路" Style="{StaticResource Caption}"
+                       VerticalAlignment="Center" Margin="0,0,8,0" />
+            <TextBox x:Name="MainLineNameBox" Grid.Column="1" Width="126"
+                     Style="{StaticResource Input}" ToolTip="留空时单线路叫「主线路」，多线路叫「线路 N」" />
+          </Grid>
+          <StackPanel x:Name="LineList" />
+          <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+            <Button Content="+ 添加线路" Click="OnAddLineRow"
+                    Style="{StaticResource GhostButton}" />
+          </StackPanel>
+          <TextBlock Text="别名显示在卡片和线路选择器上；当前地址连不上时会按顺序自动尝试备用线路。"
+                     Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
+        </StackPanel>
+
+        <!-- 本地文件夹：一个源可以加多个目录 -->
+        <StackPanel x:Name="LocalPathsPanel" Visibility="Collapsed">
+          <StackPanel x:Name="LocalPathList" />
+          <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+            <Button x:Name="BrowseButton" Content="选择文件夹…" Click="OnBrowseClick"
+                    Style="{StaticResource GhostButton}" />
+            <Button Content="+ 添加一个" Click="OnAddPathRow" Margin="8,0,0,0"
+                    Style="{StaticResource GhostButton}" />
+          </StackPanel>
+        </StackPanel>
+
+        <StackPanel x:Name="CredentialPanel">
+          <TextBlock x:Name="UserLabel" Text="用户名" Style="{StaticResource FieldLabel}" />
+          <TextBox x:Name="UserBox" Style="{StaticResource Input}" />
+
+          <TextBlock x:Name="PassLabel" Text="密码 / API Key" Style="{StaticResource FieldLabel}" />
+          <PasswordBox x:Name="PassBox" Style="{StaticResource InputPassword}" />
+        </StackPanel>
+
+        <!-- Plex 表单只留三样：登录/取消登录、服务器下拉、状态文案。
+             授权只能在 Plex 官方页面完成；地址、令牌、备用线路都由登录结果带出，
+             所以这里不摆地址 / 线路 / 账号密码输入框，也不提密码和 token。 -->
+        <StackPanel x:Name="PlexLoginPanel" Visibility="Collapsed" Margin="0,14,0,0">
+          <Button x:Name="PlexSignInButton" Content="登录 Plex"
+                  HorizontalAlignment="Left"
+                  Style="{StaticResource AccentButton}" Padding="16,7"
+                  Click="OnPlexSignInClick" />
+
+          <StackPanel x:Name="PlexServerPanel" Visibility="Collapsed" Margin="0,16,0,0">
+            <TextBlock Text="选择服务器" Style="{StaticResource FieldLabel}" Margin="0,0,0,6" />
+            <ComboBox x:Name="PlexServerBox" Style="{StaticResource Select}"
+                      HorizontalAlignment="Stretch" Height="34"
+                      SelectionChanged="OnPlexServerChanged" />
+            <TextBlock Text="选中后会自动填好地址和全部线路。"
+                       Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
+          </StackPanel>
+
+          <TextBlock x:Name="PlexStatus" Style="{StaticResource Caption}"
+                     Margin="0,10,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+        </StackPanel>
+
+        <StackPanel x:Name="ProxyPanel">
+          <TextBlock Text="HTTP 代理（可选）" Style="{StaticResource FieldLabel}" />
+          <TextBox x:Name="ProxyBox" Style="{StaticResource Input}"
+                   ToolTip="例如 http://127.0.0.1:7890；只写 127.0.0.1:7890 也可以。留空表示直连。" />
+          <TextBlock Text="这个服务器的接口、海报和播放请求都会走这个代理。"
+                     Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
+        </StackPanel>
+
+        <!-- 海报墙：和设置页的开关行同一套版式（主文案 + 说明 + 右侧控件），
+             不再用裸 CheckBox + 未套 Select 样式的下拉框。 -->
+        <Grid Margin="0,20,0,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <StackPanel>
+            <TextBlock Text="为此媒体库生成海报墙" FontSize="14"
+                       Foreground="{DynamicResource TextBrush}" />
+            <TextBlock Text="用库里的海报拼成一张合成封面，替换服务器自带的封面图"
+                       FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
+                       Margin="0,4,0,0" TextWrapping="Wrap" />
+          </StackPanel>
+          <ToggleButton x:Name="LibraryCollageSwitch" Grid.Column="1"
+                        Style="{StaticResource Switch}" VerticalAlignment="Center"
+                        Checked="OnCollageEnabledChanged" Unchecked="OnCollageEnabledChanged" />
+        </Grid>
+
+        <Grid x:Name="LibraryCollageStylePanel" Visibility="Collapsed" Margin="0,18,0,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <StackPanel>
+            <TextBlock Text="海报墙风格" FontSize="14"
+                       Foreground="{DynamicResource TextBrush}" />
+            <TextBlock Text="17 款构图，按服务器分别保存"
+                       FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
+                       Margin="0,4,0,0" TextWrapping="Wrap" />
+          </StackPanel>
+          <ComboBox x:Name="LibraryCollageStyleBox" Grid.Column="1" Width="150" Height="34"
+                    Style="{StaticResource Select}" VerticalAlignment="Center"
+                    SelectedIndex="0">
+            <ComboBoxItem Content="斜切色幕" Tag="slice" />
+            <ComboBoxItem Content="经典斜影" Tag="tilt" />
+            <ComboBoxItem Content="光影长廊" Tag="cinemaGallery" />
+            <ComboBoxItem Content="锋芒" Tag="diagonalHero" />
+            <ComboBoxItem Content="流光叠影" Tag="auroraFan" />
+            <ComboBoxItem Content="银幕裂变" Tag="cinemaSlash" />
+            <ComboBoxItem Content="电影杂志" Tag="editorialCinema" />
+            <ComboBoxItem Content="无限长廊" Tag="infinityWall" />
+            <ComboBoxItem Content="胶片时代" Tag="vintageFilm" />
+            <ComboBoxItem Content="镜面影院" Tag="mirrorCinema" />
+            <ComboBoxItem Content="三联巨幕" Tag="tripleScreen" />
+            <ComboBoxItem Content="时光相册" Tag="memoryAlbum" />
+            <ComboBoxItem Content="漫画分镜" Tag="comicPanels" />
+            <ComboBoxItem Content="典藏书架" Tag="collectorStack" />
+            <ComboBoxItem Content="蜂巢万象" Tag="hexaMosaic" />
+            <ComboBoxItem Content="星环影院" Tag="orbitCinema" />
+            <ComboBoxItem Content="等距画廊" Tag="isometricGrid" />
+          </ComboBox>
+        </Grid>
+
+        <StackPanel Orientation="Horizontal" Margin="0,20,0,0">
+          <Button x:Name="AddSubmitButton" Content="添加并连接" Click="OnAddClick"
+                  Style="{StaticResource AccentButton}" />
+          <Button Content="取消" Click="OnCancelAddClick" Margin="10,0,0,0"
+                  Style="{StaticResource GhostButton}" />
+        </StackPanel>
+
+        <TextBlock x:Name="AddStatus" Style="{StaticResource Caption}" Margin="0,12,0,0"
+                   TextWrapping="Wrap" />
+      </StackPanel>
+    </Border>
+        </Grid>
+      </ScrollViewer>
+    </Grid>
   </Grid>
 </Page>

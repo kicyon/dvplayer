@@ -18,11 +18,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -55,6 +64,16 @@ fun AddSourceKindDialog(
 ) {
     val p = DvTheme.palette
     val shape = RoundedCornerShape(20.dp)
+    // 选中类型后卡片先翻走，再交给表单弹出，读起来就是同一个弹框翻到背面。
+    var picked by remember { mutableStateOf<String?>(null) }
+    val flip by animateFloatAsState(
+        targetValue = if (picked != null) -90f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "kind-flip",
+    )
+    LaunchedEffect(picked) {
+        picked?.let { delay(180); onPick(it) }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -68,6 +87,10 @@ fun AddSourceKindDialog(
                 modifier = Modifier
                     .widthIn(max = 520.dp)
                     .fillMaxWidth()
+                    .graphicsLayer {
+                        rotationY = flip
+                        cameraDistance = 16 * density
+                    }
                     .clip(shape)
                     .background(p.surface)
                     .border(1.dp, p.divider, shape)
@@ -117,7 +140,7 @@ fun AddSourceKindDialog(
                                     KindTile(
                                         entry = entry,
                                         width = tileWidth,
-                                        onClick = { onPick(entry.id) },
+                                        onClick = { if (picked == null) picked = entry.id },
                                     )
                                 }
                             }

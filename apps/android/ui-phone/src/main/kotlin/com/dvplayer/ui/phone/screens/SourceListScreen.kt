@@ -8,6 +8,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,9 +47,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -178,6 +185,7 @@ fun SourceListScreen(
     // 排序只在「连接状态 / 打开记录 / 配置」变了之后重算，滚动不重排。
     val ordered = remember(repo.configs, prefs.sort, prefs.openedRevision) {
         when (prefs.sort) {
+            LibrarySort.Custom -> repo.configs
             LibrarySort.Name -> repo.configs.sortedBy { it.name.lowercase() }
             LibrarySort.Recent -> repo.configs.sortedWith(
                 compareByDescending<SourceConfig> { repo.connections[it.id]?.ok == true }
@@ -185,6 +193,21 @@ fun SourceListScreen(
                     .thenBy { it.name.lowercase() },
             )
         }
+    }
+
+    // 长按拖动排序：只在同组内换位，拖动即切到「自定义」排序并写回配置。
+    val reorder = remember(repo) {
+        SourceReorderState(
+            sameGroup = { a, b ->
+                val ka = repo.configs.firstOrNull { it.id == a }?.kind
+                val kb = repo.configs.firstOrNull { it.id == b }?.kind
+                SourceAddress.supportsLines(ka.orEmpty()) == SourceAddress.supportsLines(kb.orEmpty())
+            },
+            move = { from, to ->
+                prefs.chooseSort(LibrarySort.Custom)
+                repo.moveSource(from, to)
+            },
+        )
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -217,6 +240,7 @@ fun SourceListScreen(
                 onDeleteSource = onDeleteSource,
                 onSwitchLine = onSwitchLine,
                 onOpenLines = { lineSheetConfig = it },
+                reorder = reorder,
                 modifier = Modifier.weight(1f),
             )
 
@@ -231,6 +255,7 @@ fun SourceListScreen(
                 onDeleteSource = onDeleteSource,
                 onSwitchLine = onSwitchLine,
                 onOpenLines = { lineSheetConfig = it },
+                reorder = reorder,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -361,6 +386,10 @@ private fun LibraryToolbar(
                     menu = false
                     onSort(LibrarySort.Recent)
                 }
+                MenuRow("自定义（长按拖动）", checked = sort == LibrarySort.Custom) {
+                    menu = false
+                    onSort(LibrarySort.Custom)
+                }
                 MenuRow("名称", checked = sort == LibrarySort.Name) {
                     menu = false
                     onSort(LibrarySort.Name)
@@ -468,6 +497,7 @@ private fun LibraryGrid(
     onDeleteSource: (SourceConfig) -> Unit,
     onSwitchLine: ((SourceConfig, String) -> Unit)? = null,
     onOpenLines: (SourceConfig) -> Unit = {},
+    reorder: SourceReorderState,
     modifier: Modifier = Modifier,
 ) {
     val window = LocalDvWindow.current
@@ -513,6 +543,8 @@ private fun LibraryGrid(
                     hasLines = onSwitchLine != null &&
                         SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
                     onOpenLines = { onOpenLines(config) },
+                    dragModifier = reorder.modifier(config.id),
+                    dragging = reorder.draggingId == config.id,
                 )
             }
         }
@@ -531,6 +563,7 @@ private fun LibraryList(
     onDeleteSource: (SourceConfig) -> Unit,
     onSwitchLine: ((SourceConfig, String) -> Unit)? = null,
     onOpenLines: (SourceConfig) -> Unit = {},
+    reorder: SourceReorderState,
     modifier: Modifier = Modifier,
 ) {
     val groups = remember(configs) { groupSources(configs) }
@@ -568,6 +601,39 @@ private fun LibraryList(
             }
         }
     }
+}
+
+/** 长按拖动排序的临时状态：记录每张卡在根布局里的位置，拖到哪张上就换到哪。 */
+private class SourceReorderState(
+    private val sameGroup: (String, String) -> Boolean,
+    private val move: (String, String) -> Unit,
+) {
+    private val bounds = mutableStateMapOf<String, Rect>()
+    var draggingId by mutableStateOf<String?>(null)
+    private var pointer = Offset.Zero
+
+    fun modifier(id: String): Modifier = Modifier
+        .onGloballyPositioned { bounds[id] = it.boundsInRoot() }
+        .pointerInput(id) {
+            detectDragGesturesAfterLongPress(
+                onDragStart = { offset ->
+                    draggingId = id
+                    pointer = (bounds[id]?.topLeft ?: Offset.Zero) + offset
+                },
+                onDrag = { change, amount ->
+                    change.consume()
+                    pointer += amount
+                    val target = bounds.entries
+                        .firstOrNull { it.key != id && it.value.contains(pointer) }
+                        ?.key
+                    if (target != null && sameGroup(id, target)) {
+                        move(id, target)
+                    }
+                },
+                onDragEnd = { draggingId = null },
+                onDragCancel = { draggingId = null },
+            )
+        }
 }
 
 private data class SourceGroup(val title: String, val sources: List<SourceConfig>)
@@ -611,6 +677,8 @@ private fun SourceGridCard(
     onDelete: () -> Unit,
     hasLines: Boolean = false,
     onOpenLines: () -> Unit = {},
+    dragModifier: Modifier = Modifier,
+    dragging: Boolean = false,
 ) {
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
@@ -623,9 +691,15 @@ private fun SourceGridCard(
         modifier = Modifier
             .fillMaxWidth()
             .height(152.dp)
+            .graphicsLayer {
+                val scale = if (dragging) 1.04f else 1f
+                scaleX = scale
+                scaleY = scale
+            }
             .sourceCardSurface(tint, shape)
             .pressScale(interaction, pressed = 0.98f)
             .clickableNoRipple(interaction, onClick)
+            .then(dragModifier)
             .padding(12.dp),
     ) {
         Row(verticalAlignment = Alignment.Top) {
@@ -705,6 +779,8 @@ private fun SourceListRow(
     onDelete: () -> Unit,
     hasLines: Boolean = false,
     onOpenLines: () -> Unit = {},
+    dragModifier: Modifier = Modifier,
+    dragging: Boolean = false,
 ) {
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
@@ -716,9 +792,15 @@ private fun SourceListRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                val scale = if (dragging) 1.02f else 1f
+                scaleX = scale
+                scaleY = scale
+            }
             .sourceCardSurface(tint, shape)
             .pressScale(interaction, pressed = 0.98f)
             .clickableNoRipple(interaction, onClick)
+            .then(dragModifier)
             .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

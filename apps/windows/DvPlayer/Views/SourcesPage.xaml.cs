@@ -1058,10 +1058,31 @@ public partial class SourcesPage : Page
             NameBox.Text = "本地文件夹";
         }
         AddPanel.Visibility = Visibility.Visible;
+        AnimateFormIn();
+        if (kind is "p115" or "quark")
+        {
+            CloudLoginPanel.SetSource(kind, null, null, ProxyBox.Text);
+        }
         NameBox.Focus();
     }
 
     private void OnCancelAddClick(object sender, RoutedEventArgs e) => CloseAddPanel();
+
+    /// <summary>点表单外的遮罩收起；和「取消」同一条路径。</summary>
+    private void OnFormScrimClick(object sender, MouseButtonEventArgs e) => CloseAddPanel();
+
+    /// <summary>表单从类型弹框的位置翻转进来：横向缩放到 1，读起来像翻到背面。</summary>
+    private void AnimateFormIn()
+    {
+        AddPanel.RenderTransformOrigin = new Point(0.5, 0.5);
+        var scale = new ScaleTransform(0.04, 1);
+        AddPanel.RenderTransform = scale;
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty,
+            new DoubleAnimation(0.04, 1, TimeSpan.FromMilliseconds(260))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            });
+    }
 
     /// <summary>收起表单并回到「新增」状态。</summary>
     private void CloseAddPanel()
@@ -1398,6 +1419,7 @@ public partial class SourcesPage : Page
 
         _editingId = id;
         AddPanel.Visibility = Visibility.Visible;
+        AnimateFormIn();
         AddTitle.Text = "编辑服务器";
         AddSubmitButton.Content = "保存并连接";
 
