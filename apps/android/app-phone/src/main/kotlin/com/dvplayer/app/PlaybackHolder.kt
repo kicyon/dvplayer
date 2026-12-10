@@ -6,6 +6,7 @@ import com.dvplayer.core.PlaySource
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.MediaSessionController
 import com.dvplayer.player.PlaybackForegroundService
+import com.dvplayer.ui.phone.data.PhoneRepoHolder
 import com.dvplayer.ui.phone.data.PlaybackEvents
 import com.dvplayer.ui.phone.player.PlayerPlaybackState
 import kotlinx.coroutines.CoroutineScope
@@ -146,6 +147,17 @@ object PlaybackHolder {
         closed = false
         currentUrl = source.url
         currentProxy = proxyValue
+
+        // 起播对账（T6-O1）：新会话意味着条目进入播放，按核心当前的已看状态
+        // 重置它的「播放完成」翻转计数。PlaySource 上的进度是核心 play_source
+        // 直读进度文件的新鲜值，本地源据此算出与核心 finished_entry 同口径的
+        // 判定；否则上一轮的计数状态会把「取消已看 / 外部改过进度 → 重看到
+        // ≥95%」的翻转吃掉，首页不重拉（T6 真机回归观察 O1）。复用会话
+        // （同一片回到播放页）不进这里：期间状态若有变化，setWatched / 进度
+        // 保存各自已对账。
+        PhoneRepoHolder.repo?.notePlaybackStarted(
+            source.itemId, source.positionSeconds, source.durationSeconds,
+        )
 
         // 通知栏 / 锁屏控制 + 前台服务。
         runCatching {

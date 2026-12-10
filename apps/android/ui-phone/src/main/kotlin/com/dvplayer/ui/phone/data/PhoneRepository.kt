@@ -480,6 +480,12 @@ class PhoneRepository(context: Context) {
         h.setWatched(itemId, watched)
         // 只有核心没抛错才算成功：首页据此决定要不要重拉（D7）。
         watchedRevision++
+        // 对账（T6-O1）：核心写成功后以核心状态为准，重置该条目的翻转计数状态。
+        // 本地源的 setWatched 就是改进度（标看=pos 顶满、取消=pos 归 0），与
+        // 核心 finished_entry 的推导同向；不对账的话上一轮的「已看完」会把
+        // 「取消已看 → 重看到 ≥95%」的翻转吃掉，首页不重拉、角标陈旧。
+        // 非本地源的已看由服务器定，计数器本就不计它们，不必对账。
+        if (isLocalItem(itemId)) finishCounter.reconcile(itemId, watched)
     }
 
     /**
@@ -524,11 +530,44 @@ class PhoneRepository(context: Context) {
      * 时重拉，核心的剧卡 is_watched 按「至少一集且全看完」现推，角标自然跟上。
      */
     private fun notePlaybackFinished(itemId: String, positionSeconds: Long, durationSeconds: Long) {
-        // 条目 id 形如 `<sourceId>:<原始 id>`（核心 hub 统一加的前缀）。
+        if (!isLocalItem(itemId)) return
+        if (finishCounter.note(itemId, positionSeconds, durationSeconds)) watchedRevision++
+    }
+
+    /**
+     * 起播对账（T6-O1）：条目进入播放时，按核心当前的已看状态重置它的翻转
+     * 计数状态，见 [PlaybackFinishCounter.reconcile]。
+     *
+     * [positionSeconds] / [durationSeconds] 用起播拿到的 [com.dvplayer.core.PlaySource]
+     * 上携带的值：核心 play_source 对本地源是直接读进度文件（无缓存），这两个
+     * 就是核心 `finished_entry` 判定的输入，[PlaybackFinishCounter.isFinishedRatio]
+     * 按同一口径算出核心此刻的已看判定，不需要额外调核心接口。
+     *
+     * 为什么起播要对账：计数状态是进程内记忆，核心的已看状态可能在计数器不知情
+     * 时已经变了——详情页「取消已看」一路在 [setWatched] 里对账，回归测试外部
+     * 种子进度文件（或任何进程外改动）只有这里兜得住。不对账时，若重入播后首次
+     * 保存就已 ≥95%（续播点落在近尾段），上一轮的「已看完」会吃掉翻转，首页
+     * 角标陈旧到下次无关重拉为止。
+     *
+     * 只认本地源：服务端源「已看」由服务器自己定，计数器本就不计它们
+     * （与 [notePlaybackFinished] 同一门槛）。
+     */
+    fun notePlaybackStarted(itemId: String, positionSeconds: Long, durationSeconds: Long) {
+        if (!isLocalItem(itemId)) return
+        finishCounter.reconcile(
+            itemId,
+            PlaybackFinishCounter.isFinishedRatio(positionSeconds, durationSeconds),
+        )
+    }
+
+    /**
+     * 条目是不是本地源。条目 id 形如 `<sourceId>:<原始 id>`（核心 hub 统一加
+     * 的前缀）；「已看」计数 / 对账只认本地源，口径见 [notePlaybackFinished]。
+     */
+    private fun isLocalItem(itemId: String): Boolean {
         val sourceId = itemId.substringBefore(':')
         val kind = configs.firstOrNull { it.id == sourceId }?.kind
-        if (!isLocalSourceKind(kind)) return
-        if (finishCounter.note(itemId, positionSeconds, durationSeconds)) watchedRevision++
+        return isLocalSourceKind(kind)
     }
 
     // ---------------------------------------------------------------- 图片

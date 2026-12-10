@@ -32,6 +32,23 @@ internal class PlaybackFinishCounter {
         return isFinished && previous != true
     }
 
+    /**
+     * 对账：按核心当前的已看状态重置该条目的计数状态，**不回报翻转**。
+     *
+     * 计数状态只记得「本进程最近一次进度保存时的已看状态」。核心状态被不经过
+     * 进度保存的手段改掉时——详情页「取消已看」（setWatched）、回归测试外部
+     * 种子进度文件——陈旧状态会把下一次「未看完 → ≥95%」的翻转吃掉，首页
+     * 不重拉、角标陈旧（T6 真机回归观察 O1）。起播 / setWatched 成功后用它
+     * 把状态拨回核心真值：已看置「已看完」（再跨阈不再 bump），未看置
+     * 「未看完」（跨阈正常 bump）。
+     *
+     * 本方法永不产生计数：翻转计数只由 [note] 在进度保存真正跨阈时回报；
+     * 对账只置状态，因此不可能造成多计，也不依赖翻转的回报时序。
+     */
+    fun reconcile(itemId: String, coreFinished: Boolean) {
+        finished.put(itemId, coreFinished)
+    }
+
     companion object {
 
         /** 与核心 `finished_entry` 相同：position / duration ≥ 0.95。 */

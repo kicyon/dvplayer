@@ -68,6 +68,72 @@ class PlaybackFinishCounterTest {
         assertFalse(counter.note("s1:f/b", 97, 100))
     }
 
+    // —— T6-O1 对账（reconcile）——
+
+    @Test
+    fun `取消已看后重置再看到阈值正常计数`() {
+        val counter = PlaybackFinishCounter()
+        // 上一轮播放看完：翻转计了一次。
+        assertTrue(counter.note("s1:f/a", 96, 100))
+        // 详情页取消已看 → setWatched / 起播对账：拨回「未看完」，对账本身不计。
+        counter.reconcile("s1:f/a", false)
+        // 不重启进程重看到 ≥95%：必须再计一次（修复前被上一轮的 true 吃掉）。
+        assertTrue(counter.note("s1:f/a", 95, 100))
+        // 翻转去重语义保持：同轮后续 ≥95% 保存不再计。
+        assertFalse(counter.note("s1:f/a", 96, 100))
+        assertFalse(counter.note("s1:f/a", 100, 100))
+    }
+
+    @Test
+    fun `起播对账后首次保存已跨阈也计数_RunB反例`() {
+        val counter = PlaybackFinishCounter()
+        // 上一轮看完。
+        assertTrue(counter.note("s1:f/a", 90, 90))
+        // 回归把核心进度种子回未看完（80/90）；起播时按核心状态对账。
+        counter.reconcile("s1:f/a", false)
+        // 从 80s 续播：第一次周期保存就已经 ≥95%——修复前计数器还记着上一轮
+        // 的「已看完」，不计数不重拉；对账后必须计。
+        assertTrue(counter.note("s1:f/a", 89, 90))
+        assertFalse(counter.note("s1:f/a", 90, 90))
+    }
+
+    @Test
+    fun `对账为已看后再跨阈不计数`() {
+        val counter = PlaybackFinishCounter()
+        // 核心已看完（上一轮看过 / 进程重启后起播对账读到已看）。
+        counter.reconcile("s1:f/a", true)
+        // 从近尾段续播：首次保存就 ≥95%，核心状态没变，不该再 bump。
+        assertFalse(counter.note("s1:f/a", 96, 100))
+        assertFalse(counter.note("s1:f/a", 100, 100))
+        // 用户从头重看：先有 <95% 的保存把状态拉回未看完，再跨阈照常计数。
+        assertFalse(counter.note("s1:f/a", 50, 100))
+        assertTrue(counter.note("s1:f/a", 95, 100))
+    }
+
+    @Test
+    fun `对账只影响被对账的条目`() {
+        val counter = PlaybackFinishCounter()
+        assertTrue(counter.note("s1:f/a", 96, 100))
+        assertTrue(counter.note("s1:f/b", 96, 100))
+        // 只有 a 被取消已看并对账。
+        counter.reconcile("s1:f/a", false)
+        // b 不受影响：≥95% 的重复保存仍不计数。
+        assertFalse(counter.note("s1:f/b", 97, 100))
+        // a 回到未看完：跨阈计数。
+        assertTrue(counter.note("s1:f/a", 96, 100))
+    }
+
+    @Test
+    fun `对账本身不计数_重启后已看条目起播不多计`() {
+        // 进程重启后计数器为空；对核心已看完的条目起播对账置「已看完」，
+        // 从近尾段续播的首次保存虽已跨阈也不再多计——顺带消除了 T6 评审
+        // 接受的「重启后多计一次 bump」（仅多一次无害重拉）。
+        val counter = PlaybackFinishCounter()
+        counter.reconcile("s1:f/a", true)
+        assertFalse(counter.note("s1:f/a", 96, 100))
+        assertFalse(counter.note("s1:f/a", 100, 100))
+    }
+
     @Test
     fun `本地源kind与核心create同口径`() {
         assertTrue(isLocalSourceKind("local"))
