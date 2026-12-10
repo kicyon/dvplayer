@@ -115,8 +115,11 @@ struct SourcesPage: View {
         return names.isEmpty ? nil : names
     }
 
-    private var supportsLineNames: Bool {
-        Self.httpKinds.contains(kind) && !needsPlexLogin
+    /// 哪些类型支持线路别名：Plex 之外的 HTTP 服务器类型（Plex 的线路由登录带出、
+    /// 表单里没有别名输入）。调用方传入锁定后的 config.kind，与 save() 里
+    /// lines 行的写回同基准，避免表单状态与锁定类型不一致时误写。
+    private func supportsLineNames(for kind: String) -> Bool {
+        Self.httpKinds.contains(kind) && kind != "plex"
     }
 
     /// 源卡片分组的标题：媒体服务器 / 本地与网络存储。
@@ -1079,7 +1082,7 @@ struct SourcesPage: View {
             : nil
         // 别名以 URL 为键：切线路 / 自动换线都不会让名字错位。
         // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名，别在编辑时丢掉。
-        if supportsLineNames {
+        if supportsLineNames(for: config.kind) {
             config.lineNames = cleanedLineNames
         }
 
