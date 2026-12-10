@@ -31,6 +31,8 @@ enum DanmakuError: LocalizedError {
     case empty
     /// 响应 / 文件过大（准则：每个下载都有大小上限）。
     case tooLarge
+    /// 源地址拼不出合法 URL（地址含空格 / 控制字符这类非法字符）。
+    case invalidAddress
 
     var errorDescription: String? {
         switch self {
@@ -46,6 +48,8 @@ enum DanmakuError: LocalizedError {
                 return "这一集没有弹幕"
             case .tooLarge:
                 return "弹幕接口返回过大"
+            case .invalidAddress:
+                return "弹幕地址无效"
         }
     }
 }
@@ -226,7 +230,9 @@ final class DanmakuService {
     private func searchAnimes(anime: String, episode: Int, settings: DanmakuSettings,
                               appId: String, appSecret: String) async throws -> [[String: Any]] {
         let path = "/api/v2/search/episodes"
-        var components = URLComponents(string: base(for: settings) + path)!
+        guard var components = URLComponents(string: base(for: settings) + path) else {
+            throw DanmakuError.invalidAddress
+        }
         components.queryItems = [
             URLQueryItem(name: "anime", value: anime),
             URLQueryItem(name: "episode", value: String(episode)),
@@ -281,7 +287,9 @@ final class DanmakuService {
                   appId: String, appSecret: String) async throws -> [DanmakuComment] {
         let s = settings.normalized()
         let path = "/api/v2/comment/\(episodeId)"
-        var components = URLComponents(string: base(for: s) + path)!
+        guard var components = URLComponents(string: base(for: s) + path) else {
+            throw DanmakuError.invalidAddress
+        }
         components.queryItems = [
             URLQueryItem(name: "withRelated", value: "true"),
             URLQueryItem(name: "chConvert", value: String(s.convert.chConvert)),

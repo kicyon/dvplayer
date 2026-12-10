@@ -85,4 +85,22 @@ class DanmakuServiceTest {
             server.close()
         }
     }
+
+    @Test
+    fun `ping 大响应不判失败`() = runBlocking {
+        // ping 只取响应码、不读响应体：超过旧 64KB 读取上限的健康源
+        // 不能被误判为失败（修复前 readLimited 超限抛异常 → 显示检测失败）。
+        val big = ByteArray(100 * 1024) { 'x'.code.toByte() }
+        val server = TinyHttpServer { _, _, _, _ ->
+            TinyHttpServer.Reply(200, body = big)
+        }
+        server.start()
+        try {
+            val result = DanmakuService(server.baseUrl).ping(server.baseUrl)
+            assertTrue(result.isSuccess)
+            assertEquals(200, result.getOrNull())
+        } finally {
+            server.close()
+        }
+    }
 }

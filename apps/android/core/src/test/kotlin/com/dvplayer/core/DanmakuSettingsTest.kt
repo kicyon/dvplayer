@@ -156,6 +156,68 @@ class DanmakuSettingsTest {
     }
 
     @Test
+    fun `reset display keeps user data and resets only display items`() {
+        // 「恢复显示默认」只动显示项：总开关 / 源 / 搜索记录 / 屏蔽词 / 行为选项
+        // 都必须原样保留（设置页与播放页面板都接 resetDisplay，不是全量重置）。
+        val custom = DanmakuSource("自建", "http://10.0.0.2:9321/TOKEN")
+        val settings = DanmakuSettings(
+            enabled = true,
+            areaPercent = 30,
+            fontPercent = 150,
+            speedPercent = 60,
+            opacityPercent = 40,
+            strokeWidth = 5,
+            lineSpacingPercent = 140,
+            delaySeconds = 7,
+            lanes = 8,
+            font = DanmakuFont.SERIF,
+            showFloating = false,
+            showTop = false,
+            showBottom = false,
+            fixedToScroll = true,
+            convert = DanmakuConvert.TRADITIONAL,
+            skipShortVideos = false,
+            matchYear = false,
+            saveHistory = false,
+            pipDanmaku = false,
+            searchHistory = listOf(DanmakuHistoryEntry("某剧", 2, 2024, 99)),
+            customSources = listOf(custom),
+            sourceUrl = custom.url,
+            blockKeywords = listOf("剧透"),
+        )
+        val reset = settings.resetDisplay()
+
+        // 用户数据原样保留。
+        assertTrue(reset.enabled)
+        assertEquals(listOf(custom), reset.customSources)
+        assertEquals(custom.url, reset.sourceUrl)
+        assertEquals(listOf("剧透"), reset.blockKeywords)
+        assertEquals(listOf(DanmakuHistoryEntry("某剧", 2, 2024, 99)), reset.searchHistory)
+
+        // 行为 / 匹配选项保留。
+        assertEquals(DanmakuConvert.TRADITIONAL, reset.convert)
+        assertFalse(reset.skipShortVideos)
+        assertFalse(reset.matchYear)
+        assertFalse(reset.saveHistory)
+        assertFalse(reset.pipDanmaku)
+
+        // 显示项全部回默认。
+        assertEquals(50, reset.areaPercent)
+        assertEquals(100, reset.fontPercent)
+        assertEquals(100, reset.speedPercent)
+        assertEquals(100, reset.opacityPercent)
+        assertEquals(2, reset.strokeWidth)
+        assertEquals(100, reset.lineSpacingPercent)
+        assertEquals(0, reset.delaySeconds)
+        assertEquals(0, reset.lanes)
+        assertEquals(DanmakuFont.SYSTEM, reset.font)
+        assertTrue(reset.showFloating)
+        assertTrue(reset.showTop)
+        assertTrue(reset.showBottom)
+        assertFalse(reset.fixedToScroll)
+    }
+
+    @Test
     fun `codec round trips and keeps legacy font size`() {
         val settings = DanmakuSettings(
             enabled = true,

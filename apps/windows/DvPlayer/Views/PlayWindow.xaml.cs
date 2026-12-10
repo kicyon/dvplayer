@@ -7105,6 +7105,12 @@ public partial class PlayWindow : Window
         _danmakuBoundTrack = -1;
         _danmakuTrackId = -1;
         _danmakuEpisodeId = 0;
+        // 上一集导入的本地弹幕只属于那一集：清掉导入标记和哨兵缓存条目（键 0），
+        // 否则新集的自动加载短路（_danmakuImported && cache[_danmakuEpisodeId]）
+        // 和外观变更重载会命中 cache[0]，把上一集导入的文件重挂到新集。
+        // 只移除哨兵条目、不整表 Clear()：「回看前几集」的跨集缓存复用要保留。
+        _danmakuImported = false;
+        _danmakuCommentsCache.Remove(0);
         _danmakuReloadTimer.Stop();
         _danmakuReloadCts?.Cancel();
         // 上一集弹幕记下的主字幕 id 对新集无效；否则自动恢复辅字幕让弹幕让位时，
@@ -9082,7 +9088,7 @@ public partial class PlayWindow : Window
             new(1, 1, 25, 0xFFFFFF, "屏蔽词"),
             new(2, 1, 25, 0xFFFFFF, "留下"),
         }, display);
-        var displayOk = displayAss.Contains("Songti SC", StringComparison.Ordinal) &&
+        var displayOk = displayAss.Contains("SimSun", StringComparison.Ordinal) &&
                         displayAss.Contains("&H7FFFFFFF", StringComparison.Ordinal) &&
                         displayAss.Contains(",1,4,0,7,", StringComparison.Ordinal) &&
                         !displayAss.Contains("顶部", StringComparison.Ordinal) &&

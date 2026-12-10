@@ -265,9 +265,6 @@ class DanmakuService(
         const val MAX_SEARCH_BYTES = 512L * 1024
         const val MAX_COMMENT_BYTES = 8L * 1024 * 1024
 
-        /** 连通性检测只读这么多就断开：只需要知道服务回没回包。 */
-        const val MAX_PING_BYTES = 64L * 1024
-
         private val defaultClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(8, TimeUnit.SECONDS)
@@ -366,7 +363,8 @@ class DanmakuService(
 
     /**
      * 检测自定义源是否连通：任意 HTTP 响应都算「连通」（401/400 说明服务在），
-     * 超时 / DNS 失败才算不通。只读 [MAX_PING_BYTES] 就断开，不落日志。
+     * 超时 / DNS 失败才算不通。只取响应码、不读响应体——大响应也照常算连通，
+     * 连接由 OkHttp 在 use 关闭时处置。不落日志。
      */
     suspend fun ping(url: String): Result<Int> = withContext(Dispatchers.IO) {
         try {
@@ -377,7 +375,6 @@ class DanmakuService(
                 .build()
             val request = Request.Builder().url(target).get().build()
             client.newCall(request).execute().use { response ->
-                response.body?.byteStream()?.readLimited(MAX_PING_BYTES)
                 if (response.code >= 500) throw DanmakuException("HTTP ${response.code}")
                 response.code
             }.let { Result.success(it) }

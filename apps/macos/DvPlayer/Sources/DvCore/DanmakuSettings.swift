@@ -54,14 +54,17 @@ public struct DanmakuSource: Codable, Equatable, Sendable, Identifiable {
         self.enabled = enabled
     }
 
-    /// 名称空 / 非 http(s) / 与内置同址都算无效。
+    /// 名称空 / 非 http(s) / 与内置同址 / 地址解析不了都算无效。
+    /// 解析不了（host 带空格、制表符这类字符）的地址存进来后，
+    /// 搜索 / 自动加载拼 URL 时会失败；在入口就拒绝，别留到运行时。
     public func normalized() -> DanmakuSource? {
         let cleanName = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
         guard !cleanName.isEmpty,
               cleanURL.hasPrefix("https://") || cleanURL.hasPrefix("http://"),
-              cleanURL != DanmakuSource.builtInURL else { return nil }
+              cleanURL != DanmakuSource.builtInURL,
+              URLComponents(string: cleanURL) != nil else { return nil }
         return DanmakuSource(name: cleanName, url: cleanURL, enabled: enabled)
     }
 }

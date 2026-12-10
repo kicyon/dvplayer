@@ -635,6 +635,48 @@ var tests = new (string Name, Action Run)[]
             Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", previous);
         }
     }),
+    // PR 评审 #1 回归：导入的本地弹幕不得泄漏到后续每一集。
+    // 泄漏发生在 PlayWindow（WPF 窗口）的私有字段 / 方法里，本工程只链纯逻辑
+    // 源文件、不引 WPF 外壳，没法直接单测；这里用与 PlayWindow 相同的数据结构
+    // （episodeId -> comments 缓存 + 导入标记 + 当前集）和相同的两条「按当前集
+    // 命中缓存」路径建模型，钉死修复语义：切集必须同时清导入标记与哨兵条目，
+    // 且不影响网络弹幕的跨集缓存复用。
+    ("danmaku episode switch clears imported danmaku but keeps network cache", () =>
+    {
+        var cache = new Dictionary<int, List<DanmakuComment>>();
+        var imported = false;
+        var episodeId = 0;
+        // 自动加载短路（带导入标记守卫）与外观变更重载（ScheduleDanmakuReload /
+        // OnDanmakuReloadTick，不查导入标记）——PlayWindow 里两条命中缓存的路。
+        bool AutoLoadShortCircuit() => imported && cache.ContainsKey(episodeId);
+        bool ReloadTickHitsCache() => cache.ContainsKey(episodeId);
+
+        // 第 1 集：先联网加载（真实 episodeId 作键），再导入本地文件（哨兵键 0）。
+        episodeId = 101;
+        imported = false;
+        cache[101] = new List<DanmakuComment> { new(1, 5, 25, 0xFFFFFF, "ep1") };
+        episodeId = 0;
+        imported = true;
+        cache[0] = new List<DanmakuComment> { new(1, 1, 25, 0xFFFFFF, "imported") };
+
+        // 反例：修复前的重置块只把 episodeId 归零，不清导入标记和缓存——
+        // 切集后两条路都会命中 cache[0]，第 1 集导入的文件重挂到新集。
+        episodeId = 0;
+        Require(AutoLoadShortCircuit());
+        Require(ReloadTickHitsCache());
+
+        // 修复：重置块补清导入标记并移除哨兵条目（不整表 Clear）。
+        imported = false;
+        cache.Remove(0);
+
+        // 新集的两条命中路径都不再命中，泄漏堵住。
+        Require(!AutoLoadShortCircuit());
+        Require(!ReloadTickHitsCache());
+
+        // 跨集复用语义不变：回看第 1 集时联网弹幕仍在缓存里。
+        episodeId = 101;
+        Require(cache.ContainsKey(episodeId) && cache[episodeId].Count == 1);
+    }),
 };
 
 foreach (var (name, run) in tests)

@@ -154,6 +154,23 @@ final class DanmakuSettingsTests: XCTestCase {
         )
     }
 
+    func testCustomSourceRejectsUnparseableURL() {
+        // host 带空格 / 制表符 / 非法百分号转义的地址 URLComponents 解析不了：
+        // 入口就拒绝，别留到搜索 / 自动加载拼 URL 时强解包崩溃。
+        XCTAssertNil(DanmakuSource(name: "x", url: "https://ex ample.com").normalized())
+        XCTAssertNil(DanmakuSource(name: "x", url: "https://ex\tample.com").normalized())
+        XCTAssertNil(DanmakuSource(name: "x", url: "https://ex%zzample.com").normalized())
+
+        // 绕过入口校验混进来的旧配置：settings.normalized() 会把它过滤掉，
+        // 生效源回退内置源，不会拿着坏地址发请求。
+        var settings = DanmakuSettings()
+        settings.customSources = [DanmakuSource(name: "坏", url: "https://ex ample.com")]
+        settings.sourceUrl = "https://ex ample.com"
+        let cleaned = settings.normalized()
+        XCTAssertTrue(cleaned.customSources.isEmpty)
+        XCTAssertEqual(cleaned.activeSourceUrl, DanmakuSource.builtInURL)
+    }
+
     func testCodecRoundTrip() throws {
         var settings = DanmakuSettings()
         settings.enabled = true

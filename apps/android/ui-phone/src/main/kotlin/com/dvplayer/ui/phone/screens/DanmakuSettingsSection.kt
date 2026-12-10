@@ -99,7 +99,9 @@ fun DanmakuSettingsSection(prefs: DanmakuPrefs) {
         DanmakuSettingsEditor(
             settings = settings,
             onChange = { update(it) },
-            onResetAll = { update(DanmakuSettings()) },
+            // 按钮文案是「恢复显示默认」：只重置显示项，和播放器面板一致；
+            // 全量重置由页面底部单独的「恢复默认」按钮（prefs.reset()）负责。
+            onResetAll = { update(settings.resetDisplay()) },
         )
 
         Spacer(Modifier.height(10.dp))

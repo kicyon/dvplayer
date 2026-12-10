@@ -90,4 +90,33 @@ final class DanmakuServiceTests: XCTestCase {
         XCTAssertNotNil(captured?.value(forHTTPHeaderField: "X-Timestamp"))
         XCTAssertNotNil(captured?.value(forHTTPHeaderField: "X-Signature"))
     }
+
+    func testUnparseableCustomSourceFallsBackToBuiltIn() async throws {
+        // 绕过入口校验的坏地址（旧配置）：搜索优雅回退内置源，不强解包崩溃。
+        let settings = customSettings("https://ex ample.com")
+        let results = try await service.search(title: "某剧", episode: 1, year: nil,
+                                               settings: settings, appId: "", appSecret: "")
+        XCTAssertTrue(results.isEmpty)
+        XCTAssertEqual(captured?.url?.host, "api.dandanplay.net")
+    }
+
+    func testUnparseableBaseThrowsInvalidAddress() async {
+        // 内置源的调试环境变量指到含空格的地址：URLComponents 解析不了，
+        // 应抛出可读错误而不是 `!` 崩溃。
+        setenv("DVPLAYER_DANDANPLAY_BASE", "https://ex ample", 1)
+        defer { unsetenv("DVPLAYER_DANDANPLAY_BASE") }
+        do {
+            _ = try await service.search(title: "某剧", episode: 1, year: nil,
+                                         settings: DanmakuSettings(), appId: "", appSecret: "")
+            XCTFail("解析不了的地址应该抛错")
+        } catch let error as DanmakuError {
+            if case .invalidAddress = error {
+                // 预期：优雅报错
+            } else {
+                XCTFail("意外的错误：\(error.localizedDescription)")
+            }
+        } catch {
+            XCTFail("意外的错误：\(error)")
+        }
+    }
 }
