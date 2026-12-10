@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use qrcodegen::{QrCode, QrCodeEcc};
 
-use super::{EntryFilter, LoginApp, P115, P115Options, P115Sort, QrStatus};
+use super::{EntryFilter, LoginApp, P115, P115Options, P115Sort, QrStatus, Credential};
 
 #[test]
 #[ignore = "需要真实 115 账号扫码：设置 DVPLAYER_115_QR_OUT 后手动运行"]
@@ -27,9 +27,11 @@ fn phase0_qr_scan_list_and_play() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(180);
 
+    let login_app = LoginApp::from_str(&std::env::var("DVPLAYER_115_LOGIN_APP").unwrap_or_default())
+        .expect("DVPLAYER_115_LOGIN_APP 不是支持的登录端");
     let anonymous = P115::anonymous(P115Options::default()).expect("创建 115 匿名客户端");
     let session = anonymous
-        .start_qr(LoginApp::default())
+        .start_qr(login_app)
         .expect("创建 115 扫码会话");
     let svg = qr_svg(&session.url).expect("渲染二维码");
     std::fs::write(&qr_out, svg).expect("写二维码文件");
@@ -144,5 +146,127 @@ mod tests {
     fn fixture_url_roundtrips_into_svg() {
         let svg = qr_svg("https://115.com/scan/dg-123").unwrap();
         assert!(svg.len() > 1000);
+    }
+}
+
+#[test]
+#[ignore = "Phase 0：用已保存的 Cookie 对指定 pickcode 取链并探测，不播放"]
+fn phase0_probe_links_no_playback() {
+    let cookie_path = std::env::var("DVPLAYER_115_COOKIE_IN").expect("DVPLAYER_115_COOKIE_IN");
+    let picks = std::env::var("DVPLAYER_115_PICKCODES").expect("DVPLAYER_115_PICKCODES name=pickcode;...");
+    let raw = std::fs::read_to_string(&cookie_path).expect("读 Cookie 文件");
+    let credential = Credential::parse(&raw).expect("解析 Cookie");
+    let mut options = P115Options::default();
+    if let Ok(ua) = std::env::var("DVPLAYER_115_PLAY_UA") {
+        options.play_user_agent = ua;
+    }
+    let client = P115::with_credential(credential, options).expect("创建客户端");
+    match client.check_login() {
+        Ok(account) => println!(
+            "登录态：有效 uid_empty={} vip={}",
+            account.user_id.is_empty(),
+            account.is_vip
+        ),
+        Err(e) => println!(
+            "登录态：无效 kind={:?} msg={}",
+            e.kind(),
+            e.to_string().chars().take(120).collect::<String>()
+        ),
+    }
+    for item in picks.split(';').filter(|s| !s.trim().is_empty()) {
+        let (name, pc) = item.split_once('=').expect("name=pickcode");
+        println!("[{}]", name.trim());
+        match client.play_url(pc.trim()) {
+            Ok(link) => {
+                let parsed = url::Url::parse(&link.url).ok();
+                let host = parsed
+                    .as_ref()
+                    .and_then(|u| u.host_str())
+                    .unwrap_or_default();
+                let scheme = parsed.as_ref().map(url::Url::scheme).unwrap_or_default();
+                let ext = parsed
+                    .as_ref()
+                    .and_then(|u| u.path().rsplit('.').next())
+                    .unwrap_or_default()
+                    .chars()
+                    .take(6)
+                    .collect::<String>();
+                let f = parsed
+                    .as_ref()
+                    .and_then(|u| {
+                        u.query_pairs()
+                            .find(|(key, _)| key == "f")
+                            .map(|(_, value)| value.to_string())
+                    })
+                    .unwrap_or_default();
+                let qkeys: Vec<String> = parsed
+                    .as_ref()
+                    .map(|u| u.query_pairs().map(|(k, _)| k.to_string()).collect())
+                    .unwrap_or_default();
+                let names: Vec<String> = link.headers.iter().map(|h| h.name.clone()).collect();
+                println!(
+                    "  直链 host={host} scheme={scheme} ext={ext} f={f} query_keys={qkeys:?} size={:?} headers={names:?}",
+                    link.file_size
+                );
+                // 只读 4 KB 前缀，绝不播放；分别记录不跟随/跟随重定向的结果。
+                println!("  不跟随：{}", curl_probe(&link.url, &link.headers, false));
+                println!("  跟随：  {}", curl_probe(&link.url, &link.headers, true));
+            }
+            Err(e) => println!(
+                "  取链失败 kind={:?} msg={}",
+                e.kind(),
+                e.to_string().chars().take(120).collect::<String>()
+            ),
+        }
+    }
+}
+
+/// 读 4 KB 前缀（`Range`）并报告状态/类型/字节数/文件头魔数。
+/// `--max-filesize` 防止服务端忽略 Range 时把整部片下载下来。
+fn curl_probe(url: &str, headers: &[crate::models::HttpHeader], follow: bool) -> String {
+    let out_path = std::env::temp_dir().join(format!(
+        "dv115-probe-{}-{}.bin",
+        std::process::id(),
+        u8::from(follow)
+    ));
+    let out = out_path.to_string_lossy().into_owned();
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-s",
+        "-o",
+        out.as_str(),
+        "-r",
+        "0-4095",
+        "--max-time",
+        "30",
+        "--max-filesize",
+        "65536",
+        "-w",
+        "http=%{http_code} type=%{content_type} bytes=%{size_download} redirects=%{num_redirects}",
+    ]);
+    if follow {
+        cmd.args(["-L", "--max-redirs", "3"]);
+    }
+    for h in headers {
+        cmd.arg("-H").arg(format!("{}: {}", h.name, h.value));
+    }
+    cmd.arg(url);
+    let result = cmd.output();
+    let head = std::fs::read(&out_path)
+        .ok()
+        .map(|bytes| {
+            let slice = &bytes[..bytes.len().min(8)];
+            let hex: Vec<String> = slice.iter().map(|b| format!("{b:02x}")).collect();
+            let ascii: String = slice
+                .iter()
+                .map(|b| if b.is_ascii_graphic() { *b as char } else { '.' })
+                .collect();
+            format!("head={} |{}|", hex.join(" "), ascii)
+        })
+        .unwrap_or_else(|| "head=<empty>".into());
+    let _ = std::fs::remove_file(&out_path);
+    match result {
+        Ok(o) => format!("{} {}", String::from_utf8_lossy(&o.stdout).trim(), head),
+        Err(e) => format!("curl 失败 {e}"),
     }
 }
