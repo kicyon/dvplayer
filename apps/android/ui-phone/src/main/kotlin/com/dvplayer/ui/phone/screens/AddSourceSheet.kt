@@ -77,8 +77,10 @@ import com.dvplayer.design.pressScale
 import com.dvplayer.ui.phone.data.SourceAddress
 import com.dvplayer.ui.phone.data.LibraryCollageOptions
 import com.dvplayer.ui.phone.data.LibraryCollageStyle
+import com.dvplayer.ui.phone.data.lockedSourceKind
 import com.dvplayer.ui.phone.data.sourceKindLabel
 import com.dvplayer.ui.phone.ui.DvPill
+import com.dvplayer.ui.phone.ui.SourceIcon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
@@ -303,7 +305,8 @@ fun AddSourceSheet(
             SourceConfig(
                 id = initial?.id ?: "s-" + UUID.randomUUID().toString().take(8),
                 name = name.trim(),
-                kind = kind,
+                // 编辑已有源时类型锁定：保存沿用原类型（界面已只读，这里再兜一层）。
+                kind = lockedSourceKind(initial, kind),
                 base = dirs.firstOrNull() ?: base.trim(),
                 // 单目录只写 base（paths 为空），多目录才把全部路径存下来。
                 paths = if (dirs.size > 1) dirs else emptyList(),
@@ -477,12 +480,36 @@ fun AddSourceSheet(
                         .padding(horizontal = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        kinds.forEach { (value, label) ->
-                            DvPill(label, selected = kind == value, onClick = { kind = value })
+                    if (editing) {
+                        // 编辑已有源：类型只读，和卡片用同一套图标 + 中文名。
+                        // 类型决定适配器与地址含义，改了等于换成另一个源。
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.surface)
+                                .border(1.dp, p.divider, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SourceIcon(kind, 18.dp)
+                            Text(
+                                sourceKindLabel(kind),
+                                style = DvType.Caption,
+                                color = p.text,
+                                modifier = Modifier.padding(start = 7.dp),
+                            )
+                            Spacer(Modifier.weight(1f))
+                            Text("类型不可修改", style = DvType.Micro, color = p.faint)
+                        }
+                    } else {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            kinds.forEach { (value, label) ->
+                                DvPill(label, selected = kind == value, onClick = { kind = value })
+                            }
                         }
                     }
 

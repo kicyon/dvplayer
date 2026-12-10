@@ -577,6 +577,23 @@ struct SourcesPage: View {
         .buttonStyle(.plain)
     }
 
+    /// 编辑已有源时类型只读：图标 + 名称，和卡片用同一套标识。
+    private var lockedKindRow: some View {
+        HStack(spacing: 8) {
+            SourceIcon(kind: kind, size: 18)
+            Text(MediaText.sourceKindLabel(SourceIcon.name(kind)))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Theme.text)
+            Spacer(minLength: 8)
+            Text("类型不可修改")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.faint)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 7))
+    }
+
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(formTitle)
@@ -590,15 +607,19 @@ struct SourcesPage: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 FieldLabel(text: "类型")
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 2) {
-                        ForEach(Self.kindOptions.prefix(4), id: \.id) { option in
-                            kindButton(option.id, option.label)
+                if isExisting {
+                    lockedKindRow
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 2) {
+                            ForEach(Self.kindOptions.prefix(4), id: \.id) { option in
+                                kindButton(option.id, option.label)
+                            }
                         }
-                    }
-                    HStack(spacing: 2) {
-                        ForEach(Self.kindOptions.dropFirst(4), id: \.id) { option in
-                            kindButton(option.id, option.label)
+                        HStack(spacing: 2) {
+                            ForEach(Self.kindOptions.dropFirst(4), id: \.id) { option in
+                                kindButton(option.id, option.label)
+                            }
                         }
                     }
                 }
@@ -874,9 +895,13 @@ struct SourcesPage: View {
 
     private func save() {
         guard var config = editing else { return }
-        config.kind = kind
+        // 编辑已有源时类型锁定：界面已只读，这里再兜一层，沿用保存前的类型。
+        config.kind = SourceTypeLock.effectiveKind(
+            state.settings.sources.first(where: { $0.id == config.id }),
+            selected: kind
+        )
         config.name = name.trimmingCharacters(in: .whitespaces)
-        if kind == "local" {
+        if config.kind == "local" {
             let paths = cleanedFolderPaths
             // 只有一个目录时仍然只写 base，老版本核心/老配置都能直接读。
             config.paths = paths.count > 1 ? paths : nil
@@ -895,7 +920,9 @@ struct SourcesPage: View {
         }
         config.proxy = proxy.trimmingCharacters(in: .whitespaces)
         // 备用线路只在 HTTP 服务器源上有意义；本地 / 挂载源把地址当路径用。
-        config.lines = needsProxy && !cleanedSpareLines.isEmpty ? cleanedSpareLines : nil
+        config.lines = Self.httpKinds.contains(config.kind) && !cleanedSpareLines.isEmpty
+            ? cleanedSpareLines
+            : nil
 
         saving = true
         let savedCollage = collage

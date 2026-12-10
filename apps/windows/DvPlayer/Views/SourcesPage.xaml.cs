@@ -123,6 +123,21 @@ public partial class SourcesPage : Page
         UpdateKindUi();
     }
 
+    /// <summary>编辑已有源：类型只读展示（图标 + 中文名）；新增时恢复分段按钮。</summary>
+    private void SetKindLocked(string kind, bool locked)
+    {
+        KindSegmentGroup.Visibility = locked ? Visibility.Collapsed : Visibility.Visible;
+        KindLocked.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
+        if (!locked)
+        {
+            return;
+        }
+
+        // 飞牛老配置里的 `feiniu` 和图标走同一套别名，别把内部名直接显示给用户。
+        KindLockedIcon.Source = new BitmapImage(new Uri(SourceIcons.Pack(kind)));
+        KindLockedLabel.Text = MediaText.SourceKindLabel(SourceIcons.Name(kind));
+    }
+
     /// <summary>表单标题 / 默认名里的类型称呼。</summary>
     private static string TypeNoun(string kind) => kind switch
     {
@@ -928,6 +943,7 @@ public partial class SourcesPage : Page
         ResetPlexLogin();
         LoadCollageOptions(null);
         SelectKind("fnos");
+        SetKindLocked("fnos", false);
     }
 
     // —— Plex 网页登录 ——
@@ -1253,6 +1269,7 @@ public partial class SourcesPage : Page
 
         SelectKind(source.Kind);
         UpdateKindUi();
+        SetKindLocked(source.Kind, true);
 
         NameBox.Text = source.Name;
         BaseBox.Text = source.Base;
@@ -1705,7 +1722,12 @@ public partial class SourcesPage : Page
         var proxy = ProxyBox.Text.Trim();
         var user = UserBox.Text.Trim();
         var pass = PassBox.Password;
-        var kind = SelectedKind();
+        // 编辑已有源时类型锁定：沿用原类型；只有新增才采用界面选的类型。
+        var settings = AppServices.Instance.Settings;
+        var editing = _editingId is null
+            ? null
+            : settings.Sources.FirstOrDefault(s => s.Id == _editingId);
+        var kind = SourceTypeLock.EffectiveKind(editing?.Kind, SelectedKind());
 
         // 本地文件夹：校验路径，不要账号密码，进度文件放本机配置目录。
         if (kind == "local")
@@ -1759,6 +1781,7 @@ public partial class SourcesPage : Page
                 _editingId = localConfig.Id;
                 AddTitle.Text = "编辑服务器";
                 AddSubmitButton.Content = "保存并连接";
+                SetKindLocked(localConfig.Kind, true);
                 AddStatus.Text = "添加失败：" + (localError ?? "读不到这个目录");
             }
 
@@ -1801,11 +1824,6 @@ public partial class SourcesPage : Page
             };
             return;
         }
-
-        var settings = AppServices.Instance.Settings;
-        var editing = _editingId is null
-            ? null
-            : settings.Sources.FirstOrDefault(s => s.Id == _editingId);
 
         // 编辑时密码留空 = 沿用原来的密码。
         var effectivePass = string.IsNullOrEmpty(pass) && editing is not null
