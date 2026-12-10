@@ -1,4 +1,6 @@
 using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -927,6 +929,7 @@ public partial class SourcesPage : Page
             Id = source.Id,
             Name = source.Name,
             IconPath = SourceIcons.Pack(source.Kind),
+            ScrapeVisibility = source.Kind == "strm" ? Visibility.Visible : Visibility.Collapsed,
             Base = subtitle,
             BaseTip = http ? source.Base : subtitle,
             BaseVisibility = hasLines ? Visibility.Collapsed : Visibility.Visible,
@@ -1423,6 +1426,36 @@ public partial class SourcesPage : Page
         if (first is not null)
         {
             StartEdit(first.Id, scrollIntoView: false);
+        }
+    }
+
+    private async void OnScrapeClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.Tag is not string id) return;
+        var settings = AppServices.Instance.Settings;
+        var config = settings.Sources.FirstOrDefault(source => source.Id == id);
+        if (config is null) return;
+        var payload = JsonSerializer.Serialize(new
+        {
+            config,
+            online = config.OnlineScrape,
+            tmdbApiKey = settings.TmdbApiKey ?? "",
+            language = "zh-CN",
+            proxy = settings.TmdbProxy ?? "",
+        });
+        var raw = await Task.Run(() => MediaCore.ScrapeSource(payload));
+        try
+        {
+            var root = JsonNode.Parse(raw);
+            var ok = root?["ok"]?.GetValue<bool>() == true;
+            var message = ok
+                ? "已刮削 " + (root?["data"]?["scraped"]?.GetValue<int>() ?? 0) + " 条"
+                : (root?["error"]?.GetValue<string>() ?? "刮削失败");
+            AddStatus.Text = message;
+        }
+        catch (Exception)
+        {
+            AddStatus.Text = "刮削失败：核心返回不是 JSON";
         }
     }
 
@@ -2187,6 +2220,8 @@ public partial class SourcesPage : Page
         public string Id { get; init; } = "";
         public string Name { get; init; } = "";
         public string IconPath { get; init; } = "";
+        /// <summary>STRM 库才显示「刮削并缓存」。</summary>
+        public Visibility ScrapeVisibility { get; init; } = Visibility.Collapsed;
         /// <summary>单线路 / 本地源的副标题。</summary>
         public string Base { get; init; } = "";
         public string BaseTip { get; init; } = "";
