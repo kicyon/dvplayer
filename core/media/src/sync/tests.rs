@@ -628,6 +628,14 @@ fn sections_sources(items: &[(&str, &str)]) -> BTreeMap<String, Value> {
     BTreeMap::from([("sources".to_owned(), section_sources(items))])
 }
 
+fn section_value(data: Value) -> Value {
+    json!({"kind": "value", "rev": {"t": 0, "c": 0, "d": ""}, "data": data})
+}
+
+fn sections_value(data: Value) -> BTreeMap<String, Value> {
+    BTreeMap::from([("appearance".to_owned(), section_value(data))])
+}
+
 fn pull_package(url: &str, dir: &Path) -> Value {
     let mut engine = Engine::open(dir).unwrap();
     let outcome = engine
@@ -1290,6 +1298,153 @@ fn remote_clock_ahead_is_only_a_warning() {
         .iter()
         .any(|warning| warning.starts_with("remoteClockAhead:sources")));
     assert_eq!(source_names(outcome.package.as_ref().unwrap()), vec!["A"]);
+}
+
+// —— push 覆盖与 value 分区（PR 评审修复回归） ——
+
+#[test]
+fn push_overwrite_does_not_resurrect_on_other_devices() {
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_d = tempfile::tempdir().unwrap();
+    let dir_push = tempfile::tempdir().unwrap();
+
+    // 设备 D 用源 A 初始化并提交。
+    let mut engine_d = Engine::open(dir_d.path()).unwrap();
+    let init = engine_d
+        .sync(request(&url, "dddddddd", "init", sections_sources(&[("a", "A")])))
+        .unwrap();
+    engine_d.commit(&init.package_id).unwrap();
+
+    // 另一台设备显式覆盖 push：本机只剩源 B。
+    let mut engine_push = Engine::open(dir_push.path()).unwrap();
+    let pushed = engine_push
+        .sync(request(&url, "pppppppp", "push", sections_sources(&[("b", "B")])))
+        .unwrap();
+    assert_eq!(pushed.status, "pushed");
+    engine_push.commit(&pushed.package_id).unwrap();
+
+    // 仍持有 A 的设备 D 再同步：A 必须以墓碑形式压过旧副本，不能被复活。
+    let outcome = engine_d
+        .sync(request(&url, "dddddddd", "merge", sections_sources(&[("a", "A")])))
+        .unwrap();
+    // 远端已经带着覆盖产生的墓碑：D 合并后与远端一致，不产生新包、
+    // 更不会把 A 推回去。
+    assert_eq!(outcome.status, "noChanges");
+    if outcome.pending {
+        engine_d.commit(&outcome.package_id).unwrap();
+    }
+
+    let dir_c = tempfile::tempdir().unwrap();
+    let package = pull_package(&url, dir_c.path());
+    assert_eq!(source_names(&package), vec!["B"], "被覆盖的源 A 被设备 D 复活了");
+    // A 仍以墓碑形式留在包里：删除还能继续向其它设备传播。
+    let items = package["sections"]["sources"]["items"].as_array().unwrap();
+    assert!(items
+        .iter()
+        .any(|item| item["id"] == "a" && item["deleted"].as_bool().unwrap_or(false)));
+}
+
+#[test]
+fn value_section_steady_state_reports_no_conflict() {
+    let mock = MockDav::start(MockConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let url = mock.url();
+    let mut engine = Engine::open(dir.path()).unwrap();
+    let init = engine
+        .sync(request(&url, "aaaaaaaa", "init", sections_value(json!({"mode": "system"}))))
+        .unwrap();
+    engine.commit(&init.package_id).unwrap();
+
+    // 无变化再同步：本机与远端持同一份已提交包，rev 并列且载荷相同——
+    // 这是稳态，不是冲突。
+    let again = engine
+        .sync(request(&url, "aaaaaaaa", "merge", sections_value(json!({"mode": "system"}))))
+        .unwrap();
+    assert_eq!(again.status, "noChanges");
+    assert!(
+        again.conflicts.is_empty(),
+        "稳态误报冲突: {:?}",
+        again.conflicts
+    );
+}
+
+#[test]
+fn value_both_changed_with_equal_rev_reports_one_conflict() {
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    // 固定未来时钟：next_rev 始终走计数器递增路径，rev 可精确构造。
+    // 两台设备用同一个设备 id，模拟评审指出的 id 碰撞——这是 rev 并列的唯一途径。
+    let clock = Rev::new(state::now_ms() + 3_600_000, 0, "aaaaaaaa");
+
+    let mut engine_a = Engine::open(dir_a.path()).unwrap();
+    let mut init = request(&url, "aaaaaaaa", "init", sections_value(json!({"mode": "system"})));
+    init.clocks = BTreeMap::from([("appearance".to_owned(), clock.clone())]);
+    let initialized = engine_a.sync(init).unwrap();
+    engine_a.commit(&initialized.package_id).unwrap();
+
+    // 设备 B（id 碰撞）先拉取同一份包并提交，形成共同基线。
+    let mut engine_b = Engine::open(dir_b.path()).unwrap();
+    let mut pulled = request(&url, "aaaaaaaa", "merge", sections_value(json!({"mode": "system"})));
+    pulled.clocks = BTreeMap::from([("appearance".to_owned(), clock.clone())]);
+    let pulled = engine_b.sync(pulled).unwrap();
+    engine_b.commit(&pulled.package_id).unwrap();
+
+    // A 先改并推上远端：rev 推到 (T, 2)。
+    let mut changed_a = request(&url, "aaaaaaaa", "merge", sections_value(json!({"mode": "light"})));
+    changed_a.clocks = BTreeMap::from([("appearance".to_owned(), clock.clone())]);
+    let outcome_a = engine_a.sync(changed_a).unwrap();
+    engine_a.commit(&outcome_a.package_id).unwrap();
+
+    // B 在基线之后也改：双方 rev 都从基线推进且恰好并列、载荷不同。
+    // 冲突必须恰好上报一条（both_changed 与并列分支不得重复）。
+    let mut changed_b = request(&url, "aaaaaaaa", "merge", sections_value(json!({"mode": "dark"})));
+    changed_b.clocks = BTreeMap::from([("appearance".to_owned(), clock.clone())]);
+    let outcome = engine_b.sync(changed_b).unwrap();
+    assert_eq!(
+        outcome.conflicts,
+        vec!["appearance".to_owned()],
+        "双方同改且 rev 并列时冲突应恰好一条"
+    );
+}
+
+#[test]
+fn value_without_baseline_warns_instead_of_silent_lww() {
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let clock = Rev::new(state::now_ms() + 3_600_000, 0, "aaaaaaaa");
+
+    let mut engine_a = Engine::open(dir_a.path()).unwrap();
+    let mut init = request(&url, "aaaaaaaa", "init", sections_value(json!({"mode": "system"})));
+    init.clocks = BTreeMap::from([("appearance".to_owned(), clock.clone())]);
+    let initialized = engine_a.sync(init).unwrap();
+    engine_a.commit(&initialized.package_id).unwrap();
+
+    let mut engine_b = Engine::open(dir_b.path()).unwrap();
+    let mut pulled = request(&url, "bbbbbbbb", "merge", sections_value(json!({"mode": "system"})));
+    pulled.clocks = BTreeMap::from([("appearance".to_owned(), clock.clone())]);
+    let pulled = engine_b.sync(pulled).unwrap();
+    engine_b.commit(&pulled.package_id).unwrap();
+
+    // 基线包被清理（模拟 last.dvpkg 丢失/损坏/从未 commit）。
+    // 状态文件布局是 `<data_dir>/sync/`。
+    std::fs::remove_file(dir_b.path().join("sync").join(state::LAST_PACKAGE_FILE)).unwrap();
+
+    // 双方载荷不同、又没有基线：败方修改会被静默丢弃，至少要有 warning。
+    let mut changed = request(&url, "bbbbbbbb", "merge", sections_value(json!({"mode": "dark"})));
+    changed.clocks = BTreeMap::from([("appearance".to_owned(), clock.clone())]);
+    let outcome = engine_b.sync(changed).unwrap();
+    assert!(
+        outcome.warnings.iter().any(|warning| warning == "baselineMissing:appearance"),
+        "基线缺失时双方同改必须给出信号: {:?}",
+        outcome.warnings
+    );
+    // 设计取舍不变：没有服务端权威版本，仍然 LWW，不产生冲突。
+    assert!(outcome.conflicts.is_empty());
 }
 
 // —— fixtures ——

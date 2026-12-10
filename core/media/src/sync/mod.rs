@@ -1243,6 +1243,32 @@ fn push_merge(
                 item.rev = rev.clone();
             }
         }
+        // 显式覆盖必须为「远端独有、本机没有」的条目生成墓碑：否则仍持有旧数据的
+        // 设备下次合并会保留这些条目并推回远端，把覆盖静默撤销（远端独有的分区
+        // 下面整体保留，条目策略必须与分区策略对齐，否则删除无法传播）。
+        // 放在 rev 提升之后：远端已有墓碑沿用原 rev，90 天保留期才能自然过期；
+        // 活条目用新 rev 覆盖成墓碑，才能压过其它设备手里的旧副本。
+        if let Some(remote_section) = remote.get(name) {
+            if local_section.is_list() {
+                for (id, remote_item) in &remote_section.items {
+                    if local_section.items.contains_key(id) {
+                        continue;
+                    }
+                    let item = if remote_item.deleted {
+                        remote_item.clone()
+                    } else {
+                        merge::Item {
+                            id: id.clone(),
+                            rev: rev.clone(),
+                            deleted: true,
+                            data: None,
+                            extra: Map::new(),
+                        }
+                    };
+                    local_section.items.insert(id.clone(), item);
+                }
+            }
+        }
     }
     for (name, remote_section) in remote {
         merged.entry(name.clone()).or_insert_with(|| remote_section.clone());

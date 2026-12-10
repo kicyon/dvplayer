@@ -331,14 +331,39 @@ fn read_body(
     })
 }
 
+/// TLS/证书错误关键词，覆盖两种 TLS 栈的错误文本：
+/// - Android 走 rustls：`invalid peer certificate: ...`、
+///   `received fatal alert: Certificate...`；
+/// - 桌面走 native-tls：Windows SChannel 的 `failed to perform handshake: ...`、
+///   macOS Security.framework 的证书/SSL 系统消息（含 certificate / SSL 字样）。
+const TLS_ERROR_KEYWORDS: [&str; 4] = ["certificate", "tls", "ssl", "handshake"];
+
+/// 遍历错误的 source 链判断是否 TLS/证书错误。
+///
+/// 不对顶层错误文本做子串匹配：reqwest 顶层 Display 是
+/// `error sending request for url (...)`，带着完整 URL——URL 里恰好含
+/// ssl/tls/certificate 时任何连接失败都会被误判成证书错误。真正的 TLS
+/// 错误文本在 source 链里（rustls / native-tls 的错误都挂在链上），
+/// 因此从 `source()` 开始逐层向下找，顶层消息不参与匹配。
+pub(crate) fn source_chain_is_tls(error: &dyn std::error::Error) -> bool {
+    let mut current = error.source();
+    while let Some(source) = current {
+        let lower = source.to_string().to_ascii_lowercase();
+        if TLS_ERROR_KEYWORDS.iter().any(|keyword| lower.contains(keyword)) {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
 fn classify_error(error: reqwest::Error) -> SyncError {
     if error.is_timeout() {
         return SyncError::new(ErrorCode::Unreachable, "请求超时");
     }
     if error.is_connect() {
-        // 只看错误类别的字符串，不把任何地址带进返回消息。
-        let lower = error.to_string().to_ascii_lowercase();
-        if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+        // 只看错误类别与 source 链文本，不把任何地址带进返回消息。
+        if source_chain_is_tls(&error) {
             return SyncError::new(ErrorCode::TlsError, "证书校验失败");
         }
         return SyncError::new(ErrorCode::Unreachable, "无法连接服务器");
@@ -496,6 +521,69 @@ mod tests {
             .unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(server.join().unwrap(), 1);
+    }
+
+    #[derive(Debug)]
+    struct ChainError {
+        message: String,
+        source: Option<Box<dyn std::error::Error>>,
+    }
+
+    impl ChainError {
+        fn new(message: &str) -> Self {
+            Self { message: message.to_owned(), source: None }
+        }
+
+        fn with_source(self, source: Box<dyn std::error::Error>) -> Self {
+            Self { source: Some(source), ..self }
+        }
+    }
+
+    impl std::fmt::Display for ChainError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for ChainError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source.as_ref().map(|source| &**source as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn tls_detection_walks_source_chain_not_top_level() {
+        // reqwest 顶层消息带完整 URL：URL 里含 ssl/tls/certificate 也不参与判断，
+        // 否则任何连接失败都会被误判成证书错误（修复前的反向失效）。
+        let url_with_keywords =
+            ChainError::new("error sending request for url (https://ssl.example.com/dav)");
+        assert!(!source_chain_is_tls(&url_with_keywords));
+
+        // rustls（Android）：证书错误文本在 source 链里（修复前的正向失效）。
+        let rustls_like = ChainError::new("error sending request for url (https://dav.example.com/dav)")
+            .with_source(Box::new(ChainError::new("invalid peer certificate: unknown issuer")));
+        assert!(source_chain_is_tls(&rustls_like));
+
+        // native-tls（Windows SChannel）：握手失败文本同样在 source 链里。
+        let schannel_like = ChainError::new("error sending request for url (https://dav.example.com/dav)")
+            .with_source(Box::new(ChainError::new(
+                "failed to perform handshake: the certificate is not trusted",
+            )));
+        assert!(source_chain_is_tls(&schannel_like));
+
+        // 多层遍历：关键词在第三层也要能找到。
+        let deep = ChainError::new("error sending request for url (https://tls.example.com/dav)")
+            .with_source(Box::new(
+                ChainError::new("connection closed").with_source(Box::new(ChainError::new(
+                    "received fatal alert: CertificateExpired",
+                ))),
+            ));
+        assert!(source_chain_is_tls(&deep));
+
+        // 纯连接失败、链上没有任何 TLS 关键词：不误判。
+        let plain = ChainError::new("error sending request for url (https://dav.example.com/dav)")
+            .with_source(Box::new(ChainError::new("connection refused")));
+        assert!(!source_chain_is_tls(&plain));
     }
 
 }

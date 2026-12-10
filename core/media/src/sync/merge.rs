@@ -282,8 +282,14 @@ pub fn merge(input: MergeInput<'_>) -> MergeOutput {
                     let both_changed = last.is_some_and(|last| {
                         local.rev > last.rev && remote.rev > last.rev
                     });
+                    let payloads_equal = local.content_hash() == remote.content_hash();
                     if both_changed {
                         output.conflicts.push(name.clone());
+                    } else if last.is_none() && !input.prefer_remote_values && !payloads_equal {
+                        // 没有基线（last 包被清理/损坏/从未 commit）：双方各自的修改
+                        // 按 rev 硬取一边，败方修改会静默丢失。至少给出信号，不能零
+                        // 信号丢数据。首次合并取远端是已文档化的设计取舍，不报。
+                        output.warnings.push(format!("baselineMissing:{name}"));
                     }
                     // 首次合并没有共同基线：值分区取远端，除非远端明显更旧。
                     if input.prefer_remote_values
@@ -296,8 +302,13 @@ pub fn merge(input: MergeInput<'_>) -> MergeOutput {
                     } else if remote.rev > local.rev {
                         merge_value_section(remote, local, &name, &input)
                     } else {
-                        // 时钟完全并列：按载荷字节决定，保证三端一致。
-                        output.conflicts.push(name.clone());
+                        // 时钟完全并列：载荷相同是稳态（双方持同一已提交包），不是
+                        // 冲突；载荷不同才报冲突并按载荷字节决定胜者（与 map 路径的
+                        // payload_hash 比较一致）。both_changed 已报过就不再报，同一
+                        // 分区至多一条冲突。
+                        if !payloads_equal && !both_changed {
+                            output.conflicts.push(name.clone());
+                        }
                         let local_bytes = serde_json::to_vec(&local.payload_view()).unwrap_or_default();
                         let remote_bytes = serde_json::to_vec(&remote.payload_view()).unwrap_or_default();
                         if local_bytes >= remote_bytes {
