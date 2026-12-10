@@ -344,8 +344,10 @@ public sealed class AppSettings
         copy.SecondarySubtitleRatio = subtitleStyle.SecondaryRatio;
         copy.SecondarySubtitlePosition = subtitleStyle.SecondaryPosition;
         // 弹幕同理：新版写嵌套 danmaku，旧版本仍读这四个散字段。
+        // 自定义源地址常带 token（自建 danmu_api），嵌套对象里的地址
+        // 与其余凭据同口径走 DPAPI，不明文落盘。
         var danmaku = EffectiveDanmaku;
-        copy.Danmaku = danmaku;
+        copy.Danmaku = danmaku.SealedUrls(Seal);
         copy.DanmakuEnabled = danmaku.Enabled;
         copy.DanmakuAreaPercent = danmaku.AreaPercent;
         copy.DanmakuFontScalePercent = danmaku.FontPercent;
@@ -376,6 +378,8 @@ public sealed class AppSettings
         TraktRefreshToken = Unseal(TraktRefreshToken);
         TmdbApiKey = Unseal(TmdbApiKey);
         MoviePilotToken = Unseal(MoviePilotToken);
+        // 弹幕自定义源地址同口径：带密封前缀的解开，老配置明文原样保留。
+        Danmaku = Danmaku?.UnsealedUrls(Unseal);
     }
 
     private static string Seal(string? value)

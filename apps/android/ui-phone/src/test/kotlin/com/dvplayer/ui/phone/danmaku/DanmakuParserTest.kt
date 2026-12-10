@@ -53,4 +53,29 @@ class DanmakuParserTest {
         val comments = DanmakuParser.parse(body)
         assertEquals("a&b<c", comments.single().text)
     }
+
+    @Test
+    fun `数字实体解码（十进制与十六进制，含代理对）`() {
+        val body = """<i><d p="1.0,1,0,0,0,0,0,0">需&#38656;&amp;&#x4F60;好&#x1F600;</d></i>"""
+        val comments = DanmakuParser.parse(body)
+        assertEquals(1, comments.size)
+        assertEquals("需需&你好😀", comments[0].text)
+    }
+
+    @Test
+    fun `数字实体不二次解码`() {
+        // &amp;#38656; 只能解一层：先出 &amp; → &，数字实体已处理过，
+        // 剩下的 &#38656; 是字面文本（XML 解析语义）。
+        val body = """<i><d p="1.0,1,0,0,0,0,0,0">&amp;#38656;</d></i>"""
+        val comments = DanmakuParser.parse(body)
+        assertEquals("&#38656;", comments.single().text)
+    }
+
+    @Test
+    fun `非法数字实体原样保留`() {
+        // 非法十六进制 / 0 码点 / 代理区码点都不动，避免吞文本或解出 NUL。
+        val body = """<i><d p="1.0,1,0,0,0,0,0,0">a&#xZZ;b&#0;c&#xD800;d</d></i>"""
+        val comments = DanmakuParser.parse(body)
+        assertEquals("a&#xZZ;b&#0;c&#xD800;d", comments.single().text)
+    }
 }

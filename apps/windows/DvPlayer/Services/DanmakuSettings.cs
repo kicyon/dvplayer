@@ -308,6 +308,31 @@ public sealed class DanmakuSettings
         mutate?.Invoke(copy);
         return copy;
     }
+
+    /// <summary>
+    /// 存盘副本：自定义源地址与当前源地址过一遍 <paramref name="seal"/>
+    /// （AppSettings 里是 DPAPI），其余字段原样。自定义源地址常带 token
+    /// （自建 LogVar danmu_api），不能明文落盘；内存里的对象不受影响。
+    /// </summary>
+    public DanmakuSettings SealedUrls(Func<string, string> seal) => Clone(value =>
+    {
+        value.CustomSources = CustomSources
+            .Select(source => source with { Url = seal(source.Url) })
+            .ToList();
+        value.SourceUrl = seal(SourceUrl);
+    });
+
+    /// <summary>
+    /// 读盘还原：带密封前缀的地址用 <paramref name="unseal"/> 解开；
+    /// 老配置里的明文地址原样保留，下次保存时才转成密文（与其余凭据同口径）。
+    /// </summary>
+    public DanmakuSettings UnsealedUrls(Func<string, string> unseal) => Clone(value =>
+    {
+        value.CustomSources = CustomSources
+            .Select(source => source with { Url = unseal(source.Url) })
+            .ToList();
+        value.SourceUrl = unseal(SourceUrl);
+    });
 }
 
 /// <summary>一次弹幕请求的鉴权凭据；空串表示不带签名头。</summary>
