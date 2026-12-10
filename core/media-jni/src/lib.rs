@@ -974,3 +974,13 @@ pub extern "system" fn Java_com_dvplayer_core_Native_syncCall<'l>(
     let payload = read(&mut env, &payload);
     unsafe { take(&mut env, core::dv_sync_call(cstr(&op), cstr(&payload))) }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_scrapeSource<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    payload: JString<'l>,
+) -> jstring {
+    let json = read(&mut env, &payload);
+    unsafe { take(&mut env, core::dv_scrape_source(cstr(&json))) }
+}
