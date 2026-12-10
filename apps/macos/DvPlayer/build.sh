@@ -121,6 +121,9 @@ cp "$ROOT/assets/fonts/OFL.txt" "$APP/Contents/Resources/DouyinSans-OFL.txt"
 # 封面标题：得意黑（OFL 1.1）。普通 UI 仍用系统字体。
 cp "$ROOT/assets/fonts/SmileySans-Oblique.otf" "$APP/Contents/Resources/"
 cp "$ROOT/assets/fonts/SmileySans-OFL.txt" "$APP/Contents/Resources/SmileySans-OFL.txt"
+# 第三方声明（CoverMaker 布局算法转写实现的 MIT 署名）：MIT 条款要求署名
+# 随分发包携带，和两份 OFL 许可证同处 Resources，拷仓库根同一份文件。
+cp "$ROOT/THIRD-PARTY-NOTICES.txt" "$APP/Contents/Resources/"
 
 # 服务器图标（飞牛 / Emby / Jellyfin / 本地 / SMB / NFS / WebDAV）：
 # 和 Windows 工程里同一份图，scripts/make-source-icons.py 生成。
