@@ -505,7 +505,14 @@ impl P115 {
     pub fn check_login(&self) -> CloudResult<LoginAccount> {
         let endpoints = &self.http.options.endpoints;
         match self.get_json(&format!("{}/user/info", endpoints.webapi), &[], true, true) {
-            Ok(value) => return account_from_user_info(&value),
+            Ok(value) => {
+                let fallback_id = self
+                    .credential
+                    .as_ref()
+                    .and_then(Credential::user_id)
+                    .unwrap_or_default();
+                return account_from_user_info(&value, fallback_id);
+            }
             Err(error)
                 if matches!(
                     error.kind(),
@@ -550,8 +557,22 @@ pub fn check_login_cookie(raw: &str, options: super::P115Options) -> CloudResult
     P115::with_credential(credential, options)?.check_login()
 }
 
-fn account_from_user_info(value: &Value) -> CloudResult<LoginAccount> {
+/// `user/info` 的 `data` 有两种实测形态：
+/// - 对象或单元素数组：`{user_id, user_name, is_vip}`（网页端旧形态）；
+/// - 字符串：脱敏手机号（如 `182*****912`，tv/app 登录端），此时 uid 只
+///   能从 Cookie 的 `UID` 取。
+fn account_from_user_info(value: &Value, fallback_id: &str) -> CloudResult<LoginAccount> {
     let data = value.get("data");
+    if let Some(Value::String(text)) = data {
+        let name = text.trim();
+        if !name.is_empty() {
+            return Ok(LoginAccount {
+                user_id: fallback_id.to_owned(),
+                user_name: name.to_owned(),
+                is_vip: false,
+            });
+        }
+    }
     let object = match data {
         Some(Value::Array(items)) => items.first().and_then(Value::as_object),
         Some(Value::Object(map)) => Some(map),
@@ -567,6 +588,11 @@ fn account_from_user_info(value: &Value) -> CloudResult<LoginAccount> {
         .iter()
         .find_map(|key| map.get(*key).and_then(|value| json_scalar(Some(value))))
         .unwrap_or_default();
+    let user_id = if user_id.is_empty() {
+        fallback_id.to_owned()
+    } else {
+        user_id
+    };
     let user_name = ["user_name", "name", "nickname"]
         .iter()
         .find_map(|key| map.get(*key).and_then(|value| json_str(Some(value))))
@@ -900,6 +926,21 @@ mod tests {
             assert!(account.is_vip);
             assert_eq!(server.requests()[0].path, "/user/info");
         }
+    }
+
+    #[test]
+    fn check_login_accepts_masked_phone_data() {
+        // tv/app 登录端的 user/info 只回脱敏手机号字符串，不是对象。
+        let server = MockServer::start(vec![Reply::json(
+            200,
+            r#"{"state":true,"data":"182*****912"}"#,
+        )]);
+        let client = P115::with_credential(credential(), options(&server)).unwrap();
+        let account = client.check_login().unwrap();
+        assert_eq!(account.user_name, "182*****912");
+        assert_eq!(account.user_id, "1");
+        assert!(!account.is_vip);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[test]
