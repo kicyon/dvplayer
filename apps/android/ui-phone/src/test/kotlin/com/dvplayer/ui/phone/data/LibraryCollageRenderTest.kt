@@ -3,18 +3,35 @@ package com.dvplayer.ui.phone.data
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
-@RunWith(AndroidJUnit4::class)
+/**
+ * 17 款媒体库封面的像素级渲染回归。
+ *
+ * 原 instrumentation 版本在 src/androidTest（需要设备，进不了 CI），5de5070 修复
+ * 「取色通道」bug 时补的纯色通道断言是它的唯一防线。这里原样搬进 JVM 单测：
+ * 断言逐行一致，android.graphics 由 Robolectric 的 native runtime 提供真实实现，
+ * 随 :ui-phone:testDebugUnitTest 在每个 PR 的 CI 上执行。
+ *
+ * 两点必须显式声明：
+ * - GraphicsMode.NATIVE：Robolectric 默认还是 LEGACY 阴影模式，Canvas 绘制是
+ *   空操作、getPixel 拿不到真像素，通道断言会失真；
+ * - sdk = [35]：模拟 SDK 36+ 需要 Java 21，本项目是 JDK 17。
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35])
 class LibraryCollageRenderTest {
-    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val context get() = RuntimeEnvironment.getApplication()
 
     private fun art(width: Int, height: Int, color: Int): Bitmap =
         Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
