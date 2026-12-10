@@ -1,0 +1,54 @@
+name: Core
+
+# 共享核心（core/）的 Rust 测试门禁。
+#
+# 核心是三端共用的一份 Rust 代码，但此前四个 workflow 都不跑 cargo test：
+# core 的改动（如 115 网盘核心、Plex counts 超时）只能靠本地验证，CI 对
+# core 完全不设防。全套测试很轻（约 500 条、本地 20 秒内），所以凡是
+# 碰到 core/ 的 PR 与 master 推送都跑。
+#
+# 联网冒烟测试（plex_login_live）默认 #[ignore]，这里不会联网。
+# Linux 上 reqwest 走 native-tls → openssl，ubuntu-latest 镜像自带
+# libssl-dev，无需额外安装。
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'core/**'
+      - '.github/workflows/core.yml'
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'core/**'
+      - '.github/workflows/core.yml'
+
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # 与 android.yml 同口径：stable 工具链 + registry/git 缓存。
+      # 首跑（缓存未命中）要全量编依赖，预计几分钟；之后命中缓存。
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('core/Cargo.lock', 'core/*/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: cargo test
+        working-directory: core
+        run: cargo test
