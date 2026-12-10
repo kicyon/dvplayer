@@ -168,7 +168,7 @@
         <StackPanel x:Name="EmptyState" Margin="0,60,0,0" Visibility="Collapsed">
           <TextBlock Text="&#xE774;" Style="{StaticResource EmptyIcon}" />
           <TextBlock Text="还没有服务器" Style="{StaticResource EmptyText}" />
-          <TextBlock Text="支持飞牛影视、Emby、Jellyfin 与 Plex" Style="{StaticResource EmptyText}"
+          <TextBlock Text="支持飞牛影视、Emby、Jellyfin、Plex 与 SMB / NFS / WebDAV" Style="{StaticResource EmptyText}"
                      FontSize="12.5" Margin="0,6,0,0" Foreground="{DynamicResource FaintBrush}" />
         </StackPanel>
 

@@ -18,8 +18,8 @@ data class SourceKindEntry(
  * 统一「添加」弹框的类型注册表（和 macOS `SourceKindCatalog`、Windows
  * `SourceKindCatalog` 同一份 id、顺序、分组与文案）。
  *
- * 以后接 115 / 夸克 / WebDAV / SMB：在 [entries] 里加一行，分到
- * [SourceKindGroup.Storage]；未实现的类型不要放进来占位。
+ * SMB / NFS / WebDAV 在桌面走系统挂载，Android 还没有这条流程，所以缺省这三种。
+ * 以后接 115 / 夸克：在 [entries] 里加一行，分到 [SourceKindGroup.Storage]。
  */
 object SourceKindCatalog {
     val entries: List<SourceKindEntry> = listOf(

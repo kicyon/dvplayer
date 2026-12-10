@@ -24,7 +24,10 @@ class SourceKindCatalogTest {
             listOf("网盘与 NAS", "媒体服务器", "直播"),
             SourceKindGroup.entries.map { it.title },
         )
-        assertEquals(listOf("local"), SourceKindCatalog.entries(SourceKindGroup.Storage).map { it.id })
+        assertEquals(
+            listOf("local"),
+            SourceKindCatalog.entries(SourceKindGroup.Storage).map { it.id },
+        )
         assertEquals(
             listOf("fnos", "emby", "jellyfin", "plex"),
             SourceKindCatalog.entries(SourceKindGroup.Media).map { it.id },

@@ -2,7 +2,7 @@ import Foundation
 
 /// 「添加」弹框里的类型分组。顺序就是界面上的顺序。
 ///
-/// 以后接 115 / 夸克 / WebDAV / SMB 时：在 `SourceKindCatalog.addable` 里加一行
+/// 以后接 115 / 夸克时：在 `SourceKindCatalog.addable` 里加一行
 /// （id、中文名、分到 `storage`），三端各加同样的一行；表单按 id 补字段即可。
 public enum SourceKindGroup: String, CaseIterable, Identifiable, Sendable {
     case storage
@@ -35,12 +35,16 @@ public struct SourceKindEntry: Identifiable, Hashable, Sendable {
 
 /// 统一「添加」弹框的类型注册表。
 ///
-/// 只放**已实现**的类型；未接入的网盘 / 文件协议不要在这里占位，
-/// 等真正能添加时再加一行。三端（macOS / Android / Windows）保持同一份
-/// id、文案、顺序与分组，测试会锁住这张表。
+/// 只放**已实现**的类型。SMB / NFS / WebDAV 走系统挂载（见 `MountSources`），
+/// 选完类型直接进挂载表单；Android 还没有这条流程，缺省这三种。
+/// 三端（macOS / Android / Windows）保持同一份 id、文案、顺序与分组，
+/// 测试会锁住这张表。
 public enum SourceKindCatalog {
     public static let addable: [SourceKindEntry] = [
         SourceKindEntry(id: "local", label: "本地文件夹", group: .storage),
+        SourceKindEntry(id: "smb", label: "SMB", group: .storage),
+        SourceKindEntry(id: "nfs", label: "NFS", group: .storage),
+        SourceKindEntry(id: "webdav", label: "WebDAV", group: .storage),
         SourceKindEntry(id: "fnos", label: "飞牛影视", group: .media),
         SourceKindEntry(id: "emby", label: "Emby", group: .media),
         SourceKindEntry(id: "jellyfin", label: "Jellyfin", group: .media),

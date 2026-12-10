@@ -458,7 +458,7 @@ struct SourcesPage: View {
             Text("还没有服务器")
                 .font(.system(size: 14))
                 .foregroundStyle(Theme.muted)
-            Text("支持飞牛影视、Emby、Jellyfin 与 Plex")
+            Text("支持飞牛影视、Emby、Jellyfin、Plex 与 SMB / NFS / WebDAV")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Theme.faint)
             Button("添加") { state.addPickerOpen = true }

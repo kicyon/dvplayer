@@ -14,14 +14,19 @@ public sealed record SourceKindEntry(string Id, string Label, SourceKindGroup Gr
 /// <summary>
 /// 统一「添加」弹框的类型注册表（和 macOS / Android 同一份 id、顺序、分组与文案）。
 ///
-/// 以后接 115 / 夸克 / WebDAV / SMB：在 <see cref="Entries"/> 里加一行，分到
-/// <see cref="SourceKindGroup.Storage"/>；未实现的类型不要放进来占位。
+/// SMB / NFS / WebDAV 走系统挂载（见 <see cref="Services.NetMount"/>），选完类型
+/// 直接进挂载表单；Android 还没有这条流程，缺省这三种。
+/// 以后接 115 / 夸克：在 <see cref="Entries"/> 里加一行，分到
+/// <see cref="SourceKindGroup.Storage"/>。
 /// </summary>
 public static class SourceKindCatalog
 {
     public static IReadOnlyList<SourceKindEntry> Entries { get; } = new[]
     {
         new SourceKindEntry("local", "本地文件夹", SourceKindGroup.Storage),
+        new SourceKindEntry("smb", "SMB", SourceKindGroup.Storage),
+        new SourceKindEntry("nfs", "NFS", SourceKindGroup.Storage),
+        new SourceKindEntry("webdav", "WebDAV", SourceKindGroup.Storage),
         new SourceKindEntry("fnos", "飞牛影视", SourceKindGroup.Media),
         new SourceKindEntry("emby", "Emby", SourceKindGroup.Media),
         new SourceKindEntry("jellyfin", "Jellyfin", SourceKindGroup.Media),

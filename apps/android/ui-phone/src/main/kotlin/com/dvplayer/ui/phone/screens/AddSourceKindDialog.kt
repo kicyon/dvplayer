@@ -97,25 +97,29 @@ fun AddSourceKindDialog(
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val gap = 8.dp
                     val tileWidth = (maxWidth - gap * 2) / 3f
-                    SourceKindCatalog.groups.forEach { (group, entries) ->
-                        Text(
-                            group.title,
-                            style = DvType.Micro,
-                            color = p.faint,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(top = 18.dp, start = 2.dp, bottom = 8.dp),
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(gap),
-                            verticalArrangement = Arrangement.spacedBy(gap),
-                            maxItemsInEachRow = 3,
-                        ) {
-                            entries.forEach { entry ->
-                                KindTile(
-                                    entry = entry,
-                                    width = tileWidth,
-                                    onClick = { onPick(entry.id) },
-                                )
+                    // BoxWithConstraints 是 Box 语义，多个组会叠在同一位置；
+                    // 必须套一层 Column，组之间才会按顺序往下排。
+                    Column {
+                        SourceKindCatalog.groups.forEach { (group, entries) ->
+                            Text(
+                                group.title,
+                                style = DvType.Micro,
+                                color = p.faint,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(top = 18.dp, start = 2.dp, bottom = 8.dp),
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(gap),
+                                verticalArrangement = Arrangement.spacedBy(gap),
+                                maxItemsInEachRow = 3,
+                            ) {
+                                entries.forEach { entry ->
+                                    KindTile(
+                                        entry = entry,
+                                        width = tileWidth,
+                                        onClick = { onPick(entry.id) },
+                                    )
+                                }
                             }
                         }
                     }

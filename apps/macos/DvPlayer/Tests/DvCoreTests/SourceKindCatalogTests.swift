@@ -6,22 +6,25 @@ import DvCore
 final class SourceKindCatalogTests: XCTestCase {
     func testAddableKindsKeepThreeEndOrder() {
         XCTAssertEqual(SourceKindCatalog.addable.map(\.id),
-                       ["local", "fnos", "emby", "jellyfin", "plex", "iptv"])
+                       ["local", "smb", "nfs", "webdav", "fnos",
+                        "emby", "jellyfin", "plex", "iptv"])
         XCTAssertEqual(SourceKindCatalog.addable.map(\.label),
-                       ["本地文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV"])
+                       ["本地文件夹", "SMB", "NFS", "WebDAV", "飞牛影视",
+                        "Emby", "Jellyfin", "Plex", "IPTV"])
     }
 
     func testGroupsMatchProductCopy() {
         XCTAssertEqual(SourceKindGroup.allCases.map(\.title),
                        ["网盘与 NAS", "媒体服务器", "直播"])
-        XCTAssertEqual(SourceKindCatalog.entries(in: .storage).map(\.id), ["local"])
+        XCTAssertEqual(SourceKindCatalog.entries(in: .storage).map(\.id),
+                       ["local", "smb", "nfs", "webdav"])
         XCTAssertEqual(SourceKindCatalog.entries(in: .media).map(\.id),
                        ["fnos", "emby", "jellyfin", "plex"])
         XCTAssertEqual(SourceKindCatalog.entries(in: .live).map(\.id), ["iptv"])
     }
 
     func testUnimplementedKindsStayHidden() {
-        for kind in ["115", "quark", "webdav", "smb", "nfs", "sftp"] {
+        for kind in ["115", "quark", "sftp"] {
             XCTAssertNil(SourceKindCatalog.entry(kind))
         }
     }
