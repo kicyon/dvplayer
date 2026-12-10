@@ -45,7 +45,9 @@ import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
 import com.dvplayer.ui.phone.data.SearchPrefs
 import com.dvplayer.ui.phone.data.PhoneRepoHolder
 import com.dvplayer.ui.phone.data.PhoneRepository
+import com.dvplayer.ui.phone.data.SourceKindCatalog
 import com.dvplayer.ui.phone.data.discover.DiscoverStore
+import com.dvplayer.ui.phone.screens.AddSourceKindDialog
 import com.dvplayer.ui.phone.screens.AddSourceSheet
 import com.dvplayer.ui.phone.screens.SourceSwitchSheet
 import com.dvplayer.ui.phone.screens.busyOf
@@ -127,6 +129,11 @@ fun PhoneApp(
     var tab by remember { mutableStateOf(0) }
     val stack = remember { mutableStateListOf<PhoneRoute>(PhoneRoute.Sources) }
     var addingSource by remember { mutableStateOf(false) }
+    // 统一「添加」弹框选中的类型；新增表单不再自己切类型。
+    var addingKind by remember { mutableStateOf<String?>(null) }
+    var addPickerOpen by remember { mutableStateOf(false) }
+    // 从「添加」弹框选了直播：切到直播 tab 后由 IptvScreen 展开订阅表单。
+    var iptvAddOpen by remember { mutableStateOf(false) }
     // 编辑 / 删除走同一份配置；添加和编辑共用一个弹窗（有 initial 就是编辑）。
     var editingSource by remember { mutableStateOf<SourceConfig?>(null) }
     var deletingSource by remember { mutableStateOf<SourceConfig?>(null) }
@@ -191,12 +198,17 @@ fun PhoneApp(
                                 tab = 2
                             },
                             onPlay = onPlay,
-                            onAddSource = { addingSource = true },
+                            onAddSource = { addPickerOpen = true },
                             onEditSource = { editingSource = it },
                             onDeleteSource = { deletingSource = it },
                             onOpenSwitcher = { switchingSource = true },
                         )
-                        1 -> IptvScreen(onPlay = onPlayLive)
+                        1 -> IptvScreen(
+                            onPlay = onPlayLive,
+                            onAdd = { addPickerOpen = true },
+                            openAdd = iptvAddOpen,
+                            onOpenAddConsumed = { iptvAddOpen = false },
+                        )
                         2 -> WatchScreen(
                             repo = repo,
                             revision = watchRevision,
@@ -221,7 +233,7 @@ fun PhoneApp(
                             subtitleStyle = subtitleStylePrefs,
                             danmaku = danmakuPrefs,
                             discover = discoverPrefs,
-                            onAddSource = { addingSource = true },
+                            onAddSource = { addPickerOpen = true },
                             onReconnect = { scope.launch { repo.reconnect(it) } },
                             // 设置页里那个旧列表的删除也走同一套二次确认。
                             onRemoveSource = { deletingSource = it },
@@ -271,7 +283,7 @@ fun PhoneApp(
                         },
                         onAddSource = {
                             switchingSource = false
-                            addingSource = true
+                            addPickerOpen = true
                         },
                         onDismiss = { switchingSource = false },
                     )
@@ -281,21 +293,42 @@ fun PhoneApp(
                     val initial = editingSource
                     AddSourceSheet(
                         initial = initial,
+                        presetKind = addingKind,
                         initialCollage = initial?.let { repo.libraryCollagePrefs[it.id] }
                             ?: com.dvplayer.ui.phone.data.LibraryCollageOptions(),
                         onDismiss = {
                             addingSource = false
+                            addingKind = null
                             editingSource = null
                         },
                         onConfirm = { config, collage ->
                             val wasEditing = initial != null
                             addingSource = false
+                            addingKind = null
                             editingSource = null
                             repo.addSource(config, collage)
                             // 编辑就只重连这一条（顺带把新密码 / 新地址用上），
                             // 新增才整体重连——都是一次登录，差别只是别把别的源也重来一遍。
                             scope.launch {
                                 if (wasEditing) repo.reconnect(config.id) else repo.connect()
+                            }
+                        },
+                    )
+                }
+
+                if (addPickerOpen) {
+                    AddSourceKindDialog(
+                        onDismiss = { addPickerOpen = false },
+                        onPick = { kind ->
+                            addPickerOpen = false
+                            if (kind == "iptv") {
+                                // 直播表单在 IptvScreen 里，切过去后由它展开。
+                                iptvAddOpen = true
+                                tab = 1
+                            } else {
+                                addingKind = SourceKindCatalog.normalize(kind)
+                                addingSource = true
+                                tab = 0
                             }
                         },
                     )

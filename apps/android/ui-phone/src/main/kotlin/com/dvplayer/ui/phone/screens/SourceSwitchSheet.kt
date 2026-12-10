@@ -309,7 +309,7 @@ fun SourceSwitchSheet(
 
                     item {
                         Text(
-                            "＋ 添加媒体源",
+                            "＋ 添加",
                             style = DvType.Micro,
                             color = p.accentInk,
                             modifier = Modifier

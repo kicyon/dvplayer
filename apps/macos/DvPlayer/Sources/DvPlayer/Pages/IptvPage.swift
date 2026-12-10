@@ -93,6 +93,12 @@ struct IptvPage: View {
             }
         }
         .task(id: reloadKey) { await loadChannels() }
+        // 弹框选了直播：页面切过来后直接展开订阅表单。
+        .task(id: state.addRequest?.id) {
+            guard let request = state.addRequest, request.kind == "iptv" else { return }
+            state.addRequest = nil
+            beginAdd()
+        }
         .sheet(item: $editing) { sub in
             IptvEditSheet(subscription: sub) { saved, refresh in
                 Task {
@@ -133,7 +139,7 @@ struct IptvPage: View {
                 globalEpgOpen = true
             }
             .buttonStyle(SecondaryButtonStyle())
-            Button("添加订阅") { beginAdd() }
+            Button("添加") { state.addPickerOpen = true }
                 .buttonStyle(IptvAccentButtonStyle())
         }
     }
@@ -149,7 +155,7 @@ struct IptvPage: View {
             Text("支持 M3U / M3U8 与 TXT（分组用 ,#genre#）")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Theme.faint)
-            Button("添加订阅") { beginAdd() }
+            Button("添加") { state.addPickerOpen = true }
                 .buttonStyle(IptvAccentButtonStyle())
                 .padding(.top, 6)
         }

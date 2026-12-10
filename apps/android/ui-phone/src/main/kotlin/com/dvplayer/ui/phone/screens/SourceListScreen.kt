@@ -335,7 +335,7 @@ private fun LibraryToolbar(
             .padding(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ToolbarButton(DvGlyph.Plus, "添加媒体源", onAdd)
+        ToolbarButton(DvGlyph.Plus, "添加", onAdd)
         ToolbarButton(DvGlyph.Refresh, "重新连接", onRefresh, spinning = connecting)
         Box(
             Modifier
@@ -1001,7 +1001,7 @@ private fun EmptySourceHint(onAddSource: () -> Unit, modifier: Modifier = Modifi
         Spacer(Modifier.height(10.dp))
         Text("还没有媒体源", style = DvType.SectionTitle, color = p.text)
         Text(
-            "添加 Emby、Jellyfin、FnOS 或本地目录，\n源里的电影和剧集会按库列出来。",
+            "添加飞牛影视、Emby、Jellyfin、Plex 或本地文件夹，\n源里的电影和剧集会按库列出来。",
             style = DvType.Caption,
             color = p.faint,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -1009,7 +1009,7 @@ private fun EmptySourceHint(onAddSource: () -> Unit, modifier: Modifier = Modifi
         )
         Spacer(Modifier.height(12.dp))
         Row {
-            PrimaryButton("添加媒体源", onAddSource, glyph = DvGlyph.Plus)
+            PrimaryButton("添加", onAddSource, glyph = DvGlyph.Plus)
         }
     }
 }

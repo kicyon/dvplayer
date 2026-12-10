@@ -1,0 +1,57 @@
+package com.dvplayer.ui.phone.data
+
+/** 「添加」弹框里的类型分组；顺序就是界面上的顺序。 */
+enum class SourceKindGroup(val title: String) {
+    Storage("网盘与 NAS"),
+    Media("媒体服务器"),
+    Live("直播"),
+}
+
+/** 可添加的一种源。`id` 与核心适配器 / SourceConfig.kind 一致。 */
+data class SourceKindEntry(
+    val id: String,
+    val label: String,
+    val group: SourceKindGroup,
+)
+
+/**
+ * 统一「添加」弹框的类型注册表（和 macOS `SourceKindCatalog`、Windows
+ * `SourceKindCatalog` 同一份 id、顺序、分组与文案）。
+ *
+ * 以后接 115 / 夸克 / WebDAV / SMB：在 [entries] 里加一行，分到
+ * [SourceKindGroup.Storage]；未实现的类型不要放进来占位。
+ */
+object SourceKindCatalog {
+    val entries: List<SourceKindEntry> = listOf(
+        SourceKindEntry(id = "local", label = "本地文件夹", group = SourceKindGroup.Storage),
+        SourceKindEntry(id = "fnos", label = "飞牛影视", group = SourceKindGroup.Media),
+        SourceKindEntry(id = "emby", label = "Emby", group = SourceKindGroup.Media),
+        SourceKindEntry(id = "jellyfin", label = "Jellyfin", group = SourceKindGroup.Media),
+        SourceKindEntry(id = "plex", label = "Plex", group = SourceKindGroup.Media),
+        SourceKindEntry(id = "iptv", label = "IPTV", group = SourceKindGroup.Live),
+    )
+
+    fun entries(group: SourceKindGroup): List<SourceKindEntry> =
+        entries.filter { it.group == group }
+
+    /** 有内容的组，按固定顺序。 */
+    val groups: List<Pair<SourceKindGroup, List<SourceKindEntry>>> =
+        SourceKindGroup.entries.mapNotNull { group ->
+            entries(group).takeIf { it.isNotEmpty() }?.let { group to it }
+        }
+
+    fun entry(kind: String): SourceKindEntry? {
+        val normalized = if (kind.equals("feiniu", true)) "fnos" else kind.lowercase()
+        return entries.firstOrNull { it.id == normalized }
+    }
+
+    /** 内部别名归一到注册表 id（`feiniu` → `fnos`）；未知类型兜底到飞牛影视。 */
+    fun normalize(kind: String): String = entry(kind)?.id ?: "fnos"
+
+    /**
+     * 保存时用的类型：编辑已有源沿用原类型（含旧别名），新增才用刚选的类型。
+     * 表单已经不再显示类型切换，这是状态被绕过时的最后一道保护。
+     */
+    fun formKind(originalKind: String?, selected: String): String =
+        originalKind?.takeIf { it.isNotBlank() } ?: normalize(selected)
+}
