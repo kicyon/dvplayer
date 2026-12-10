@@ -3,8 +3,10 @@ name: Android
 # Android / Android TV 的 CI（M2）。
 #
 # 三个 job：
-#   unit-test —— 纯 JVM 单测（路由顺序、帧率匹配、DV 探测、桥接 Range、Sup 切分）。
-#                不需要 native，几分钟出结果，每个 PR 都跑。
+#   unit-test —— 纯 JVM 单测（路由顺序、帧率匹配、DV 探测、桥接 Range、Sup 切分、
+#                17 款封面风格的渲染回归）。不需要 native，也不需要模拟器：
+#                渲染回归用 Robolectric 在 JVM 上真跑 android.graphics。
+#                几分钟出结果，每个 PR 都跑。
 #   apk       —— 装 NDK、还原 libmpv 缓存、编两个壳的 debug APK，并校验
 #                16KB 页对齐（M2 头号风险：libmpv.so 必须是 0x4000 对齐）。
 #                打 android-* 标签时不跑（标签只出发版包）。
@@ -72,6 +74,9 @@ jobs:
       - name: 安装 SDK 平台
         run: sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
 
+      # :ui-phone 的渲染回归（LibraryCollageRenderTest）走 Robolectric，首次
+      # 运行会下载 android-all jar（约 190MB，落在 runner 的 ~/.m2）；CI 不设
+      # 镜像、直连官方仓库（见文件顶部 env）。
       - name: 纯 JVM 单测
         working-directory: apps/android
         run: |

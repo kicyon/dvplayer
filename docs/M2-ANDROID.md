@@ -1310,7 +1310,7 @@ Android 的纯函数，`ImageDecodeTest` 3 条覆盖「取能覆盖显示宽度�
 | `:player` | 路由顺序（非本地 → 原盘 → DV → HDR10+）、帧率匹配（整数倍 / 25p / 23.976）、DV 配置记录解析、续播与回退、切内核 |
 | `:core` | HTTP Range 解析（后缀 / 越界 / 416）、凭据作用域与脱敏 |
 | `:player-media3` | `.sup` 分段切分（90kHz→us、截断段、垃圾字节） |
-| `:ui-phone` | 音轨 / 字幕标签、源地址解析、更新检查（挑版本、挑 ABI、比版本号）、更新对话框的正文行解析 |
+| `:ui-phone` | 音轨 / 字幕标签、源地址解析、更新检查（挑版本、挑 ABI、比版本号）、更新对话框的正文行解析；17 款封面风格的渲染回归（Robolectric） |
 
 ```bash
 ./gradlew :player:testDebugUnitTest :core:testDebugUnitTest \
@@ -1322,6 +1322,11 @@ Android 的纯函数，`ImageDecodeTest` 3 条覆盖「取能覆盖显示宽度�
 - `RoutingPolicy`：判定顺序与 `EngineRouter` 的平台探测分开。
 - `parseByteRange(header, size)`：桥接的 Range 解析独立成 `ByteRange`。
 - `SupSections.split`：`.sup` 只做字节切分，不构造 `Cue`。
+
+`:ui-phone` 的渲染回归（`LibraryCollageRenderTest`，17 款封面风格 × 素材量
+smoke + 取色通道断言）原为 androidTest，需要设备、进不了 CI；现用 Robolectric
+在 JVM 上真跑 `android.graphics`（native runtime），随 `testDebugUnitTest`
+进 CI。固定模拟 SDK 35（模拟 36+ 需要 Java 21，本项目是 JDK 17）。
 
 **CI**（`.github/workflows/android.yml`）：
 

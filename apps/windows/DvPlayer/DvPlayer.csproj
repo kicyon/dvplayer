@@ -86,6 +86,10 @@
           CopyToPublishDirectory="PreserveNewest" />
     <None Include="..\..\..\assets\fonts\OFL.txt" Link="Assets\Fonts\OFL.txt"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- MIT 署名（CoverMaker 布局算法转写实现）：link 仓库根同一份文件，不另存副本；
+         随输出目录与发布目录走，Inno 安装版整包 payload，自动带上。 -->
+    <None Include="..\..\..\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- Plex 关闭海报墙后的统一回退图：随输出/发布目录一起走。
          与 macOS 打包用同一份（assets/branding），link 进来，不重复存 1.17MB 图片。 -->
     <Content Include="..\..\..\assets\branding\plex-library-fallback.png"

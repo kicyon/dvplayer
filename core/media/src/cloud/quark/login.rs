@@ -19,6 +19,7 @@ use reqwest::header::LOCATION;
 use serde::Serialize;
 use serde_json::{json, Value};
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::{auth_error, looks_like_risk, provider_changed, risk_error, Credential, Quark};
 use crate::cloud::{
@@ -113,11 +114,15 @@ impl LoginSession {
 }
 
 /// 核心侧登录会话状态；`Debug` 不打印 Cookie / token / ticket。
+///
+/// 评审 #13：token / request_id / service_ticket 用 `Zeroizing` 包装
+/// （与 sync 侧入参的 zeroize 惯例一致），Drop 时清零——此前只有 `Credential`
+/// 的值清零，这三个明文副本与 `cookie_snapshot` 的临时副本会残留。
 pub(crate) struct LoginState {
-    pub(crate) token: String,
-    pub(crate) request_id: String,
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) request_id: Zeroizing<String>,
     pub(crate) cookies: Credential,
-    pub(crate) service_ticket: Option<String>,
+    pub(crate) service_ticket: Option<Zeroizing<String>>,
     pub(crate) scanned: bool,
     pub(crate) created: Instant,
 }
@@ -158,8 +163,8 @@ impl Quark {
         let scan_url = build_scan_url(&token);
         let ttl = self.http.options.login_session_ttl;
         let state = LoginState {
-            token,
-            request_id,
+            token: Zeroizing::new(token),
+            request_id: Zeroizing::new(request_id),
             cookies,
             service_ticket: None,
             scanned: false,
@@ -242,14 +247,11 @@ impl Quark {
         }
 
         // 回退：能列出根目录就说明 Cookie 仍然有效。
+        // 评审 #7：列出成功即视为已登录；凭据缺 `__uid`/`b-user-id` 等账号
+        // 字段时账号字段降级为空——列表接口刚刚成功，不能再报「账号接口与
+        // 列表接口都不可用」。
         self.list_dir("0", 1, 1, super::QuarkSort::UpdatedAt, false, super::EntryFilter::All)?;
         let user_id = self.credential_user_id().unwrap_or_default();
-        if user_id.is_empty() {
-            return Err(CloudError::new(
-                CloudErrorKind::InvalidResponse,
-                "夸克登录态校验失败（账号接口与列表接口都不可用）",
-            ));
-        }
         Ok(LoginAccount {
             user_name: user_id.clone(),
             user_id,
@@ -266,8 +268,8 @@ impl Quark {
         let query = vec![
             ("client_id", "532".to_owned()),
             ("v", "1.2".to_owned()),
-            ("token", state.token.clone()),
-            ("request_id", state.request_id.clone()),
+            ("token", state.token.to_string()),
+            ("request_id", state.request_id.to_string()),
         ];
         let value = self.login_json(&url, &query, &mut state.cookies)?;
         let status = json_i64(value.get("status")).unwrap_or(0);
@@ -281,7 +283,7 @@ impl Quark {
                     .and_then(|value| json_scalar(Some(value)))
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| provider_changed("夸克扫码成功但未返回 service_ticket"))?;
-                state.service_ticket = Some(ticket);
+                state.service_ticket = Some(Zeroizing::new(ticket));
                 confirmed_state()
             }
             QR_WAITING => QrState {
@@ -752,6 +754,10 @@ mod tests {
         let session = client.start_qr().unwrap();
         std::thread::sleep(Duration::from_millis(10));
         assert_eq!(client.poll_qr(&session.session).unwrap().status, QrStatus::Expired);
+        // 评审 #12 分诊记录：TTL 过期的会话在 poll 时即被主动删除
+        // （take_session_state 先移除、过期分支不回填），session_count
+        // 直接钉住；后面的 exchange INVALID_ARGUMENT 是同一事实的间接证据。
+        assert_eq!(client.session_count(), 0);
         assert_eq!(
             client.exchange_qr(&session.session).unwrap_err().code(),
             "INVALID_ARGUMENT"
@@ -819,13 +825,13 @@ mod tests {
         let client = Quark::anonymous(opts).unwrap();
         // 直接塞入一个已确认的会话，模拟上一轮 qr_poll。
         let state = LoginState {
-            token: "token".to_owned(),
-            request_id: "req".to_owned(),
+            token: Zeroizing::new("token".to_owned()),
+            request_id: Zeroizing::new("req".to_owned()),
             cookies: Credential::from_session_fields(vec![(
                 "_UP_SESSION".to_owned(),
                 "pending".to_owned(),
             )]),
-            service_ticket: Some("ticket-one".to_owned()),
+            service_ticket: Some(Zeroizing::new("ticket-one".to_owned())),
             scanned: true,
             created: Instant::now(),
         };
@@ -856,8 +862,8 @@ mod tests {
         ]);
         let client = client(&server);
         let state = LoginState {
-            token: "token".to_owned(),
-            request_id: "req".to_owned(),
+            token: Zeroizing::new("token".to_owned()),
+            request_id: Zeroizing::new("req".to_owned()),
             cookies: Credential::empty(),
             service_ticket: None,
             scanned: false,
@@ -870,10 +876,10 @@ mod tests {
         );
 
         let state = LoginState {
-            token: "token".to_owned(),
-            request_id: "req".to_owned(),
+            token: Zeroizing::new("token".to_owned()),
+            request_id: Zeroizing::new("req".to_owned()),
             cookies: Credential::empty(),
-            service_ticket: Some("ticket".to_owned()),
+            service_ticket: Some(Zeroizing::new("ticket".to_owned())),
             scanned: true,
             created: Instant::now(),
         };
@@ -920,6 +926,29 @@ mod tests {
         assert_eq!(account.user_id, "777");
         assert_eq!(server.requests().len(), 2);
         assert!(server.requests()[1].path.contains("_size=1"));
+    }
+
+    #[test]
+    fn check_login_fallback_accepts_cookie_without_account_fields() {
+        // 评审 #7：列出成功即视为已登录。合法 Cookie 缺 `__uid`/`b-user-id`
+        // 时不得判校验失败，也不能在列表接口刚成功时报「账号接口与列表接口
+        // 都不可用」；账号字段降级为空。
+        let server = MockServer::start(vec![
+            Reply::json(200, r#"{"unexpected":"shape"}"#),
+            Reply::json(
+                200,
+                r#"{"status":200,"code":0,"data":{"list":[]},"metadata":{"_total":0}}"#,
+            ),
+        ]);
+        let client = Quark::with_credential(
+            Credential::parse("__puus=without-account-fields").unwrap(),
+            options(&server),
+        )
+        .unwrap();
+        let account = client.check_login().unwrap();
+        assert!(account.user_id.is_empty());
+        assert!(account.user_name.is_empty());
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]
@@ -980,10 +1009,10 @@ mod tests {
         )]);
         let client = client(&server);
         let state = LoginState {
-            token: "token".to_owned(),
-            request_id: "req".to_owned(),
+            token: Zeroizing::new("token".to_owned()),
+            request_id: Zeroizing::new("req".to_owned()),
             cookies: Credential::empty(),
-            service_ticket: Some("ticket".to_owned()),
+            service_ticket: Some(Zeroizing::new("ticket".to_owned())),
             scanned: true,
             created: Instant::now(),
         };
@@ -1007,10 +1036,10 @@ mod tests {
         ]);
         let client = client(&server);
         let state = LoginState {
-            token: "token".to_owned(),
-            request_id: "req".to_owned(),
+            token: Zeroizing::new("token".to_owned()),
+            request_id: Zeroizing::new("req".to_owned()),
             cookies: Credential::empty(),
-            service_ticket: Some("ticket".to_owned()),
+            service_ticket: Some(Zeroizing::new("ticket".to_owned())),
             scanned: true,
             created: Instant::now(),
         };
@@ -1060,6 +1089,27 @@ mod tests {
         assert!(!text.contains("su.quark.cn"));
         assert!(!text.contains("SESS-SECRET-1"));
         assert!(text.contains("expires_in_seconds"));
+    }
+
+    #[test]
+    fn login_state_debug_never_prints_secrets() {
+        // 评审 #13：token / request_id / service_ticket 用 Zeroizing 包装、
+        // cookie_snapshot 的临时副本同口径清零；Debug 契约保持不输出任何
+        // 明文（对齐 Credential / QrSession 的脱敏约定）。
+        let state = LoginState {
+            token: Zeroizing::new("TOKEN-SECRET".to_owned()),
+            request_id: Zeroizing::new("REQ-SECRET".to_owned()),
+            cookies: Credential::parse("__puus=COOKIE-SECRET").unwrap(),
+            service_ticket: Some(Zeroizing::new("TICKET-SECRET".to_owned())),
+            scanned: true,
+            created: Instant::now(),
+        };
+        let text = format!("{state:?}");
+        assert!(!text.contains("TOKEN-SECRET"));
+        assert!(!text.contains("REQ-SECRET"));
+        assert!(!text.contains("TICKET-SECRET"));
+        assert!(!text.contains("COOKIE-SECRET"));
+        assert!(text.contains("cookie_fields"));
     }
 
 }

@@ -17,6 +17,20 @@ use crate::cloud::{json_scalar, json_str, now_secs, CloudError, CloudErrorKind, 
 
 const AUTH_COOKIES: [&str; 3] = ["__pus", "__puus", "ctoken"];
 
+/// 单个 Cookie 键或值的字节长度上限（评审 #11：此前键值长度无界）。
+///
+/// 口径：Cookie 键值最终以 HTTP 头发出，取仓内 iptv 自定义头值同款
+/// 4096 字节上限（`iptv/mod.rs` 的 `custom_headers`），也与 RFC 6265
+/// §6.1 的单 Cookie 4096 字节标准一致；该值远大于夸克真实会话值的量级
+/// （id 类 512/128 字节口径对不透明会话值过紧，不采用），合法 Cookie
+/// 不会误伤。超限条目按非法键同样的既有口径跳过；全部被跳过时由
+/// [`Credential::parse`] 的既有校验失败兜底，不新造错误类型。
+const MAX_COOKIE_FIELD_BYTES: usize = 4096;
+
+fn field_within_limit(key: &str, value: &str) -> bool {
+    key.len() <= MAX_COOKIE_FIELD_BYTES && value.len() <= MAX_COOKIE_FIELD_BYTES
+}
+
 /// 夸克凭据（完整 Cookie）。
 ///
 /// - 值在 Drop 时清零；
@@ -147,6 +161,10 @@ impl Credential {
                 .retain(|(key, _)| !key.eq_ignore_ascii_case(name));
             return self.fields.len() != before;
         }
+        // 评审 #11：响应轮换来的键值同样受长度上限约束；超限跳过。
+        if !field_within_limit(name, &value) {
+            return false;
+        }
         if let Some((_, existing)) = self
             .fields
             .iter_mut()
@@ -203,6 +221,9 @@ fn normalize_fields(fields: Vec<(String, String)>) -> Vec<(String, String)> {
             continue;
         }
         let value = value.trim();
+        if !field_within_limit(key, value) {
+            continue;
+        }
         if let Some((_, existing)) = out.iter_mut().find(|(name, _)| name == key) {
             *existing = value.to_owned();
         } else {
@@ -396,7 +417,7 @@ fn line_strip_prefix(fields: &mut Vec<(String, String)>, line: &str) {
 fn push_pair(fields: &mut Vec<(String, String)>, key: &str, value: &str) {
     let key = key.trim();
     let value = unquote(value.trim());
-    if key.is_empty() || bad_key(key) {
+    if key.is_empty() || bad_key(key) || !field_within_limit(key, &value) {
         return;
     }
     if let Some((_, existing)) = fields.iter_mut().find(|(name, _)| name == key) {
@@ -664,5 +685,42 @@ mod tests {
                 .into_iter(),
         );
         assert_eq!(credential.cookie_header(), "__puus=new; ctoken=two");
+    }
+
+    #[test]
+    fn oversized_cookie_fields_are_skipped() {
+        // 评审 #11：键值长度上限。超限条目按非法键的既有口径跳过；
+        // 全部超限时由 Credential::parse 的既有校验失败兜底，不新造错误类型。
+        let oversized = "x".repeat(MAX_COOKIE_FIELD_BYTES + 1);
+        let fields = parse_cookie_string(&format!("__puus={oversized}; ctoken=two"));
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0], ("ctoken".to_owned(), "two".to_owned()));
+
+        // 恰好到上限的保留。
+        let edge = "x".repeat(MAX_COOKIE_FIELD_BYTES);
+        let fields = parse_cookie_string(&format!("__puus={edge}"));
+        assert_eq!(fields.len(), 1);
+
+        // 超限的键同样跳过。
+        let fields = parse_cookie_string(&format!("{oversized}=v; ctoken=two"));
+        assert_eq!(fields.len(), 1);
+
+        let error = Credential::parse(&format!("__puus={oversized}")).unwrap_err();
+        assert_eq!(error.kind(), CloudErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn oversized_set_cookie_merge_is_skipped() {
+        // 评审 #11：响应 Set-Cookie 合并同口径受限；超限条目跳过
+        // （返回无变化），既有字段不被覆盖。
+        let oversized = "x".repeat(MAX_COOKIE_FIELD_BYTES + 1);
+        let mut credential = Credential::parse("__puus=old; __pus=keep").unwrap();
+        assert!(!credential.merge_set_cookie_values(
+            [format!("__pus={oversized}; Path=/").as_str()].into_iter()
+        ));
+        assert!(!credential.merge_set_cookie_values(
+            [format!("{oversized}=v; Path=/").as_str()].into_iter()
+        ));
+        assert_eq!(credential.cookie_header(), "__puus=old; __pus=keep");
     }
 }

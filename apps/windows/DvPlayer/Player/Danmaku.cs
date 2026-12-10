@@ -99,7 +99,7 @@ public sealed class DanmakuService
     private async Task<string> GetAsync(string url, string path, string appId, string appSecret,
         CancellationToken token, long limit)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        using var request = CreateGetRequest(url);
         foreach (var (key, value) in Headers(path, appId, appSecret))
         {
             request.Headers.TryAddWithoutValidation(key, value);
@@ -130,7 +130,28 @@ public sealed class DanmakuService
             throw new DanmakuException("弹幕接口返回过大");
         }
 
-        return Encoding.UTF8.GetString(bytes);
+        // 有些服务器 / 代理会在响应前带 UTF-8 BOM：U+FEFF 不算空白字符，
+        // TrimStart() 去不掉，嗅探 StartsWith("{", Ordinal) 会失败退到 XML
+        // 解析，弹幕变 0 条。先剥掉 BOM 再交给解析。
+        return Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
+    }
+
+    /// <summary>
+    /// 构造 GET 请求。畸形源地址（主机 / 端口非法）在底层抛的
+    /// <see cref="UriFormatException"/> 等异常，消息里可能带着完整 URL——
+    /// 自定义源的 token 就在 URL 里，会被 toast / player.log 原样带出去。
+    /// 单捕成通用文案，token 不进日志。
+    /// </summary>
+    private static HttpRequestMessage CreateGetRequest(string url)
+    {
+        try
+        {
+            return new HttpRequestMessage(HttpMethod.Get, url);
+        }
+        catch (Exception ex) when (ex is UriFormatException or InvalidOperationException)
+        {
+            throw new DanmakuException("弹幕源地址无效");
+        }
     }
 
     /// <summary>
@@ -342,6 +363,11 @@ public sealed class DanmakuService
         catch (OperationCanceledException)
         {
             return "连接超时";
+        }
+        catch (Exception ex) when (ex is UriFormatException or InvalidOperationException)
+        {
+            // 畸形地址的底层异常消息可能带着 URL（含 token）；给通用文案。
+            return "地址无效";
         }
         catch (Exception ex)
         {

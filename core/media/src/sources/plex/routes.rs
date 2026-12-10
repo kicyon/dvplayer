@@ -209,17 +209,25 @@ impl Routes {
     }
 
     pub(crate) fn get(&self, path: &str, parameters: &[(&str, String)]) -> Result<Value, ApiError> {
+        self.get_with_timeout(path, parameters, None)
+    }
+
+    /// 同 [`get`](Self::get)，但给每个 HTTP 请求一个显式超时预算（如库统计的
+    /// `stats::FETCH_TIMEOUT`）；线路失败后的回退请求用同一预算。`None` 保持
+    /// 客户端默认（15s）。预算是每请求的，不是整次调用的总预算——与其它源
+    /// `send_with_timeout` 的口径一致。
+    pub(crate) fn get_with_timeout(&self, path: &str, parameters: &[(&str, String)], timeout: Option<Duration>) -> Result<Value, ApiError> {
         let generation = self.generation()?;
         let first = self.pick(false)?;
         self.ensure_generation(generation)?;
-        let response = match self.request(&first, path, parameters) {
+        let response = match self.request_with_timeout(&first, path, parameters, timeout) {
             Ok(value) => Ok(value),
             Err(failure @ (Failure::Unreachable | Failure::Tls)) => {
                 self.ensure_generation(generation)?;
                 self.remember_failure(&first, failure)?;
                 let second = self.choose(false, Some(&first.id), |route, remaining| self.probe_identity(route, remaining))?;
                 self.ensure_generation(generation)?;
-                self.request(&second, path, parameters).map_err(Failure::into_error)
+                self.request_with_timeout(&second, path, parameters, timeout).map_err(Failure::into_error)
             }
             Err(error) => Err(error.into_error()),
         };
@@ -238,7 +246,7 @@ impl Routes {
         let generation = self.generation()?;
         let route = self.pick(false)?;
         self.ensure_generation(generation)?;
-        let response = self.send(&route, reqwest::Method::POST, "/:/timeline", parameters, None)
+        let response = self.send(&route, reqwest::Method::POST, "/:/timeline", parameters, None, None)
             .map_err(Failure::into_error)?;
         self.ensure_generation(generation)?;
         validate_status(&response).map_err(Failure::into_error)
@@ -255,17 +263,21 @@ impl Routes {
                 return Err(Failure::Cancelled.into_error());
             }
         }
-        let response = self.send(route,reqwest::Method::POST,"/:/timeline",parameters,Some(session_identifier))
+        let response = self.send(route,reqwest::Method::POST,"/:/timeline",parameters,Some(session_identifier),None)
             .map_err(Failure::into_error)?;
         validate_status(&response).map_err(Failure::into_error)
     }
 
     fn request(&self, route: &Candidate, path: &str, parameters: &[(&str, String)]) -> Result<Value, Failure> {
-        read_json(self.send(route,reqwest::Method::GET,path,parameters,None)?)
+        self.request_with_timeout(route, path, parameters, None)
+    }
+
+    fn request_with_timeout(&self, route: &Candidate, path: &str, parameters: &[(&str, String)], timeout: Option<Duration>) -> Result<Value, Failure> {
+        read_json(self.send(route,reqwest::Method::GET,path,parameters,None,timeout)?)
     }
 
     fn send(&self, route: &Candidate, method: reqwest::Method, path: &str, parameters: &[(&str, String)],
-        session: Option<&str>,
+        session: Option<&str>, timeout: Option<Duration>,
     ) -> Result<Response, Failure> {
         let mut url = route.endpoint(path).map_err(|_| Failure::Invalid)?;
         // Values include user-entered search text. Encode them as query values;
@@ -282,6 +294,8 @@ impl Routes {
         let request = if let Some(session) = session {
             request.timeout(PER_ROUTE).header("X-Plex-Session-Identifier",session)
         } else { request };
+        // 显式预算（如统计刷新的 8s）覆盖客户端默认；没给预算时保持原行为。
+        let request = if let Some(timeout) = timeout { request.timeout(timeout) } else { request };
         request.send().map_err(|err| network(&err, route.secure()))
     }
 

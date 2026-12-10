@@ -18,6 +18,7 @@
 //! 下发的 Cookie（如有）。
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use reqwest::blocking::Response;
 use reqwest::header::SET_COOKIE;
@@ -114,7 +115,10 @@ pub struct DirPage {
 }
 
 /// 播放直链 + 必须随请求发送的头部。
-#[derive(Clone, Debug, Serialize)]
+///
+/// 自定义 `Debug`：`headers` 里有播放 Cookie，`url` 的 query 是播放签名，
+/// 两者都不能进日志（与 quark 的 `PlayLink` 同口径）。
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayLink {
     pub url: String,
@@ -123,6 +127,25 @@ pub struct PlayLink {
     pub expires_in_seconds: Option<u64>,
     /// 115 返回的文件大小（字节），用于界面提示，不参与鉴权。
     pub file_size: Option<u64>,
+}
+
+impl fmt::Debug for PlayLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let host = Url::parse(&self.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned));
+        let header_names: Vec<&str> = self
+            .headers
+            .iter()
+            .map(|header| header.name.as_str())
+            .collect();
+        f.debug_struct("PlayLink")
+            .field("host", &host)
+            .field("headers", &header_names)
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .field("file_size", &self.file_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl P115 {
@@ -305,7 +328,8 @@ fn parse_dir_page(
         Some(Value::Null) | None => &[],
         _ => return Err(provider_changed("115 列表响应 data 不是数组")),
     };
-    let total = json_u64(map.get("count")).unwrap_or(items.len() as u64);
+    let count = json_u64(map.get("count"));
+    let total = count.unwrap_or(items.len() as u64);
     let response_offset = json_u64(map.get("offset")).unwrap_or(offset);
     let page_limit = json_u64(map.get("limit"))
         .and_then(|value| u32::try_from(value).ok())
@@ -322,13 +346,21 @@ fn parse_dir_page(
         })
         .collect();
     let next_offset = response_offset.saturating_add(raw_count);
+    // 115 现状必返 `count`，缺失只是防御缺口：旧逻辑回退 `total = 本页条数`，
+    // 满页也会判定 `has_more = false`，`list_all` 会在第一页 500 条处静默截断。
+    // 这里不满页即终止、满页保守地当作「可能还有」，下一页返回短页自然收敛；
+    // `count` 在时语义与原来完全一致（含 `filter` 只影响 `entries` 不影响翻页）。
+    let has_more = match count {
+        Some(_) => next_offset < total,
+        None => raw_count >= u64::from(page_limit),
+    };
     Ok(DirPage {
         total,
         offset: response_offset,
         limit: page_limit,
         entries,
         next_offset,
-        has_more: next_offset < total,
+        has_more,
     })
 }
 
@@ -574,6 +606,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_count_uses_full_page_heuristic() {
+        // 防御缺口：115 现状必返 `count`；缺失时满页保守当作「可能还有更多」
+        // （`list_all` 不再在第一页 500 条处静默截断），短页即终止。
+        // `count` 在时语义不变（既有测试覆盖）。
+        let items = |count: usize| -> String {
+            (0..count)
+                .map(|index| format!(r#"{{"fid":"{index}","cid":"11","n":"f{index}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let full = format!(r#"{{"state":true,"offset":0,"limit":3,"data":[{}]}}"#, items(3));
+        let server = MockServer::start(vec![Reply::json(200, &full)]);
+        let page = client(&server)
+            .list_dir("11", 0, 3, P115Sort::UpdateTime, false, EntryFilter::All)
+            .unwrap();
+        assert!(page.has_more, "count 缺失的满页应视为可能还有更多");
+        assert_eq!(page.total, 3);
+        assert_eq!(page.next_offset, 3);
+
+        let short = format!(r#"{{"state":true,"offset":0,"limit":3,"data":[{}]}}"#, items(2));
+        let server = MockServer::start(vec![Reply::json(200, &short)]);
+        let page = client(&server)
+            .list_dir("11", 0, 3, P115Sort::UpdateTime, false, EntryFilter::All)
+            .unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.total, 2);
+
+        // list_all 端到端：count 缺失时翻到短页为止，不再静默截断。
+        // 旧逻辑这里只会返回第一页的 3 条。
+        let server = MockServer::start(vec![
+            Reply::json(
+                200,
+                &format!(r#"{{"state":true,"offset":0,"limit":3,"data":[{}]}}"#, items(3)),
+            ),
+            Reply::json(
+                200,
+                &format!(r#"{{"state":true,"offset":3,"limit":3,"data":[{}]}}"#, items(1)),
+            ),
+        ]);
+        let entries = client(&server).list_all("11", EntryFilter::All).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
     fn sort_and_filter_names_map_to_query_values() {
         for (sort, expected) in [
             (P115Sort::UpdateTime, "user_ptime"),
@@ -789,6 +866,29 @@ mod tests {
         assert!(cookie.contains("download_token=def"));
         assert!(!cookie.contains("SEID"));
         assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn play_link_debug_redacts_cookie_and_signature() {
+        // `{:?}` 不得泄露播放 Cookie 与直链 query 里的签名（对齐 quark 的
+        // 手写 Debug 口径）：只允许 host 与头名进日志。派生 Debug 会把
+        // headers 里的 Cookie 原样打印，此测试在修复前应失败。
+        let link = PlayLink {
+            url: "https://cdnfhnfile.115.com/f.mp4?t=2&sign=SUPERSECRET".into(),
+            headers: play_headers("UA-TEST", Some("acw_tc=SUPERSECRET; CID=cookievalue")),
+            expires_in_seconds: None,
+            file_size: Some(42),
+        };
+        let printed = format!("{link:?}");
+        println!("PlayLink Debug 输出：{printed}");
+        assert!(!printed.contains("SUPERSECRET"));
+        assert!(!printed.contains("cookievalue"));
+        assert!(!printed.contains("acw_tc"));
+        assert!(!printed.contains("f.mp4"));
+        // host 与头名允许出现，方便排查。
+        assert!(printed.contains("cdnfhnfile.115.com"));
+        assert!(printed.contains("Cookie"));
+        assert!(printed.contains("User-Agent"));
     }
 
     #[test]

@@ -263,6 +263,10 @@ fun DanmakuSettingsSection(prefs: DanmakuPrefs) {
                             val source = DanmakuSource(sourceName, sourceUrl).normalized()
                             when {
                                 source == null -> sourceError = "名称不能为空，地址要以 http(s):// 开头"
+                                // 判满提示：normalized() 会把超出的源静默截掉，
+                                // 先在这里挡住并说明（与另两端同一口径）。
+                                settings.customSources.size >= DanmakuSettings.MAX_SOURCES ->
+                                    sourceError = "最多添加 ${DanmakuSettings.MAX_SOURCES} 个自定义源"
                                 settings.customSources.any { it.url == source.url } ->
                                     sourceError = "这个地址已经加过了"
                                 else -> {

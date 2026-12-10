@@ -1,0 +1,58 @@
+# 第三方声明
+
+本仓库包含或改编了以下第三方作品。完整许可证文本随对应文件一起存放。
+
+## CoverMaker
+
+- 仓库：<https://github.com/jeffersoncgo/CoverMaker>
+- commit：`82fac08f6dbabde3abca75e503970f1b429365e6`
+- 许可证：MIT（Copyright © 2025 jeffersoncgo）
+- 使用方式：媒体库封面风格中的斜切条带、杂志拼贴、透视长廊、胶片画格、镜面倒影、三联画、拍立得、漫画分格、叠放卡片、蜂巢、环形排列、等距网格等布局算法，按 MIT 条款转写为 Swift / Kotlin / C# 实现。原始 MIT 文本如下。
+
+```text
+MIT License
+
+Copyright (c) 2025 jeffersoncgo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## 得意黑 Smiley Sans
+
+- 仓库：<https://github.com/atelier-anchor/smiley-sans>
+- 许可证：SIL Open Font License 1.1
+- 使用方式：仅用于媒体库封面标题。字体文件与许可证全文随各端资源一起发布：
+  - `assets/fonts/SmileySans-Oblique.otf`
+  - `assets/fonts/SmileySans-OFL.txt`
+  - Android：`apps/android/ui-phone/src/main/res/font/smiley_sans.otf`、
+    `apps/android/ui-phone/src/main/assets/licenses/SmileySans-OFL.txt`
+  - Windows：`apps/windows/DvPlayer/Assets/Fonts/SmileySans-Oblique.otf`、
+    `apps/windows/DvPlayer/Assets/Fonts/SmileySans-OFL.txt`
+
+## 仅参考、未复制代码的项目
+
+以下项目只用于研究构图、参数和视觉效果，没有把源码并入本仓库：
+
+- **MoviePilot-Plugins / MediaCoverGenerator**（GPL-3.0）：只参考经典风格的构图与配色思路，未复制 GPL 代码。
+- **emby-poster**：checkout 内没有 LICENSE 文件，只参考版式与参数。
+- **LibraryCoverStudio**：checkout 内没有 LICENSE 文件，只参考模板结构。
+
+## 字体说明
+
+封面标题使用得意黑；找不到字体或缺字时回退系统中文字体。普通 UI 字体不受影响。

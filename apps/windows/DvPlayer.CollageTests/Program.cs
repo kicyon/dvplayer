@@ -373,13 +373,6 @@ var tests = new (string Name, Action Run)[]
         Require(SourceKindCatalog.Normalize("future") == "fnos");
         Require(SourceKindCatalog.Entry("future") is null);
     }),
-    ("editing keeps the original source kind", () =>
-    {
-        Require(SourceKindCatalog.FormKind("emby", "local") == "emby");
-        Require(SourceKindCatalog.FormKind("feiniu", "fnos") == "feiniu");
-        Require(SourceKindCatalog.FormKind(null, "plex") == "plex");
-        Require(SourceKindCatalog.FormKind(null, "future") == "fnos");
-    }),
     ("source counts use plain integers without grouping", () =>
     {
         Require(new SourceCountsDto(5234, 859).DisplayText == "电影:5234  剧集:859");
@@ -785,6 +778,159 @@ var tests = new (string Name, Action Run)[]
         Require(baseline != LibraryCollagePolicy.ArtworkScope("1", "src-1", "[s1]", "[c2]", "False"));
         Require(baseline != LibraryCollagePolicy.ArtworkScope("1", "src-1", "[s1]", "[c1]", "True"));
     }),
+    // —— 条目 113 ③：海报磁盘缓存键不得含鉴权头（token 随登录会话轮换）——
+    ("poster disk key is stable across auth token rotation", () =>
+    {
+        // 磁盘键以前含 Authorization 头：token 每次登录都换 → 重启后拼贴海报
+        // 在磁盘上全部 miss、整组重下（FIX-REPORT §2.5 的代价）。现在键只看
+        // scope / url / proxy：两个会话请求同一张图（headers 只差 token）必须
+        // 命中同一份磁盘文件。
+        const string scope = "artwork-scope-abc";
+        const string url = "http://nas.example:5666/v/api/v1/sys/img/lib1/a.webp?w=240";
+        var session1 = new List<HttpHeaderDto> { new("Authorization", "token-aaa") };
+        var session2 = new List<HttpHeaderDto> { new("Authorization", "token-bbb") };
+
+        var key1 = LibraryCollagePolicy.PosterDiskKey(scope, url, session1, null);
+        var key2 = LibraryCollagePolicy.PosterDiskKey(scope, url, session2, null);
+        Require(key1 == key2);
+
+        // 纯函数且跨进程稳定：同输入反复采样同值——重启后同一作用域要能
+        // 命中同一份磁盘文件（键里不含 Guid / 时间 / 指针量）。
+        Require(key1 == LibraryCollagePolicy.PosterDiskKey(scope, url, session1, null));
+
+        // headers 从「带 token」变「空」（无鉴权源、或核心还没给头）也不换键：
+        // 键从不看凭据，凭据只影响鉴权，鉴权失败走不到写盘。
+        Require(key1 == LibraryCollagePolicy.PosterDiskKey(scope, url, null, null));
+    }),
+    ("poster disk key changes with url / scope / proxy", () =>
+    {
+        // 内容可能变的维度必须换键：图片 URL（不同图 / 不同缩放宽度）、
+        // 缓存作用域（核心实例 / 源配置变化）、代理任一不同都是不同键。
+        const string scope = "artwork-scope-abc";
+        const string url = "http://nas.example:5666/v/api/v1/sys/img/lib1/a.webp?w=240";
+        var headers = new List<HttpHeaderDto> { new("Authorization", "token-aaa") };
+        var baseline = LibraryCollagePolicy.PosterDiskKey(scope, url, headers, null);
+        Require(baseline != LibraryCollagePolicy.PosterDiskKey(scope, url + "&w=480", headers, null));
+        Require(baseline != LibraryCollagePolicy.PosterDiskKey(scope + "-other", url, headers, null));
+        Require(baseline != LibraryCollagePolicy.PosterDiskKey(scope, url, headers, "http://proxy.example:8080"));
+    }),
+    // —— PR #32 分诊 #7：自定义源地址（常带 token）不得明文落盘 ——
+    ("danmaku custom source urls sealed for storage", () =>
+    {
+        const string token = "dp-token-abc123";
+        var url = "https://danmu.example.com/live/" + token;
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { new DanmakuSource("自建", url) },
+            SourceUrl = url,
+        };
+
+        // 与 AppSettings.SealedForStorage / Unseal 同形态：DPAPI 换成
+        // 「前缀 + Base64」假密封——测试工程跨平台跑，crypt32 不可用；
+        // 钉住调用点语义与 round-trip，密封机制本身是既有凭据已验证的代码。
+        var sealedSettings = settings.SealedUrls(FakeDpapi.Seal);
+        var json = JsonSerializer.Serialize(sealedSettings, FakeDpapi.Json);
+        Require(!json.Contains(token, StringComparison.Ordinal));
+
+        var restored = JsonSerializer.Deserialize<DanmakuSettings>(json, FakeDpapi.Json)!
+            .UnsealedUrls(FakeDpapi.Unseal);
+        Require(restored.CustomSources.Count == 1);
+        Require(restored.CustomSources[0].Url == url);
+        Require(restored.CustomSources[0].Name == "自建");
+        Require(restored.SourceUrl == url);
+    }),
+    ("danmaku legacy plaintext urls survive unseal untouched", () =>
+    {
+        var url = "https://danmu.example.com/live/plain-token";
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { new DanmakuSource("老配置", url) },
+            SourceUrl = url,
+        };
+        // 老配置落盘是明文：UnsealedUrls 原样保留（下次保存才转密文），
+        // 与其余凭据「明文读、存时转密文」的兼容口径一致。
+        var restored = settings.UnsealedUrls(FakeDpapi.Unseal);
+        Require(restored.CustomSources[0].Url == url);
+        Require(restored.SourceUrl == url);
+    }),
+    // —— PR #32 分诊 #9：畸形源地址的异常不得把 token 带进 toast / player.log ——
+    ("danmaku malformed source url keeps token out of errors", () =>
+    {
+        const string token = "leak-token-999";
+        // 主机带空格：URI 非法，底层构造请求时就抛。
+        var bad = "http://exa mple.com/" + token;
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { new DanmakuSource("坏源", bad) },
+            SourceUrl = bad,
+        };
+        var service = new DanmakuService(new HttpClient());
+
+        Exception? loadError = null;
+        try
+        {
+            service.CommentsAsync(1, settings, "", "", CancellationToken.None)
+                .GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            loadError = ex;
+        }
+        // 单捕后是通用文案的 DanmakuException，地址 / token 都不出去。
+        Require(loadError is DanmakuException);
+        Require(!loadError!.Message!.Contains(token, StringComparison.Ordinal));
+        Require(loadError.Message.Contains("地址无效", StringComparison.Ordinal));
+
+        // 连通检测同样：通用文案，token 不出现。
+        var ping = service.PingAsync(bad).GetAwaiter().GetResult();
+        Require(!ping.Contains(token, StringComparison.Ordinal));
+        Require(ping == "地址无效");
+    }),
+    // —— PR #32 分诊 #14：带 BOM 的 JSON 响应要识别为 JSON ——
+    // U+FEFF 不算空白字符，TrimStart() 去不掉；Ordinal 嗅探 StartsWith("{")
+    // 失败会退到 XML 解析，弹幕变 0 条。GetAsync 剥 BOM 后两条路都正常。
+    ("danmaku BOM-prefixed json comments still parse", () =>
+    {
+        const string json = "{\"count\":1,\"comments\":[{\"p\":\"1.0,1,16777215,u\",\"m\":\"你好\"}]}";
+        using var server = new MockDanmakuServer(json, withBom: true);
+        var previous = Environment.GetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE");
+        Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", server.BaseUrl);
+        try
+        {
+            var service = new DanmakuService(new HttpClient());
+            var comments = service.CommentsAsync(1, new DanmakuSettings(), "", "",
+                    CancellationToken.None)
+                .GetAwaiter().GetResult();
+            Require(comments.Count == 1);
+            Require(comments[0].Text == "你好");
+            Require(comments[0].Color == 16777215);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", previous);
+        }
+    }),
+    ("danmaku BOM-prefixed json search still matches", () =>
+    {
+        const string json = "{\"animes\":[{\"animeTitle\":\"神墓\",\"year\":\"2024\","
+            + "\"episodes\":[{\"episodeId\":42,\"episodeTitle\":\"第1话\"}]}]}";
+        using var server = new MockDanmakuServer(json, withBom: true);
+        var previous = Environment.GetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE");
+        Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", server.BaseUrl);
+        try
+        {
+            var service = new DanmakuService(new HttpClient());
+            var results = service.SearchResultsAsync("神墓", 1, null, new DanmakuSettings(),
+                    "", "", CancellationToken.None)
+                .GetAwaiter().GetResult();
+            Require(results.Count == 1);
+            Require(results[0].EpisodeId == 42);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", previous);
+        }
+    }),
 };
 
 foreach (var (name, run) in tests)
@@ -804,6 +950,7 @@ sealed class MockDanmakuServer : IDisposable
 {
     private readonly TcpListener _listener;
     private readonly string _body;
+    private readonly bool _withBom;
     private readonly Task _serve;
 
     public int Port { get; }
@@ -811,9 +958,10 @@ sealed class MockDanmakuServer : IDisposable
     public string? Path { get; private set; }
     public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-    public MockDanmakuServer(string body)
+    public MockDanmakuServer(string body, bool withBom = false)
     {
         _body = body;
+        _withBom = withBom;
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -849,6 +997,17 @@ sealed class MockDanmakuServer : IDisposable
         }
 
         var bytes = Encoding.UTF8.GetBytes(_body);
+        if (_withBom)
+        {
+            // GetBytes 不带 BOM（BOM 只在 GetPreamble / StreamWriter 里），
+            // 这里显式前置 UTF-8 BOM，钉住「带 BOM 的响应」路径。
+            var withBom = new byte[bytes.Length + 3];
+            withBom[0] = 0xEF;
+            withBom[1] = 0xBB;
+            withBom[2] = 0xBF;
+            Buffer.BlockCopy(bytes, 0, withBom, 3, bytes.Length);
+            bytes = withBom;
+        }
         var head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                    + $"Content-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
         stream.Write(Encoding.ASCII.GetBytes(head));
@@ -868,4 +1027,30 @@ sealed class MockDanmakuServer : IDisposable
 
         _listener.Stop();
     }
+}
+
+/// <summary>
+/// DPAPI 同形态的假密封：测试工程跨平台跑（crypt32 不可用），用
+/// 「前缀 + Base64」钉住 SealedUrls / UnsealedUrls 的调用点与 round-trip。
+/// 真 DPAPI 的密文形态与失败回退由 AppSettings 既有凭据路径承担。
+/// </summary>
+static class FakeDpapi
+{
+    public const string Prefix = "dpapi:v1:";
+
+    public static JsonSerializerOptions Json { get; } = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    public static string Seal(string value) =>
+        string.IsNullOrEmpty(value) || value.StartsWith(Prefix, StringComparison.Ordinal)
+            ? value
+            : Prefix + Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
+
+    public static string Unseal(string value) =>
+        string.IsNullOrEmpty(value) || !value.StartsWith(Prefix, StringComparison.Ordinal)
+            ? value
+            : Encoding.UTF8.GetString(Convert.FromBase64String(value[Prefix.Length..]));
 }

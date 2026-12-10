@@ -328,9 +328,12 @@ public static class PosterLoader
                 }
             }
 
+            // 磁盘键不含鉴权头（见 LibraryCollagePolicy.PosterDiskKey）：token 随
+            // 登录会话轮换，进键会让重启后整组拼贴海报在磁盘上 miss 重下；
+            // headers 只影响鉴权，鉴权失败根本走不到写盘。proxy 仍参与键。
             var diskKey = cacheScope is null ? source.Data.Url
-                : System.Text.Json.JsonSerializer.Serialize(new object?[]
-                    { cacheScope, source.Data.Url, source.Data.Headers, source.Data.Proxy });
+                : LibraryCollagePolicy.PosterDiskKey(
+                    cacheScope, source.Data.Url, source.Data.Headers, source.Data.Proxy);
             var file = Path.Combine(CacheDir, Hash(diskKey) + ".img");
             byte[] bytes;
             var fileGate = GateFor(file);

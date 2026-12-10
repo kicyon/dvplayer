@@ -21,7 +21,7 @@ struct LibraryCollageMaterial {
 }
 
 /// 媒体库封面合成器。布局参数按 1600x800 预览等比缩到 300x150 逻辑画布，
-/// 输出 600x300；算法来源与许可证见仓库根 THIRD-PARTY-NOTICES.md。
+/// 输出 600x300；算法来源与许可证见仓库根 THIRD-PARTY-NOTICES.txt。
 @MainActor
 enum LibraryCollageRenderer {
     static let width: CGFloat = 300

@@ -610,6 +610,12 @@ public partial class SettingsPage : Page
             return;
         }
 
+        if (settings.CustomSources.Count >= DanmakuSettings.MaxSources)
+        {
+            DanmakuSourceError.Text = $"最多添加 {DanmakuSettings.MaxSources} 个自定义源";
+            return;
+        }
+
         if (settings.CustomSources.Any(item => item.Url == source.Url))
         {
             DanmakuSourceError.Text = "这个地址已经加过了";

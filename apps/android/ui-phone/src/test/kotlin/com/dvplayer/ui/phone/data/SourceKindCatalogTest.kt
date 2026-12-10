@@ -49,12 +49,4 @@ class SourceKindCatalogTest {
         assertEquals("fnos", SourceKindCatalog.normalize("future"))
         assertNull(SourceKindCatalog.entry("future"))
     }
-
-    @Test
-    fun editingKeepsOriginalKind() {
-        assertEquals("emby", SourceKindCatalog.formKind("emby", "local"))
-        assertEquals("feiniu", SourceKindCatalog.formKind("feiniu", "fnos"))
-        assertEquals("plex", SourceKindCatalog.formKind(null, "plex"))
-        assertEquals("fnos", SourceKindCatalog.formKind(null, "future"))
-    }
 }

@@ -62,6 +62,28 @@ class LibraryCollageOptionsTest {
     }
 
     @Test
+    fun `three slot fallback keeps posters first and fills gaps with backdrops`() {
+        // 海报够三格：backdrop 不进场。
+        assertEquals(listOf("p1", "p2", "p3"),
+            libraryFallbackArts(listOf("p1", "p2", "p3"), listOf("b1", "b2")))
+        // 海报不足：backdrop 补位（PR #25 拆两列后一度丢掉的行为）。
+        assertEquals(listOf("p1", "b1", "b2"),
+            libraryFallbackArts(listOf("p1"), listOf("b1", "b2", "b3")))
+        // 一张海报都没有：全部由 backdrop 补。
+        assertEquals(listOf("b1", "b2", "b3"),
+            libraryFallbackArts(emptyList(), listOf("b1", "b2", "b3")))
+        // 重复图不重复占格（海报与 backdrop 可能来自同一条目）。
+        assertEquals(listOf("p1", "p2", "b2"),
+            libraryFallbackArts(listOf("p1", "p2"), listOf("p1", "b2")))
+        // 空白路径跳过；两列都空返回空表，调用方据此走渐变占位。
+        assertEquals(listOf("p1"), libraryFallbackArts(listOf("p1", " "), listOf("")))
+        assertEquals(emptyList<String>(), libraryFallbackArts(emptyList(), emptyList()))
+        // 最多三格，多余的截掉。
+        val filled = libraryFallbackArts((1..10).map { "p$it" }, (1..10).map { "b$it" })
+        assertEquals(listOf("p1", "p2", "p3"), filled)
+    }
+
+    @Test
     fun `only a known server suffix is removed from the library name`() {
         assertEquals("电影", libraryCoverTitle("电影 · Living Room", listOf("living room")))
         assertEquals("电影 · 导演版", libraryCoverTitle("电影 · 导演版", listOf("Living Room")))

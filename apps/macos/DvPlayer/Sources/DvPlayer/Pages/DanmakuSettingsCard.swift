@@ -332,6 +332,11 @@ struct DanmakuSettingsCard: View {
             sourceError = "名称不能为空，地址要以 http(s):// 开头"
             return
         }
+        guard settings.customSources.count < DanmakuSettings.maxSources else {
+            // 判满提示：normalized() 会把超出的源静默截掉，先在这里挡住并说明。
+            sourceError = "最多添加 \(DanmakuSettings.maxSources) 个自定义源"
+            return
+        }
         guard !settings.customSources.contains(where: { $0.url == source.url }) else {
             sourceError = "这个地址已经加过了"
             return

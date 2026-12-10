@@ -241,8 +241,12 @@ impl Quark {
                 value: REFERER_QUARK.to_owned(),
             },
             HttpHeader {
+                // 直链随行的 Cookie 头要交给播放器使用，解包为明文 String
+                // （与 export_cookie 同理，属产品需求、不在清零范围）；
+                // 函数内的快照副本（评审 #13 的 cookie_snapshot 包装）
+                // 在作用域结束时清零。
                 name: "Cookie".to_owned(),
-                value: snapshot,
+                value: snapshot.to_string(),
             },
         ];
         Ok(PlayLink {

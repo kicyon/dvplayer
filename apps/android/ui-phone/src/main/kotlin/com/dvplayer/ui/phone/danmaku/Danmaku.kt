@@ -112,7 +112,25 @@ object DanmakuParser {
         return DanmakuComment(time = time, mode = mode, size = size, color = color, text = text)
     }
 
+    /** 数字实体：`&#38656;`（十进制）/ `&#x9700;`（十六进制）。 */
+    private val numericEntity = Regex("&#(x?)([0-9a-fA-F]+);")
+
+    /**
+     * XML 实体解码。数字实体要排在 `&amp;` 之前处理：先换 `&amp;` 的话
+     * `&amp;#38656;` 会变成 `&#38656;` 再被解一次，造成二次解码。
+     * 非法 / 越界码点（含代理区）原样保留，不吞用户文本。
+     */
     private fun unescapeXml(text: String): String = text
+        .replace(numericEntity) { match ->
+            val (hexMark, digits) = match.destructured
+            val code = digits.toLongOrNull(if (hexMark.isEmpty()) 10 else 16)
+            when {
+                // 空 / 越界 / 代理区码点（XML 本就不允许）原样保留，不吞用户文本。
+                code == null || code <= 0 || code > 0x10FFFF || code in 0xD800..0xDFFF ->
+                    match.value
+                else -> String(Character.toChars(code.toInt()))
+            }
+        }
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
@@ -265,6 +283,9 @@ class DanmakuService(
         const val MAX_SEARCH_BYTES = 512L * 1024
         const val MAX_COMMENT_BYTES = 8L * 1024 * 1024
 
+        /** 甩给用户看的错误详情上限；超出的截断加省略号。 */
+        private const val MAX_ERROR_DETAIL = 200
+
         private val defaultClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(8, TimeUnit.SECONDS)
@@ -405,13 +426,27 @@ class DanmakuService(
 
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                val detail = response.header("X-Error-Message").orEmpty()
+                val detail = sanitizeErrorDetail(response.header("X-Error-Message"))
                 throw DanmakuException(
                     if (detail.isEmpty()) "弹弹play 返回 HTTP ${response.code}"
                     else "弹弹play 返回 HTTP ${response.code}（$detail）",
                 )
             }
             return response.body?.byteStream()?.readLimited(limit).orEmpty()
+        }
+    }
+
+    /**
+     * X-Error-Message 是服务器给的任意文本：去控制字符（防终端 / toast 注入）、
+     * 收首尾空白、限长，别把乱码或超长串直接甩给用户。
+     */
+    private fun sanitizeErrorDetail(raw: String?): String {
+        if (raw.isNullOrEmpty()) return ""
+        val cleaned = raw.filterNot { it.isISOControl() }.trim()
+        return if (cleaned.length > MAX_ERROR_DETAIL) {
+            cleaned.take(MAX_ERROR_DETAIL) + "…"
+        } else {
+            cleaned
         }
     }
 

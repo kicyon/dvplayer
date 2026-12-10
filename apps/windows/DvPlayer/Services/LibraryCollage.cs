@@ -8,7 +8,7 @@ namespace DvPlayer.Services;
 
 /// <summary>
 /// 17 款媒体库封面。布局参数按 1600x800 预览等比缩到 300x150 逻辑画布，
-/// 输出 600x300；算法来源与许可证见仓库根 THIRD-PARTY-NOTICES.md。
+/// 输出 600x300；算法来源与许可证见仓库根 THIRD-PARTY-NOTICES.txt。
 /// </summary>
 internal static partial class LibraryCollage
 {

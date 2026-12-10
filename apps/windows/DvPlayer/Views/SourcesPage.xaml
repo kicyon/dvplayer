@@ -438,8 +438,7 @@
                      Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap" />
         </StackPanel>
 
-        <!-- 海报墙：和设置页的开关行同一套版式（主文案 + 说明 + 右侧控件），
-             不再用裸 CheckBox + 未套 Select 样式的下拉框。 -->
+        <!-- 海报墙开关：主文案 + 说明 + 右侧控件；风格下拉只在开关打开时显示。 -->
         <Grid Margin="0,20,0,0">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />

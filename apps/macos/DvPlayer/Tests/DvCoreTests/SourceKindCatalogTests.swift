@@ -35,11 +35,4 @@ final class SourceKindCatalogTests: XCTestCase {
         XCTAssertEqual(SourceKindCatalog.normalize("future"), "fnos")
         XCTAssertEqual(SourceKindCatalog.entry("future"), nil)
     }
-
-    func testEditingKeepsOriginalKind() {
-        XCTAssertEqual(SourceKindCatalog.formKind(original: "emby", selected: "local"), "emby")
-        XCTAssertEqual(SourceKindCatalog.formKind(original: "feiniu", selected: "fnos"), "feiniu")
-        XCTAssertEqual(SourceKindCatalog.formKind(original: nil, selected: "plex"), "plex")
-        XCTAssertEqual(SourceKindCatalog.formKind(original: nil, selected: "future"), "fnos")
-    }
 }

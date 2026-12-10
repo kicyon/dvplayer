@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 
-use quick_xml::escape::unescape;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::Serialize;
@@ -533,14 +532,24 @@ pub fn parse_multistatus(xml: &[u8]) -> Result<Vec<DavEntry>, SyncError> {
                 match name.as_str() {
                     "href" => {
                         if let Some(entry) = current.as_mut() {
-                            let decoded =
-                                unescape(&value).map(|v| v.into_owned()).unwrap_or(value.clone());
-                            entry.href = decode_href(&decoded);
+                            // 实体契约：quick-xml 0.42 把文本里的 `&ref;` 拆成
+                            // `Event::GeneralRef` 事件，本解析器将其丢弃（见下方
+                            // match 臂），所以 href 里的实体引用会逐字符丢失，
+                            // 事后 unescape 救不回来（文本事件里根本不会再有实体）。
+                            // href 只用于定位自有 blob 布局（固定目录 + 64 位十六
+                            // 进制文件名）：blob_entries 会跳过名字不是 sha256
+                            // 十六进制的条目，损坏的 href 等价于「被忽略」，不会
+                            // 导致误删。若未来要消费可能含实体的 href，必须在
+                            // reader 层处理 GeneralRef 事件。
+                            entry.href = decode_href(&value);
                         }
                     }
                     "getetag" => {
                         if let Some(entry) = current.as_mut() {
-                            entry.etag = unescape(&value).map(|v| v.into_owned()).unwrap_or(value.clone());
+                            // 同 href 的实体契约：etag 含实体时逐字符丢失；etag
+                            // 只用于条件写，丢失即视为不匹配，走重试/读回校验，
+                            // 不会写坏数据。
+                            entry.etag = value;
                         }
                     }
                     "getcontentlength" => {

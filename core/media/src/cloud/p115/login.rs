@@ -412,8 +412,12 @@ impl P115 {
             .ok_or_else(|| provider_changed("115 二维码响应缺少 sign"))?
             .to_owned();
         let fallback = format!("https://115.com/scan/dg-{uid}");
+        // 二维码内容走 `trusted_115_url` 的 host 后缀白名单：子串匹配
+        // `contains("115")` 会放行 `115.evil.test` 这类仿冒域名，而二维码
+        // 是给用户直接扫的，不能信。被拒时回退固定扫码地址，与缺省
+        // `qrcode` 字段时的行为一致。
         let qr_url = json_str(data.get("qrcode"))
-            .filter(|value| value.starts_with("https://") && value.contains("115"))
+            .filter(|value| super::trusted_115_url(value).is_ok())
             .map(str::to_owned)
             .unwrap_or(fallback);
         Ok(QrSession {
@@ -789,6 +793,38 @@ mod tests {
         assert_eq!(
             client.start_qr(LoginApp::AlipayMini).unwrap_err().code(),
             "PROVIDER_CHANGED"
+        );
+    }
+
+    #[test]
+    fn qr_start_rejects_untrusted_qrcode_hosts() {
+        // 二维码内容 URL 由 UI 直接渲染给用户扫，必须过 `trusted_115_url` 的
+        // host 后缀白名单；仿冒域名与非 https 一律拒绝，回退固定扫码地址。
+        // 旧实现是子串匹配 `contains("115")`，`115.evil.test` 这类域名能过。
+        let rejected = [
+            "https://115.evil.test/scan",
+            "https://115.com.evil.test/scan",
+            "https://evil115.com/scan",
+            "http://115.com/scan/insecure",
+        ];
+        for qrcode in rejected {
+            let body = format!(
+                r#"{{"state":1,"data":{{"uid":"42","time":1,"sign":"S","qrcode":"{qrcode}"}}}}"#
+            );
+            let server = MockServer::start(vec![Reply::json(200, &body)]);
+            let client = P115::anonymous(options(&server)).unwrap();
+            let session = client.start_qr(LoginApp::Tv).unwrap();
+            assert_eq!(session.url, "https://115.com/scan/dg-42", "{qrcode}");
+        }
+        // 合法域名（含 115cdn 子域）原样通过。
+        let server = MockServer::start(vec![Reply::json(
+            200,
+            r#"{"state":1,"data":{"uid":"42","time":1,"sign":"S","qrcode":"https://qr.115cdn.com/scan"}}"#,
+        )]);
+        let client = P115::anonymous(options(&server)).unwrap();
+        assert_eq!(
+            client.start_qr(LoginApp::Tv).unwrap().url,
+            "https://qr.115cdn.com/scan"
         );
     }
 

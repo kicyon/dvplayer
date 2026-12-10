@@ -38,8 +38,13 @@ impl PlexSource {
     /// 一次 sections 请求 + 每个库一次「只要总数」的列表请求（`Size=1`，
     /// 只读 `totalSize`，不解析条目）。拿不到 `totalSize` 的库直接跳过，
     /// 两个数都没有时按「没有统计」处理。
+    ///
+    /// 1+N 个顺序请求各自带 8s `stats::FETCH_TIMEOUT` 预算（与 Emby/
+    /// Jellyfin/飞牛统计请求的每请求超时口径一致）：多库 + 慢服务器时后台
+    /// 刷新不该拖到客户端默认的 15s，长期占着 IO 线程。预算是每请求的，
+    /// 不是整次 counts() 的总预算。
     fn counts(&self) -> Result<crate::stats::SourceCounts> {
-        let response = self.get("/library/sections", &[])?;
+        let response = self.get_with_timeout("/library/sections", &[], Some(crate::stats::FETCH_TIMEOUT))?;
         let mut movies: Option<u64> = None;
         let mut series: Option<u64> = None;
 
@@ -51,12 +56,13 @@ impl PlexSource {
             };
             let Some(key) = identifier(&section["key"]) else { continue };
             let total = self
-                .get(
+                .get_with_timeout(
                     &format!("/library/sections/{key}/all"),
                     &[
                         ("X-Plex-Container-Start", "0".into()),
                         ("X-Plex-Container-Size", "1".into()),
                     ],
+                    Some(crate::stats::FETCH_TIMEOUT),
                 )
                 .ok()
                 .and_then(|value| {
@@ -283,6 +289,12 @@ impl PlexSource {
 
     fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
         self.routes.get(path, query).map_err(ApiError::into_media)
+    }
+
+    /// 同 [`get`](Self::get)，但给每个 HTTP 请求一个显式超时预算；`None` 为
+    /// 客户端默认。库统计等后台刷新用它套 `stats::FETCH_TIMEOUT`。
+    fn get_with_timeout(&self, path: &str, query: &[(&str, String)], timeout: Option<Duration>) -> Result<Value> {
+        self.routes.get_with_timeout(path, query, timeout).map_err(ApiError::into_media)
     }
 
     /// 本地模糊搜索：title + titleSort。Plex 的 /hubs/search 不索引 titleSort，

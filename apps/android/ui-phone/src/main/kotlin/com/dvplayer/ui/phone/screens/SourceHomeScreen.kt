@@ -96,6 +96,7 @@ import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.DvOnImage
 import com.dvplayer.ui.phone.data.HomeLibraryPrefs
 import com.dvplayer.ui.phone.data.PhoneRepository
+import com.dvplayer.ui.phone.data.libraryFallbackArts
 import com.dvplayer.ui.phone.data.usePlexLibraryFallback
 import com.dvplayer.ui.phone.ui.HeroBackdrop
 import com.dvplayer.ui.phone.ui.cleanTitle
@@ -1066,7 +1067,9 @@ private fun LibraryCard(
             } else if (!library.posterPath.isNullOrBlank()) {
                 RemoteImage(library.posterPath, Modifier.fillMaxSize())
             } else Row(modifier = Modifier.fillMaxSize()) {
-                if (posters.isEmpty()) {
+                // 三格回退：海报不足用 backdrop 补位（PR #25 前的混排口径）。
+                val arts = libraryFallbackArts(posters, backdrops)
+                if (arts.isEmpty()) {
                     Box(
                         modifier = Modifier.fillMaxSize().background(
                             Brush.linearGradient(
@@ -1075,7 +1078,7 @@ private fun LibraryCard(
                         ),
                     )
                 } else {
-                    posters.take(3).forEach { art ->
+                    arts.forEach { art ->
                         RemoteImage(art, Modifier.weight(1f).fillMaxHeight())
                     }
                 }

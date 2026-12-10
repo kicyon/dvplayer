@@ -46,7 +46,9 @@ url = "2.5"
 # JWT 的 exp / iat 用 RFC 3339 时间戳，手写格式化容易出错。
 time = { version = "0.3", features = ["parsing"] }
 # 设备私钥和令牌用完后在内存里清零：泄漏一次就等于账号被接管。
-zeroize = "1"
+# serde 特性：同步入参里的口令类字段用 zeroize 包装类型承接 JSON
+# 反序列化，Drop 时自动清零（见 sync/mod.rs 输入侧脱敏）。
+zeroize = { version = "1", features = ["serde"] }
 # 115 网盘取链的 m115 封包是 1024-bit RSA 公钥模幂；纯 Rust，不引 OpenSSL。
 num-bigint = "0.4"
 

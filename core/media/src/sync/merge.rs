@@ -250,10 +250,6 @@ pub struct MergeInput<'a> {
 #[derive(Debug, Default)]
 pub struct MergeOutput {
     pub sections: BTreeMap<String, Section>,
-    /// 载荷与远端不同：平台需要应用。
-    pub apply: Vec<String>,
-    /// 载荷与本机不同。
-    pub changed: Vec<String>,
     /// 双方都改过的分区/条目。
     pub conflicts: Vec<String>,
     pub warnings: Vec<String>,
@@ -347,16 +343,6 @@ pub fn merge(input: MergeInput<'_>) -> MergeOutput {
             prune_tombstones(&mut merged, input.now_ms);
         }
         check_remote_clock(&name, &merged, input.now_ms, &mut output.warnings);
-        if let Some(remote) = remote {
-            if remote.payload_view() != merged.payload_view() {
-                output.apply.push(name.clone());
-            }
-        } else {
-            output.apply.push(name.clone());
-        }
-        if local.is_none_or(|local| local.payload_view() != merged.payload_view()) {
-            output.changed.push(name.clone());
-        }
         output.sections.insert(name, merged);
     }
 
@@ -418,7 +404,11 @@ fn merge_map_section(
                 if local_item.rev == remote_item.rev
                     && local_item.payload_hash() != remote_item.payload_hash()
                 {
-                    output.conflicts.push(format!("{name}:{id}"));
+                    // both_changed 已报过就不再报，同一条目至多一条冲突
+                    //（与 value 路径的并列分支同构）。
+                    if !both_changed {
+                        output.conflicts.push(format!("{name}:{id}"));
+                    }
                     let local_bytes = serde_json::to_vec(&local_item.data).unwrap_or_default();
                     let remote_bytes = serde_json::to_vec(&remote_item.data).unwrap_or_default();
                     merged = if local_bytes >= remote_bytes {
@@ -646,6 +636,48 @@ mod tests {
             now_ms: 30,
         });
         assert!(output.conflicts.contains(&"sources:a".to_owned()));
+        assert_eq!(output.sections["sources"].items["a"].data.as_ref().unwrap()["v"], "remote");
+    }
+
+    #[test]
+    fn map_both_changed_with_equal_rev_reports_one_conflict() {
+        // 设备 id 碰撞让条目 rev 并列：both_changed（双方都相对基线推进）与
+        // 「并列且载荷不同」两个条件同时成立，冲突必须恰好一条（与 value
+        // 路径的 value_both_changed_with_equal_rev 修复同构）。
+        let baseline = Rev::new(10, 0, "aa");
+        let tie = Rev::new(20, 0, "aa");
+        let map_section = |rev: Rev, items: Vec<Item>| Section {
+            kind: "map".into(),
+            rev,
+            items: items.into_iter().map(|item| (item.id.clone(), item)).collect(),
+            ..Section::default()
+        };
+        let last = map_section(
+            baseline.clone(),
+            vec![item("a", baseline.clone(), serde_json::json!({"v":"base"}))],
+        );
+        let local = map_section(
+            tie.clone(),
+            vec![item("a", tie.clone(), serde_json::json!({"v":"local"}))],
+        );
+        let remote = map_section(tie.clone(), vec![item("a", tie, serde_json::json!({"v":"remote"}))]);
+        let local_map = BTreeMap::from([("sources".to_owned(), local)]);
+        let remote_map = BTreeMap::from([("sources".to_owned(), remote)]);
+        let last_map = BTreeMap::from([("sources".to_owned(), last)]);
+        let output = merge(MergeInput {
+            local: &local_map,
+            remote: &remote_map,
+            last: Some(&last_map),
+            supported_keys: &BTreeMap::new(),
+            prefer_remote_values: false,
+            now_ms: 30,
+        });
+        assert_eq!(
+            output.conflicts,
+            vec!["sources:a".to_owned()],
+            "双方同改且 rev 并列时冲突应恰好一条"
+        );
+        // 并列分支仍按载荷字节定胜者：{"v":"remote"} > {"v":"local"}。
         assert_eq!(output.sections["sources"].items["a"].data.as_ref().unwrap()["v"], "remote");
     }
 

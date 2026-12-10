@@ -45,6 +45,10 @@ object SourceAddress {
         val text = host.trim()
         if (text.isEmpty()) return ""
         val parsed = parse(text, scheme)
+        // 显式带了协议但 parse 拒了（非 http/https，或 URL 本身残缺）：返回空，
+        // 不拼 `https://ftp://…` 这类怪 URL。提交侧会先被 [validate] 的报错拦住，
+        // 这里是兜底，别让任何调用方把怪字符串存进 base。
+        if (parsed == null && text.contains("://")) return ""
         val chosenScheme = if (text.contains("://")) parsed?.scheme ?: scheme else scheme
         val chosenPort = portText.trim().toIntOrNull() ?: parsed?.port ?: fallbackPort
         return Parts(chosenScheme, parsed?.host ?: text, chosenPort).toUrl()
@@ -81,6 +85,11 @@ object SourceAddress {
      * 协议缺省时按 `https` 优先还是 `http` 优先？——用 [fallbackScheme]，
      * 默认 `http`：局域网 Emby / FnOS 基本都是明文，公网才配 https，
      * 用户真要走 https 就在地址里带上，或手动切协议。
+     *
+     * 显式写了 http / https 以外的协议（`ftp://`、`file://` 之类）一律拒掉：
+     * 服务器源只走 HTTP(S)——添加页的协议胶囊只有这两个选项，核心线路层
+     * （`core/media` 的 `lines.rs`）也只认这两个协议。放行的话会原样存成
+     * base、连接时才失败，不如在入口就拦下。
      */
     fun parse(raw: String, fallbackScheme: String = "http"): Parts? {
         var text = raw.trim()
@@ -91,6 +100,7 @@ object SourceAddress {
         val schemeMatch = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*)://").find(text)
         if (schemeMatch != null) {
             scheme = schemeMatch.groupValues[1].lowercase()
+            if (scheme != "http" && scheme != "https") return null
             text = text.substring(schemeMatch.value.length)
         }
 
@@ -162,7 +172,17 @@ object SourceAddress {
         }
 
         // 用户可能整段粘进「主机」那一栏，这里也认一下。
-        val parsed = parse(host) ?: return "地址格式不对，检查主机名或 IP"
+        val parsed = parse(host)
+        if (parsed == null) {
+            // 显式写了协议但不是 http/https：parse 已拒，给个说得清缘由的文案，
+            // 别让用户对着「格式不对」猜半天。
+            val explicit = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*)://")
+                .find(host.trim())?.groupValues?.get(1)?.lowercase()
+            if (explicit != null && explicit != "http" && explicit != "https") {
+                return "只支持 http / https 地址"
+            }
+            return "地址格式不对，检查主机名或 IP"
+        }
         if (parsed.host.isBlank()) return "地址里没有主机名"
 
         val ipLike = Regex("^\\d+(\\.\\d+){3}$")

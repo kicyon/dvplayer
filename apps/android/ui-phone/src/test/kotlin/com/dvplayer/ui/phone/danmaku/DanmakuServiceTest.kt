@@ -103,4 +103,32 @@ class DanmakuServiceTest {
             server.close()
         }
     }
+
+    @Test
+    fun `X-Error-Message 清洗控制字符并限长`() = runBlocking {
+        // 服务器给的错误文本是任意内容：控制字符要去掉（防终端 / toast 注入），
+        // 超长串要截断，别原样甩给用户。
+        val dirty = "bad\u0001signature\u0007" + "x".repeat(500)
+        val server = TinyHttpServer { _, _, _, _ ->
+            TinyHttpServer.Reply(
+                400,
+                headers = mapOf("X-Error-Message" to dirty),
+                body = "{}".toByteArray(),
+            )
+        }
+        server.start()
+        try {
+            val error = runCatching {
+                DanmakuService(server.baseUrl)
+                    .search("某剧", 1, null, DanmakuSettings(enabled = true), "", "")
+            }.exceptionOrNull()
+            assertTrue(error is DanmakuException)
+            val message = error!!.message!!
+            assertTrue(message.none { it.isISOControl() })
+            assertTrue(message.contains("…"))
+            assertTrue(message.length <= 260)
+        } finally {
+            server.close()
+        }
+    }
 }

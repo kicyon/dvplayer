@@ -6,11 +6,17 @@
 //!
 //! 落盘失败或文件损坏不能让同步永久不可用：`state.json` 解析失败会改名备份
 //! 后重建，备份索引损坏会从每份备份的 meta 文件重建。
+//!
+//! 并发契约：**同一 dataDir 只允许一个进程打开**（FFI/平台侧必须保证的单实例
+//! 要求，进程内 `SYNC_BUSY` 闩挡不住跨进程）。磁盘层靠 [`write_atomic`] 的
+//! 唯一临时名 + 原子 rename 保证并发写也不会产生混字节损坏（退化为
+//! last-writer-wins），但跨进程的状态互相覆盖无法在磁盘层阻止。
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -18,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::crypto::KdfParams;
 use super::merge::Rev;
-use super::package::Writer;
+use super::package::{Writer, HARD_MAX_PACKAGE_BYTES};
 use super::{ErrorCode, SyncError};
 
 pub const STATE_SCHEMA: u32 = 1;
@@ -216,11 +222,12 @@ impl StateStore {
         let pending_path = self.pending_package_path();
         let last_path = self.last_package_path();
         if pending_path.exists() {
-            if last_path.exists() {
-                let _ = fs::remove_file(&last_path);
-            }
-            fs::rename(&pending_path, &last_path)
-                .map_err(|_| SyncError::internal("无法保存同步包缓存"))?;
+            // 走原子写整体替换：last.dvpkg 不会经历「先消失再出现」的中间态。
+            // 旧实现先 remove 旧包再 rename，两步之间崩溃会丢基线；
+            // write_atomic 的唯一临时名 + rename 同时避免并发写互相穿插。
+            let bytes = read_limited(&pending_path, HARD_MAX_PACKAGE_BYTES + 4096)?;
+            write_atomic(&last_path, &bytes)?;
+            remove_if_exists(&pending_path)?;
         }
         self.data.sections = pending.sections;
         self.data.last_epoch = pending.epoch;
@@ -415,13 +422,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| SyncError::internal("路径无效"))?;
-    let temp = parent.join(format!(".{name}.tmp"));
-    {
-        let mut file = fs::File::create(&temp).map_err(|_| SyncError::internal("无法写入文件"))?;
-        file.write_all(bytes)
-            .map_err(|_| SyncError::internal("无法写入文件"))?;
-        file.sync_all().ok();
-    }
+    let (temp, mut file) =
+        open_unique_temp(parent, name).ok_or_else(|| SyncError::internal("无法写入文件"))?;
+    file.write_all(bytes)
+        .map_err(|_| SyncError::internal("无法写入文件"))?;
+    file.sync_all().ok();
+    drop(file);
     set_private_permissions(&temp);
     if fs::rename(&temp, path).is_err() {
         // Windows 上 rename 不覆盖已有文件。
@@ -430,6 +436,32 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
     }
     set_private_permissions(path);
     Ok(())
+}
+
+static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// 以 O_EXCL（create_new）打开唯一命名的临时文件，返回 `(路径, 句柄)`。
+///
+/// 临时名包含 pid、纳秒时间戳与进程内序号。同一 dataDir 被两个进程（或两个
+/// 线程）并发写同一目标时，各自持有独立临时文件，不会截断/覆盖对方写到一半
+/// 的内容；rename 是原子替换，目标文件只会是「某一次完整写入」。并发碰撞
+/// 退化为 last-writer-wins，不再产生混字节损坏。名字碰撞（概率可忽略）时
+/// 重试，仍失败返回 None 由调用方报错。
+fn open_unique_temp(parent: &Path, name: &str) -> Option<(PathBuf, fs::File)> {
+    for _ in 0..8 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{name}.{}-{nanos:x}-{seq:x}.tmp", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Some((temp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 pub fn remove_if_exists(path: &Path) -> Result<(), SyncError> {
@@ -564,5 +596,51 @@ mod tests {
     fn backup_id_rejects_path_traversal() {
         let (_dir, store) = store();
         assert!(read_backup(&store, "../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn concurrent_write_atomic_never_interleaves() {
+        // 同一目标被多线程（模拟同 dataDir 双进程）并发写：临时名唯一 +
+        // rename 原子替换，最终文件必须是某一次完整写入，绝不混字节。
+        // 旧实现固定临时名 `.name.tmp`，两个写者共享同一临时文件，会互相
+        // 截断/穿插半截内容并把混字节结果 rename 上盘。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let payload_a = "A".repeat(8192);
+        let payload_b = "B".repeat(8192);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                for payload in [payload_a.clone(), payload_b.clone()] {
+                    let path = path.clone();
+                    scope.spawn(move || {
+                        for _ in 0..32 {
+                            write_atomic(&path, payload.as_bytes()).unwrap();
+                        }
+                    });
+                }
+            }
+        });
+        let final_bytes = fs::read(&path).unwrap();
+        assert!(
+            final_bytes == payload_a.as_bytes() || final_bytes == payload_b.as_bytes(),
+            "并发写产生了混字节内容（长度 {}）",
+            final_bytes.len()
+        );
+    }
+
+    #[test]
+    fn write_atomic_leaves_no_fixed_name_temp() {
+        // 唯一临时名钉住：写入后目录里不得再出现旧的固定名 `.name.tmp`，
+        // 否则双进程并发仍会在该固定名上互相覆盖。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_atomic(&path, b"payload").unwrap();
+        let leftovers = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name() == ".state.json.tmp")
+            .count();
+        assert_eq!(leftovers, 0);
+        assert_eq!(fs::read(&path).unwrap(), b"payload");
     }
 }
