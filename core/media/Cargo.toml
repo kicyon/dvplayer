@@ -47,6 +47,10 @@ url = "2.5"
 time = { version = "0.3", features = ["parsing"] }
 # 设备私钥和令牌用完后在内存里清零：泄漏一次就等于账号被接管。
 zeroize = "1"
+# 115 网盘取链的 m115 封包是 1024-bit RSA 公钥模幂；纯 Rust，不引 OpenSSL。
+num-bigint = "0.4"
 # 连接测试的临时目录。
 [dev-dependencies]
 tempfile = "3"
+# Phase 0 二维码 SVG（MIT，零依赖）；只用于 ignored 实测辅助，不进入产品代码。
+qrcodegen = "1.8"
