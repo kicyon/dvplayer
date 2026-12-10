@@ -257,3 +257,67 @@ fn counts_accept_string_total_size() {
     assert_eq!(counts.movies, Some(42));
     assert_eq!(counts.series, Some(7));
 }
+
+#[test]
+fn counts_sum_each_type_across_sections_and_skip_unusable_rows() {
+    let pms = Pms::start();
+    pms.set("/library/sections", 200, json!({"MediaContainer":{"Directory":[
+        {"type":"movie","key":"1","title":"Movies A"},
+        {"type":"movie","key":"2","title":"Movies B"},
+        {"type":"show","key":"3","title":"Shows A"},
+        {"type":"show","key":"4","title":"Shows B"},
+        {"type":"music","key":"5","title":"Music"},
+        {"type":"movie","title":"Missing key"},
+    ]}}));
+    pms.set("/library/sections/1/all", 200, json!({"MediaContainer":{"totalSize":10}}));
+    pms.set("/library/sections/2/all", 200, json!({"MediaContainer":{"totalSize":5}}));
+    pms.set("/library/sections/3/all", 200, json!({"MediaContainer":{"totalSize":3}}));
+    pms.set("/library/sections/4/all", 200, json!({"MediaContainer":{"totalSize":4}}));
+    let counts = mapping::create(&pms.config()).counts().unwrap();
+    // movie / show 各自跨库累加；music 类型与缺 key 的条目不发请求、不计入。
+    assert_eq!(counts.movies, Some(15));
+    assert_eq!(counts.series, Some(7));
+    let all_requests: Vec<_> = pms.recorded().into_iter()
+        .filter(|request| {
+            let path = request.target.split('?').next().unwrap_or("/");
+            path.starts_with("/library/sections/") && path.ends_with("/all")
+        })
+        .collect();
+    assert_eq!(all_requests.len(), 4);
+    for request in &all_requests {
+        // 「只要总数」的请求口径：Size=1、从头取，不解析条目。
+        assert_eq!(request.parameters()["X-Plex-Container-Size"], "1", "{}", request.target);
+        assert_eq!(request.parameters()["X-Plex-Container-Start"], "0", "{}", request.target);
+    }
+}
+
+#[test]
+fn counts_skip_sections_without_a_usable_total() {
+    let pms = Pms::start();
+    pms.set("/library/sections", 200, json!({"MediaContainer":{"Directory":[
+        {"type":"movie","key":"1","title":"Readable"},
+        {"type":"movie","key":"2","title":"Endpoint error"},
+        {"type":"show","key":"3","title":"No totalSize"},
+        {"type":"show","key":"4","title":"Non-numeric totalSize"},
+    ]}}));
+    pms.set("/library/sections/1/all", 200, json!({"MediaContainer":{"totalSize":8}}));
+    // key 2 不设回复：假服务器回 404，该库跳过。
+    pms.set("/library/sections/3/all", 200, json!({"MediaContainer":{"size":10}}));
+    pms.set("/library/sections/4/all", 200, json!({"MediaContainer":{"totalSize":"many"}}));
+    let counts = mapping::create(&pms.config()).counts().unwrap();
+    // 只有 key 1 的 8 计入；接口报错、缺 totalSize、totalSize 非数字都跳过，
+    // series 一个可用值都没有时保持 None（界面不画占位）。
+    assert_eq!(counts.movies, Some(8));
+    assert_eq!(counts.series, None);
+}
+
+#[test]
+fn counts_fail_when_no_section_reports_a_total() {
+    let pms = Pms::start();
+    pms.set("/library/sections", 200, json!({"MediaContainer":{"Directory":[
+        {"type":"movie","key":"1","title":"Broken"},
+    ]}}));
+    // /library/sections/1/all 未设回复 → 404，没有任何库能给出数字。
+    let error = mapping::create(&pms.config()).counts().unwrap_err();
+    assert!(matches!(error, crate::MediaError::Other(_)), "unexpected error: {error:?}");
+}
