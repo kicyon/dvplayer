@@ -2,6 +2,7 @@ package com.dvplayer.ui.phone.data
 
 import com.dvplayer.core.LineInfo
 import com.dvplayer.core.SourceConfig
+import com.dvplayer.core.SourceCounts
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -44,6 +45,15 @@ class LineAliasTest {
         val decoded = json.decodeFromString<SourceConfig>(json.encodeToString(SourceConfig.serializer(), config))
         assertEquals("家里", decoded.lineNames["http://10.0.0.2:8096"])
         assertEquals("公网", decoded.lineNames["https://media.example.com"])
+    }
+
+    @Test
+    fun countsUsePlainIntegersWithoutGrouping() {
+        assertEquals("电影:5234  剧集:859", SourceCounts(movies = 5234, series = 859).displayText)
+        val big = SourceCounts(movies = 1234567, series = null).displayText!!
+        assertEquals("电影:1234567", big)
+        assertTrue(!big.contains(','))
+        assertNull(SourceCounts().displayText)
     }
 
     @Test

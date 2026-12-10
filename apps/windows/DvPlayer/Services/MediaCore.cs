@@ -1150,6 +1150,27 @@ public sealed record LineProbeReportDto(List<ProbedLineDto> Lines, string? Best)
 public sealed record SourceCountsDto(long? Movies, long? Series)
 {
     public bool IsEmpty => Movies is null && Series is null;
+
+    /// <summary>
+    /// 「电影:5234  剧集:859」；直接十进制整数，不加千分位，也不跟系统区域走。
+    /// 两项都没有返回 null。
+    /// </summary>
+    public string? DisplayText
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (Movies is { } movies)
+            {
+                parts.Add("电影:" + movies.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            if (Series is { } series)
+            {
+                parts.Add("剧集:" + series.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            return parts.Count == 0 ? null : string.Join("  ", parts);
+        }
+    }
 }
 
 public sealed record PlexServerDto(

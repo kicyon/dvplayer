@@ -944,7 +944,7 @@ public partial class SourcesPage : Page
                 : ShortAddress(source.Base);
         var subtitle = http ? lineName : AddressSummary(source);
 
-        var countsText = _stats.TryGetValue(source.Id, out var counts) ? CountsText(counts) : null;
+        var countsText = _stats.TryGetValue(source.Id, out var counts) ? counts.DisplayText : null;
         string? hint = null;
         if (connection is { Connecting: true })
         {
@@ -1067,21 +1067,6 @@ public partial class SourcesPage : Page
             }
             RefreshSources();
         });
-    }
-
-    /// <summary>「电影:5,234　剧集:859」；两项都没有返回 null。</summary>
-    private static string? CountsText(SourceCountsDto counts)
-    {
-        var parts = new List<string>();
-        if (counts.Movies is { } movies)
-        {
-            parts.Add("电影:" + movies.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
-        }
-        if (counts.Series is { } series)
-        {
-            parts.Add("剧集:" + series.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
-        }
-        return parts.Count == 0 ? null : string.Join("　", parts);
     }
 
     private void OnAddToggleClick(object sender, RoutedEventArgs e)
@@ -2131,7 +2116,7 @@ public partial class SourcesPage : Page
         public string LineChipText { get; init; } = "";
         public string LineCountText { get; init; } = "";
         public string LineTip { get; init; } = "";
-        /// <summary>「电影:N　剧集:N」；没拿到时整行收起。</summary>
+        /// <summary>「电影:N  剧集:N」；没拿到时整行收起。</summary>
         public string CountsText { get; init; } = "";
         public Visibility CountsVisibility { get; init; } = Visibility.Collapsed;
         /// <summary>只在不健康时显示：正在连接 / 失败原因。</summary>

@@ -792,7 +792,7 @@ private fun CardOnlineDot(connected: Boolean, modifier: Modifier = Modifier) {
     )
 }
 
-/** 「电影:5,234　剧集:859」；没有统计时整行不画，不放 0 占位。 */
+/** 「电影:5234  剧集:859」；没有统计时整行不画，不放 0 占位。 */
 @Composable
 private fun CountsLine(
     stats: SourceCounts?,
@@ -801,19 +801,7 @@ private fun CountsLine(
     modifier: Modifier = Modifier,
 ) {
     val p = DvTheme.palette
-    if (stats == null || stats.isEmpty) return
-    val formatter = remember { java.text.NumberFormat.getIntegerInstance() }
-    val text = buildString {
-        stats.movies?.let {
-            append("电影:")
-            append(formatter.format(it))
-        }
-        stats.series?.let {
-            if (isNotEmpty()) append("  ")
-            append("剧集:")
-            append(formatter.format(it))
-        }
-    }
+    val text = stats?.displayText ?: return
     Text(
         text,
         fontSize = fontSize,

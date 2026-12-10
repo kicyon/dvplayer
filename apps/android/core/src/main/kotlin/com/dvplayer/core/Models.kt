@@ -137,6 +137,19 @@ data class SourceCounts(
     val series: Long? = null,
 ) {
     val isEmpty: Boolean get() = movies == null && series == null
+
+    /**
+     * 卡片文案：「电影:5234  剧集:859」。直接十进制整数，不加千分位，
+     * 也不跟系统区域走；两项都没有返回 null。
+     */
+    val displayText: String?
+        get() {
+            val parts = buildList {
+                movies?.let { add("电影:$it") }
+                series?.let { add("剧集:$it") }
+            }
+            return if (parts.isEmpty()) null else parts.joinToString("  ")
+        }
 }
 
 /** 已连接的源。 */

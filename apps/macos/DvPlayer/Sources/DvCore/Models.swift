@@ -149,6 +149,20 @@ public struct LineInfoList: Codable, Sendable {
 public struct SourceCounts: Codable, Sendable, Equatable {
     public let movies: Int?
     public let series: Int?
+
+    public init(movies: Int? = nil, series: Int? = nil) {
+        self.movies = movies
+        self.series = series
+    }
+
+    /// 卡片文案：「电影:5234  剧集:859」。直接十进制整数，不加千分位，
+    /// 也不跟系统区域走；两项都没有返回 nil。
+    public var displayText: String? {
+        var parts: [String] = []
+        if let movies { parts.append("电影:\(movies)") }
+        if let series { parts.append("剧集:\(series)") }
+        return parts.isEmpty ? nil : parts.joined(separator: "  ")
+    }
 }
 
 /// 一个源连没连上。设置页和侧栏都用它。

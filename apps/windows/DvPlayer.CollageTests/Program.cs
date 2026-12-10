@@ -335,6 +335,14 @@ var tests = new (string Name, Action Run)[]
         Require(switched.Base == "https://media.example.com");
         Require(switched.LineNames!["https://media.example.com"] == "公网");
     }),
+    ("source counts use plain integers without grouping", () =>
+    {
+        Require(new SourceCountsDto(5234, 859).DisplayText == "电影:5234  剧集:859");
+        var big = new SourceCountsDto(1234567, null).DisplayText!;
+        Require(big == "电影:1234567");
+        Require(!big.Contains(','));
+        Require(new SourceCountsDto(null, null).DisplayText is null);
+    }),
     ("shown ids cover record, season and series parents", () =>
     {
         var episode = new PlayRecordDto(

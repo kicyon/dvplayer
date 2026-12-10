@@ -30,6 +30,15 @@ final class SourceConfigAliasTests: XCTestCase {
         XCTAssertEqual(switched.lineNames?["https://media.example.com"], "公网")
     }
 
+    func testCountsUsePlainIntegersWithoutGrouping() {
+        XCTAssertEqual(SourceCounts(movies: 5234, series: 859).displayText,
+                       "电影:5234  剧集:859")
+        let big = SourceCounts(movies: 1_234_567, series: nil).displayText
+        XCTAssertEqual(big, "电影:1234567")
+        XCTAssertFalse(big?.contains(",") ?? true)
+        XCTAssertNil(SourceCounts().displayText)
+    }
+
     func testCoreDefaultNameIsDecodedFromLineInfo() throws {
         let json = #"""
         {"url":"http://a:8096","name":"主线路","kind":"local","kindLabel":"本地","scheme":"http","host":"a","port":8096,"address":"a:8096","current":true}

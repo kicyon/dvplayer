@@ -486,7 +486,7 @@ struct SourcesPage: View {
             cardSubtitle(config)
                 .padding(.top, 5)
 
-            if let counts, let text = Self.countsText(counts) {
+            if let text = counts?.displayText {
                 // 统计不占位：拿到后才出现；缓存在下一次打开时先顶上。
                 Text(text)
                     .font(.system(size: 12.5))
@@ -568,6 +568,9 @@ struct SourcesPage: View {
         .help("打开「\(config.name)」")
     }
 
+    /// 只有走 HTTP 的服务器有线路；挂载类源的 `base` 是路径，不能切。
+    private static let httpKinds: Set<String> = ["fnos", "feiniu", "emby", "jellyfin", "plex"]
+
     /// 卡片副标题：HTTP 源显示当前线路别名；本地 / 挂载源仍显示目录或地址。
     @ViewBuilder
     private func cardSubtitle(_ config: SourceConfig) -> some View {
@@ -598,21 +601,6 @@ struct SourcesPage: View {
         if connection.ok { return nil }
         return connection.error ?? "连接失败"
     }
-
-    /// 「电影:5,234　剧集:859」；两项都没有返回 nil，整行不画。
-    private static func countsText(_ counts: SourceCounts) -> String? {
-        var parts: [String] = []
-        if let movies = counts.movies {
-            parts.append("电影:\(movies.formatted(.number.grouping(.automatic)))")
-        }
-        if let series = counts.series {
-            parts.append("剧集:\(series.formatted(.number.grouping(.automatic)))")
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: "  ")
-    }
-
-    /// 只有走 HTTP 的服务器有线路；挂载类源的 `base` 是路径，不能切。
-    private static let httpKinds: Set<String> = ["fnos", "feiniu", "emby", "jellyfin", "plex"]
 
     /// 当前线路胶囊：点开线路选择器。副标题统一用别名，地址放在 tooltip。
     private func lineChip(_ config: SourceConfig, name: String) -> some View {
