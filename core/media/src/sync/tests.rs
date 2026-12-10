@@ -603,11 +603,11 @@ fn request(url: &str, device: &str, mode: &str, sections: BTreeMap<String, Value
         remote: RemoteInput {
             base_url: url.to_owned(),
             username: USER.to_owned(),
-            password: PASSWORD.to_owned(),
+            password: Zeroizing::new(PASSWORD.to_owned()),
             allow_http: true,
             allow_self_signed: false,
         },
-        passphrase: PASS.to_owned(),
+        passphrase: Zeroizing::new(PASS.to_owned()),
         device: DeviceInput {
             id: device.to_owned(),
             name: format!("设备 {device}"),
@@ -826,7 +826,7 @@ fn wrong_password_maps_to_auth_failed() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::open(dir.path()).unwrap();
     let mut request = request(&mock.url(), "aaaaaaaa", "init", sections_sources(&[("a", "A")]));
-    request.remote.password = "wrong".to_owned();
+    request.remote.password = Zeroizing::new("wrong".to_owned());
     let error = engine.sync(request).err().unwrap();
     assert_eq!(error.code, ErrorCode::AuthFailed);
 }
@@ -909,12 +909,12 @@ fn passphrase_change_switches_remote_and_cache() {
 
     let change = engine
         .change_passphrase(PassphraseChangePayload {
-            old: PASS.to_owned(),
-            new: "another correct horse".to_owned(),
+            old: Zeroizing::new(PASS.to_owned()),
+            new: Zeroizing::new("another correct horse".to_owned()),
             remote: RemoteInput {
                 base_url: url.clone(),
                 username: USER.to_owned(),
-                password: PASSWORD.to_owned(),
+                password: Zeroizing::new(PASSWORD.to_owned()),
                 allow_http: true,
                 allow_self_signed: false,
             },
@@ -925,7 +925,7 @@ fn passphrase_change_switches_remote_and_cache() {
     let dir_old = tempfile::tempdir().unwrap();
     let mut old_engine = Engine::open(dir_old.path()).unwrap();
     let mut old_request = request(&url, "bbbbbbbb", "pull", BTreeMap::new());
-    old_request.passphrase = PASS.to_owned();
+    old_request.passphrase = Zeroizing::new(PASS.to_owned());
     assert_eq!(
         old_engine.sync(old_request).err().unwrap().code,
         ErrorCode::WrongPassphrase
@@ -934,7 +934,7 @@ fn passphrase_change_switches_remote_and_cache() {
     let dir_new = tempfile::tempdir().unwrap();
     let mut new_engine = Engine::open(dir_new.path()).unwrap();
     let mut new_request = request(&url, "bbbbbbbb", "pull", BTreeMap::new());
-    new_request.passphrase = "another correct horse".to_owned();
+    new_request.passphrase = Zeroizing::new("another correct horse".to_owned());
     let pulled = new_engine.sync(new_request).unwrap();
     assert_eq!(source_names(pulled.package.as_ref().unwrap()), vec!["A"]);
 }
@@ -1000,6 +1000,34 @@ fn remote_gc_keeps_current_plus_four() {
 }
 
 #[test]
+fn blob_gc_plan_orders_by_http_date_not_string() {
+    // 字符串序≠时间序："Wed, 31 Dec 2025 …" 字符串序反而排在
+    // "Thu, 01 Jan 2026 …" 之后（'W' > 'T'）。旧实现直接按字符串排序，会把
+    // 年末的 blob 误判为最新、删掉真正最新的包。
+    let entries = BTreeMap::from([
+        ("b1".to_owned(), Some("Thu, 01 Jan 2026 01:00:00 GMT".to_owned())),
+        ("b2".to_owned(), Some("Wed, 31 Dec 2025 23:00:00 GMT".to_owned())),
+        ("b3".to_owned(), Some("Tue, 30 Dec 2025 22:00:00 GMT".to_owned())),
+        ("b4".to_owned(), Some("Mon, 29 Dec 2025 21:00:00 GMT".to_owned())),
+        ("b5".to_owned(), Some("Sun, 28 Dec 2025 20:00:00 GMT".to_owned())),
+        ("b6".to_owned(), Some("Sat, 27 Dec 2025 19:00:00 GMT".to_owned())),
+    ]);
+    // keep=5：保留 current + 最新 4 个（b1..b4），删 b5、b6。
+    let deletions = blob_gc_plan(&entries, "current", 5).unwrap();
+    assert_eq!(deletions, vec!["b5".to_owned(), "b6".to_owned()]);
+}
+
+#[test]
+fn blob_gc_plan_unparseable_date_keeps_everything() {
+    // 任何一条日期解析失败就一个都不删（宁可多留，不误判新旧）。
+    let entries = BTreeMap::from([
+        ("b1".to_owned(), Some("not an http date".to_owned())),
+        ("b2".to_owned(), Some("Thu, 01 Jan 2026 01:00:00 GMT".to_owned())),
+    ]);
+    assert!(blob_gc_plan(&entries, "current", 5).is_none());
+}
+
+#[test]
 fn degraded_state_never_touches_network() {
     let mock = MockDav::start(MockConfig::default());
     let dir = tempfile::tempdir().unwrap();
@@ -1009,6 +1037,25 @@ fn degraded_state_never_touches_network() {
     let error = engine.sync(request).err().unwrap();
     assert_eq!(error.code, ErrorCode::LocalDegraded);
     assert_eq!(mock.request_count(), 0);
+}
+
+#[test]
+fn degraded_fixture_short_circuits_before_remote_and_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut payload: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/sync/degraded.json")).unwrap();
+    payload["dataDir"] = json!(dir.path().to_string_lossy());
+    // fixture 特意不带 remote/passphrase/device：degraded 检查若没有先短路，
+    // sync 会先死在口令校验或远端解析（INVALID_PASSPHRASE / NOT_CONFIGURED
+    // 等），而不是 LOCAL_DEGRADED。fixture 走 SyncRequest 反序列化，钉住
+    // 「平台报降级 → 网络零触碰」这条契约的输入侧格式。
+    // 不经 call("sync")：SyncGate 是进程级单飞闩，走 call 会与并行的
+    // roundtrip 用例抢闩、随机得到 SYNC_BUSY；此处直接验证同一条
+    // 反序列化 + 短路的内核路径。
+    let input: SyncRequest = serde_json::from_value(payload).unwrap();
+    let mut engine = Engine::open(dir.path()).unwrap();
+    let error = engine.sync(input).err().unwrap();
+    assert_eq!(error.code, ErrorCode::LocalDegraded);
 }
 
 #[test]
@@ -1107,7 +1154,7 @@ fn wrong_sync_passphrase_never_writes() {
 
     let mut other = Engine::open(tempfile::tempdir().unwrap().path()).unwrap();
     let mut bad = request(&url, "bbbbbbbb", "pull", BTreeMap::new());
-    bad.passphrase = "definitely wrong".to_owned();
+    bad.passphrase = Zeroizing::new("definitely wrong".to_owned());
     let error = other.sync(bad).err().unwrap();
     assert_eq!(error.code, ErrorCode::WrongPassphrase);
     assert!(!error.message.contains("definitely wrong"));
@@ -1130,6 +1177,43 @@ fn error_messages_do_not_leak_credentials_or_query() {
     assert!(!redacted.contains("口令"));
     assert!(!redacted.contains("token"));
     assert_eq!(redacted, "https://dav.example.com:8443");
+}
+
+#[test]
+fn remote_input_debug_does_not_leak_password() {
+    // 输入侧脱敏契约：RemoteInput 派生 Debug，但 password 字段是 zeroize
+    // 包装类型，其 Debug 只输出 non-exhaustive 形式，明文永不进日志。
+    // 注意 PASSWORD 常量是单字符 "p"，对任何输出都会误报，这里改用长而
+    // 独特的明文做断言。
+    let secret = "z9-trace-me-not-42";
+    let input = RemoteInput {
+        base_url: "https://dav.example.com/dav".to_owned(),
+        username: USER.to_owned(),
+        password: Zeroizing::new(secret.to_owned()),
+        allow_http: true,
+        allow_self_signed: false,
+    };
+    let text = format!("{input:?}");
+    assert!(!text.contains(secret), "Debug 输出不得含明文 password：{text}");
+    // 非敏感字段仍在，排障不受影响。
+    assert!(text.contains("dav.example.com"), "Debug 应保留非敏感字段：{text}");
+}
+
+#[test]
+fn error_json_exposes_retryable_flag() {
+    // 限流：retryable=true 且带 retryAfterMs，调用方可按提示退避重试。
+    let limited: Value =
+        serde_json::from_str(&error_json(SyncError::rate_limited("太快了", 250))).unwrap();
+    assert_eq!(limited["ok"], false);
+    assert_eq!(limited["code"], "RATE_LIMITED");
+    assert_eq!(limited["retryable"], true);
+    assert_eq!(limited["retryAfterMs"], 250);
+    // 鉴权失败：retryable=false（重试不会变好，需人工介入）。
+    let denied: Value = serde_json::from_str(
+        &error_json(SyncError::new(ErrorCode::AuthFailed, "denied").non_retryable()),
+    )
+    .unwrap();
+    assert_eq!(denied["retryable"], false);
 }
 
 #[test]

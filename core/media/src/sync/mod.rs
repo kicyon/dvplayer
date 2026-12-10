@@ -8,6 +8,13 @@
 //! 线程模型：`sync` 是阻塞调用，未来 FFI 层必须放到后台线程。本模块不持有
 //! 任何跨请求的全局 Mutex；网络和磁盘 I/O 都在锁外。`call` 只用一个
 //! `AtomicBool` 做单飞，避免同一进程内两路同步同时写远端。
+//!
+//! **单实例契约（FFI/平台侧必须保证）**：同一 dataDir 同一时刻至多一个进程
+//! 打开。`SYNC_BUSY` 是进程内闩，挡不住跨进程并发：磁盘层靠 `state::write_atomic`
+//! 的唯一临时文件 + 原子 rename 保证并发写只产生「某一次完整写入」（混字节
+//! 损坏已消除，状态互相覆盖退化为 last-writer-wins）；远端侧靠 ETag 条件写 +
+//! 写后读回校验发现并发覆盖（412 → 重新合并）。接线时不得让多进程共用
+//! dataDir。
 
 pub mod crypto;
 pub mod http;
@@ -34,8 +41,12 @@ use package::{
 };
 use state::{ItemState, PendingSync, SectionState, StateStore, SyncState};
 use webdav::{EtagMode, PutCondition, WebDavClient, BLOBS_DIR, MANIFEST_REL};
+use zeroize::Zeroizing;
 
-/// 一次「有变化」的同步最多 12 个逻辑请求（无重试）。
+/// 一次同步尝试（attempt）的逻辑请求预算；HTTP 层内部重试与匿名→带凭据重试
+/// 同样计入。注意口径：`sync` 遇 CONFLICT 最多重试 3 次，每次重试重建客户端
+/// 与预算，因此一次同步最坏共 3×12=36 个请求；「一次同步 ≤12」只对单次尝试
+/// 成立，FFI/文档不得按全程 12 表述。
 pub const MAX_SYNC_REQUESTS: usize = 12;
 pub const MIN_SYNC_INTERVAL_MS: i64 = 60_000;
 const MAX_ATTEMPTS: usize = 3;
@@ -163,7 +174,9 @@ pub type Result<T, E = SyncError> = std::result::Result<T, E>;
 pub struct RemoteInput {
     pub base_url: String,
     pub username: String,
-    pub password: String,
+    /// WebDAV 密码：zeroize 包装类型，Drop 时清零；派生 Debug 只会输出
+    /// 包装类型的脱敏形式，不含明文。
+    pub password: Zeroizing<String>,
     pub allow_http: bool,
     pub allow_self_signed: bool,
 }
@@ -181,7 +194,8 @@ pub struct DeviceInput {
 #[serde(rename_all = "camelCase", default)]
 pub struct SyncRequest {
     pub remote: RemoteInput,
-    pub passphrase: String,
+    /// 同步口令：Zeroizing 包装，Drop 时清零（输入侧 zeroize）。
+    pub passphrase: Zeroizing<String>,
     pub device: DeviceInput,
     /// `auto` / `manual` / `merge` / `init` / `push` / `pull`
     pub mode: String,
@@ -247,7 +261,7 @@ struct CommitPayload {
 struct BackupListPayload {
     scope: String,
     remote: RemoteInput,
-    passphrase: String,
+    passphrase: Zeroizing<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -256,14 +270,16 @@ struct BackupRestorePayload {
     scope: String,
     id: String,
     remote: RemoteInput,
-    passphrase: String,
+    passphrase: Zeroizing<String>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PassphraseChangePayload {
-    old: String,
-    new: String,
+    /// 旧口令：Zeroizing 包装，Drop 时清零。
+    old: Zeroizing<String>,
+    /// 新口令：Zeroizing 包装，Drop 时清零。
+    new: Zeroizing<String>,
     remote: RemoteInput,
 }
 
@@ -1022,7 +1038,8 @@ impl Engine {
 struct RemoteEndpoint {
     base_url: String,
     username: String,
-    password: String,
+    /// WebDAV 密码：Zeroizing 包装，用完（Drop）即清零。
+    password: Zeroizing<String>,
     allow_http: bool,
     allow_self_signed: bool,
 }
@@ -1399,18 +1416,49 @@ fn gc_remote_blobs(client: &mut WebDavClient, current: &str) {
         // 服务器不给修改时间就全部保留（包很小，宁可多留）。
         return;
     }
-    let mut others = entries
-        .into_iter()
-        .filter(|(hash, _)| hash != current)
-        .map(|(hash, modified)| (hash, modified.unwrap_or_default()))
-        .collect::<Vec<_>>();
-    others.sort_by(|left, right| right.1.cmp(&left.1));
-    for (hash, _) in others.into_iter().skip(state::REMOTE_BLOB_KEEP - 1) {
+    let Some(deletions) = blob_gc_plan(&entries, current, state::REMOTE_BLOB_KEEP) else {
+        // 任何一条 HTTP-date 解析失败就没法判新旧：全部保留（与服务器不给时间同策）。
+        return;
+    };
+    for hash in deletions {
         if client.budget.remaining() <= 1 {
             break;
         }
         let _ = client.delete(&format!("{BLOBS_DIR}/{hash}.dvpkg"));
     }
+}
+
+/// 规划要删除的 blob：把每条 HTTP-date 解析成时间戳后倒序，保留最新的
+/// `keep` 个（含 `current`），其余删除。
+///
+/// 必须先解析再排序：HTTP-date 是文本格式，字符串序≠时间序——月份名、星期名
+/// 与年份边界都会排错（如 "Wed, 31 Dec 2025 …" 字符串序反而排在
+/// "Thu, 01 Jan 2026 …" 之后，'W' > 'T'），按字符串排序会误删真正最新的包。
+/// 任一条日期解析失败返回 None，由调用方全部保留，避免误判新旧删错包。
+fn blob_gc_plan(
+    entries: &BTreeMap<String, Option<String>>,
+    current: &str,
+    keep: usize,
+) -> Option<Vec<String>> {
+    let mut dated: Vec<(&str, time::OffsetDateTime)> = Vec::with_capacity(entries.len());
+    for (hash, modified) in entries {
+        if hash == current {
+            continue;
+        }
+        let raw = modified.as_deref().unwrap_or_default();
+        let when =
+            time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc2822)
+                .ok()?;
+        dated.push((hash.as_str(), when));
+    }
+    dated.sort_by(|left, right| right.1.cmp(&left.1));
+    Some(
+        dated
+            .into_iter()
+            .skip(keep.saturating_sub(1))
+            .map(|(hash, _)| hash.to_owned())
+            .collect(),
+    )
 }
 
 // —— 测试连接 / 备份 ——
@@ -1597,7 +1645,9 @@ fn base64_check(value: &str) -> Result<[u8; crypto::CHECK_LEN]> {
 /// JSON 进、JSON 出。`op` 语义见设计文档 §7.2。
 ///
 /// 成功：`{"ok":true,"data":...}`；
-/// 失败：`{"ok":false,"code":"WRONG_PASSPHRASE","error":"…"}`。
+/// 失败：`{"ok":false,"code":"WRONG_PASSPHRASE","error":"…","retryable":false}`。
+/// `retryable` 告诉调用方该错误原样重试是否可能成功：网络抖动/限流类为 true；
+/// 鉴权失败、重定向拒绝、格式错误为 false（重试不会变好，需人工介入）。
 /// 错误文案不含口令、密码、Authorization 或带 query 的完整 URL。
 pub fn call(op: &str, payload: &str) -> String {
     let payload_value = if payload.trim().is_empty() {
@@ -1621,6 +1671,7 @@ fn error_json(error: SyncError) -> String {
         "ok": false,
         "code": error.code.as_str(),
         "error": error.message,
+        "retryable": error.retryable,
     });
     if let Some(retry_after) = error.retry_after_ms {
         value["retryAfterMs"] = json!(retry_after);
