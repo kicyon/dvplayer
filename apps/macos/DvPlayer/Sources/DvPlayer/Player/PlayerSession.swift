@@ -2351,6 +2351,9 @@ final class PlayerSession: ObservableObject {
             danmakuSearchError = nil
             danmakuStatus = nil
             mpv.removeDanmakuTrack()
+            if panel == .danmakuArea {
+                panel = .none
+            }
         } else if danmakuItemEnabled {
             loadDanmakuIfNeeded(manual: true)
         }
