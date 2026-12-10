@@ -8582,18 +8582,23 @@ public partial class PlayWindow : Window
         double scale, double position, double ratio, double secondaryPosition)
     {
         var settings = AppServices.Instance.Settings;
-        settings.SubtitleScale = Math.Clamp(scale, 0.6, 1.6);
-        settings.SubtitlePosition = Math.Clamp(position, 0, 100);
-        settings.SecondarySubtitleRatio = Math.Clamp(ratio, 0.4, 1.2);
-        settings.SecondarySubtitlePosition = Math.Clamp(secondaryPosition, 0, 100);
+        // 新配置以嵌套 subtitleStyle 为准：Save 时 EffectiveSubtitleStyle 会用
+        // 嵌套值反向覆盖散字段，只写散字段的话第二次起巡检值会被旧样式顶掉。
+        var style = settings.EffectiveSubtitleStyle;
+        style.Size = Math.Clamp(scale, SubtitleStyle.MinSize, SubtitleStyle.MaxSize);
+        style.Position = Math.Clamp(position, 0, 100);
+        style.SecondaryRatio = Math.Clamp(
+            ratio, SubtitleStyle.MinSecondaryRatio, SubtitleStyle.MaxSecondaryRatio);
+        style.SecondaryPosition = Math.Clamp(secondaryPosition, 0, 100);
+        settings.SubtitleStyle = style;
         settings.Save();
 
         SyncSubtitleStylePanel();
         PushSubtitleStyle(SubtitleStyleSettings.From(settings));
-        Trace.Write($"subtitle style shot {settings.SubtitleScale:0.###}/" +
-                    $"{settings.SubtitlePosition:0.###}/" +
-                    $"{settings.SecondarySubtitleRatio:0.###}/" +
-                    $"{settings.SecondarySubtitlePosition:0.###}");
+        Trace.Write($"subtitle style shot {style.Size:0.###}/" +
+                    $"{style.Position:0.###}/" +
+                    $"{style.SecondaryRatio:0.###}/" +
+                    $"{style.SecondaryPosition:0.###}");
     }
 
     /// <summary>截图巡检用：直接打开字幕样式面板。</summary>

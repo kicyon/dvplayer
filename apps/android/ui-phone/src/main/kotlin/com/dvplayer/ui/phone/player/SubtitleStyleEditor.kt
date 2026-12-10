@@ -124,7 +124,8 @@ fun SubtitleStyleEditor(
         Spacer(Modifier.height(4.dp))
         SwitchRow("覆盖 ASS 样式", style.assOverride) { onStyleChange(style.copy(assOverride = it)) }
         Text(
-            text = "关闭时只缩放内嵌 ASS；打开后字体、粗体、颜色、描边和阴影也会强制套用。",
+            text = "字号缩放对 mpv 内核生效；Media3 内核下内嵌 ASS 的字号以脚本自带为准。" +
+                "打开「覆盖 ASS 样式」后字体、粗体、颜色、描边和阴影也会强制套用。",
             color = p.faint,
             fontSize = 10.sp,
             lineHeight = 14.sp,

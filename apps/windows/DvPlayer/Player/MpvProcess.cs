@@ -48,6 +48,9 @@ internal readonly record struct SubtitleStyleSettings(
     public static SubtitleStyleSettings From(DvPlayer.Services.AppSettings settings) =>
         From(settings.EffectiveSubtitleStyle);
 
+    /// <summary>mpv 的 `sub-font` 默认值；「系统默认」下发这个，才能盖掉之前选过的字体。</summary>
+    public const string DefaultFontFamily = "sans-serif";
+
     public static SubtitleStyleSettings From(SubtitleStyle style)
     {
         var normalized = style.Normalized();
@@ -93,10 +96,9 @@ internal readonly record struct SubtitleStyleSettings(
         // mpv 没有独立的阴影大小，用边框高斯模糊近似「阴影柔和度」。
         yield return ("sub-blur", Format(ShadowSize));
         yield return ("sub-ass-override", AssOverride ? "force" : "scale");
-        if (!string.IsNullOrWhiteSpace(Font))
-        {
-            yield return ("sub-font", Font);
-        }
+        // mpv 的 `sub-font` 是粘性属性，默认值就是 `sans-serif`；为空
+        // （「系统默认」）时也要显式下发，否则播放中切回默认字体不生效。
+        yield return ("sub-font", string.IsNullOrWhiteSpace(Font) ? DefaultFontFamily : Font);
     }
 
     public IEnumerable<(string Name, string Value)> SecondaryOptions()

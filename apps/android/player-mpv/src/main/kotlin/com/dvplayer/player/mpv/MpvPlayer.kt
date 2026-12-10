@@ -47,6 +47,12 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
          * 才和母版接近。
          */
         const val HdrCapablePeakNits = 1000f
+
+        /**
+         * 「系统默认」字体下发给 mpv 的字族。mpv 的 `sub-font` 是粘性属性，
+         * 默认值就是 `sans-serif`；为空时跳过会让播放中切回默认字体不生效。
+         */
+        const val DefaultSubFontFamily = "sans-serif"
     }
 
     private var handle: Long = MpvNative.create(verbose)
@@ -127,9 +133,12 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         setProperty("sub-shadow-color", normalized.shadowColor)
         setProperty("sub-blur", fmt(normalized.shadowSize))
         setProperty("sub-ass-override", if (normalized.assOverride) "force" else "scale")
-        if (normalized.resolvedFontFamily.isNotEmpty()) {
-            setProperty("sub-font", normalized.resolvedFontFamily)
-        }
+        // `sub-font` 是粘性属性：为空（「系统默认」）时也要显式下发默认族，
+        // 否则同一次播放里从其它字体切回默认不会生效。
+        setProperty(
+            "sub-font",
+            normalized.resolvedFontFamily.ifEmpty { DefaultSubFontFamily },
+        )
         setProperty("secondary-sub-scale", fmt(normalized.size * normalized.secondaryRatio))
         setProperty("secondary-sub-pos", fmt(normalized.secondaryPosition))
     }

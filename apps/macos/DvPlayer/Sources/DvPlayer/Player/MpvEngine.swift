@@ -693,12 +693,21 @@ final class MpvEngine {
             "sub-blur": fmt(style.shadowSize),
             "sub-ass-override": style.assOverride ? "force" : "scale",
         ]
-        let family = style.resolvedFontFamily
-        if !family.isEmpty {
-            options["sub-font"] = family
-        }
+        // mpv 的 `sub-font` 是粘性属性，默认值就是 `sans-serif`；为空
+        // （「系统默认」）时也要显式下发，否则播放中切回默认字体不生效。
+        options["sub-font"] = Self.subtitleFontFamily(for: style)
         return options
     }
+
+    /// 字幕字体下发值：`sub-font` 是粘性属性，「系统默认」（空字族）也要显式
+    /// 下发默认族，否则同一次播放里从其它字体切回默认不会生效。
+    nonisolated static func subtitleFontFamily(for style: SubtitleStyle) -> String {
+        let family = style.resolvedFontFamily
+        return family.isEmpty ? defaultSubFontFamily : family
+    }
+
+    /// 「系统默认」字体下发给 mpv 的字族，和 mpv 的 `sub-font` 默认值一致。
+    private static let defaultSubFontFamily = "sans-serif"
 
     private static func clamp(_ value: Double, _ lower: Double, _ upper: Double) -> Double {
         Swift.min(upper, Swift.max(lower, value))
