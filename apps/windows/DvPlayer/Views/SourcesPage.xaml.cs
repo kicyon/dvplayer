@@ -1059,10 +1059,6 @@ public partial class SourcesPage : Page
         }
         AddPanel.Visibility = Visibility.Visible;
         AnimateFormIn();
-        if (kind is "p115" or "quark")
-        {
-            CloudLoginPanel.SetSource(kind, null, null, ProxyBox.Text);
-        }
         NameBox.Focus();
     }
 

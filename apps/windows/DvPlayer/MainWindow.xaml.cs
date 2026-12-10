@@ -3235,8 +3235,10 @@ public partial class MainWindow : FluentWindow
         _navDragVisual = null;
     }
 
-    /// <summary>把 dragId 挪到 targetId 的位置，顺序写回设置，两边列表一起刷新。</summary>
-    private void MoveSourceOrder(string dragId, string targetId)
+    /// <summary>把 dragId 挪到 targetId 的位置，两边列表一起刷新。
+    /// save 为 true 时顺序立即写回设置（右键菜单路径）；侧栏拖动每跨一格
+    /// 只改内存，由松手 / 丢捕获时统一落盘，避免拖动一次写十几次盘。</summary>
+    private void MoveSourceOrder(string dragId, string targetId, bool save = false)
     {
         var sources = AppServices.Instance.Settings.Sources;
         var from = sources.FindIndex(s => s.Id == dragId);
@@ -3251,6 +3253,11 @@ public partial class MainWindow : FluentWindow
         sources.RemoveAt(from);
         sources.Insert(to, item);
         Trace.Write("nav order " + string.Join(" | ", sources.Select(x => x.Name)));
+
+        if (save)
+        {
+            AppServices.Instance.Settings.Save();
+        }
 
         RefreshSourceStatus();
         (ContentFrame.Content as SourcesPage)?.ReloadOrder();
@@ -3293,7 +3300,7 @@ public partial class MainWindow : FluentWindow
         {
             return;
         }
-        MoveSourceOrder(id, sources[target].Id);
+        MoveSourceOrder(id, sources[target].Id, save: true);
     }
 
     private void MoveSourceToEdge(object sender, bool top)
@@ -3310,7 +3317,7 @@ public partial class MainWindow : FluentWindow
         var target = top ? sources[0].Id : sources[^1].Id;
         if (target != id)
         {
-            MoveSourceOrder(id, target);
+            MoveSourceOrder(id, target, save: true);
         }
     }
 

@@ -117,13 +117,22 @@ public partial class AddSourceDialog : Window
         return button;
     }
 
+    /// <summary>重入守卫：翻转动画进行中忽略第二次类型点击，
+    /// 防动画重启回跳、也防 SelectedKind 被后点覆盖。</summary>
+    private bool _kindClickInFlight;
+
     private async void OnKindClick(object sender, RoutedEventArgs e)
     {
+        if (_kindClickInFlight)
+        {
+            return;
+        }
         if (sender is not Button { Tag: string id })
         {
             return;
         }
 
+        _kindClickInFlight = true;
         SelectedKind = id;
         // 选中后弹框先横向翻走，再由调用页把表单翻转进来。
         if (Content is FrameworkElement root)
@@ -138,7 +147,13 @@ public partial class AddSourceDialog : Window
                 });
             await Task.Delay(160);
         }
-        DialogResult = true;
+        // 160ms 等待期间窗口可能已关闭（双击第二条路径、或 ESC / 取消按钮）：
+        // 对非 dialog 状态的窗口设 DialogResult 会抛 InvalidOperationException，
+        // async void 上无人接住即进程退出，这里用 IsVisible 挡住。
+        if (IsVisible)
+        {
+            DialogResult = true;
+        }
     }
 
     private void OnCancelClick(object sender, RoutedEventArgs e) => DialogResult = false;

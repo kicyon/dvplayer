@@ -597,13 +597,21 @@ private fun LibraryList(
                     hasLines = onSwitchLine != null &&
                         SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
                     onOpenLines = { onOpenLines(config) },
+                    dragModifier = reorder.modifier(config.id),
+                    dragging = reorder.draggingId == config.id,
                 )
             }
         }
     }
 }
 
-/** 长按拖动排序的临时状态：记录每张卡在根布局里的位置，拖到哪张上就换到哪。 */
+/** 长按拖动排序的临时状态：记录每张卡在根布局里的位置，拖到哪张上就换到哪。
+ *
+ * 目标变化才 move：move 之后 Lazy 要下一帧才重排并更新 bounds，期间触摸事件
+ * （采样率常高于帧率）会多次命中旧矩形的同一目标，没有守卫就会反复换回 /
+ * 换过去，最终落位取决于事件与布局的时序。lastTarget 记下最近一次 move 的
+ * 目标防重入，拖动手势开始时复位。
+ */
 private class SourceReorderState(
     private val sameGroup: (String, String) -> Boolean,
     private val move: (String, String) -> Unit,
@@ -611,6 +619,7 @@ private class SourceReorderState(
     private val bounds = mutableStateMapOf<String, Rect>()
     var draggingId by mutableStateOf<String?>(null)
     private var pointer = Offset.Zero
+    private var lastTarget: String? = null
 
     fun modifier(id: String): Modifier = Modifier
         .onGloballyPositioned { bounds[id] = it.boundsInRoot() }
@@ -618,16 +627,31 @@ private class SourceReorderState(
             detectDragGesturesAfterLongPress(
                 onDragStart = { offset ->
                     draggingId = id
+                    lastTarget = null
                     pointer = (bounds[id]?.topLeft ?: Offset.Zero) + offset
                 },
                 onDrag = { change, amount ->
                     change.consume()
                     pointer += amount
+                    // 指针压住多个矩形时取中心距指针最近者、同距按 id 定序：
+                    // SnapshotStateMap 迭代顺序无保证，firstOrNull 选不出
+                    // 稳定目标；「离谁中心近就算谁的」与视觉直觉一致且确定。
                     val target = bounds.entries
-                        .firstOrNull { it.key != id && it.value.contains(pointer) }
+                        .filter { it.key != id && it.value.contains(pointer) }
+                        .minWith(
+                            compareBy(
+                                { entry ->
+                                    val c = entry.value.center
+                                    (pointer.x - c.x) * (pointer.x - c.x) +
+                                        (pointer.y - c.y) * (pointer.y - c.y)
+                                },
+                                { it.key },
+                            )
+                        )
                         ?.key
-                    if (target != null && sameGroup(id, target)) {
+                    if (target != null && target != lastTarget && sameGroup(id, target)) {
                         move(id, target)
+                        lastTarget = target
                     }
                 },
                 onDragEnd = { draggingId = null },
