@@ -15,7 +15,9 @@ import android.view.WindowManager
 import android.widget.Toast
 import org.json.JSONArray
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -28,6 +30,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -77,7 +80,9 @@ import com.dvplayer.ui.phone.player.PlayerUiModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -430,6 +435,7 @@ class PlaybackActivity : ComponentActivity() {
             markerKey = "live:$url",
             danmakuTitle = null,
             danmakuEpisode = null,
+            danmakuYear = null,
             panel = panel,
             menuOpen = menuOpen,
             autoHide = autoHide,
@@ -483,6 +489,8 @@ class PlaybackActivity : ComponentActivity() {
             val danmakuTitle: String?,
             /** 弹幕匹配的集号；null 表示电影。 */
             val danmakuEpisode: Int?,
+            /** 年份（有就带上，匹配时优先同年）。 */
+            val danmakuYear: Int?,
         ) : Load
 
         data class Failed(val message: String) : Load
@@ -517,6 +525,7 @@ class PlaybackActivity : ComponentActivity() {
                 markerKey = current.markerKey,
                 danmakuTitle = current.danmakuTitle,
                 danmakuEpisode = current.danmakuEpisode,
+                danmakuYear = current.danmakuYear,
                 panel = panel,
                 menuOpen = menuOpen,
                 autoHide = autoHide,
@@ -551,6 +560,7 @@ class PlaybackActivity : ComponentActivity() {
         markerKey: String,
         danmakuTitle: String?,
         danmakuEpisode: Int?,
+        danmakuYear: Int?,
         panel: PlayerPanel,
         menuOpen: Boolean,
         autoHide: Boolean,
@@ -629,6 +639,8 @@ class PlaybackActivity : ComponentActivity() {
                 allowSelfSigned = allowSelfSigned,
                 danmakuTitle = danmakuTitle,
                 danmakuEpisode = danmakuEpisode,
+                danmakuYear = danmakuYear,
+                mediaDurationMs = model.durationMs,
             )
         }
 
@@ -667,12 +679,52 @@ class PlaybackActivity : ComponentActivity() {
         val reportedAspect by session.videoAspect.collectAsState()
         // 内核打不开这个片时给一层提示，别让画面停在黑屏。
         val playbackError by session.error.collectAsState()
-        // 弹幕：开关 / 显示区域 / 状态都由会话持有，UI 只读最新的并回调改它。
-        val danmakuEnabled by session.danmakuEnabled.collectAsState()
-        val danmakuArea by session.danmakuArea.collectAsState()
-        val danmakuFontSize by session.danmakuFontSize.collectAsState()
+        // 弹幕：设置 / 排版 / 搜索状态都由会话持有，UI 只读最新的并回调改它。
+        val danmakuSettings by session.danmakuSettings.collectAsState()
         val danmakuPlan by session.danmakuPlan.collectAsState()
         val danmakuStatus by session.danmakuStatus.collectAsState()
+        val danmakuSearching by session.danmakuSearching.collectAsState()
+        val danmakuSearchResults by session.danmakuSearchResults.collectAsState()
+        val danmakuSearchError by session.danmakuSearchError.collectAsState()
+
+        // 导入：系统文件选择器；只读弹幕文件，不碰媒体。大小上限在解析层再兜一次。
+        val importScope = rememberCoroutineScope()
+        val importDanmaku = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            importScope.launch {
+                val loaded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val name = uri.lastPathSegment.orEmpty()
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: return@runCatching null
+                        input.use { stream ->
+                            val out = ByteArrayOutputStream()
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = stream.read(buffer)
+                                if (read < 0) break
+                                out.write(buffer, 0, read)
+                                if (out.size() > com.dvplayer.ui.phone.danmaku.DanmakuImport.MAX_BYTES) {
+                                    return@runCatching null
+                                }
+                            }
+                            name to out.toByteArray()
+                        }
+                    }.getOrNull()
+                }
+                if (loaded == null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        "读不到这个文件（超过 20 MB 或没有权限）",
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+                session.importDanmaku(loaded.first, loaded.second)
+            }
+        }
         // 播完自动下一集：设置里打开后，内核报结束后按选集顺序起下一集；
         // 最后一集 / 电影就停住（和之前一样停在最后一帧）。只读一次设置，
         // 播放中进不了设置页，不用热切换。
@@ -882,15 +934,23 @@ class PlaybackActivity : ComponentActivity() {
                 subtitleStyle = subtitleStyle,
                 onSubtitleStyleChange = ::updateSubtitleStyle,
                 onResetSubtitleStyle = { updateSubtitleStyle(SubtitleStyle()) },
-                danmakuEnabled = danmakuEnabled,
-                danmakuArea = danmakuArea,
-                danmakuFontSize = danmakuFontSize,
+                danmakuSettings = danmakuSettings,
                 danmakuPlan = danmakuPlan,
                 danmakuAvailable = session.danmakuSupported,
                 danmakuStatus = danmakuStatus,
-                onSetDanmakuEnabled = { session.setDanmakuEnabled(it) },
-                onSetDanmakuArea = { session.setDanmakuArea(it) },
-                onSetDanmakuFontSize = { session.setDanmakuFontSize(it) },
+                danmakuSearching = danmakuSearching,
+                danmakuSearchResults = danmakuSearchResults,
+                danmakuSearchError = danmakuSearchError,
+                danmakuSearchTitle = danmakuTitle,
+                danmakuSearchEpisode = danmakuEpisode,
+                onDanmakuToggle = session::setDanmakuEnabled,
+                onDanmakuChange = session::updateDanmakuSettings,
+                onDanmakuSearch = session::searchDanmaku,
+                onDanmakuPickResult = session::loadDanmakuResult,
+                onDanmakuImport = {
+                    // 弹幕文件的 MIME 不统一（ass 常是 octet-stream），放开选。
+                    importDanmaku.launch(arrayOf("*/*"))
+                },
                 onSwitchEngine = { name ->
                     currentEngine = if (name.contains("Media3", ignoreCase = true)) {
                         EngineId.MEDIA3
@@ -1092,6 +1152,7 @@ class PlaybackActivity : ComponentActivity() {
                             ?: play.title
                         ).takeIf { it.isNotBlank() },
                     danmakuEpisode = episodeList.currentEpisodeNumber,
+                    danmakuYear = detail?.releaseDate?.take(4)?.toIntOrNull(),
                 )
             }
         } catch (err: Exception) {

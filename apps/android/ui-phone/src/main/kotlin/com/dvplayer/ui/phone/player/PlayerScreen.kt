@@ -98,24 +98,31 @@ fun PlayerScreen(
     subtitleStyle: com.dvplayer.core.SubtitleStyle = com.dvplayer.core.SubtitleStyle(),
     onSubtitleStyleChange: ((com.dvplayer.core.SubtitleStyle) -> Unit)? = null,
     onResetSubtitleStyle: (() -> Unit)? = null,
-    /** 弹幕当前是否开着。 */
-    danmakuEnabled: Boolean = false,
-    /** 弹幕显示区域（画面高度百分比 10–100）。 */
-    danmakuArea: Int = 50,
-    /** 弹幕 ASS 脚本字号（18–54，默认 24 = 面板 16px）；面板显示 12–36px。 */
-    danmakuFontSize: Int = DanmakuAss.DEFAULT_FONT_SIZE,
+    /** 弹幕设置（开关 / 显示设置 / 源 / 关键词），播放页与设置页共用。 */
+    danmakuSettings: com.dvplayer.core.DanmakuSettings = com.dvplayer.core.DanmakuSettings(),
     /** 弹幕排版，由 App 按播放时间画，两个内核共用。 */
     danmakuPlan: DanmakuAss.Plan? = null,
     /** 当前是否可用（预览可关）。 */
     danmakuAvailable: Boolean = true,
     /** 弹幕加载状态 / 失败原因。 */
     danmakuStatus: String? = null,
-    /** 设置弹幕开关；为 null 时不显示弹幕入口（预览）。 */
-    onSetDanmakuEnabled: ((Boolean) -> Unit)? = null,
-    /** 改弹幕显示区域。 */
-    onSetDanmakuArea: ((Int) -> Unit)? = null,
-    /** 改弹幕字号。 */
-    onSetDanmakuFontSize: ((Int) -> Unit)? = null,
+    /** 手动搜索状态。 */
+    danmakuSearching: Boolean = false,
+    danmakuSearchResults: List<com.dvplayer.ui.phone.danmaku.DanmakuSearchResult> = emptyList(),
+    danmakuSearchError: String? = null,
+    /** 搜索框默认填的片名 / 集号（当前这一集的匹配信息）。 */
+    danmakuSearchTitle: String? = null,
+    danmakuSearchEpisode: Int? = null,
+    /** 开关弹幕；为 null 时不显示弹幕入口（预览）。 */
+    onDanmakuToggle: ((Boolean) -> Unit)? = null,
+    /** 改弹幕设置（显示 / 源 / 关键词）。 */
+    onDanmakuChange: ((com.dvplayer.core.DanmakuSettings) -> Unit)? = null,
+    /** 手动搜索：片名、集号、年份。 */
+    onDanmakuSearch: ((String, Int?, Int?) -> Unit)? = null,
+    /** 选中一条搜索结果。 */
+    onDanmakuPickResult: ((com.dvplayer.ui.phone.danmaku.DanmakuSearchResult) -> Unit)? = null,
+    /** 导入本地弹幕文件。 */
+    onDanmakuImport: (() -> Unit)? = null,
     /** 选集面板里点了某一集：带上这一集的条目 id 去换片。 */
     onPlayEpisode: ((String) -> Unit)? = null,
     /** 换内核（重建 session）。为 null 表示只改本地状态（Demo）。 */
@@ -634,7 +641,7 @@ fun PlayerScreen(
                 onBack = onBack,
                 onPip = onPip,
                 onCast = onCast,
-                onDanmaku = onSetDanmakuEnabled?.let {
+                onDanmaku = onDanmakuToggle?.let {
                     {
                         menuOpen = false
                         panel = PlayerPanel.Danmaku
@@ -852,16 +859,21 @@ fun PlayerScreen(
                 ),
         ) {
             PlayerDanmakuMenu(
-                enabled = danmakuEnabled,
-                area = danmakuArea,
+                settings = danmakuSettings,
                 available = danmakuAvailable,
                 status = danmakuStatus,
-                onToggle = { onSetDanmakuEnabled?.invoke(it) },
-                onPickArea = { onSetDanmakuArea?.invoke(it) },
-                fontPx = DanmakuAss.fontPx(danmakuFontSize),
-                onPickFontPx = { px ->
-                    onSetDanmakuFontSize?.invoke(DanmakuAss.fontScript(px))
+                searching = danmakuSearching,
+                searchResults = danmakuSearchResults,
+                searchError = danmakuSearchError,
+                searchTitle = danmakuSearchTitle,
+                searchEpisode = danmakuSearchEpisode,
+                onToggle = { onDanmakuToggle?.invoke(it) },
+                onChange = { onDanmakuChange?.invoke(it) },
+                onSearch = { title, episode, year ->
+                    onDanmakuSearch?.invoke(title, episode, year)
                 },
+                onPickResult = { onDanmakuPickResult?.invoke(it) },
+                onImport = { onDanmakuImport?.invoke() },
                 backdrop = panelBackdrop,
                 // 面板本身吃掉空白处的点击，否则会穿透到后面的全屏收起层。
                 modifier = Modifier.clickable(
@@ -915,13 +927,13 @@ fun PlayerScreen(
                     menuOpen = false
                     panel = PlayerPanel.Ratio
                 },
-                onDanmaku = onSetDanmakuEnabled?.let {
+                onDanmaku = onDanmakuToggle?.let {
                     {
                         menuOpen = false
                         panel = PlayerPanel.Danmaku
                     }
                 },
-                danmakuEnabled = danmakuEnabled,
+                danmakuEnabled = danmakuSettings.enabled,
                 danmakuAvailable = danmakuAvailable,
                 marker = marker,
                 onMarkers = {

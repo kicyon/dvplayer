@@ -1,0 +1,218 @@
+package com.dvplayer.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DanmakuSettingsTest {
+    @Test
+    fun `defaults match the other platforms`() {
+        val s = DanmakuSettings()
+        assertFalse(s.enabled)
+        assertEquals(50, s.areaPercent)
+        assertEquals(100, s.fontPercent)
+        assertEquals(100, s.speedPercent)
+        assertEquals(100, s.opacityPercent)
+        assertEquals(2, s.strokeWidth)
+        assertEquals(100, s.lineSpacingPercent)
+        assertEquals(0, s.delaySeconds)
+        assertEquals(0, s.lanes)
+        assertEquals(DanmakuFont.SYSTEM, s.font)
+        assertTrue(s.showFloating)
+        assertTrue(s.showTop)
+        assertTrue(s.showBottom)
+        assertEquals(DanmakuConvert.SIMPLIFIED, s.convert)
+        assertFalse(s.fixedToScroll)
+        assertTrue(s.skipShortVideos)
+        assertTrue(s.matchYear)
+        assertTrue(s.saveHistory)
+        assertTrue(s.searchHistory.isEmpty())
+        assertTrue(s.customSources.isEmpty())
+        assertEquals(DanmakuSettings.BUILT_IN_URL, s.sourceUrl)
+        assertTrue(s.pipDanmaku)
+        assertTrue(s.blockKeywords.isEmpty())
+    }
+
+    @Test
+    fun `normalize clamps every numeric field`() {
+        val s = DanmakuSettings(
+            areaPercent = 0,
+            fontPercent = 999,
+            speedPercent = 1,
+            opacityPercent = 0,
+            strokeWidth = -3,
+            lineSpacingPercent = 500,
+            delaySeconds = -99,
+            lanes = 40,
+            blockKeywords = listOf("  剧透  ", "", "剧透", "a".repeat(80)),
+            searchHistory = (1..15).map { DanmakuHistoryEntry("片 $it") },
+            customSources = (1..9).map { DanmakuSource("源 $it", "https://h$it.example.com/") },
+        ).normalized()
+        assertEquals(DanmakuSettings.MIN_AREA, s.areaPercent)
+        assertEquals(DanmakuSettings.MAX_FONT, s.fontPercent)
+        assertEquals(DanmakuSettings.MIN_SPEED, s.speedPercent)
+        assertEquals(DanmakuSettings.MIN_OPACITY, s.opacityPercent)
+        assertEquals(DanmakuSettings.MIN_STROKE, s.strokeWidth)
+        assertEquals(DanmakuSettings.MAX_LINE_SPACING, s.lineSpacingPercent)
+        assertEquals(DanmakuSettings.MIN_DELAY, s.delaySeconds)
+        assertEquals(DanmakuSettings.MAX_LANES, s.lanes)
+        assertEquals(listOf("剧透", "a".repeat(DanmakuSettings.MAX_KEYWORD_LENGTH)), s.blockKeywords)
+        assertEquals(DanmakuSettings.MAX_HISTORY, s.searchHistory.size)
+        assertEquals(DanmakuSettings.MAX_SOURCES, s.customSources.size)
+        assertEquals("https://h1.example.com", s.customSources.first().url)
+    }
+
+    @Test
+    fun `type filter applies before fixed to scroll`() {
+        val s = DanmakuSettings(showTop = false, fixedToScroll = true)
+        assertFalse(s.showsMode(5))
+        assertTrue(s.showsMode(4))
+        assertTrue(s.showsMode(1))
+        assertEquals(1, s.effectiveMode(5))
+        assertEquals(1, s.effectiveMode(4))
+        assertEquals(1, s.effectiveMode(1))
+        assertEquals(4, DanmakuSettings().effectiveMode(4))
+    }
+
+    @Test
+    fun `keywords match case-insensitively and by substring`() {
+        val s = DanmakuSettings(blockKeywords = listOf("剧透", "SPOILER")).normalized()
+        assertTrue(s.blocks("这里有剧透，快跑"))
+        assertTrue(s.blocks("big spoiler ahead"))
+        assertFalse(s.blocks("正常弹幕"))
+        assertFalse(DanmakuSettings().blocks("剧透"))
+    }
+
+    @Test
+    fun `short video skip needs known duration`() {
+        val s = DanmakuSettings()
+        assertTrue(s.skipsShortVideo(300.0))
+        assertTrue(s.skipsShortVideo(599.9))
+        assertFalse(s.skipsShortVideo(600.0))
+        assertFalse(s.skipsShortVideo(0.0))
+        assertFalse(DanmakuSettings(skipShortVideos = false).skipsShortVideo(60.0))
+    }
+
+    @Test
+    fun `history dedupes and keeps newest first`() {
+        val s = DanmakuSettings()
+            .addingHistory(DanmakuHistoryEntry("某剧", episode = 1))
+            .addingHistory(DanmakuHistoryEntry("某剧", episode = 2))
+            .addingHistory(DanmakuHistoryEntry(" 某剧 ", episode = 1, year = 2024))
+        assertEquals(3, s.searchHistory.size)
+        assertEquals(1, s.searchHistory.first().episode)
+        assertEquals(2024, s.searchHistory.first().year)
+        assertEquals(2, s.searchHistory[1].episode)
+        val full = (1..12).fold(DanmakuSettings()) { acc, i ->
+            acc.addingHistory(DanmakuHistoryEntry("片 $i"))
+        }
+        assertEquals(DanmakuSettings.MAX_HISTORY, full.searchHistory.size)
+        assertEquals("片 12", full.searchHistory.first().title)
+    }
+
+    @Test
+    fun `keywords add ignores blanks and duplicates`() {
+        val s = DanmakuSettings()
+            .addingKeyword("  ")
+            .addingKeyword("前方高能")
+            .addingKeyword("前方高能")
+            .addingKeyword("QAQ")
+        assertEquals(listOf("前方高能", "QAQ"), s.blockKeywords)
+    }
+
+    @Test
+    fun `active source falls back to builtin`() {
+        assertEquals(DanmakuSettings.BUILT_IN_URL, DanmakuSettings().activeSourceUrl)
+        val custom = DanmakuSource("镜像", "https://dm.example.com")
+        val enabled = DanmakuSettings(
+            customSources = listOf(custom), sourceUrl = custom.url,
+        )
+        assertEquals(custom.url, enabled.activeSourceUrl)
+        assertEquals(
+            DanmakuSettings.BUILT_IN_URL,
+            enabled.copy(sourceUrl = "https://gone.example.com").activeSourceUrl,
+        )
+        assertEquals(
+            DanmakuSettings.BUILT_IN_URL,
+            enabled.copy(customSources = listOf(custom.copy(enabled = false))).activeSourceUrl,
+        )
+        assertEquals(
+            listOf(DanmakuSource.builtIn, custom),
+            enabled.sources,
+        )
+    }
+
+    @Test
+    fun `custom source must be http and is not the builtin`() {
+        assertNull(DanmakuSource("x", "ftp://bad").normalized())
+        assertNull(DanmakuSource("  ", "https://a.example.com").normalized())
+        assertNull(DanmakuSource("自带", DanmakuSettings.BUILT_IN_URL).normalized())
+        assertEquals(
+            "https://a.example.com",
+            DanmakuSource(" 源 ", " https://a.example.com/ ").normalized()?.url,
+        )
+    }
+
+    @Test
+    fun `codec round trips and keeps legacy font size`() {
+        val settings = DanmakuSettings(
+            enabled = true,
+            areaPercent = 75,
+            fontPercent = 125,
+            delaySeconds = -3,
+            lanes = 4,
+            font = DanmakuFont.SERIF,
+            convert = DanmakuConvert.TRADITIONAL,
+            fixedToScroll = true,
+            skipShortVideos = false,
+            matchYear = false,
+            saveHistory = false,
+            searchHistory = listOf(DanmakuHistoryEntry("某剧", 2, 2024, 99)),
+            customSources = listOf(DanmakuSource("镜像", "https://dm.example.com")),
+            sourceUrl = "https://dm.example.com",
+            blockKeywords = listOf("剧透"),
+        )
+        val values = DanmakuSettingsCodec.encode(settings)
+        assertEquals(settings.normalized(), DanmakuSettingsCodec.decode(values))
+    }
+
+    @Test
+    fun `codec falls back per field and migrates legacy font size`() {
+        val values = mapOf(
+            "enabled" to "true",
+            "area_percent" to "nope",
+            "font_size" to 30,
+            "speed_percent" to 999,
+            "search_history" to "{broken",
+            "custom_sources" to "[]",
+            "font" to "comic-sans",
+            "block_keywords" to "[\"剧透\",\"\"]",
+        )
+        val s = DanmakuSettingsCodec.decode(values)
+        assertTrue(s.enabled)
+        assertEquals(50, s.areaPercent)
+        assertEquals(125, s.fontPercent)
+        assertEquals(DanmakuSettings.MAX_SPEED, s.speedPercent)
+        assertTrue(s.searchHistory.isEmpty())
+        assertEquals(DanmakuFont.SYSTEM, s.font)
+        assertEquals(listOf("剧透"), s.blockKeywords)
+    }
+
+    @Test
+    fun `codec drops malformed history and sources`() {
+        val rawHistory = """[{"title":"  "},{"title":"某剧","episode":0,"year":3000}]"""
+        val rawSources = """[{"name":"坏","url":"ftp://x"},{"name":"好","url":"https://ok.example.com/"}]"""
+        val s = DanmakuSettingsCodec.decode(
+            mapOf(
+                DanmakuSettingsCodec.KEY_HISTORY to rawHistory,
+                DanmakuSettingsCodec.KEY_SOURCES to rawSources,
+            ),
+        )
+        assertEquals(1, s.searchHistory.size)
+        assertNull(s.searchHistory.first().episode)
+        assertNull(s.searchHistory.first().year)
+        assertEquals(listOf("https://ok.example.com"), s.customSources.map { it.url })
+    }
+}

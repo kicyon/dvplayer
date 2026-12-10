@@ -63,6 +63,7 @@ import com.dvplayer.ui.phone.data.DiscoverPrefs
 import com.dvplayer.ui.phone.data.PhoneRepository
 import com.dvplayer.ui.phone.data.PlaybackPrefs
 import com.dvplayer.ui.phone.data.SubtitleStylePrefs
+import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
 import com.dvplayer.ui.phone.player.SubtitleStyleEditor
 import com.dvplayer.ui.phone.data.UpdateChecker
 import com.dvplayer.ui.phone.data.sourceSubtitle
@@ -80,6 +81,7 @@ fun SettingsScreen(
     appearance: AppearancePrefs,
     playback: PlaybackPrefs,
     subtitleStyle: SubtitleStylePrefs,
+    danmaku: DanmakuPrefs,
     discover: DiscoverPrefs,
     onAddSource: () -> Unit,
     onReconnect: (String) -> Unit,
@@ -233,6 +235,16 @@ fun SettingsScreen(
                         onStyleChange = { subtitleStyle.update(it) },
                         onReset = { subtitleStyle.reset() },
                     )
+                }
+            }
+        }
+
+        // 弹幕
+        item { GroupLabel("弹幕") }
+        item {
+            CardBox {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 12.dp)) {
+                    DanmakuSettingsSection(danmaku)
                 }
             }
         }

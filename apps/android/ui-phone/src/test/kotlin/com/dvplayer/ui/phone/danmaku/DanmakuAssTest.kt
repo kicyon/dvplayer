@@ -1,5 +1,7 @@
 package com.dvplayer.ui.phone.danmaku
 
+import com.dvplayer.core.DanmakuFont
+import com.dvplayer.core.DanmakuSettings
 import com.dvplayer.ui.phone.player.danmakuContentRect
 import com.dvplayer.ui.phone.player.danmakuEventTop
 import org.junit.Assert.assertEquals
@@ -21,7 +23,7 @@ class DanmakuAssTest {
     fun `build 输出 ASS 头与事件`() {
         val ass = DanmakuAss.build(
             listOf(comment(1.0), comment(2.0, mode = 5, text = "顶部"), comment(3.0, mode = 4, text = "底部")),
-            areaPercent = 50,
+            DanmakuSettings(areaPercent = 50),
         )
         assertTrue(ass.contains("[Script Info]"))
         assertTrue(ass.contains("[V4+ Styles]"))
@@ -37,13 +39,16 @@ class DanmakuAssTest {
     @Test
     fun `颜色按 ASS BGR 顺序输出`() {
         // 0xRRGGBB = 红 → &H000000FF&（ASS 是 BGR）
-        val ass = DanmakuAss.build(listOf(comment(1.0, color = 0xFF0000)), areaPercent = 100)
+        val ass = DanmakuAss.build(
+            listOf(comment(1.0, color = 0xFF0000)),
+            DanmakuSettings(areaPercent = 100),
+        )
         assertTrue(ass.contains("\\c&H000000FF&"))
     }
 
     @Test
     fun `默认排版字号对应面板16px`() {
-        val plan = DanmakuAss.plan(listOf(comment(1.0)), areaPercent = 50)
+        val plan = DanmakuAss.plan(listOf(comment(1.0)), DanmakuSettings())
         assertEquals(DanmakuAss.DEFAULT_FONT_SIZE, plan.events.single().size)
         assertEquals(16, DanmakuAss.fontPx(plan.events.single().size))
     }
@@ -51,32 +56,35 @@ class DanmakuAssTest {
     @Test
     fun `区域缩小不缩字号`() {
         val comments = listOf(comment(1.0), comment(2.0, size = 12))
-        fun sizes(area: Int) = Regex("""\\fs(\d+)""")
-            .findAll(DanmakuAss.build(comments, areaPercent = area, fontSize = 48))
+        fun sizes(area: Int): Set<String> = Regex("""\\fs(\d+)""")
+            .findAll(DanmakuAss.build(comments, DanmakuSettings(areaPercent = area, fontPercent = 150)))
             .map { it.groupValues[1] }
             .toSet()
         assertEquals(sizes(100), sizes(25))
-        assertTrue(sizes(25).contains("48"))
+        assertTrue(sizes(25).contains("36"))
     }
 
     @Test
-    fun `字号设置就是实际字号`() {
-        fun size(fontSize: Int): Int {
-            val ass = DanmakuAss.build(
-                listOf(comment(1.0)),
-                areaPercent = 100,
-                fontSize = fontSize,
-            )
-            return Regex("""\\fs(\d+)""").find(ass)!!.groupValues[1].toInt()
-        }
-        assertEquals(48, size(48))
-        assertEquals(54, size(54))
-        assertEquals(18, size(18))
-        // 脚本字号范围 18–54，越界值夹住。
-        assertEquals(54, size(200))
-        assertEquals(18, size(10))
-        // 弹幕自带字号按比例跟着变：size=16 → 自带 32，仍是 32。
-        assertTrue(DanmakuAss.build(listOf(comment(1.0, size = 16)), 100, 48).contains("\\fs32"))
+    fun `字号百分比映射到脚本字号`() {
+        assertEquals(24, DanmakuAss.scriptSize(100))
+        assertEquals(36, DanmakuAss.scriptSize(150))
+        // 70% = 16.8 → 17，但脚本字号下限 18。
+        assertEquals(18, DanmakuAss.scriptSize(70))
+        assertEquals(18, DanmakuAss.scriptSize(1))
+        // 百分比上限 150，对应脚本 36（脚本上限 54 只对自带大字号生效）。
+        assertEquals(36, DanmakuAss.scriptSize(500))
+
+        val ass = DanmakuAss.build(
+            listOf(comment(1.0)),
+            DanmakuSettings(areaPercent = 100, fontPercent = 150),
+        )
+        assertEquals(36, Regex("""\\fs(\d+)""").find(ass)!!.groupValues[1].toInt())
+        // 弹幕自带字号按同一比例缩放：XML 25 → 名义 50，36*50/48 = 37.5 → 38。
+        val sized = DanmakuAss.build(
+            listOf(comment(1.0, size = 25)),
+            DanmakuSettings(areaPercent = 100, fontPercent = 150),
+        )
+        assertEquals(38, Regex("""\\fs(\d+)""").find(sized)!!.groupValues[1].toInt())
     }
 
     @Test
@@ -95,7 +103,11 @@ class DanmakuAssTest {
 
     @Test
     fun `小区域靠多排几行而不是压小字`() {
-        val ass = DanmakuAss.build((0 until 40).map { comment(it.toDouble()) }, areaPercent = 25)
+        val ass = DanmakuAss.build(
+            // 同一秒的 40 条：轨道满了就丢弃，不会硬叠。
+            (0 until 40).map { comment(1.0) },
+            DanmakuSettings(areaPercent = 25),
+        )
         val ys = Regex("""\\move\(\d+,(\d+),""").findAll(ass)
             .map { it.groupValues[1].toInt() }
             .toSet().sorted()
@@ -106,7 +118,10 @@ class DanmakuAssTest {
 
     @Test
     fun `底部弹幕锚点按区域底边且不打穿区域`() {
-        val ass = DanmakuAss.build(listOf(comment(1.0, mode = 4)), 25)
+        val ass = DanmakuAss.build(
+            listOf(comment(1.0, mode = 4)),
+            DanmakuSettings(areaPercent = 25),
+        )
         val y = Regex("""\\an2\\pos\(\d+,(\d+)\)""").find(ass)!!.groupValues[1].toInt()
         assertTrue(y > 0)
         assertTrue(y < (DanmakuAss.HEIGHT * 0.25).toInt())
@@ -135,10 +150,18 @@ class DanmakuAssTest {
     }
 
     @Test
-    fun `行距跟随字号避免大字号压行`() {
-        val normal = DanmakuAss.plan(listOf(comment(1.0)), 100, 48).lineHeight
-        val large = DanmakuAss.plan(listOf(comment(1.0)), 100, 54).lineHeight
-        assertTrue(large > normal * 1.1)
+    fun `行距跟随字号与行距设置`() {
+        val normal = DanmakuAss.plan(listOf(comment(1.0)), DanmakuSettings()).lineHeight
+        val large = DanmakuAss.plan(
+            listOf(comment(1.0)),
+            DanmakuSettings(fontPercent = 150),
+        ).lineHeight
+        assertTrue(large > normal)
+        val spaced = DanmakuAss.plan(
+            listOf(comment(1.0)),
+            DanmakuSettings(lineSpacingPercent = 150),
+        ).lineHeight
+        assertEquals(normal * 1.5, spaced, 0.001)
     }
 
     @Test
@@ -146,13 +169,78 @@ class DanmakuAssTest {
         fun maxScrollY(area: Int): Int {
             val ass = DanmakuAss.build(
                 (0 until 40).map { comment(it.toDouble()) },
-                areaPercent = area,
+                DanmakuSettings(areaPercent = area),
             )
             return Regex("""\\move\(\d+,(\d+),""").findAll(ass)
                 .map { it.groupValues[1].toInt() }
                 .maxOrNull() ?: 0
         }
         assertTrue(maxScrollY(25) < maxScrollY(100))
+    }
+
+    @Test
+    fun `延迟会整体平移弹幕时间`() {
+        val plan = DanmakuAss.plan(
+            listOf(comment(10.0)),
+            DanmakuSettings(delaySeconds = 3),
+        )
+        assertEquals(13.0, plan.events.single().start, 0.0001)
+        val early = DanmakuAss.plan(
+            listOf(comment(1.0)),
+            DanmakuSettings(delaySeconds = -5),
+        )
+        assertEquals(0.0, early.events.single().start, 0.0001)
+    }
+
+    @Test
+    fun `类型筛选与固定转浮动`() {
+        val comments = listOf(
+            comment(1.0, mode = 1, text = "滚动"),
+            comment(1.1, mode = 5, text = "顶部"),
+            comment(1.2, mode = 4, text = "底部"),
+        )
+        val noTop = DanmakuAss.plan(comments, DanmakuSettings(showTop = false))
+        assertFalse(noTop.events.any { it.text == "顶部" })
+        assertTrue(noTop.events.any { it.text == "底部" })
+
+        val converted = DanmakuAss.plan(comments, DanmakuSettings(fixedToScroll = true))
+        assertEquals(3, converted.events.size)
+        assertTrue(converted.events.all { it.mode == 1 })
+        // 转成浮动的弹幕走滚动轨道，并输出 \move。
+        val ass = DanmakuAss.build(comments, DanmakuSettings(fixedToScroll = true))
+        assertEquals(3, ass.lines().count { it.startsWith("Dialogue:") })
+        assertEquals(3, Regex("""\\move\(""").findAll(ass).count())
+        assertFalse(ass.contains("\\an8"))
+        assertFalse(ass.contains("\\an2"))
+    }
+
+    @Test
+    fun `屏蔽词在排版前过滤`() {
+        val comments = listOf(comment(1.0, text = "前方剧透"), comment(1.1, text = "正常"))
+        val plan = DanmakuAss.plan(comments, DanmakuSettings(blockKeywords = listOf("剧透")))
+        assertEquals(listOf("正常"), plan.events.map { it.text })
+    }
+
+    @Test
+    fun `行数上限与不透明度描边字体写进排版`() {
+        val plan = DanmakuAss.plan(
+            (0 until 40).map { comment(it.toDouble()) },
+            DanmakuSettings(areaPercent = 100, lanes = 2, opacityPercent = 50, strokeWidth = 4,
+                font = DanmakuFont.SERIF),
+        )
+        assertEquals(2, plan.laneCount)
+        assertEquals(0.5f, plan.opacity, 0.0001f)
+        assertEquals(4, plan.strokeWidth)
+        assertEquals(DanmakuFont.SERIF, plan.font)
+
+        val ass = DanmakuAss.build(
+            listOf(comment(1.0)),
+            DanmakuSettings(opacityPercent = 50, strokeWidth = 4, font = DanmakuFont.SERIF),
+        )
+        assertTrue(ass.contains("&H7FFFFFFF"))
+        assertTrue(ass.contains("Noto Serif CJK SC"))
+        // Style 行的 Outline 字段 = 描边宽度。
+        assertTrue(Regex("""Style: DM,[^\n]*,100,100,0,0,1,4,0,7,""").containsMatchIn(ass))
     }
 
     @Test
@@ -173,14 +261,20 @@ class DanmakuAssTest {
 
     @Test
     fun `文本里的花括号和反斜杠被替换`() {
-        val ass = DanmakuAss.build(listOf(comment(1.0, text = "a{b}c\\d")), areaPercent = 100)
+        val ass = DanmakuAss.build(
+            listOf(comment(1.0, text = "a{b}c\\d")),
+            DanmakuSettings(areaPercent = 100),
+        )
         assertFalse(ass.contains("a{b}c\\d"))
         assertTrue(ass.contains("a｛b｝c／d"))
     }
 
     @Test
     fun `空文本被跳过`() {
-        val ass = DanmakuAss.build(listOf(comment(1.0, text = "   ")), areaPercent = 100)
+        val ass = DanmakuAss.build(
+            listOf(comment(1.0, text = "   ")),
+            DanmakuSettings(areaPercent = 100),
+        )
         assertEquals(0, ass.lines().count { it.startsWith("Dialogue:") })
     }
 }
