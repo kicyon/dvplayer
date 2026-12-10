@@ -60,6 +60,31 @@ internal fun collageArtPaths(paths: List<String>, limit: Int): List<String> =
     paths.asSequence().filter(String::isNotBlank).distinct().take(limit).toList()
 
 /**
+ * 库卡「三格回退」的取图：拼贴没生成 / 没启用时，卡片用前几张图拼三格。
+ *
+ * PR #25 把素材拆成 posters / backdrops 两列后，三格一度只吃海报，海报不足
+ * 3 张的库兜底卡会缺格。这里恢复补位口径：先放海报，不足再用 backdrop 补，
+ * 跳过空白与重复图，最多 [slots] 格。两列都空时返回空表，调用方走渐变占位。
+ */
+internal fun libraryFallbackArts(
+    posters: List<String>,
+    backdrops: List<String>,
+    slots: Int = 3,
+): List<String> {
+    if (slots <= 0) return emptyList()
+    val arts = ArrayList<String>(slots)
+    fun addFrom(paths: List<String>) {
+        for (path in paths) {
+            if (arts.size == slots) return
+            if (path.isNotBlank() && !arts.contains(path)) arts.add(path)
+        }
+    }
+    addFrom(posters)
+    addFrom(backdrops)
+    return arts
+}
+
+/**
  * Plex 统一回退图判据（三端同一口径）：「拼贴未启用 + plex」才显示品牌回退图。
  *
  * 不能用「封面 key 为空」当判据：connecting / reconnecting / 源未就绪时 key

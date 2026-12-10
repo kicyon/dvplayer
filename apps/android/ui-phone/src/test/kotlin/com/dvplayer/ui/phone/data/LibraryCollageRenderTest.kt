@@ -3,9 +3,12 @@ package com.dvplayer.ui.phone.data
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -87,5 +90,74 @@ class LibraryCollageRenderTest {
                 bitmap.recycle()
             }
         }
+    }
+
+    @Test
+    fun failedComposeMustNotLeakSharedPaintStateIntoNextCompose() {
+        // 共享 coverPaint / linePaint 是 object 级单例：某次合成在「临时改 Paint →
+        // 复位」窗口里抛异常，残留会顺着单例活到下一次合成（封面整体半透明）。
+        // 注入点：已回收的 backdrop 在 drawComicPanels 的 alpha=51 窗口里让
+        // drawBitmap 抛 RuntimeException（NATIVE 模式下真实行为）。
+        assertEquals(255, sharedCoverPaint().alpha)
+        val posters = listOf(art(120, 180, Color.rgb(40, 70, 120)))
+        val baseline = LibraryCollage.composeBitmaps(
+            context, posters, emptyList(), "电影", LibraryCollageStyle.Slice)
+        assertNotNull(baseline)
+
+        val broken = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        broken.recycle()
+        assertThrows(Exception::class.java) {
+            LibraryCollage.composeBitmaps(
+                context, posters, listOf(broken), "漫画", LibraryCollageStyle.ComicPanels)
+        }
+
+        // 直接钉不变量：异常后共享 Paint 必须复位。
+        assertEquals(255, sharedCoverPaint().alpha)
+        assertNull(sharedLinePaint().maskFilter)
+        // 端到端：下一次 Slice 与污染前基线逐像素一致（有残留则封面半透明、必然不同）。
+        val afterFailure = LibraryCollage.composeBitmaps(
+            context, posters, emptyList(), "电影", LibraryCollageStyle.Slice)
+        assertNotNull(afterFailure)
+        assertArrayEquals(baseline!!.allPixels(), afterFailure!!.allPixels())
+        baseline.recycle()
+        afterFailure.recycle()
+    }
+
+    @Test
+    fun titlesWithGlyphsMissingFromBundledFontStillCompose() {
+        // 得意黑（9440 字形）不含 CJK 扩展 A 等生僻字；Android 端没有显式缺字
+        // 回退实现，依赖平台隐式字体替换。钉住现状：缺字标题照常出图、不崩。
+        // 选 BMP 内字符（U+3400），避免与逐字绘制拆代理对的问题（另行记录）纠缠。
+        val rare = "㐀影院"
+        for (style in listOf(
+            LibraryCollageStyle.Slice,
+            LibraryCollageStyle.TripleScreen,
+            LibraryCollageStyle.ComicPanels,
+        )) {
+            val bitmap = LibraryCollage.composeBitmaps(
+                context, listOf(art(120, 180, Color.rgb(40, 70, 120))), emptyList(),
+                rare, style,
+            )
+            assertNotNull("${style.storedValue} rare glyph", bitmap)
+            assertEquals(600, bitmap!!.width)
+            assertEquals(300, bitmap.height)
+            bitmap.recycle()
+        }
+    }
+
+    private fun sharedCoverPaint(): Paint =
+        LibraryCollage::class.java.getDeclaredField("coverPaint")
+            .apply { isAccessible = true }
+            .get(LibraryCollage) as Paint
+
+    private fun sharedLinePaint(): Paint =
+        LibraryCollage::class.java.getDeclaredField("linePaint")
+            .apply { isAccessible = true }
+            .get(LibraryCollage) as Paint
+
+    private fun Bitmap.allPixels(): IntArray {
+        val pixels = IntArray(width * height)
+        getPixels(pixels, 0, width, 0, 0, width, height)
+        return pixels
     }
 }

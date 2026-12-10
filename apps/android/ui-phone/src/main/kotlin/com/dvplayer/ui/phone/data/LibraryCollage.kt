@@ -813,9 +813,13 @@ object LibraryCollage {
         linePaint.style = Paint.Style.STROKE
         linePaint.strokeWidth = 4f * K
         linePaint.color = background.shade(0.5f).copy(a = 0.5f).argb()
+        // 同类共享 Paint 残留：maskFilter 不复位，后续所有 linePaint 描边都会带上模糊。
         linePaint.maskFilter = BlurMaskFilter(30f * K * SCALE, BlurMaskFilter.Blur.NORMAL)
-        canvas.drawLine(topX, 0f, bottomX, HEIGHT, linePaint)
-        linePaint.maskFilter = null
+        try {
+            canvas.drawLine(topX, 0f, bottomX, HEIGHT, linePaint)
+        } finally {
+            linePaint.maskFilter = null
+        }
         leftScrim(canvas, 0.34f, 70f / 255f)
         drawPanelTitle(canvas, title, typeface)
     }
@@ -949,11 +953,16 @@ object LibraryCollage {
             val rect = RectF(x, y, x + slotWidth, y + slotHeight)
             val image = material.poster(index)
             drawCover(canvas, image, rect)
+            // 共享 coverPaint 是 object 级单例：临时改 alpha 必须 try/finally 复位，
+            // 异常残留会顺着缓存活到下一次合成，封面整体半透明。
             coverPaint.alpha = (0.3f * factor * 255).toInt()
-            drawCover(canvas, flipped(image),
-                RectF(x, y + slotHeight + 10f * K, x + slotWidth,
-                    y + slotHeight + 10f * K + slotHeight))
-            coverPaint.alpha = 255
+            try {
+                drawCover(canvas, flipped(image),
+                    RectF(x, y + slotHeight + 10f * K, x + slotWidth,
+                        y + slotHeight + 10f * K + slotHeight))
+            } finally {
+                coverPaint.alpha = 255
+            }
             shadowRoundRect(canvas, rect, 0f, -8f * K, 6f * K, 14f * K, 0.55f)
             drawCover(canvas, image, rect)
             val shade = index.toFloat() / max(1, count) * 0.5f
@@ -1128,8 +1137,11 @@ object LibraryCollage {
         if (material.backdrops.isNotEmpty()) {
             canvas.save()
             coverPaint.alpha = 51
-            drawCover(canvas, material.backdrops[0], RectF(0f, 0f, WIDTH, HEIGHT))
-            coverPaint.alpha = 255
+            try {
+                drawCover(canvas, material.backdrops[0], RectF(0f, 0f, WIDTH, HEIGHT))
+            } finally {
+                coverPaint.alpha = 255
+            }
             canvas.restore()
         }
         val images = if (material.backdrops.size > 1) material.backdrops.drop(1) else material.posters
@@ -1327,8 +1339,11 @@ object LibraryCollage {
         shadowRoundRect(canvas, outer, 2f * K, 0f, 7f * K, 16f * K, 0.5f * opacity)
         fill(canvas, outer, Color.argb((opacity * 255).toInt().coerceIn(0, 255), 255, 255, 255))
         coverPaint.alpha = (opacity * 255).toInt().coerceIn(0, 255)
-        drawCover(canvas, source, rect)
-        coverPaint.alpha = 255
+        try {
+            drawCover(canvas, source, rect)
+        } finally {
+            coverPaint.alpha = 255
+        }
         linePaint.style = Paint.Style.STROKE
         linePaint.strokeWidth = 1f
         linePaint.color = Color.argb((46 * opacity).toInt().coerceIn(0, 255), 0, 0, 0)
