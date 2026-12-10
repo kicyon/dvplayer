@@ -5,12 +5,17 @@
 //!   `offset`、`limit`（单页上限 1150）、`show_dir=1`；
 //! - 文件信息：`GET https://webapi.115.com/files/get_info?file_id=|pick_code=`；
 //! - 直链：`POST https://proapi.115.com/app/chrome/downurl?t=<unix>`，表单
-//!   `data=<m115 封包>`；大文件会先回 302 到 `dl302.115.com`，`Set-Cookie`
-//!   必须手动收下（所以这里用不跟随重定向的客户端），播放时带
-//!   `User-Agent` + `Referer` + `dl302` Cookie。
+//!   `data=<m115 封包>`。响应有两种形态：
+//!   1. 200：`data` 封包解开即直链（空 UA 走这条，链是 `f=1`）；
+//!   2. 302：`Location` 指向 `dl.115cdn.net/files/dl302?t=...` 中转，必须用
+//!      不跟随重定向的客户端手动 GET 那一跳，读中转下发的封包才是真直链；
+//!      中转的 `Set-Cookie` 才是 `f=3` 播放要带的 Cookie（302 上的作后备）。
 //!
-//! 播放请求头里**不放登录 Cookie**：调研 §3.4 记载有实现带登录 Cookie 去 CDN
-//! 会 403；`dl302` Cookie 才是 CDN 认的凭据。这一点列入 Phase 0 实测。
+//! 取链两跳默认用空 UA（`P115Options::play_user_agent`），115 因此发 `f=1`：
+//! 播放时保持无 UA 即可，不需要 Cookie。登录/列目录仍用浏览器 UA。
+//!
+//! 播放请求头里**不放登录 Cookie**：带登录 Cookie 去 CDN 会 403；只放中转
+//! 下发的 Cookie（如有）。
 
 use std::collections::BTreeMap;
 
@@ -208,15 +213,16 @@ impl P115 {
 
     /// 取播放直链。
     ///
-    /// 返回的 `headers` 必须原样交给播放器；`User-Agent` 要与取链时完全一致，
-    /// 否则 CDN 会拒绝。
+    /// 返回的 `headers` 必须原样交给播放器；`User-Agent` 要与取链时完全一致
+    /// （默认空值），否则 CDN 会拒绝。
     pub fn play_url(&self, pickcode: &str) -> CloudResult<PlayLink> {
         let pickcode = validate_pickcode(pickcode)?;
         let payload = serde_json::to_vec(&json!({ "pickcode": pickcode }))
             .map_err(|_| CloudError::new(CloudErrorKind::Internal, "无法构造 115 取链请求"))?;
         let sealed = m115::seal(&payload);
         let url = format!("{}/app/chrome/downurl", self.http.options.endpoints.proapi);
-        let response = self.execute(true, || {
+        let user_agent = self.http.options.play_user_agent.clone();
+        let response = self.execute_with_agent(true, &user_agent, || {
             self.http
                 .raw
                 .post(&url)
@@ -225,71 +231,62 @@ impl P115 {
         })?;
 
         if response.status().is_redirection() {
-            return self.play_link_from_redirect(response);
+            return self.play_link_from_redirect(response, &user_agent);
         }
         let value = self.read_json(response)?;
-        super::check_api_state(&value)?;
-        let data = value
-            .get("data")
-            .ok_or_else(|| provider_changed("115 取链响应缺少 data"))?;
-        let Value::String(text) = data else {
-            return Err(provider_changed("115 取链响应 data 不是字符串"));
-        };
-        let decoded =
-            m115::unseal(text).map_err(|_| provider_changed("115 取链响应解包失败"))?;
-        let parsed: Value = serde_json::from_slice(&decoded)
-            .map_err(|_| provider_changed("115 取链响应不是 JSON"))?;
-        let (url, file_size) = extract_download(&parsed)?;
-
-        let headers = vec![
-            HttpHeader {
-                name: "User-Agent".into(),
-                value: self.http.options.user_agent.clone(),
-            },
-            HttpHeader {
-                name: "Referer".into(),
-                value: REFERER_115.into(),
-            },
-        ];
-        // 200 分支是 f=1 链接：UA + Referer 足够，不带登录 Cookie。
+        let (url, file_size) = decode_download_payload(&value)?;
+        // 200 分支是 f=1 链接：UA + Referer 足够，不带任何 Cookie。
         Ok(PlayLink {
             url,
-            headers,
+            headers: play_headers(&user_agent, None),
             expires_in_seconds: None,
             file_size,
         })
     }
 
-    fn play_link_from_redirect(&self, response: Response) -> CloudResult<PlayLink> {
+    /// 302 → `dl.115cdn.net/files/dl302` 中转。真正的直链与播放 Cookie 都在
+    /// 第二跳；`Location` 只是中转地址，不能当播放地址返回。
+    fn play_link_from_redirect(
+        &self,
+        response: Response,
+        user_agent: &str,
+    ) -> CloudResult<PlayLink> {
         let location = response
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| provider_changed("115 302 响应缺少 Location"))?;
-        let url = absolute_url(&self.http.options.endpoints.proapi, location)?;
-        let url = super::trusted_115_url(url.as_str())?;
-        let cookie = collect_set_cookies(&response);
-        let mut headers = vec![
-            HttpHeader {
-                name: "User-Agent".into(),
-                value: self.http.options.user_agent.clone(),
-            },
-            HttpHeader {
-                name: "Referer".into(),
-                value: REFERER_115.into(),
-            },
-        ];
-        if !cookie.is_empty() {
-            headers.push(HttpHeader {
-                name: "Cookie".into(),
-                value: cookie,
-            });
+        let relay = absolute_url(&self.http.options.endpoints.proapi, location)?;
+        let relay = super::trusted_115_url(relay.as_str())?;
+        let relay_url = relay.to_string();
+        // 中转要带 302 上的 Set-Cookie（acw_tc 一类），但绝不能带登录 Cookie。
+        let relay_cookie = collect_set_cookies(&response);
+        let response = self.execute_with_agent(false, user_agent, || {
+            let mut request = self.http.raw.get(&relay_url);
+            if !relay_cookie.is_empty() {
+                request = request.header(reqwest::header::COOKIE, relay_cookie.as_str());
+            }
+            request
+        })?;
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(
+                provider_changed("115 中转地址再次重定向").with_status(status.as_u16())
+            );
         }
+        // 中转下发的 Cookie（通常是随机名 + 36 小时 path 限制）才是 f=3
+        // 播放要用的；没有就退回 302 上的那枚。
+        let cookie = {
+            let relayed = collect_set_cookies(&response);
+            if relayed.is_empty() { relay_cookie } else { relayed }
+        };
+        let value = self.read_json(response)?;
+        let (url, file_size) = decode_download_payload(&value)?;
         Ok(PlayLink {
-            url: url.to_string(),
-            headers,
+            url,
+            headers: play_headers(user_agent, Some(&cookie)),
             expires_in_seconds: None,
-            file_size: None,
+            file_size,
         })
     }
 }
@@ -413,6 +410,48 @@ fn extract_download(parsed: &Value) -> CloudResult<(String, Option<u64>)> {
         parsed_url.to_string(),
         file_size.and_then(|size| u64::try_from(size).ok()),
     ))
+}
+
+/// 解析取链响应：`data` 通常是 m115 封包字符串，解开后是
+/// `{pickcode: {url: {url}, file_size}}`。上游若直接给明文 JSON 也兼容。
+fn decode_download_payload(value: &Value) -> CloudResult<(String, Option<u64>)> {
+    super::check_api_state(value)?;
+    match value.get("data") {
+        Some(Value::String(text)) => {
+            let decoded = m115::unseal(text)
+                .ok()
+                .and_then(|plain| serde_json::from_slice::<Value>(&plain).ok())
+                .or_else(|| serde_json::from_str::<Value>(text).ok())
+                .ok_or_else(|| provider_changed("115 取链响应 data 无法解析"))?;
+            extract_download(&decoded)
+        }
+        Some(data @ (Value::Object(_) | Value::Array(_))) => extract_download(data),
+        Some(_) => Err(provider_changed("115 取链响应 data 不是字符串")),
+        None => Err(provider_changed("115 取链响应缺少 data")),
+    }
+}
+
+/// 播放头：UA 与取链时完全一致（默认是空值，明确要求播放端不要用默认
+/// 浏览器 UA，否则 `f=1` 链接会 403）；Referer 固定 115；Cookie 只放中转
+/// 下发的 Set-Cookie，从不放登录 Cookie。
+fn play_headers(user_agent: &str, cookie: Option<&str>) -> Vec<HttpHeader> {
+    let mut headers = vec![
+        HttpHeader {
+            name: "User-Agent".into(),
+            value: user_agent.to_owned(),
+        },
+        HttpHeader {
+            name: "Referer".into(),
+            value: REFERER_115.into(),
+        },
+    ];
+    if let Some(cookie) = cookie.filter(|value| !value.is_empty()) {
+        headers.push(HttpHeader {
+            name: "Cookie".into(),
+            value: cookie.to_owned(),
+        });
+    }
+    headers
 }
 
 fn collect_set_cookies(response: &Response) -> String {
@@ -653,48 +692,100 @@ mod tests {
         );
     }
 
-    #[test]
-    fn play_url_sends_official_m115_seal_and_returns_redirect_link() {
-        let server = MockServer::start(vec![Reply::redirect(
-            302,
-            "https://cdnfhnfile.115.com/f.mp4",
-            &[("Set-Cookie", "dl302_token=abc; Path=/")],
-        )]);
-        let link = client(&server).play_url("abc").unwrap();
-        assert_eq!(link.url, "https://cdnfhnfile.115.com/f.mp4");
+    fn sealed_body(pickcode: &str, url: &str) -> String {
+        // 真实响应是服务端私钥签出的 m115 封包；单测无法伪造签名，这里用
+        // 明文 JSON 字符串走 decode_download_payload 的兼容分支。
+        // unseal 本身由 m115 的已知答案测试和 Phase 0 真实探测覆盖。
+        let payload = json!({
+            pickcode: {
+                "file_name": "f.mkv",
+                "file_size": 9,
+                "url": { "url": url, "client": "" }
+            }
+        });
+        json!({
+            "state": true,
+            "msg_code": 0,
+            "msg": "",
+            "data": payload.to_string(),
+        })
+        .to_string()
+    }
 
-        let request = &server.requests()[0];
+    fn header<'a>(link: &'a PlayLink, name: &str) -> Option<&'a str> {
+        link.headers
+            .iter()
+            .find(|header| header.name == name)
+            .map(|header| header.value.as_str())
+    }
+
+    #[test]
+    fn play_url_seals_request_and_follows_relay() {
+        let direct = "https://cdnfhnfile.115cdn.net/f.mp4?t=1&f=3";
+        let server = MockServer::start(vec![
+            Reply::redirect(
+                302,
+                "/files/dl302?t=1&f=3",
+                &[("Set-Cookie", "acw_tc=hop1; Path=/")],
+            ),
+            Reply::json(200, &sealed_body("abc", direct))
+                .with_headers(&[("Set-Cookie", "relay=abc; Path=/f; HttpOnly")]),
+        ]);
+        let link = client(&server).play_url("abc").unwrap();
+        assert_eq!(link.url, direct);
+        assert_eq!(link.file_size, Some(9));
+        assert_eq!(header(&link, "User-Agent"), Some(""));
+        assert_eq!(header(&link, "Referer"), Some("https://115.com/"));
+        let cookie = header(&link, "Cookie").unwrap();
+        assert_eq!(cookie, "relay=abc");
+        assert!(!cookie.contains("SEID"));
+        assert!(!cookie.contains("acw_tc"));
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let request = &requests[0];
         assert_eq!(request.method, "POST");
         assert_eq!(request.path.split('?').next().unwrap(), "/app/chrome/downurl");
         assert!(request.path.contains("t="));
-        assert!(request.headers.contains_key("cookie"));
+        assert!(request.headers["cookie"].contains("SEID=3"));
+        assert!(!request.headers.contains_key("user-agent"));
         assert_eq!(
             form_value(&request.body, "data").as_deref(),
             Some("Yh9WU41Eh1K3HugApZGRhPhHYaf1qR/J8G/Lmlz7KXV9OhleWQZMdaIX4MxGZUjJBbHjOxSEzRk3EV8sMREIcin//zKOpbYmn78rkZkT1wwMHR8BQ4v5E5jL7eLMhcO+DpgjQ86V54m0dEi5zZaKV9i2JMsHbvBshK6RhjwQKCQ=")
         );
+
+        // 中转二跳：带 302 的 acw_tc，但绝不带登录 Cookie。
+        let relay = &requests[1];
+        assert_eq!(relay.method, "GET");
+        assert_eq!(relay.path, "/files/dl302?t=1&f=3");
+        assert_eq!(relay.headers["cookie"], "acw_tc=hop1");
+        assert!(!relay.headers["cookie"].contains("SEID"));
+        assert!(!relay.headers.contains_key("user-agent"));
     }
 
     #[test]
     fn play_url_handles_302_and_merges_dl302_cookies() {
-        let server = MockServer::start(vec![Reply::redirect(
-            302,
-            "https://dl302.115.com/file/f.mp4",
-            &[
-                ("Set-Cookie", "dl302_token=abc; Path=/file; HttpOnly"),
-                ("Set-Cookie", "download_token=def; Path=/"),
-            ],
-        )]);
+        // 中转没下发 Set-Cookie 时退回 302 上的两枚；直链取中转响应里的。
+        let direct = "https://cdnfhnfile.115cdn.net/f.mp4?t=2&f=3";
+        let server = MockServer::start(vec![
+            Reply::redirect(
+                302,
+                "/files/dl302?t=2&f=3",
+                &[
+                    ("Set-Cookie", "dl302_token=abc; Path=/file; HttpOnly"),
+                    ("Set-Cookie", "download_token=def; Path=/"),
+                ],
+            ),
+            Reply::json(200, &sealed_body("pick21", direct)),
+        ]);
         let link = client(&server).play_url("pick21").unwrap();
-        assert_eq!(link.url, "https://dl302.115.com/file/f.mp4");
-        let cookie = link
-            .headers
-            .iter()
-            .find(|header| header.name == "Cookie")
-            .unwrap();
-        assert!(cookie.value.contains("dl302_token=abc"));
-        assert!(cookie.value.contains("download_token=def"));
-        assert!(!cookie.value.contains("SEID"));
-        assert!(link.file_size.is_none());
+        assert_eq!(link.url, direct);
+        assert_eq!(link.file_size, Some(9));
+        let cookie = header(&link, "Cookie").unwrap();
+        assert!(cookie.contains("dl302_token=abc"));
+        assert!(cookie.contains("download_token=def"));
+        assert!(!cookie.contains("SEID"));
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[test]
@@ -707,6 +798,70 @@ mod tests {
         assert_eq!(
             client(&server).play_url("pick21").unwrap_err().code(),
             "PROVIDER_CHANGED"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn play_url_rejects_foreign_direct_host() {
+        let server = MockServer::start(vec![
+            Reply::redirect(302, "/files/dl302?t=3&f=3", &[]),
+            Reply::json(200, &sealed_body("pick21", "https://evil.test/f.mp4")),
+        ]);
+        assert_eq!(
+            client(&server).play_url("pick21").unwrap_err().code(),
+            "PROVIDER_CHANGED"
+        );
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn play_url_rejects_relay_redirect_instead_of_following_it() {
+        let server = MockServer::start(vec![
+            Reply::redirect(302, "/files/dl302?t=4&f=3", &[]),
+            Reply::redirect(302, "https://evil.test/next", &[]),
+        ]);
+        let error = client(&server).play_url("pick21").unwrap_err();
+        assert_eq!(error.code(), "PROVIDER_CHANGED");
+        assert_eq!(error.status(), Some(302));
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn play_url_returns_direct_link_from_200_payload() {
+        let direct = "https://cdnfhnfile.115cdn.net/f.mp4?t=5&f=1";
+        let server = MockServer::start(vec![Reply::json(200, &sealed_body("abc", direct))]);
+        let link = client(&server).play_url("abc").unwrap();
+        assert_eq!(link.url, direct);
+        assert_eq!(link.file_size, Some(9));
+        assert_eq!(header(&link, "User-Agent"), Some(""));
+        assert_eq!(header(&link, "Referer"), Some("https://115.com/"));
+        assert!(header(&link, "Cookie").is_none());
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn play_url_uses_configured_play_user_agent_on_both_hops() {
+        let direct = "https://cdnfhnfile.115cdn.net/f.mp4?t=6&f=3";
+        let server = MockServer::start(vec![
+            Reply::redirect(302, "/files/dl302?t=6&f=3", &[]),
+            Reply::json(200, &sealed_body("pick21", direct)),
+        ]);
+        let mut options = test_options(server.base());
+        options.play_user_agent = "Mozilla/5.0 115Browser/27.0.5.7".into();
+        let link = client_with(&server, options).play_url("pick21").unwrap();
+        assert_eq!(
+            header(&link, "User-Agent"),
+            Some("Mozilla/5.0 115Browser/27.0.5.7")
+        );
+        let requests = server.requests();
+        assert_eq!(
+            requests[0].headers["user-agent"],
+            "Mozilla/5.0 115Browser/27.0.5.7"
+        );
+        assert_eq!(
+            requests[1].headers["user-agent"],
+            "Mozilla/5.0 115Browser/27.0.5.7"
         );
     }
 

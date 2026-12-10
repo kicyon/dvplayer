@@ -74,6 +74,16 @@ impl Reply {
         }
     }
 
+    /// 追加响应头（重复调用会叠加），用于 `Set-Cookie` 这类固定头。
+    pub fn with_headers(mut self, headers: &[(&str, &str)]) -> Self {
+        self.headers.extend(
+            headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+        );
+        self
+    }
+
     pub fn delayed(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
