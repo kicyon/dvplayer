@@ -742,6 +742,43 @@ var tests = new (string Name, Action Run)[]
         episodeId = 101;
         Require(cache.ContainsKey(episodeId) && cache[episodeId].Count == 1);
     }),
+    ("artwork scope is a pure function of core instance and config", () =>
+    {
+        // 冷启动各源陆续 c→ok / c→no：作用域指纹的输入里没有任何连接状态，
+        // 同样的核心实例与配置，无论连接序列怎么变，采到的作用域都一样——
+        // 各轮整页重载才能命中同一份拼贴 / 海报缓存，封面不重复下载解码。
+        const string core = "7", last = "src-1";
+        const string sources = "[{\"id\":\"src-1\",\"name\":\"a\"}]";
+        const string collages = "{\"src-1\":{\"enabled\":true,\"style\":\"slice\"}}";
+        var a = LibraryCollagePolicy.ArtworkScope(core, last, sources, collages, "False");
+        var b = LibraryCollagePolicy.ArtworkScope(core, last, sources, collages, "False");
+
+        // 纯函数：反复采样同值。不含 Guid / 时间 / 指针量——磁盘缓存键含作用域，
+        // 重启后同一配置要能命中同一份磁盘文件。
+        Require(a == b);
+
+        // 钉死输入集合：作用域只由核心实例 + 当前源 + 源配置 + 拼贴偏好 +
+        // 随机播放这五项决定；混进任何连接状态都算破坏「稳定指纹」约定。
+        Require(a == LibraryCollagePolicy.Fingerprint(
+            "artwork-scope-v1", core, last, sources, collages, "False"));
+    }),
+    ("artwork scope changes with core instance", () =>
+    {
+        // 重连 / 换源会新建核心实例：旧核心的图不能再用，作用域必须换。
+        var a = LibraryCollagePolicy.ArtworkScope("1", "src-1", "[]", "{}", "False");
+        var b = LibraryCollagePolicy.ArtworkScope("2", "src-1", "[]", "{}", "False");
+        var none = LibraryCollagePolicy.ArtworkScope(null, "src-1", "[]", "{}", "False");
+        Require(a != b && a != none && b != none);
+    }),
+    ("artwork scope changes with source / collage / shuffle config", () =>
+    {
+        // 配置变了旧缓存作废：当前源、源配置、拼贴偏好、随机播放任一变化都换作用域。
+        var baseline = LibraryCollagePolicy.ArtworkScope("1", "src-1", "[s1]", "[c1]", "False");
+        Require(baseline != LibraryCollagePolicy.ArtworkScope("1", "src-2", "[s1]", "[c1]", "False"));
+        Require(baseline != LibraryCollagePolicy.ArtworkScope("1", "src-1", "[s2]", "[c1]", "False"));
+        Require(baseline != LibraryCollagePolicy.ArtworkScope("1", "src-1", "[s1]", "[c2]", "False"));
+        Require(baseline != LibraryCollagePolicy.ArtworkScope("1", "src-1", "[s1]", "[c1]", "True"));
+    }),
 };
 
 foreach (var (name, run) in tests)

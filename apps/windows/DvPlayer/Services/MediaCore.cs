@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 namespace DvPlayer.Services;
@@ -27,7 +28,21 @@ public sealed class MediaCore : IDisposable
     /// </summary>
     private readonly HubHandle _handle;
 
-    private MediaCore(HubHandle handle) => _handle = handle;
+    /// <summary>进程内单调递增的实例编号：每次 <see cref="Create"/> 一个号。</summary>
+    private static int _instanceCounter;
+
+    /// <summary>
+    /// 实例标识：图片 / 拼贴缓存作用域拿它区分新旧核心的图——重连 / 换源
+    /// 会新建实例，旧核心的图不能再复用。跨进程也稳定（都从 1 起），
+    /// 磁盘缓存键含作用域，重启后同一配置仍命中同一份文件。
+    /// </summary>
+    public int InstanceId { get; }
+
+    private MediaCore(HubHandle handle)
+    {
+        _handle = handle;
+        InstanceId = Interlocked.Increment(ref _instanceCounter);
+    }
 
     public bool IsValid => !_handle.IsInvalid && !_handle.IsClosed;
 

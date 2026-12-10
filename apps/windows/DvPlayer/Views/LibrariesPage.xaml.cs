@@ -355,12 +355,14 @@ public partial class LibrariesPage : Page
         // 指纹必须在发请求之前采样：数据反映的是「此刻的已连接源」。
         // 结束后再采样，会把加载期间才连上的源也算进去，它的库永远补不进来。
         var signature = ConnectionSignature();
-        // 图片 / 拼贴缓存的作用域跟着连接指纹走：同一轮加载里反复回到本页
-        // （OnLoaded 的 skip 分支也会重画封面）指纹不变，命中同一份缓存；
-        // 源配置、拼贴偏好或连接状态真的变了，指纹变，旧缓存自然作废。
+        // 图片 / 拼贴缓存的作用域跟稳定指纹走（见 ArtworkScopeSignature）：
+        // 同一轮加载里反复回到本页（OnLoaded 的 skip 分支也会重画封面）指纹不变，
+        // 命中同一份缓存；核心实例或源配置、拼贴偏好真的变了，指纹变，旧缓存
+        // 自然作废。连接状态（各源 c/ok/no）不进作用域：冷启动各轮重载命中
+        // 同一份缓存，封面不重复下载解码。
         // 以前每次加载都换新 Guid，缓存永远打不中，还让 PosterLoader 的
-        // 内存表按轮膨胀（同一张图换 key 重下一份）。
-        _artworkScope = signature;
+        // 内存表按轮膨胀（同一张图换 key 重下一份）——不能退回去。
+        _artworkScope = ArtworkScopeSignature();
         Services.Trace.Write(
             $"home load begin v={version} sig={signature} connected={AppServices.Instance.IsConnected}");
         try
@@ -773,10 +775,31 @@ public partial class LibrariesPage : Page
             .ToList();
 
     private IReadOnlyList<LibrarySnapshot> _artworkPages = Array.Empty<LibrarySnapshot>();
-    /// <summary>图片 / 拼贴缓存作用域：跟随连接指纹（ConnectionSignature），
-    /// 同一轮加载内稳定，配置 / 连接变了才换。</summary>
+    /// <summary>图片 / 拼贴缓存作用域：只跟核心实例与源 / 拼贴配置走，不含连接
+    /// 状态（见 <see cref="ArtworkScopeSignature"/>）。同一轮加载内稳定，配置或
+    /// 核心实例变了才换。</summary>
     private string _artworkScope = "";
     private MediaCore? _artworkCore;
+
+    /// <summary>
+    /// 图片 / 拼贴缓存作用域的采样点。以前直接用 ConnectionSignature()：它带每个源
+    /// 的 c/ok/no 瞬态后缀，冷启动各源陆续连上 / 超时，作用域每轮都变，库拼贴的
+    /// 内存 / 磁盘缓存与拼贴缓存全部 miss，同一组封面被重复下载解码（用户报的
+    /// 「图片刷新 2-3 次」）。改成稳定指纹：核心实例 + 源 / 拼贴配置 + 随机播放，
+    /// 不含连接状态——冷启动各轮重载命中同一份缓存。原有语义保留：核心实例变化
+    /// （重连 / 换源）仍换作用域（旧核心的图不能再用），源配置 / 拼贴偏好变化仍
+    /// 换作用域（旧缓存作废）。重载触发逻辑（ConnectionSignature / _loadedSignature）
+    /// 不归这里管，不受影响。
+    /// </summary>
+    private static string ArtworkScopeSignature() =>
+        LibraryCollagePolicy.ArtworkScope(
+            AppServices.Instance.Core is { } core
+                ? core.InstanceId.ToString(CultureInfo.InvariantCulture)
+                : null,
+            AppServices.Instance.Settings.LastSourceId,
+            System.Text.Json.JsonSerializer.Serialize(AppServices.Instance.Settings.Sources),
+            System.Text.Json.JsonSerializer.Serialize(AppServices.Instance.Settings.LibraryCollages),
+            AppServices.Instance.Settings.LibraryShuffle.ToString());
 
     private string CollageSourceFingerprint(string? sourceId)
     {
@@ -828,8 +851,9 @@ public partial class LibrariesPage : Page
         if (!ReferenceEquals(_artworkCore, core))
         {
             // 换了核心实例（重连 / 换源）：旧核心的图不能再用，换新作用域。
+            // 稳定指纹里带核心实例标识，重采一次自然换键。
             _artworkCore = core;
-            _artworkScope = ConnectionSignature();
+            _artworkScope = ArtworkScopeSignature();
         }
         var cards = _libraryCards.ToArray();
         try

@@ -121,6 +121,22 @@ internal static class LibraryCollagePolicy
     public static string Fingerprint(params string?[] parts) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(parts))));
 
+    /// <summary>
+    /// 图片 / 拼贴缓存作用域指纹。只跟「会让图变掉」的输入走：核心实例标识、
+    /// 当前源、源配置、拼贴偏好、随机播放开关。
+    /// 不含任何连接状态（正在连接 / 已连接 / 失败、ok 源集合）：冷启动各源陆续
+    /// 连上或超时的那几轮整页重载采到的作用域相同，拼贴与海报缓存全命中，
+    /// 封面不重复下载 / 解码、不重绘。核心实例或配置变了作用域才变：旧核心的图
+    /// 不能再用，旧配置的缓存作废。
+    /// 必须是纯函数且跨进程稳定（不含 Guid / 时间 / 指针量）：磁盘缓存键含
+    /// 作用域，重启后同一配置要能命中同一份磁盘文件。
+    /// </summary>
+    public static string ArtworkScope(
+        string? coreInstanceId, string? lastSourceId,
+        string sourcesJson, string collagesJson, string shuffle) =>
+        Fingerprint("artwork-scope-v1", coreInstanceId, lastSourceId,
+            sourcesJson, collagesJson, shuffle);
+
     // Clip at text-element boundaries: an emoji or combining character is never split.
     public static string Ellipsize(string text, double width, Func<string, double> measure)
     {
