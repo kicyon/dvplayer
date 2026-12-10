@@ -351,7 +351,11 @@ public sealed class AppSettings
         copy.DanmakuFontScalePercent = danmaku.FontPercent;
         copy.DanmakuSpeedPercent = danmaku.SpeedPercent;
         copy.Sources = (Sources ?? new List<SourceConfig>())
-            .Select(source => source with { Password = Seal(source.Password) })
+            .Select(source => source with
+            {
+                Password = Seal(source.Password),
+                Credential = Seal(source.Credential),
+            })
             .ToList();
         copy.OpenSubtitlesPassword = Seal(OpenSubtitlesPassword);
         copy.OpenSubtitlesApiKey = Seal(OpenSubtitlesApiKey);
@@ -367,7 +371,11 @@ public sealed class AppSettings
     private void Unseal()
     {
         Sources = (Sources ?? new List<SourceConfig>())
-            .Select(source => source with { Password = Unseal(source.Password) })
+            .Select(source => source with
+            {
+                Password = Unseal(source.Password),
+                Credential = Unseal(source.Credential),
+            })
             .ToList();
         OpenSubtitlesPassword = Unseal(OpenSubtitlesPassword);
         OpenSubtitlesApiKey = Unseal(OpenSubtitlesApiKey);

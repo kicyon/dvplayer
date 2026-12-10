@@ -70,6 +70,44 @@ class CredentialStore(context: Context) {
         prefs.edit().remove(key(scope)).apply()
     }
 
+    // —— 不透明密钥（网盘 Cookie 等） ——
+    //
+    // 与 SMB / WebDAV 的用户名密码共用同一把 Keystore 密钥，但独立作用域前缀，
+    // 互不覆盖。值本身是核心给的凭据 JSON，这里只当字符串加密，不解析。
+
+    fun saveSecret(scope: String, value: String): Boolean {
+        if (value.isEmpty()) return false
+        return runCatching {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+            val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+            prefs.edit().putString(secretKey(scope), pack(cipher.iv, encrypted)).apply()
+            Log.i(tag, "已保存 ${redactScope(scope)} 的密钥")
+            true
+        }.getOrElse {
+            Log.w(tag, "保存密钥失败：${it.message}")
+            false
+        }
+    }
+
+    fun loadSecret(scope: String): String? {
+        val stored = prefs.getString(secretKey(scope), null) ?: return null
+        return runCatching {
+            val (iv, data) = unpack(stored) ?: error("格式错误")
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(TAG_BITS, iv))
+            String(cipher.doFinal(data), Charsets.UTF_8)
+        }.getOrElse {
+            Log.w(tag, "密钥解密失败，已清除 ${redactScope(scope)}：${it.message}")
+            prefs.edit().remove(secretKey(scope)).apply()
+            null
+        }
+    }
+
+    fun removeSecret(scope: String) {
+        prefs.edit().remove(secretKey(scope)).apply()
+    }
+
     fun scopes(): Set<String> =
         prefs.all.keys.filter { it.startsWith(PREFIX) }.map { it.removePrefix(PREFIX) }.toSet()
 
@@ -101,6 +139,8 @@ class CredentialStore(context: Context) {
 
     private fun key(scope: String) = PREFIX + scope
 
+    private fun secretKey(scope: String) = SECRET_PREFIX + scope
+
     /** `iv:密文`，两段都用无填充 Base64。 */
     private fun pack(iv: ByteArray, data: ByteArray): String =
         Base64.getEncoder().encodeToString(iv) + ":" +
@@ -118,6 +158,7 @@ class CredentialStore(context: Context) {
     companion object {
         private const val PREF_NAME = "dvplayer_credentials"
         private const val PREFIX = "cred:"
+        private const val SECRET_PREFIX = "secret:"
         private const val KEYSTORE = "AndroidKeyStore"
         private const val ALIAS = "dvplayer_credentials_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"

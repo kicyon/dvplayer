@@ -16,14 +16,15 @@ public sealed record SourceKindEntry(string Id, string Label, SourceKindGroup Gr
 ///
 /// SMB / NFS / WebDAV 走系统挂载（见 <see cref="Services.NetMount"/>），选完类型
 /// 直接进挂载表单；Android 还没有这条流程，缺省这三种。
-/// 以后接 115 / 夸克：在 <see cref="Entries"/> 里加一行，分到
-/// <see cref="SourceKindGroup.Storage"/>。
+/// 115 / 夸克网盘三端都走扫码或 Cookie 登录。
 /// </summary>
 public static class SourceKindCatalog
 {
     public static IReadOnlyList<SourceKindEntry> Entries { get; } = new[]
     {
         new SourceKindEntry("local", "本地文件夹", SourceKindGroup.Storage),
+        new SourceKindEntry("p115", "115 网盘", SourceKindGroup.Storage),
+        new SourceKindEntry("quark", "夸克网盘", SourceKindGroup.Storage),
         new SourceKindEntry("smb", "SMB", SourceKindGroup.Storage),
         new SourceKindEntry("nfs", "NFS", SourceKindGroup.Storage),
         new SourceKindEntry("webdav", "WebDAV", SourceKindGroup.Storage),

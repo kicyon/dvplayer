@@ -84,6 +84,7 @@ import com.dvplayer.ui.phone.data.PlaybackEvents
 import com.dvplayer.ui.phone.data.TrackLabels
 import com.dvplayer.ui.phone.data.TrackPrefs
 import com.dvplayer.ui.phone.ui.DvPill
+import com.dvplayer.ui.phone.screens.cloud.CloudFolderScreen
 import com.dvplayer.ui.phone.ui.HeroBackdrop
 import com.dvplayer.ui.phone.ui.runtimeLabel
 import com.dvplayer.ui.phone.ui.cleanTitle
@@ -280,6 +281,17 @@ private fun DetailBody(
     val sheetTop = if (twoColumn) 0.dp else (textTopPadding - 8.dp - sheetOverlap).coerceAtLeast(0.dp)
 
     val d = detail
+    // 网盘目录不是「剧集」：直接进文件浏览器，别再画空的选集行。
+    if (d?.kind == "folder") {
+        CloudFolderScreen(
+            repo = repo,
+            parentId = d.id,
+            title = d.title,
+            onBack = onBack,
+            onOpenDetail = { id -> onPlay(id, d.id) },
+        )
+        return
+    }
     // 播放按钮要指当前季：切到 S02 后不能还去播入口记录那一集（d.playItemId）。
     val playTarget = resumeEpisodeId
         ?: episodes.firstOrNull()?.id

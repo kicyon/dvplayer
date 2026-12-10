@@ -13,7 +13,8 @@ internal static class SourceIcons
     {
         "feiniu" => "fnos",
         "cifs" => "smb",
-        "fnos" or "emby" or "jellyfin" or "plex" or "local" or "smb" or "nfs" or "webdav" => kind,
+        "fnos" or "emby" or "jellyfin" or "plex" or "local" or "smb" or "nfs" or "webdav"
+            or "p115" or "quark" => kind,
         _ => "local",
     };
 

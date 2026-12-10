@@ -19,11 +19,13 @@ data class SourceKindEntry(
  * `SourceKindCatalog` 同一份 id、顺序、分组与文案）。
  *
  * SMB / NFS / WebDAV 在桌面走系统挂载，Android 还没有这条流程，所以缺省这三种。
- * 以后接 115 / 夸克：在 [entries] 里加一行，分到 [SourceKindGroup.Storage]。
+ * 115 / 夸克网盘三端都走扫码或 Cookie 登录。
  */
 object SourceKindCatalog {
     val entries: List<SourceKindEntry> = listOf(
         SourceKindEntry(id = "local", label = "本地文件夹", group = SourceKindGroup.Storage),
+        SourceKindEntry(id = "p115", label = "115 网盘", group = SourceKindGroup.Storage),
+        SourceKindEntry(id = "quark", label = "夸克网盘", group = SourceKindGroup.Storage),
         SourceKindEntry(id = "fnos", label = "飞牛影视", group = SourceKindGroup.Media),
         SourceKindEntry(id = "emby", label = "Emby", group = SourceKindGroup.Media),
         SourceKindEntry(id = "jellyfin", label = "Jellyfin", group = SourceKindGroup.Media),

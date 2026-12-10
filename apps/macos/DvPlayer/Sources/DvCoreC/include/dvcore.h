@@ -71,6 +71,12 @@ char *dv_plex_login_start(const char *config);
 char *dv_plex_login_poll(const char *session);
 char *dv_plex_login_cancel(const char *session);
 
+/* 网盘扫码登录：options 是 {kind, app, cookie, proxy} 的 JSON；
+   poll 返回 state=authorized 时带一次性凭据。 */
+char *dv_cloud_login_start(const char *options);
+char *dv_cloud_login_poll(const char *session);
+char *dv_cloud_login_cancel(const char *session);
+
 /* IPTV（直播）统一入口：op 是操作名（list / save / refresh / channels / epg /
    probe / play / favorite / activate / remove / setGlobalEpg / setDir），
    payload 是 JSON。返回统一 JSON 外壳，调用方负责 dv_string_free。 */

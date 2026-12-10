@@ -108,6 +108,8 @@ extension MediaText {
         case "jellyfin": return "Jellyfin"
         case "plex": return "Plex"
         case "local": return "本地文件夹"
+        case "p115": return "115 网盘"
+        case "quark": return "夸克网盘"
         case "smb", "cifs": return "SMB"
         case "nfs": return "NFS"
         case "webdav": return "WebDAV"

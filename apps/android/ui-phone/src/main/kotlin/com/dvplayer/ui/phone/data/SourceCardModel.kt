@@ -25,6 +25,8 @@ fun sourceKindLabel(kind: String): String = when (kind.lowercase()) {
     "jellyfin" -> "Jellyfin"
     "plex" -> "Plex"
     "local", "directory" -> "本地文件夹"
+    "p115" -> "115 网盘"
+    "quark" -> "夸克网盘"
     "smb", "cifs" -> "SMB"
     "nfs" -> "NFS"
     "webdav" -> "WebDAV"
@@ -41,6 +43,8 @@ fun sourceBrandColor(kind: String, fallback: Color): Color = when (kind.lowercas
     "jellyfin" -> Color(0xFF9A63D2)
     "plex" -> Color(0xFFE5A00D)
     "local", "directory" -> Color(0xFF46586E)
+    "p115" -> Color(0xFF1F6FEB)
+    "quark" -> Color(0xFF4F7CFF)
     "smb", "cifs" -> Color(0xFF2A6CB8)
     "nfs" -> Color(0xFFC05020)
     "webdav" -> Color(0xFF0F7A96)
@@ -55,6 +59,7 @@ fun sourceBrandColor(kind: String, fallback: Color): Color = when (kind.lowercas
  */
 fun sourceShortAddress(kind: String, base: String): String {
     if (kind.equals("local", true) || kind.equals("directory", true)) return ""
+    if (kind.equals("p115", true) || kind.equals("quark", true)) return ""
     val trimmed = base.trim()
     val host = trimmed.substringAfter("://", trimmed).trimEnd('/')
     return host.substringBefore('/').ifBlank { trimmed }

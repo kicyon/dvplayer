@@ -40,7 +40,7 @@ pub(crate) fn subtitle_extension(codec: &str, is_bitmap: bool) -> &'static str {
 }
 
 /// 一个媒体源的连接参数。序列化后就是 `dv_source_create` 的入参。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceConfig {
     pub id: String,
@@ -74,6 +74,36 @@ pub struct SourceConfig {
     /// 没有这个字段时按空表处理，旧核心读到新字段也会忽略（serde 默认）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub line_names: BTreeMap<String, String>,
+    /// 网盘凭据的不透明 JSON。只由三端从安全存储读出后注入，不写普通配置。
+    /// 核心的 `Debug` 会脱敏，日志里看不到 Cookie。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credential: String,
+    /// 登录后拿到的账号显示名；卡片副标题用，非机密。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account: String,
+    /// 网盘根目录 id（默认 `0`）。高级项，正常界面不显示。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root_id: String,
+}
+
+impl std::fmt::Debug for SourceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("base", &self.base)
+            .field("username", &self.username)
+            .field("data_dir", &self.data_dir)
+            .field("paths", &self.paths)
+            .field("proxy", &self.proxy)
+            .field("lines", &self.lines)
+            .field("line_names", &self.line_names)
+            .field("credential", &self.credential.is_empty().then_some("<redacted>"))
+            .field("account", &self.account)
+            .field("root_id", &self.root_id)
+            .finish()
+    }
 }
 
 impl SourceConfig {
@@ -106,7 +136,7 @@ impl SourceConfig {
 }
 
 /// 当前实现的适配器类型。界面的「添加源」下拉框直接用它。
-pub const SUPPORTED_KINDS: &[&str] = &["fnos", "emby", "jellyfin", "local", "plex"];
+pub const SUPPORTED_KINDS: &[&str] = &["fnos", "emby", "jellyfin", "local", "plex", "p115", "quark"];
 
 /// 媒体源的最小接口。
 ///
@@ -271,6 +301,7 @@ pub fn create(config: &SourceConfig) -> Option<Box<dyn MediaSource>> {
             config.proxy.clone(),
         ))),
         "plex" => Some(Box::new(plex::mapping::create(config))),
+        "p115" | "quark" => crate::cloud::source::create(config),
         "local" | "folder" => {
             let roots = if config.paths.is_empty() {
                 vec![config.base.clone()]
@@ -724,7 +755,28 @@ mod line_tests {
             proxy: String::new(),
             lines: lines.iter().map(|line| line.to_string()).collect(),
             line_names: Default::default(),
+            ..SourceConfig::default()
         }
+    }
+
+    #[test]
+    fn cloud_kinds_are_registered_and_old_configs_still_decode() {
+        assert!(SUPPORTED_KINDS.contains(&"p115"));
+        assert!(SUPPORTED_KINDS.contains(&"quark"));
+
+        // 老配置没有 credential / account / rootId：serde 默认值必须补上。
+        let config: SourceConfig = serde_json::from_str(
+            r#"{"id":"s1","name":"115","kind":"p115","base":""}"#,
+        )
+        .unwrap();
+        assert!(config.credential.is_empty());
+        assert!(config.account.is_empty());
+        assert!(config.root_id.is_empty());
+
+        // 注册了就要能造出适配器；没登录时 login 给出可操作的错误，而不是 panic。
+        let mut source = create(&config).expect("p115 应该已注册");
+        let error = source.login().unwrap_err().to_string();
+        assert!(error.contains("登录"), "实际错误：{error}");
     }
 
     #[test]

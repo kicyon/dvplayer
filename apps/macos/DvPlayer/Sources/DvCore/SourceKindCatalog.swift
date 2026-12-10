@@ -42,6 +42,8 @@ public struct SourceKindEntry: Identifiable, Hashable, Sendable {
 public enum SourceKindCatalog {
     public static let addable: [SourceKindEntry] = [
         SourceKindEntry(id: "local", label: "本地文件夹", group: .storage),
+        SourceKindEntry(id: "p115", label: "115 网盘", group: .storage),
+        SourceKindEntry(id: "quark", label: "夸克网盘", group: .storage),
         SourceKindEntry(id: "smb", label: "SMB", group: .storage),
         SourceKindEntry(id: "nfs", label: "NFS", group: .storage),
         SourceKindEntry(id: "webdav", label: "WebDAV", group: .storage),

@@ -111,6 +111,8 @@ struct LibrariesPage: View {
     @State private var heroStepped = false
     @State private var loading = true
     @State private var browseTarget: BrowseTarget?
+    /// 目录逐层进入的父链：返回时弹上一层，而不是直接回首页。
+    @State private var browseParents: [BrowseTarget] = []
     // 首页要打开的详情存 AppState.homeDetailId（读写走 setDetail），
     // 外壳的顶栏显隐 / 沉浸左缘靠它判定。
     /// 详情关掉后 +1：让库网格重拉已加载页（进度 / 收藏会变），筛选和滚动不动。
@@ -193,14 +195,39 @@ struct LibrariesPage: View {
         return hero.backdrop ?? hero.poster
     }
 
+    /// 从首页 / 弹窗进网格：清空父链。
+    private func openBrowse(_ target: BrowseTarget) {
+        browseParents = []
+        browseTarget = target
+    }
+
+    /// 目录卡片：把当前层压栈，进入下一层。
+    private func openFolder(_ item: MediaItem) {
+        guard let current = browseTarget else { return }
+        browseParents.append(current)
+        browseTarget = BrowseTarget(id: item.id, title: item.title, isLibrary: false)
+        browseRefresh &+= 1
+    }
+
+    /// 网格返回：有父目录先回父目录，否则回首页。
+    private func closeBrowseLevel() {
+        if let parent = browseParents.popLast() {
+            browseTarget = parent
+            browseRefresh &+= 1
+        } else {
+            browseTarget = nil
+        }
+    }
+
     var body: some View {
         ZStack {
             if let target = browseTarget {
                 BrowseView(scopeId: target.id, title: target.title,
                            isLibrary: target.isLibrary,
                            refreshToken: browseRefresh,
-                           onBack: { self.browseTarget = nil },
-                           onOpen: { self.setDetail($0) })
+                           onBack: { self.closeBrowseLevel() },
+                           onOpen: { self.setDetail($0) },
+                           onOpenFolder: { self.openFolder($0) })
                     .transition(.opacity)
             } else if showingMyMediaWall {
                 myMediaWall
@@ -240,7 +267,7 @@ struct LibrariesPage: View {
         .sheet(isPresented: $managingLibraries) {
             MyMediaSheet(scope: state.scope, isAll: isAll) { library, title in
                 managingLibraries = false
-                browseTarget = BrowseTarget(id: library.id, title: title, isLibrary: true)
+                openBrowse(BrowseTarget(id: library.id, title: title, isLibrary: true))
             }
             .environmentObject(state)
         }
@@ -934,9 +961,9 @@ struct LibrariesPage: View {
                         shufflePlay(section.library.id)
                     } : nil,
                     isShuffling: shufflingLibrary == section.library.id) {
-            browseTarget = BrowseTarget(id: section.library.id,
-                                        title: section.title,
-                                        isLibrary: true)
+            openBrowse(BrowseTarget(id: section.library.id,
+                                    title: section.title,
+                                    isLibrary: true))
         }
     }
 
@@ -1127,9 +1154,9 @@ struct LibrariesPage: View {
             // 右侧显示库里总数，点它进库内网格（和 Windows 的「57 ›」一样）。
             SectionTitle(text: section.title,
                          trailing: "\(section.total)") {
-                browseTarget = BrowseTarget(id: section.library.id,
-                                            title: section.title,
-                                            isLibrary: true)
+                openBrowse(BrowseTarget(id: section.library.id,
+                                        title: section.title,
+                                        isLibrary: true))
             }
             // 跨源首页里不同服务器可能有同名库，悬停标一下来源。
             .help(isAll ? "\(section.library.title) · \(sourceName(for: section.library.sourceId))"
@@ -1196,6 +1223,7 @@ struct LibrariesPage: View {
             loadedGeneration = generation
             loadedRefreshSerial = state.homeRefreshSerial
             setDetail(nil)
+            browseParents = []
             browseTarget = nil
             sections = []
             heroes = []
@@ -1284,9 +1312,9 @@ struct LibrariesPage: View {
             NSLog("[DebugLibrary] want=%@ have=%@", library,
                   built.map { $0.library.id }.joined(separator: ","))
             if let section = built.first(where: { $0.library.id == library }) {
-                browseTarget = BrowseTarget(id: section.library.id,
-                                            title: section.title,
-                                            isLibrary: true)
+                openBrowse(BrowseTarget(id: section.library.id,
+                                        title: section.title,
+                                        isLibrary: true))
             }
         }
     }

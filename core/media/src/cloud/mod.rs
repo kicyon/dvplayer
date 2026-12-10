@@ -10,6 +10,7 @@
 
 pub mod p115;
 pub mod quark;
+pub mod source;
 
 #[cfg(test)]
 pub(crate) mod test_http;

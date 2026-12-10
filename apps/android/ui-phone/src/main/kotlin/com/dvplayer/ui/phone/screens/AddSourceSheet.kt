@@ -79,6 +79,7 @@ import com.dvplayer.ui.phone.data.SourceKindCatalog
 import com.dvplayer.ui.phone.data.lockedSourceKind
 import com.dvplayer.ui.phone.data.sourceKindLabel
 import com.dvplayer.ui.phone.ui.DvPill
+import com.dvplayer.ui.phone.screens.cloud.CloudLoginPanel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
@@ -121,7 +122,11 @@ fun AddSourceSheet(
     var name by remember {
         mutableStateOf(
             initial?.name
-                ?: if (startingKind == "local") sourceKindLabel(startingKind) else "",
+                ?: if (startingKind == "local" || startingKind == "p115" || startingKind == "quark") {
+                    sourceKindLabel(startingKind)
+                } else {
+                    ""
+                },
         )
     }
     // 地址拆成「协议 / 主机 / 端口」三栏：手机上敲 `http://` 很费劲，而且从
@@ -184,11 +189,15 @@ fun AddSourceSheet(
     val isLocal = kind == "local"
     // Plex 没有账号密码，也不让手填地址：登录后由核心带出主地址和全部线路。
     val isPlex = kind == "plex"
+    // 网盘源没有地址 / 用户名密码：扫码或粘贴 Cookie，凭据写 Keystore。
+    val isCloud = kind == "p115" || kind == "quark"
+    var cloudCredential by remember(kind) { mutableStateOf(initial?.credential.orEmpty()) }
+    var cloudAccount by remember(kind) { mutableStateOf(initial?.account.orEmpty()) }
     // 拼成核心要的完整 URL；本地源直接用目录原文。
     //
     // 新建时端口留空按类型补默认端口（Emby 8096、FnOS 8005）；编辑已有源时
     // 不补，免得把原来不带端口的老配置（80 / 443 反代）改成别的端口。
-    val base = if (isLocal) {
+    val base = if (isLocal || isCloud) {
         host
     } else {
         SourceAddress.compose(
@@ -198,13 +207,17 @@ fun AddSourceSheet(
             fallbackPort = if (editing) null else SourceAddress.defaultPort(kind),
         )
     }
-    val addressError = if (isLocal) null else SourceAddress.validate(host, portText)
+    val addressError = if (isLocal || isCloud) null else SourceAddress.validate(host, portText)
     // 备用线路同样要能解析；任何一条不合法就不让提交，并就地标出来。
     val lineErrors = extraLines.map { SourceAddress.validate(it.host, it.port) }
     // Plex / Emby / Jellyfin 登录后会由核心回报服务器名；无需强迫用户填写占位名称。
     val usesServerName = kind == "plex" || kind == "emby" || kind == "jellyfin"
-    val canSubmit = (name.isNotBlank() || usesServerName) && host.isNotBlank() &&
-        addressError == null && lineErrors.all { it == null }
+    val canSubmit = if (isCloud) {
+        name.isNotBlank() && cloudCredential.isNotBlank()
+    } else {
+        (name.isNotBlank() || usesServerName) && host.isNotBlank() &&
+            addressError == null && lineErrors.all { it == null }
+    }
 
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -316,14 +329,14 @@ fun AddSourceSheet(
                 base = dirs.firstOrNull() ?: base.trim(),
                 // 单目录只写 base（paths 为空），多目录才把全部路径存下来。
                 paths = if (dirs.size > 1) dirs else emptyList(),
-                username = userName.trim(),
+                username = if (isCloud) "" else userName.trim(),
                 // 编辑时留空 = 沿用旧密码，而不是把密码清空。
-                password = if (editing && pass.isEmpty()) initial!!.password else pass,
+                password = if (isCloud) "" else if (editing && pass.isEmpty()) initial!!.password else pass,
                 dataDir = initial?.dataDir.orEmpty(),
                 proxy = proxy.trim(),
                 allowSelfSigned = allowSelfSigned,
                 // 备用线路也统一拼成完整 URL，去掉空行、和主线路重复的。
-                lines = if (savedLocal) {
+                lines = if (savedLocal || isCloud) {
                     emptyList()
                 } else {
                     val fallback = if (editing) null else SourceAddress.defaultPort(savedKind)
@@ -331,9 +344,11 @@ fun AddSourceSheet(
                         .filter { it.isNotBlank() && it != base.trim() }
                         .distinct()
                 },
+                credential = if (isCloud) cloudCredential else "",
+                account = if (isCloud) cloudAccount else "",
                 // 别名以 URL 为键：切线路 / 自动换线不会让名字错位。
                 // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名。
-                lineNames = if (savedLocal) {
+                lineNames = if (savedLocal || isCloud) {
                     emptyMap()
                 } else if (savedPlex) {
                     initial?.lineNames.orEmpty()
@@ -484,9 +499,11 @@ fun AddSourceSheet(
                         )
                         Text(
                             when {
+                                editing && isCloud -> "重新扫码可换账号；不改就沿用已保存的登录"
                                 editing -> "只改要改的，密码留空表示不修改"
                                 // Plex 没有地址 / 密码可填：只有登录按钮。
                                 isPlex -> "登录 Plex 后自动带出服务器与线路"
+                                isCloud -> "扫码或粘贴 Cookie 登录网盘"
                                 isLocal -> "本地目录直接读文件系统，不需要账号"
                                 else -> "填服务器地址和账号"
                             },
@@ -519,7 +536,7 @@ fun AddSourceSheet(
                     Field("名称", name, { name = it }, if (usesServerName) "留空使用服务器名称" else "名称")
                     if (isLocal) {
                         Field("目录", host, { host = it }, "/sdcard/Movies")
-                    } else if (!isPlex) {
+                    } else if (!isPlex && !isCloud) {
                         // 地址拆成「协议 / 主机 / 端口」：
                         // - 主机栏可以只写 `192.168.1.10`，也可以整段粘
                         //   `https://media.example.com:8096/web`，自动拆开；
@@ -603,7 +620,7 @@ fun AddSourceSheet(
                                 .padding(vertical = 6.dp, horizontal = 2.dp),
                         )
                     }
-                    if (!isLocal && !isPlex) {
+                    if (!isLocal && !isPlex && !isCloud) {
                         BackupLines(
                             lines = extraLines,
                             errors = lineErrors,
@@ -646,7 +663,24 @@ fun AddSourceSheet(
                             },
                         )
                     }
-                    if (!isLocal) {
+                    if (isCloud) {
+                        CloudLoginPanel(
+                            kind = kind,
+                            proxy = proxy.trim(),
+                            initialCredential = cloudCredential,
+                            initialAccount = cloudAccount,
+                            onAuthenticated = { credential, account ->
+                                cloudCredential = credential
+                                cloudAccount = account
+                            },
+                        )
+                        Field(
+                            "HTTP 代理（可选）",
+                            proxy,
+                            { proxy = it },
+                            "http://127.0.0.1:7890",
+                        )
+                    } else if (!isLocal) {
                         // Plex 没有账号密码：授权只能在官方页面完成，这里换成登录行。
                         if (isPlex) {
                             PlexLoginRow(
@@ -756,6 +790,8 @@ fun AddSourceSheet(
                             }
                             "fnos" -> "FnOS 影视接口一般走 http://主机:8005（也有 15666）。"
                             "plex" -> "点「登录 Plex」在官方页面授权，登录后自动列出服务器，并带出主地址和全部备用线路。"
+                            "p115" -> "扫码登录后按文件浏览；播放时才取直链，不在后台扫全盘。"
+                            "quark" -> "扫码或粘贴 Cookie 登录后按文件浏览；播放时才取直链。"
                             else -> "地址填服务器根地址，不要带 /web 后缀。"
                         },
                         style = DvType.Micro,

@@ -19,6 +19,18 @@ object Native {
     /// JNI 自检：证明 jniLibs 打包与 `System.loadLibrary` 这条链是通的。
     external fun version(): String
 
+    // —— 网盘扫码登录 ——
+    // 115 / 夸克：核心持有二维码会话与 Cookie 兑换，这里只转发 JSON。
+
+    /// 开始登录；参数 `{"kind":"p115|quark","app":"...","cookie":"...","proxy":"..."}`。
+    external fun cloudLoginStart(options: String): String
+
+    /// 轮询一次扫码状态。
+    external fun cloudLoginPoll(session: String): String
+
+    /// 取消登录会话，幂等。
+    external fun cloudLoginCancel(session: String): String
+
     /// 三端共享的界面规格（尺寸 + 五级字号），转发到核心 `dv_ui_layout`。
     ///
     /// 启动时读一次；卡宽 / 字号一律取这里的值，别在 Compose 里另写一份。
