@@ -386,110 +386,119 @@
 
           <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
             <StackPanel>
-              <TextBlock Text="弹幕占用的画面高度；边看边调，立即生效。四档之外的百分比算自定义。"
+              <TextBlock Text="弹弹play · 按「剧名 + 集号」匹配；显示设置边看边调，立即生效。"
                          FontSize="12" Foreground="{DynamicResource FaintBrush}"
-                         TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,14" />
+                         TextWrapping="Wrap" LineHeight="18" Margin="0,0,0,10" />
 
-              <Grid Margin="0,0,0,16">
+              <Grid Margin="0,0,0,8">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <Button x:Name="DanmakuArea100Button" Grid.Column="0" Tag="100"
-                        Click="OnDanmakuAreaPresetClick" Style="{StaticResource GhostButton}"
-                        Padding="4,8" Margin="0,0,4,0">
-                  <StackPanel>
-                    <TextBlock x:Name="DanmakuArea100Check" Text="&#xE73E;"
-                               FontFamily="{StaticResource IconFont}" FontSize="12" Height="14"
-                               Foreground="{DynamicResource AccentBrush}"
-                               HorizontalAlignment="Center" Visibility="Collapsed" />
-                    <TextBlock Text="全屏" FontSize="12" HorizontalAlignment="Center" />
-                  </StackPanel>
-                </Button>
-                <Button x:Name="DanmakuArea75Button" Grid.Column="1" Tag="75"
-                        Click="OnDanmakuAreaPresetClick" Style="{StaticResource GhostButton}"
-                        Padding="4,8" Margin="0,0,4,0">
-                  <StackPanel>
-                    <TextBlock x:Name="DanmakuArea75Check" Text="&#xE73E;"
-                               FontFamily="{StaticResource IconFont}" FontSize="12" Height="14"
-                               Foreground="{DynamicResource AccentBrush}"
-                               HorizontalAlignment="Center" Visibility="Collapsed" />
-                    <TextBlock Text="3/4 屏" FontSize="12" HorizontalAlignment="Center" />
-                  </StackPanel>
-                </Button>
-                <Button x:Name="DanmakuArea50Button" Grid.Column="2" Tag="50"
-                        Click="OnDanmakuAreaPresetClick" Style="{StaticResource GhostButton}"
-                        Padding="4,8" Margin="0,0,4,0">
-                  <StackPanel>
-                    <TextBlock x:Name="DanmakuArea50Check" Text="&#xE73E;"
-                               FontFamily="{StaticResource IconFont}" FontSize="12" Height="14"
-                               Foreground="{DynamicResource AccentBrush}"
-                               HorizontalAlignment="Center" Visibility="Collapsed" />
-                    <TextBlock Text="半屏" FontSize="12" HorizontalAlignment="Center" />
-                  </StackPanel>
-                </Button>
-                <Button x:Name="DanmakuArea25Button" Grid.Column="3" Tag="25"
-                        Click="OnDanmakuAreaPresetClick" Style="{StaticResource GhostButton}"
-                        Padding="4,8">
-                  <StackPanel>
-                    <TextBlock x:Name="DanmakuArea25Check" Text="&#xE73E;"
-                               FontFamily="{StaticResource IconFont}" FontSize="12" Height="14"
-                               Foreground="{DynamicResource AccentBrush}"
-                               HorizontalAlignment="Center" Visibility="Collapsed" />
-                    <TextBlock Text="1/4 屏" FontSize="12" HorizontalAlignment="Center" />
-                  </StackPanel>
-                </Button>
+                <TextBlock Text="弹幕源" FontSize="13"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <ComboBox x:Name="DanmakuSourceBox" Grid.Column="1" Width="164" Height="30"
+                          Style="{StaticResource Select}"
+                          SelectionChanged="OnDanmakuSourceChanged" />
               </Grid>
+
+              <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                <Button Content="导入本地文件…" Click="OnDanmakuImportClick"
+                        Style="{StaticResource GhostButton}" Padding="10,6" FontSize="12" />
+                <Button Content="关闭弹幕" Click="OnDanmakuCloseClick"
+                        Style="{StaticResource GhostButton}" Padding="10,6" FontSize="12"
+                        Margin="8,0,0,0" />
+              </StackPanel>
+
+              <TextBlock x:Name="DanmakuStatusText" FontSize="11.5"
+                         Foreground="{DynamicResource FaintBrush}" TextWrapping="Wrap"
+                         Margin="0,0,0,4" />
+
+              <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,8,0,10" />
+
+              <TextBlock Text="手动搜索" FontSize="13"
+                         Foreground="{DynamicResource TextBrush}" />
+              <Grid Margin="0,6,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="54" />
+                  <ColumnDefinition Width="58" />
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="DanmakuSearchTitleBox" Style="{StaticResource Input}"
+                         FontSize="11.5" ToolTip="片名" />
+                <TextBox x:Name="DanmakuSearchEpisodeBox" Grid.Column="1"
+                         Style="{StaticResource Input}" FontSize="11.5" Margin="6,0,0,0"
+                         ToolTip="集号（可空）" />
+                <TextBox x:Name="DanmakuSearchYearBox" Grid.Column="2"
+                         Style="{StaticResource Input}" FontSize="11.5" Margin="6,0,0,0"
+                         ToolTip="年份（可空）" />
+              </Grid>
+              <Grid Margin="0,6,0,0">
+                <TextBlock x:Name="DanmakuSearchHint" FontSize="11.5"
+                           Foreground="{DynamicResource FaintBrush}" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" />
+                <Button Content="搜索" Click="OnDanmakuSearchClick"
+                        HorizontalAlignment="Right" Style="{StaticResource GhostButton}"
+                        Padding="10,5" FontSize="12" />
+              </Grid>
+              <StackPanel x:Name="DanmakuSearchResultsPanel" Margin="0,4,0,0" />
+
+              <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,8,0,10" />
+
+              <StackPanel x:Name="DanmakuSteppersPanel" />
+
+              <Grid Margin="0,10,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="字体" FontSize="13"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <ComboBox x:Name="DanmakuFontBox" Grid.Column="1" Width="120" Height="28"
+                          Style="{StaticResource Select}"
+                          SelectionChanged="OnDanmakuFontChanged">
+                  <ComboBoxItem Content="系统默认" Tag="system" />
+                  <ComboBoxItem Content="衬线" Tag="serif" />
+                </ComboBox>
+              </Grid>
+
+              <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                <TextBlock Text="类型" FontSize="13" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextBrush}" Margin="0,0,12,0" />
+                <CheckBox x:Name="DanmakuShowFloatingSwitch" Content="浮动"
+                          Foreground="{DynamicResource TextBrush}" FontSize="12"
+                          VerticalAlignment="Center" Click="OnDanmakuTypeChanged" />
+                <CheckBox x:Name="DanmakuShowTopSwitch" Content="顶部"
+                          Foreground="{DynamicResource TextBrush}" FontSize="12"
+                          Margin="12,0,0,0" VerticalAlignment="Center"
+                          Click="OnDanmakuTypeChanged" />
+                <CheckBox x:Name="DanmakuShowBottomSwitch" Content="底部"
+                          Foreground="{DynamicResource TextBrush}" FontSize="12"
+                          Margin="12,0,0,0" VerticalAlignment="Center"
+                          Click="OnDanmakuTypeChanged" />
+              </StackPanel>
+
+              <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,10,0,10" />
 
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Text="显示区域" FontSize="13"
+                <TextBlock Text="过滤关键词" FontSize="13"
                            Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
-                <TextBlock x:Name="DanmakuAreaText" Grid.Column="1" FontSize="12"
-                           Foreground="{DynamicResource FaintBrush}" VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                  <TextBox x:Name="DanmakuKeywordBox" Width="130" Height="28"
+                           Style="{StaticResource Input}" FontSize="11.5" />
+                  <Button Content="添加" Click="OnDanmakuKeywordAddClick" Margin="6,0,0,0"
+                          Style="{StaticResource GhostButton}" Padding="10,5" FontSize="12" />
+                </StackPanel>
               </Grid>
-              <Slider x:Name="DanmakuAreaSlider" Margin="0,2,0,12"
-                      Minimum="10" Maximum="100" SmallChange="5" LargeChange="10"
-                      TickFrequency="5" IsSnapToTickEnabled="True"
-                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
-                      ValueChanged="OnDanmakuAreaSliderChanged" />
+              <WrapPanel x:Name="DanmakuKeywordPanel" Margin="0,6,0,0" />
 
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="字号" FontSize="13"
-                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
-                <TextBlock x:Name="DanmakuFontText" Grid.Column="1" FontSize="12"
-                           Foreground="{DynamicResource FaintBrush}" VerticalAlignment="Center" />
-              </Grid>
-              <Slider x:Name="DanmakuFontSlider" Margin="0,2,0,12"
-                      Minimum="70" Maximum="150" SmallChange="5" LargeChange="10"
-                      TickFrequency="5" IsSnapToTickEnabled="True"
-                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
-                      ValueChanged="OnDanmakuFontSliderChanged" />
-
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*" />
-                  <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="速度" FontSize="13"
-                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
-                <TextBlock x:Name="DanmakuSpeedText" Grid.Column="1" FontSize="12"
-                           Foreground="{DynamicResource FaintBrush}" VerticalAlignment="Center" />
-              </Grid>
-              <Slider x:Name="DanmakuSpeedSlider" Margin="0,2,0,12"
-                      Minimum="50" Maximum="200" SmallChange="10" LargeChange="20"
-                      TickFrequency="10" IsSnapToTickEnabled="True"
-                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
-                      ValueChanged="OnDanmakuSpeedSliderChanged" />
+              <Button Content="恢复显示默认" Click="OnDanmakuResetClick"
+                      HorizontalAlignment="Right" Style="{StaticResource GhostButton}"
+                      Padding="10,5" FontSize="12" Margin="0,12,0,0" />
             </StackPanel>
           </ScrollViewer>
         </Grid>

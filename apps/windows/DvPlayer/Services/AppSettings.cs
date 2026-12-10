@@ -159,6 +159,10 @@ public sealed class AppSettings
     /// </summary>
     public string? VideoAdapter { get; set; }
 
+    /// <summary>弹幕设置（开关 / 显示 / 源 / 关键词）。新配置写这里；
+    /// 下面四个散字段只用于老配置迁移和旧版本回读。</summary>
+    public DanmakuSettings? Danmaku { get; set; }
+
     /// <summary>弹幕默认开关。凭据不在这里：打包时写进程序集元数据
     /// （见 Services/DanmakuCredential.cs），用户不用填。</summary>
     public bool? DanmakuEnabled { get; set; }
@@ -181,6 +185,24 @@ public sealed class AppSettings
     /// 只影响滚动弹幕，顶部 / 底部固定弹幕仍然显示 4 秒。
     /// </summary>
     public int DanmakuSpeedPercent { get; set; } = 100;
+
+    /// <summary>真正生效的弹幕设置：新配置用嵌套对象；老配置用散字段补齐。</summary>
+    [JsonIgnore]
+    public DanmakuSettings EffectiveDanmaku
+    {
+        get
+        {
+            if (Danmaku is { } nested) return nested.Normalized();
+            var legacy = new DanmakuSettings
+            {
+                Enabled = DanmakuEnabled ?? false,
+                AreaPercent = DanmakuAreaPercent,
+                FontPercent = DanmakuFontScalePercent,
+                SpeedPercent = DanmakuSpeedPercent,
+            };
+            return legacy.Normalized();
+        }
+    }
 
     /// <summary>Trakt 观看记录同步：播放时自动 scrobble。</summary>
     public bool? TraktEnabled { get; set; }
@@ -253,6 +275,7 @@ public sealed class AppSettings
                     JsonSerializer.Deserialize<AppSettings>(text, Json) ?? new AppSettings();
                 settings.Unseal();
                 settings.SubtitleStyle = settings.SubtitleStyle?.Normalized();
+                settings.Danmaku = settings.Danmaku?.Normalized();
                 settings.LibraryCollages ??= new();
                 var sourceIds = settings.Sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
                 settings.LibraryCollages = settings.LibraryCollages
@@ -320,6 +343,13 @@ public sealed class AppSettings
         copy.SubtitlePosition = subtitleStyle.Position;
         copy.SecondarySubtitleRatio = subtitleStyle.SecondaryRatio;
         copy.SecondarySubtitlePosition = subtitleStyle.SecondaryPosition;
+        // 弹幕同理：新版写嵌套 danmaku，旧版本仍读这四个散字段。
+        var danmaku = EffectiveDanmaku;
+        copy.Danmaku = danmaku;
+        copy.DanmakuEnabled = danmaku.Enabled;
+        copy.DanmakuAreaPercent = danmaku.AreaPercent;
+        copy.DanmakuFontScalePercent = danmaku.FontPercent;
+        copy.DanmakuSpeedPercent = danmaku.SpeedPercent;
         copy.Sources = (Sources ?? new List<SourceConfig>())
             .Select(source => source with { Password = Seal(source.Password) })
             .ToList();

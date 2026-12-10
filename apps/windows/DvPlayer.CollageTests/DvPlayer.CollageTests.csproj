@@ -8,6 +8,8 @@
   <ItemGroup>
     <Compile Include="../DvPlayer/Services/LibraryCollageOptions.cs" Link="LibraryCollageOptions.cs" />
     <Compile Include="../DvPlayer/Services/SubtitleStyle.cs" Link="SubtitleStyle.cs" />
+    <Compile Include="../DvPlayer/Services/DanmakuSettings.cs" Link="DanmakuSettings.cs" />
+    <Compile Include="../DvPlayer/Player/Danmaku.cs" Link="Danmaku.cs" />
     <Compile Include="../DvPlayer/Services/PlayRecordDto.cs" Link="PlayRecordDto.cs" />
     <Compile Include="../DvPlayer/Services/HeroResumeMatch.cs" Link="HeroResumeMatch.cs" />
     <Compile Include="../DvPlayer/Services/SourceTypeLock.cs" Link="SourceTypeLock.cs" />
