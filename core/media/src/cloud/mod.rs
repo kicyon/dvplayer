@@ -8,6 +8,7 @@
 //! 同级的 `cloud/quark/`，与 `p115` 共享本文件的错误分类、限速与 JSON 边界。
 
 pub mod p115;
+pub mod quark;
 
 #[cfg(test)]
 pub(crate) mod test_http;
