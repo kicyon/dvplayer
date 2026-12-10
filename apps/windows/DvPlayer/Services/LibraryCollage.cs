@@ -334,8 +334,12 @@ internal static partial class LibraryCollage
             ctx.LineTo(new Point(0, Height), true, false);
         }
         band.Freeze();
+        // band/soft 渐变用 MappingMode.Absolute 与端点 (0,0)→(Width,0)：渐变横跨整幅画布宽，clip 到路径（对齐 macOS/Android）。
         var bandBrush = new LinearGradientBrush(hue.Shade(0.98).ToColor(),
-            hue.Shade(0.55).ToColor(), new Point(0, 0), new Point(1, 0));
+            hue.Shade(0.55).ToColor(), new Point(0, 0), new Point(Width, 0))
+        {
+            MappingMode = BrushMappingMode.Absolute,
+        };
         bandBrush.Freeze();
         dc.DrawGeometry(bandBrush, null, band);
 
@@ -351,7 +355,10 @@ internal static partial class LibraryCollage
         var softBrush = new LinearGradientBrush(
             new C(hue.R, hue.G, hue.B, 0.92).ToColor(),
             new C(hue.R, hue.G, hue.B, 0).ToColor(),
-            new Point(0, 0), new Point(1, 0));
+            new Point(0, 0), new Point(Width, 0))
+        {
+            MappingMode = BrushMappingMode.Absolute,
+        };
         softBrush.Freeze();
         dc.DrawGeometry(softBrush, null, soft);
 
