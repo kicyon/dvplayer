@@ -288,6 +288,38 @@ fn now_seconds() -> i64 {
         .unwrap_or(0)
 }
 
+/// 直接刮一个本地 / STRM 源：登录（扫描目录）后把扫描结果交给 [`run`]。
+pub fn run_source(
+    config: &crate::sources::SourceConfig,
+    online: bool,
+    tmdb_api_key: &str,
+    language: &str,
+    proxy: &str,
+) -> Result<ScrapeReport, String> {
+    let mut source = crate::sources::create(config)
+        .ok_or_else(|| format!("不支持的源类型：{}", config.kind))?;
+    source.login().map_err(|error| error.to_string())?;
+    let inputs = source.scrape_inputs();
+    if inputs.is_empty() {
+        return Err("这个源没有可刮削的条目".to_owned());
+    }
+    let data_dir = if config.data_dir.trim().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        std::path::PathBuf::from(config.data_dir.trim())
+    };
+    Ok(run(
+        &data_dir,
+        &inputs,
+        &ScrapeOptions {
+            online,
+            tmdb_api_key: tmdb_api_key.to_owned(),
+            language: language.to_owned(),
+            proxy: proxy.to_owned(),
+        },
+    ))
+}
+
 pub fn cache_stats(data_dir: &Path) -> CacheStats {
     ScrapeCache::open(data_dir).stats()
 }

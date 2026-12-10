@@ -49,6 +49,7 @@ object Native {
 
     // —— 手动刮削 / WebDAV 同步 ——
     external fun scrapeRun(payload: String): String
+    external fun scrapeSource(payload: String): String
     external fun scrapeSync(payload: String): String
     external fun progressSync(payload: String): String
     external fun syncCall(op: String, payload: String): String
