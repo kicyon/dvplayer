@@ -368,26 +368,24 @@ enum SyncCatalog {
         }
 
         if categories.contains("player") {
-            sections["playback"] = [
-                "kind": "value",
-                "data": [
-                    "resumePlayback": settings.resumePlayback,
-                    "prefetchNextEpisode": settings.prefetchNextEpisode,
-                    "libraryShuffle": settings.libraryShuffle,
-                    "videoAspect": settings.videoAspect as Any,
-                ],
+            var playback: [String: Any] = [
+                "resumePlayback": settings.resumePlayback,
+                "prefetchNextEpisode": settings.prefetchNextEpisode,
+                "libraryShuffle": settings.libraryShuffle,
             ]
-            sections["subtitles"] = [
-                "kind": "value",
-                "data": [
-                    "style": SyncBridge.object(settings.effectiveSubtitleStyle) as Any,
-                    "languages": settings.subtitleLanguages as Any,
-                ],
-            ]
-            sections["danmaku"] = [
-                "kind": "value",
-                "data": SyncBridge.object(settings.effectiveDanmaku) as Any,
-            ]
+            if let aspect = settings.videoAspect { playback["videoAspect"] = aspect }
+            sections["playback"] = ["kind": "value", "data": playback]
+
+            var subtitles: [String: Any] = [:]
+            if let style = SyncBridge.object(settings.effectiveSubtitleStyle) {
+                subtitles["style"] = style
+            }
+            if let languages = settings.subtitleLanguages { subtitles["languages"] = languages }
+            sections["subtitles"] = ["kind": "value", "data": subtitles]
+
+            if let danmaku = SyncBridge.object(settings.effectiveDanmaku) {
+                sections["danmaku"] = ["kind": "value", "data": danmaku]
+            }
         }
 
         if categories.contains("history") {
