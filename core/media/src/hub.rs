@@ -2528,6 +2528,7 @@ mod tests {
             data_dir: String::new(),
             paths: Vec::new(),
             proxy: String::new(),
+            online_scrape: false,
             lines: vec![live.clone()],
             line_names: Default::default(),
         };
@@ -2563,6 +2564,7 @@ mod tests {
             data_dir: String::new(),
             paths: Vec::new(),
             proxy: String::new(),
+            online_scrape: false,
             lines: vec![second],
             line_names: Default::default(),
         };

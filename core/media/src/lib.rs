@@ -13,6 +13,7 @@ pub mod layout;
 pub mod lines;
 pub mod models;
 pub mod sources;
+pub mod strm;
 pub mod stats;
 pub mod sync;
 mod text;
