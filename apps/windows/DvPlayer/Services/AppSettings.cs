@@ -227,6 +227,14 @@ public sealed class AppSettings
     /// <summary>每日推荐：TMDB v3 API Key。留空 = 只显示豆瓣热门。</summary>
     public string? TmdbApiKey { get; set; }
 
+    // —— WebDAV 选择性同步（字段与 macOS / Android 同名同语义） ——
+    public string? SyncRemoteUrl { get; set; }
+    public string? SyncUsername { get; set; }
+    public string? SyncPassword { get; set; }
+    public string? SyncPassphrase { get; set; }
+    public List<string>? SyncCategories { get; set; }
+    public bool? SyncIncludeCredentials { get; set; }
+
     /// <summary>TMDB 专用代理（如 http://127.0.0.1:7897）。留空跟随系统代理；
     /// 只影响 TMDB 的 API 与海报，豆瓣 / MoviePilot 不走它。</summary>
     public string? TmdbProxy { get; set; }
@@ -365,6 +373,8 @@ public sealed class AppSettings
         copy.TraktAccessToken = Seal(TraktAccessToken);
         copy.TraktRefreshToken = Seal(TraktRefreshToken);
         copy.TmdbApiKey = Seal(TmdbApiKey);
+        copy.SyncPassword = Seal(SyncPassword);
+        copy.SyncPassphrase = Seal(SyncPassphrase);
         copy.MoviePilotToken = Seal(MoviePilotToken);
         return copy;
     }

@@ -8,8 +8,8 @@
 #ifndef DVPLAYER_MPV_BRIDGE_H
 #define DVPLAYER_MPV_BRIDGE_H
 
-#include "/Volumes/data/dev/workspace/dvplayer/prefix/include/mpv/client.h"
-#include "/Volumes/data/dev/workspace/dvplayer/prefix/include/mpv/render.h"
-#include "/Volumes/data/dev/workspace/dvplayer/prefix/include/mpv/render_gl.h"
+#include "/Users/kicyon/code/dvplayer-wt/strm/prefix/include/mpv/client.h"
+#include "/Users/kicyon/code/dvplayer-wt/strm/prefix/include/mpv/render.h"
+#include "/Users/kicyon/code/dvplayer-wt/strm/prefix/include/mpv/render_gl.h"
 
 #endif

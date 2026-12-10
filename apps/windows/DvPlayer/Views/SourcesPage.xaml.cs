@@ -93,6 +93,7 @@ public partial class SourcesPage : Page
     private static string TypeNoun(string kind) => kind switch
     {
         "local" => "本地文件夹",
+        "strm" => "STRM 文件夹",
         "smb" or "cifs" => "SMB",
         "nfs" => "NFS",
         "webdav" => "WebDAV",
@@ -118,7 +119,7 @@ public partial class SourcesPage : Page
         }
 
         var kind = SelectedKind();
-        var local = kind == "local";
+        var local = kind is "local" or "strm";
         // 飞牛影视也要账号密码（原来漏了，加文件协议源时把凭据面板一起藏掉了）。
         // Plex 例外：它没有账号密码，走官方网页登录，凭据面板换成登录面板。
         var plex = kind == "plex";
@@ -158,6 +159,10 @@ public partial class SourcesPage : Page
         LinePanel.Visibility = http && !plex && !cloud ? Visibility.Visible : Visibility.Collapsed;
         AddressPanel.Visibility = local || plex || cloud ? Visibility.Collapsed : Visibility.Visible;
         LocalPathsPanel.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
+        if (OnlineScrapeCheck is not null)
+        {
+            OnlineScrapeCheck.Visibility = kind == "strm" ? Visibility.Visible : Visibility.Collapsed;
+        }
         if (local)
         {
             EnsureLocalPathRows();
@@ -165,7 +170,7 @@ public partial class SourcesPage : Page
         BaseLabel.Visibility = plex || cloud ? Visibility.Collapsed : Visibility.Visible;
         BaseLabel.Text = kind switch
         {
-            "local" => "文件夹 / ISO（可以加多个）",
+            "local" or "strm" => "文件夹 / ISO（可以加多个）",
             "smb" or "cifs" => "SMB 地址",
             "nfs" => "NFS 地址",
             "webdav" => "WebDAV 地址",
@@ -175,6 +180,7 @@ public partial class SourcesPage : Page
         FormHint.Text = kind switch
         {
             "local" => "可以加多个目录：里面的每个视频是一个条目；剧按 Season / S01E01 分季分集，同目录的 .nfo 和海报会一起读。",
+            "strm" => "目录里的每个 .strm 是一个条目；同目录 .nfo 和海报会一起读，播放时才解析 .strm 里的地址。默认不联网。",
             "smb" or "cifs" => "写到共享名，例如 smb://192.168.1.10/影视；系统挂载后直接读本地路径，ISO 原盘也能播。",
             "nfs" => "Windows 需要先启用「NFS 客户端」功能；不需要账号密码就留空。",
             "webdav" => "Windows 需要启用「WebClient」服务（默认关闭），服务器要支持 WebDAV。",
@@ -203,7 +209,7 @@ public partial class SourcesPage : Page
         // 切换类型时别把上一个类型的示例值留在框里。
         var sample = kind switch
         {
-            "local" or "p115" or "quark" => string.Empty,
+            "local" or "strm" or "p115" or "quark" => string.Empty,
             "smb" or "cifs" => "smb://192.168.1.10/影视",
             "nfs" => "nfs://192.168.1.10:/volume1/media",
             "webdav" => "https://192.168.1.10:5006/dav",
@@ -440,7 +446,7 @@ public partial class SourcesPage : Page
         }
         var paths = source.Paths?.Where(path => !string.IsNullOrWhiteSpace(path)).ToList()
                     ?? new List<string>();
-        if (source.Kind == "local" && paths.Count > 1)
+        if (source.Kind is "local" or "strm" && paths.Count > 1)
         {
             return $"{paths.Count} 个文件夹 · {paths[0]}";
         }
@@ -1076,7 +1082,7 @@ public partial class SourcesPage : Page
     {
         ResetAddPanel();
         SelectKind(kind);
-        if (SelectedKind() == "local" && string.IsNullOrWhiteSpace(NameBox.Text))
+        if (SelectedKind() is "local" or "strm" && string.IsNullOrWhiteSpace(NameBox.Text))
         {
             NameBox.Text = "本地文件夹";
         }
@@ -1450,10 +1456,14 @@ public partial class SourcesPage : Page
 
         SelectKind(source.Kind);
         UpdateKindUi();
+        if (OnlineScrapeCheck is not null)
+        {
+            OnlineScrapeCheck.IsChecked = source.OnlineScrape;
+        }
 
         NameBox.Text = source.Name;
         BaseBox.Text = source.Base;
-        if (source.Kind == "local")
+        if (source.Kind is "local" or "strm")
         {
             // UpdateKindUi 刚补的空行不要，下面按保存的路径重建。
             LocalPathList.Children.Clear();
@@ -1604,7 +1614,7 @@ public partial class SourcesPage : Page
                 };
             var kindBrush = line.Kind switch
             {
-                "local" => LineGreen,
+                "local" or "strm" => LineGreen,
                 "relay" => LineAccent,
                 _ => LineRemote(light),
             };
@@ -1619,7 +1629,7 @@ public partial class SourcesPage : Page
                     : $"{line.Address} · {line.Scheme}",
                 GlyphGeometry = line.Kind switch
                 {
-                    "local" => HomeGlyph,
+                    "local" or "strm" => HomeGlyph,
                     "relay" => RelayGlyph,
                     _ => GlobeGlyph,
                 },
@@ -1963,6 +1973,9 @@ public partial class SourcesPage : Page
 
         // 本地文件夹：校验路径，不要账号密码，进度文件放本机配置目录。
         if (kind == "local")
+
+        // 本地文件夹 / STRM 库：校验路径，不要账号密码，进度文件放本机配置目录。
+        if (kind is "local" or "strm")
         {
             var paths = CollectLocalPaths();
             if (paths.Count == 0)
@@ -1983,13 +1996,16 @@ public partial class SourcesPage : Page
             var localSettings = AppServices.Instance.Settings;
             var localConfig = new SourceConfig(
                 _editingId ?? "src-" + Guid.NewGuid().ToString("N")[..8],
-                string.IsNullOrWhiteSpace(NameBox.Text) ? "本地文件夹" : NameBox.Text.Trim(),
-                "local",
+                string.IsNullOrWhiteSpace(NameBox.Text)
+                    ? (kind == "strm" ? "STRM 文件夹" : "本地文件夹")
+                    : NameBox.Text.Trim(),
+                kind,
                 paths[0],
                 string.Empty,
                 string.Empty,
                 Path.GetDirectoryName(AppSettings.FilePath) ?? string.Empty,
-                Paths: paths.Count > 1 ? paths : null);
+                Paths: paths.Count > 1 ? paths : null,
+                OnlineScrape: kind == "strm" && OnlineScrapeCheck.IsChecked == true);
 
             localSettings.Sources.RemoveAll(s => s.Id == localConfig.Id);
             localSettings.HomeLibraries.Remove(localConfig.Id);
@@ -2072,13 +2088,13 @@ public partial class SourcesPage : Page
             ? Path.GetDirectoryName(AppSettings.FilePath) ?? string.Empty
             : string.Empty;
         // 备用线路只对 HTTP 服务器源有意义；本地 / 挂载源把地址当路径用。
-        var lines = mount || kind == "local" ? new List<string>() : CollectLines();
+        var lines = mount || kind is "local" or "strm" ? new List<string>() : CollectLines();
         // 别名以 URL 为键：切线路 / 自动换线不会让名字错位。#26 也改这一带时
         // 从这里往后 rebase，别改动上一行。
         // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名，别在编辑时丢掉。
         var lineNames = kind == "plex"
             ? editing?.LineNames ?? new Dictionary<string, string>()
-            : mount || kind == "local"
+            : mount || kind is "local" or "strm"
                 ? new Dictionary<string, string>()
                 : CollectLineNames(lines);
         var config = new SourceConfig(
@@ -2091,7 +2107,8 @@ public partial class SourcesPage : Page
             dataDir,
             proxy,
             Lines: lines.Count > 0 ? lines : null,
-            LineNames: lineNames.Count > 0 ? lineNames : null);
+            LineNames: lineNames.Count > 0 ? lineNames : null,
+            OnlineScrape: kind == "strm" && OnlineScrapeCheck.IsChecked == true);
 
         // 地址可能变了，先卸掉旧的挂载（重连时会按新地址重挂）。
         if (editing is not null)

@@ -32,6 +32,12 @@
                        VerticalAlignment="Center" Margin="0,7,8,0"
                        ToolTip="{Binding DotTip}" />
               <Button Style="{StaticResource ToolButton}" Tag="{Binding Id}"
+                      Visibility="{Binding ScrapeVisibility}"
+                      Click="OnScrapeClick" ToolTip="刮削并缓存（只读已扫描文件名与同目录 NFO/海报）">
+                <TextBlock Text="&#xE7C3;" FontFamily="{StaticResource IconFont}"
+                           FontSize="13" />
+              </Button>
+              <Button Style="{StaticResource ToolButton}" Tag="{Binding Id}"
                       Click="OnEditClick" ToolTip="编辑这个源">
                 <TextBlock Text="&#xE70F;" FontFamily="{StaticResource IconFont}"
                            FontSize="13" />
@@ -400,6 +406,9 @@
             <Button Content="+ 添加一个" Click="OnAddPathRow" Margin="8,0,0,0"
                     Style="{StaticResource GhostButton}" />
           </StackPanel>
+          <CheckBox x:Name="OnlineScrapeCheck" Content="联网刮削（TMDB，默认关）"
+                    Visibility="Collapsed" Margin="0,8,0,0"
+                    ToolTip="只在点「刮削」时请求 TMDB，不访问网盘。" />
         </StackPanel>
 
         <StackPanel x:Name="CredentialPanel">

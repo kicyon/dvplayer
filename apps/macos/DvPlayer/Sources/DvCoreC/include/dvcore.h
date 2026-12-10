@@ -105,5 +105,8 @@ void dv_string_free(char *text);
 
 #endif
 
-/* 手动刮削：只处理调用方递进来的已缓存条目。 */
+/* —— 手动刮削 / WebDAV 选择性同步 —— */
 char *dv_scrape_run(const char *payload);
+char *dv_scrape_sync(const char *payload);
+char *dv_progress_sync(const char *payload);
+char *dv_sync_call(const char *op, const char *payload);
