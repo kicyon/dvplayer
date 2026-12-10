@@ -5,6 +5,115 @@ using DvPlayer.Services;
 
 var tests = new (string Name, Action Run)[]
 {
+    ("subtitle style defaults match other platforms", () =>
+    {
+        var style = SubtitleStyle.Default;
+        Require(style.Font == "");
+        Require(Math.Abs(style.Size - 1) < 0.0001);
+        Require(!style.Bold);
+        Require(Math.Abs(style.Opacity - 1) < 0.0001);
+        Require(style.Preset == SubtitlePreset.Default);
+        Require(Math.Abs(style.OutlineSize - 1.65) < 0.0001);
+        Require(style.OutlineColor == "#FF000000");
+        Require(Math.Abs(style.ShadowOffset) < 0.0001);
+        Require(Math.Abs(style.ShadowSize) < 0.0001);
+        Require(style.ShadowColor == "#80000000");
+        Require(!style.AssOverride);
+        Require(Math.Abs(style.Position - 100) < 0.0001);
+        Require(Math.Abs(style.SecondaryRatio - 0.8) < 0.0001);
+        Require(Math.Abs(style.SecondaryPosition - 90) < 0.0001);
+    }),
+    ("subtitle presets only change outline and shadow", () =>
+    {
+        var style = new SubtitleStyle
+        {
+            Font = "serif", Size = 1.25, Bold = true, Opacity = 0.75,
+            AssOverride = true, Position = 80, SecondaryRatio = 0.7, SecondaryPosition = 70,
+        }.Applying(SubtitlePreset.Outline);
+        Require(style.Preset == SubtitlePreset.Outline);
+        Require(Math.Abs(style.OutlineSize - 2.5) < 0.0001);
+        Require(Math.Abs(style.ShadowOffset) < 0.0001);
+        Require(style.Font == "serif" && Math.Abs(style.Size - 1.25) < 0.0001);
+        Require(style.Bold && style.AssOverride);
+
+        style = style.Applying(SubtitlePreset.Shadow);
+        Require(Math.Abs(style.OutlineSize) < 0.0001);
+        Require(Math.Abs(style.ShadowOffset - 2.5) < 0.0001);
+        Require(Math.Abs(style.ShadowSize - 2) < 0.0001);
+        Require(style.ShadowColor == "#B3000000");
+        Require(Math.Abs(style.Size - 1.25) < 0.0001);
+    }),
+    ("subtitle style normalizes bad values", () =>
+    {
+        var style = new SubtitleStyle
+        {
+            Font = "comic-sans", Size = 9, Opacity = -1, OutlineSize = -4,
+            OutlineColor = "red", ShadowOffset = 99, ShadowSize = -2,
+            ShadowColor = "#12", Position = 200, SecondaryRatio = 0,
+            SecondaryPosition = -20,
+        }.Normalized();
+        Require(style.Font == "");
+        Require(Math.Abs(style.Size - SubtitleStyle.MaxSize) < 0.0001);
+        Require(Math.Abs(style.Opacity - SubtitleStyle.MinOpacity) < 0.0001);
+        Require(Math.Abs(style.OutlineSize) < 0.0001);
+        Require(style.OutlineColor == "#FF000000");
+        Require(Math.Abs(style.ShadowOffset - SubtitleStyle.MaxShadowOffset) < 0.0001);
+        Require(Math.Abs(style.ShadowSize) < 0.0001);
+        Require(style.ShadowColor == "#80000000");
+        Require(Math.Abs(style.Position - 100) < 0.0001);
+        Require(Math.Abs(style.SecondaryRatio - SubtitleStyle.MinSecondaryRatio) < 0.0001);
+        Require(Math.Abs(style.SecondaryPosition) < 0.0001);
+    }),
+    ("subtitle style json falls back per field", () =>
+    {
+        var style = JsonSerializer.Deserialize<SubtitleStyle>(
+            "{\"font\":7,\"size\":\"big\",\"bold\":true,\"opacity\":-3,\"preset\":\"striped\"," +
+            "\"outlineSize\":2.25,\"outlineColor\":\"nope\",\"shadowOffset\":\"far\"," +
+            "\"shadowSize\":1.5,\"shadowColor\":\"#99FFFFFF\",\"assOverride\":true," +
+            "\"position\":40,\"secondaryRatio\":0.5,\"secondaryPosition\":30}")!;
+        Require(style.Font == "");
+        Require(Math.Abs(style.Size - 1) < 0.0001);
+        Require(style.Bold);
+        Require(Math.Abs(style.Opacity - SubtitleStyle.MinOpacity) < 0.0001);
+        Require(style.Preset == SubtitlePreset.Default);
+        Require(Math.Abs(style.OutlineSize - 2.25) < 0.0001);
+        Require(style.OutlineColor == "#FF000000");
+        Require(Math.Abs(style.ShadowOffset) < 0.0001);
+        Require(Math.Abs(style.ShadowSize - 1.5) < 0.0001);
+        Require(style.ShadowColor == "#99FFFFFF");
+        Require(style.AssOverride);
+        Require(Math.Abs(style.Position - 40) < 0.0001);
+        Require(Math.Abs(style.SecondaryRatio - 0.5) < 0.0001);
+        Require(Math.Abs(style.SecondaryPosition - 30) < 0.0001);
+    }),
+    ("subtitle style missing or non-object falls back to defaults", () =>
+    {
+        var empty = JsonSerializer.Deserialize<SubtitleStyle>("{}")!;
+        Require(empty.Font == "" && Math.Abs(empty.Size - 1) < 0.0001);
+        Require(Math.Abs(empty.OutlineSize - 1.65) < 0.0001);
+        Require(empty.ShadowColor == "#80000000" && !empty.AssOverride);
+
+        var wrong = JsonSerializer.Deserialize<SubtitleStyle>("\"broken\"")!;
+        Require(Math.Abs(wrong.Size - 1) < 0.0001);
+        Require(Math.Abs(wrong.SecondaryPosition - 90) < 0.0001);
+    }),
+    ("subtitle style json round trips", () =>
+    {
+        var style = new SubtitleStyle
+        {
+            Font = "mono", Size = 1.3, Bold = true, Opacity = 0.6,
+            Preset = SubtitlePreset.Shadow, OutlineSize = 0.25,
+            OutlineColor = "#FF8E8E93", ShadowOffset = 3, ShadowSize = 1.5,
+            ShadowColor = "#990A84FF", AssOverride = true, Position = 88,
+            SecondaryRatio = 0.65, SecondaryPosition = 60,
+        };
+        var restored = JsonSerializer.Deserialize<SubtitleStyle>(JsonSerializer.Serialize(style))!;
+        Require(restored.Font == "mono" && restored.Bold && restored.AssOverride);
+        Require(restored.Preset == SubtitlePreset.Shadow);
+        Require(Math.Abs(restored.Size - 1.3) < 0.0001);
+        Require(Math.Abs(restored.OutlineSize - 0.25) < 0.0001);
+        Require(restored.ShadowColor == "#990A84FF");
+    }),
     ("missing settings are enabled slice", () =>
     {
         var value = JsonSerializer.Deserialize<LibraryCollageOptions>("{}")!;

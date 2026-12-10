@@ -216,12 +216,17 @@ public sealed class LibMpvProcess : IMpvEngine
         // 弹幕 ASS 走第二字幕：默认 strip 会剥掉样式（滚动 / 颜色 / 字号）。
         Opt("secondary-sub-ass-override", "no");
 
-        // 字幕外观：和子进程后端保持一致（字号 / 位置、辅字幕相对比例）。
+        // 字幕外观：和子进程后端保持一致（字号 / 位置、辅字幕相对比例、
+        // 字体 / 粗体 / 透明度 / 描边 / 阴影）。
         var subtitleStyle = SubtitleStyleSettings.From(settings);
-        Opt("sub-scale", SubtitleStyleSettings.Format(subtitleStyle.Scale));
-        Opt("sub-pos", SubtitleStyleSettings.Format(subtitleStyle.Position));
-        Opt("secondary-sub-scale", SubtitleStyleSettings.Format(subtitleStyle.SecondaryScale));
-        Opt("secondary-sub-pos", SubtitleStyleSettings.Format(subtitleStyle.SecondaryPosition));
+        foreach (var (name, value) in subtitleStyle.MainOptions())
+        {
+            Opt(name, value);
+        }
+        foreach (var (name, value) in subtitleStyle.SecondaryOptions())
+        {
+            Opt(name, value);
+        }
 
         if (!string.IsNullOrWhiteSpace(settings.AudioDevice))
         {

@@ -62,6 +62,8 @@ import com.dvplayer.ui.phone.data.AppearancePrefs
 import com.dvplayer.ui.phone.data.DiscoverPrefs
 import com.dvplayer.ui.phone.data.PhoneRepository
 import com.dvplayer.ui.phone.data.PlaybackPrefs
+import com.dvplayer.ui.phone.data.SubtitleStylePrefs
+import com.dvplayer.ui.phone.player.SubtitleStyleEditor
 import com.dvplayer.ui.phone.data.UpdateChecker
 import com.dvplayer.ui.phone.data.sourceSubtitle
 import com.dvplayer.ui.phone.ui.SourceIcon
@@ -77,6 +79,7 @@ fun SettingsScreen(
     repo: PhoneRepository,
     appearance: AppearancePrefs,
     playback: PlaybackPrefs,
+    subtitleStyle: SubtitleStylePrefs,
     discover: DiscoverPrefs,
     onAddSource: () -> Unit,
     onReconnect: (String) -> Unit,
@@ -216,6 +219,20 @@ fun SettingsScreen(
                 }
                 SettingRow(DvGlyph.Play, "播完自动下一集", null, showDivider = false) {
                     DvToggle(playback.autoNext) { playback.chooseAutoNext(it) }
+                }
+            }
+        }
+
+        // 字幕
+        item { GroupLabel("字幕") }
+        item {
+            CardBox {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 12.dp)) {
+                    SubtitleStyleEditor(
+                        style = subtitleStyle.style,
+                        onStyleChange = { subtitleStyle.update(it) },
+                        onReset = { subtitleStyle.reset() },
+                    )
                 }
             }
         }

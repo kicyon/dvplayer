@@ -496,7 +496,7 @@
           <Border Style="{StaticResource PanelCard}">
             <StackPanel>
               <TextBlock Text="字幕样式" Style="{StaticResource SectionTitle}" FontSize="16" />
-              <TextBlock Text="字号按原字幕缩放；位置 0 在最上、100 在底部（默认），主字幕默认 100，辅字幕默认 90（压在主字幕上方）。辅字幕字号是相对主字幕的比例，改主字号时辅字幕一起缩放。"
+              <TextBlock Text="预设只改描边 / 阴影；字体、字号、粗体和透明度会保留。位置 0 在最上、100 在底部（默认）。内嵌 ASS 默认尊重脚本样式，打开「覆盖 ASS 样式」后才套用下面设置。"
                          FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
                          TextWrapping="Wrap" Margin="0,8,0,0" LineHeight="18" />
 
@@ -505,7 +505,57 @@
                   <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Text="主字幕字号" FontSize="14"
+                <TextBlock Text="预设" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <Border Grid.Column="1" Style="{StaticResource SegmentGroup}">
+                  <StackPanel Orientation="Horizontal">
+                    <RadioButton x:Name="SubtitlePresetDefault" Content="默认"
+                                 GroupName="SubtitlePreset" Style="{StaticResource SegmentItem}"
+                                 Checked="OnSubtitlePresetChanged" />
+                    <RadioButton x:Name="SubtitlePresetOutline" Content="描边"
+                                 GroupName="SubtitlePreset" Style="{StaticResource SegmentItem}"
+                                 Checked="OnSubtitlePresetChanged" />
+                    <RadioButton x:Name="SubtitlePresetShadow" Content="阴影"
+                                 GroupName="SubtitlePreset" Style="{StaticResource SegmentItem}"
+                                 Checked="OnSubtitlePresetChanged" />
+                  </StackPanel>
+                </Border>
+              </Grid>
+
+              <Grid Margin="0,14,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="字体" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <ComboBox x:Name="SubtitleFontBox" Grid.Column="1" Width="156" Height="34"
+                          Style="{StaticResource Select}"
+                          SelectionChanged="OnSubtitleFontChanged">
+                  <ComboBoxItem Content="系统默认" Tag="" />
+                  <ComboBoxItem Content="圆体" Tag="rounded" />
+                  <ComboBoxItem Content="衬线" Tag="serif" />
+                  <ComboBoxItem Content="等宽" Tag="mono" />
+                </ComboBox>
+              </Grid>
+
+              <Grid Margin="0,14,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="粗体" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <ToggleButton x:Name="SubtitleBoldSwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" Click="OnSubtitleSwitchChanged" />
+              </Grid>
+
+              <Grid Margin="0,18,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="字号" FontSize="14"
                            Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
                 <TextBlock x:Name="SubtitleScaleSettingText" Grid.Column="1" Width="46"
                            FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
@@ -513,6 +563,23 @@
               </Grid>
               <Slider x:Name="SubtitleScaleSettingSlider" Margin="0,2,0,16"
                       Minimum="0.6" Maximum="1.6" SmallChange="0.05" LargeChange="0.1"
+                      TickFrequency="0.05" IsSnapToTickEnabled="True"
+                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
+                      ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="不透明度" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="SubtitleOpacitySettingText" Grid.Column="1" Width="46"
+                           FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
+                           Foreground="{DynamicResource FaintBrush}" />
+              </Grid>
+              <Slider x:Name="SubtitleOpacitySettingSlider" Margin="0,2,0,16"
+                      Minimum="0.2" Maximum="1" SmallChange="0.05" LargeChange="0.1"
                       TickFrequency="0.05" IsSnapToTickEnabled="True"
                       IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
                       ValueChanged="OnSubtitleStyleSettingChanged" />
@@ -533,6 +600,111 @@
                       TickFrequency="1" IsSnapToTickEnabled="True"
                       IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
                       ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Border Height="1" Background="#1FFFFFFF" Margin="0,0,0,14" />
+
+              <TextBlock Text="描边" FontSize="13" FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="描边大小" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="SubtitleOutlineSizeSettingText" Grid.Column="1" Width="46"
+                           FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
+                           Foreground="{DynamicResource FaintBrush}" />
+              </Grid>
+              <Slider x:Name="SubtitleOutlineSizeSettingSlider" Margin="0,2,0,14"
+                      Minimum="0" Maximum="8" SmallChange="0.25" LargeChange="0.5"
+                      TickFrequency="0.25" IsSnapToTickEnabled="True"
+                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
+                      ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Grid Margin="0,0,0,14">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="描边颜色" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <StackPanel x:Name="SubtitleOutlineColorRow" Grid.Column="1"
+                            Orientation="Horizontal" VerticalAlignment="Center" />
+              </Grid>
+
+              <Border Height="1" Background="#1FFFFFFF" Margin="0,0,0,14" />
+
+              <TextBlock Text="阴影" FontSize="13" FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="阴影位置" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="SubtitleShadowOffsetSettingText" Grid.Column="1" Width="46"
+                           FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
+                           Foreground="{DynamicResource FaintBrush}" />
+              </Grid>
+              <Slider x:Name="SubtitleShadowOffsetSettingSlider" Margin="0,2,0,14"
+                      Minimum="0" Maximum="10" SmallChange="0.5" LargeChange="1"
+                      TickFrequency="0.5" IsSnapToTickEnabled="True"
+                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
+                      ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="阴影柔和度" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="SubtitleShadowSizeSettingText" Grid.Column="1" Width="46"
+                           FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
+                           Foreground="{DynamicResource FaintBrush}" />
+              </Grid>
+              <Slider x:Name="SubtitleShadowSizeSettingSlider" Margin="0,2,0,14"
+                      Minimum="0" Maximum="10" SmallChange="0.5" LargeChange="1"
+                      TickFrequency="0.5" IsSnapToTickEnabled="True"
+                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
+                      ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Grid Margin="0,0,0,14">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="阴影颜色" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <StackPanel x:Name="SubtitleShadowColorRow" Grid.Column="1"
+                            Orientation="Horizontal" VerticalAlignment="Center" />
+              </Grid>
+
+              <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                  <TextBlock Text="覆盖 ASS 样式" FontSize="14"
+                             Foreground="{DynamicResource TextBrush}" />
+                  <TextBlock Text="关闭时只缩放内嵌 ASS；打开后字体、粗体、颜色、描边和阴影也会强制套用。"
+                             FontSize="11.5" Foreground="{DynamicResource FaintBrush}"
+                             TextWrapping="Wrap" Margin="0,3,12,0" LineHeight="17" />
+                </StackPanel>
+                <ToggleButton x:Name="SubtitleAssOverrideSwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" Click="OnSubtitleSwitchChanged"
+                              VerticalAlignment="Center" />
+              </Grid>
+
+              <Border Height="1" Background="#1FFFFFFF" Margin="0,14,0,14" />
+
+              <TextBlock Text="辅字幕" FontSize="13" FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10" />
 
               <Grid>
                 <Grid.ColumnDefinitions>

@@ -470,10 +470,11 @@ final class PlayerSession: ObservableObject {
         self.hdrPeakNits = max(0, settings.hdrPeakNits ?? 0)
         self.audioDevice = settings.audioDevice ?? ""
         // 字幕外观跨文件 / 跨会话保留；和 MpvEngine 读的是同一份配置。
-        self.subtitleScale = Self.clamp(settings.subtitleScale ?? 1, 0.6, 1.6)
-        self.subtitlePosition = Self.clamp(settings.subtitlePosition ?? 100, 0, 100)
-        self.secondarySubtitleRatio = Self.clamp(settings.secondarySubtitleRatio ?? 0.8, 0.4, 1.2)
-        self.secondarySubtitlePosition = Self.clamp(settings.secondarySubtitlePosition ?? 90, 0, 100)
+        let subtitleStyle = settings.effectiveSubtitleStyle
+        self.subtitleScale = subtitleStyle.size
+        self.subtitlePosition = subtitleStyle.position
+        self.secondarySubtitleRatio = subtitleStyle.secondaryRatio
+        self.secondarySubtitlePosition = subtitleStyle.secondaryPosition
         // 播放页调过的四项盖在全局值上；设置页的全局值不动。
         if let style = TrackPrefs.styleOverrides(effectiveId) {
             if let value = style.scale { self.subtitleScale = Self.clamp(value, 0.6, 1.6) }
@@ -1723,11 +1724,11 @@ final class PlayerSession: ObservableObject {
     /// 恢复默认：清掉按影片覆盖，回到全局样式。设置页「恢复默认」也走这里。
     func resetSubtitleStyle() {
         TrackPrefs.clearStyleOverrides(itemId)
-        let settings = AppState.shared.settings
-        subtitleScale = Self.clamp(settings.subtitleScale ?? 1, 0.6, 1.6)
-        subtitlePosition = Self.clamp(settings.subtitlePosition ?? 100, 0, 100)
-        secondarySubtitleRatio = Self.clamp(settings.secondarySubtitleRatio ?? 0.8, 0.4, 1.2)
-        secondarySubtitlePosition = Self.clamp(settings.secondarySubtitlePosition ?? 90, 0, 100)
+        let style = AppState.shared.settings.effectiveSubtitleStyle
+        subtitleScale = style.size
+        subtitlePosition = style.position
+        secondarySubtitleRatio = style.secondaryRatio
+        secondarySubtitlePosition = style.secondaryPosition
         subtitleStyleSaveTask?.cancel()
         subtitleStyleSaveTask = nil
         applySubtitleStyle()
@@ -1736,24 +1737,27 @@ final class PlayerSession: ObservableObject {
 
     /// 只把当前值推给 mpv，不写盘：全局由设置页写，按影片覆盖由播放页显式提交。
     private func applySubtitleStyle() {
-        mpv.setSubtitleStyle(scale: subtitleScale, position: subtitlePosition,
-                             secondaryRatio: secondarySubtitleRatio,
-                             secondaryPosition: secondarySubtitlePosition)
+        var style = AppState.shared.settings.effectiveSubtitleStyle
+        style.size = subtitleScale
+        style.position = subtitlePosition
+        style.secondaryRatio = secondarySubtitleRatio
+        style.secondaryPosition = secondarySubtitlePosition
+        mpv.setSubtitleStyle(style)
     }
 
     /// 设置页改了全局、或切集 / 换源后重读全局，再叠上这一集的按影片覆盖。
     /// 有覆盖时本片保持覆盖值，设置页的全局改动不会盖掉它。
     func applyPerItemSubtitleStyle() {
-        let settings = AppState.shared.settings
-        var scale = Self.clamp(settings.subtitleScale ?? 1, 0.6, 1.6)
-        var position = Self.clamp(settings.subtitlePosition ?? 100, 0, 100)
-        var ratio = Self.clamp(settings.secondarySubtitleRatio ?? 0.8, 0.4, 1.2)
-        var secondaryPosition = Self.clamp(settings.secondarySubtitlePosition ?? 90, 0, 100)
-        if let style = TrackPrefs.styleOverrides(itemId) {
-            if let value = style.scale { scale = Self.clamp(value, 0.6, 1.6) }
-            if let value = style.position { position = Self.clamp(value, 0, 100) }
-            if let value = style.ratio { ratio = Self.clamp(value, 0.4, 1.2) }
-            if let value = style.secondaryPosition {
+        let style = AppState.shared.settings.effectiveSubtitleStyle
+        var scale = style.size
+        var position = style.position
+        var ratio = style.secondaryRatio
+        var secondaryPosition = style.secondaryPosition
+        if let override = TrackPrefs.styleOverrides(itemId) {
+            if let value = override.scale { scale = Self.clamp(value, 0.6, 1.6) }
+            if let value = override.position { position = Self.clamp(value, 0, 100) }
+            if let value = override.ratio { ratio = Self.clamp(value, 0.4, 1.2) }
+            if let value = override.secondaryPosition {
                 secondaryPosition = Self.clamp(value, 0, 100)
             }
         }

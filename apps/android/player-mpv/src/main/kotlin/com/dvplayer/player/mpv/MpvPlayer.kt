@@ -8,8 +8,10 @@ import com.dvplayer.player.EngineId
 import com.dvplayer.player.PlaybackState
 import com.dvplayer.player.PlayerEngine
 import com.dvplayer.player.PlayerEvent
+import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.player.TrackInfo
 import com.dvplayer.player.TrackKind
+import java.util.Locale
 
 /**
  * mpv 内核，实现 [PlayerEngine] 契约（A4）。
@@ -45,6 +47,12 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
          * 才和母版接近。
          */
         const val HdrCapablePeakNits = 1000f
+
+        /**
+         * 「系统默认」字体下发给 mpv 的字族。mpv 的 `sub-font` 是粘性属性，
+         * 默认值就是 `sans-serif`；为空时跳过会让播放中切回默认字体不生效。
+         */
+        const val DefaultSubFontFamily = "sans-serif"
     }
 
     private var handle: Long = MpvNative.create(verbose)
@@ -105,6 +113,37 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
 
     fun getProperty(name: String): String? =
         if (handle == 0L) null else MpvNative.getProperty(handle, name)
+
+    /**
+     * 字幕外观：字号 / 位置 / 字体 / 粗体 / 透明度 / 描边 / 阴影。
+     *
+     * 内嵌 ASS 默认只吃 `sub-ass-override=scale`（缩放 + 位置）；用户打开
+     * 「覆盖 ASS 样式」后才切 force，把其余样式强加上去。`shadowSize` 没有
+     * 独立的 mpv 阴影大小，映射为 `sub-blur`（边框高斯模糊）。
+     */
+    fun applySubtitleStyle(style: SubtitleStyle) {
+        val normalized = style.normalized()
+        setProperty("sub-scale", fmt(normalized.size))
+        setProperty("sub-pos", fmt(normalized.position))
+        setProperty("sub-bold", if (normalized.bold) "yes" else "no")
+        setProperty("sub-color", normalized.textColorHex)
+        setProperty("sub-outline-size", fmt(normalized.outlineSize))
+        setProperty("sub-outline-color", normalized.outlineColor)
+        setProperty("sub-shadow-offset", fmt(normalized.shadowOffset))
+        setProperty("sub-shadow-color", normalized.shadowColor)
+        setProperty("sub-blur", fmt(normalized.shadowSize))
+        setProperty("sub-ass-override", if (normalized.assOverride) "force" else "scale")
+        // `sub-font` 是粘性属性：为空（「系统默认」）时也要显式下发默认族，
+        // 否则同一次播放里从其它字体切回默认不会生效。
+        setProperty(
+            "sub-font",
+            normalized.resolvedFontFamily.ifEmpty { DefaultSubFontFamily },
+        )
+        setProperty("secondary-sub-scale", fmt(normalized.size * normalized.secondaryRatio))
+        setProperty("secondary-sub-pos", fmt(normalized.secondaryPosition))
+    }
+
+    private fun fmt(value: Double): String = String.format(Locale.US, "%.3f", value)
 
     /**
      * HDR 直出开关（A5）。`false` 时 mpv 在 gpu VO 里做 HDR→SDR tone mapping，

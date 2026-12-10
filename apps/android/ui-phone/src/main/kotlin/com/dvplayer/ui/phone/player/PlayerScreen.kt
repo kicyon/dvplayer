@@ -94,6 +94,10 @@ fun PlayerScreen(
     onSetSpeed: (Float) -> Unit = {},
     onSelectAudio: (String) -> Unit = {},
     onSelectSubtitle: (String) -> Unit = {},
+    /** 字幕外观；播放页「字幕 → 样式」里边看边调，立即生效。 */
+    subtitleStyle: com.dvplayer.core.SubtitleStyle = com.dvplayer.core.SubtitleStyle(),
+    onSubtitleStyleChange: ((com.dvplayer.core.SubtitleStyle) -> Unit)? = null,
+    onResetSubtitleStyle: (() -> Unit)? = null,
     /** 弹幕当前是否开着。 */
     danmakuEnabled: Boolean = false,
     /** 弹幕显示区域（画面高度百分比 10–100）。 */
@@ -975,6 +979,10 @@ fun PlayerScreen(
                     }
                     panel = PlayerPanel.None
                 },
+                subtitleStyle = subtitleStyle,
+                onSubtitleStyleChange = onSubtitleStyleChange,
+                onResetSubtitleStyle = onResetSubtitleStyle,
+                onOpenSubtitleStyle = { panel = PlayerPanel.SubtitleStyle },
                 onPickEpisode = { index ->
                     panel = PlayerPanel.None
                     val episodeId = shownModel.episodes.getOrNull(index)?.id

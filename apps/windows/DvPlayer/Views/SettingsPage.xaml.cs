@@ -952,9 +952,9 @@ public partial class SettingsPage : Page
     }
 
     /// <summary>
-    /// 字幕字号 / 位置：拖滑块时立刻同步给正在播的窗口，停手再写盘。
-    /// 一次只写触发事件的那个字段——设置页不会监听播放窗的改动，
-    /// 把四个滑杆一起写回会拿旧值覆盖播放窗刚改好的另外三个。
+    /// 字幕样式：拖滑块时立刻同步给正在播的窗口，停手再写盘。
+    /// 一次只改触发事件的那个字段——设置页不监听播放窗的按影片覆盖，
+    /// 把整组值一起写回会拿旧值盖掉别处刚改好的项。
     /// </summary>
     private void OnSubtitleStyleSettingChanged(
         object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -965,30 +965,134 @@ public partial class SettingsPage : Page
             return;
         }
 
-        var settings = AppServices.Instance.Settings;
+        Func<SubtitleStyle, SubtitleStyle>? mutate = null;
         if (ReferenceEquals(sender, SubtitleScaleSettingSlider))
         {
-            settings.SubtitleScale = Math.Clamp(SubtitleScaleSettingSlider.Value, 0.6, 1.6);
+            mutate = style => { style.Size = SubtitleScaleSettingSlider.Value; return style; };
+        }
+        else if (ReferenceEquals(sender, SubtitleOpacitySettingSlider))
+        {
+            mutate = style => { style.Opacity = SubtitleOpacitySettingSlider.Value; return style; };
         }
         else if (ReferenceEquals(sender, SubtitlePositionSettingSlider))
         {
-            settings.SubtitlePosition = Math.Clamp(SubtitlePositionSettingSlider.Value, 0, 100);
+            mutate = style => { style.Position = SubtitlePositionSettingSlider.Value; return style; };
+        }
+        else if (ReferenceEquals(sender, SubtitleOutlineSizeSettingSlider))
+        {
+            mutate = style => { style.OutlineSize = SubtitleOutlineSizeSettingSlider.Value; return style; };
+        }
+        else if (ReferenceEquals(sender, SubtitleShadowOffsetSettingSlider))
+        {
+            mutate = style => { style.ShadowOffset = SubtitleShadowOffsetSettingSlider.Value; return style; };
+        }
+        else if (ReferenceEquals(sender, SubtitleShadowSizeSettingSlider))
+        {
+            mutate = style => { style.ShadowSize = SubtitleShadowSizeSettingSlider.Value; return style; };
         }
         else if (ReferenceEquals(sender, SecondarySubtitleRatioSettingSlider))
         {
-            settings.SecondarySubtitleRatio =
-                Math.Clamp(SecondarySubtitleRatioSettingSlider.Value, 0.4, 1.2);
+            mutate = style => { style.SecondaryRatio = SecondarySubtitleRatioSettingSlider.Value; return style; };
         }
         else if (ReferenceEquals(sender, SecondarySubtitlePositionSettingSlider))
         {
-            settings.SecondarySubtitlePosition =
-                Math.Clamp(SecondarySubtitlePositionSettingSlider.Value, 0, 100);
+            mutate = style => { style.SecondaryPosition = SecondarySubtitlePositionSettingSlider.Value; return style; };
         }
-        else
+
+        if (mutate is not null)
+        {
+            ApplySubtitleStyleChange(mutate);
+        }
+    }
+
+    private void OnSubtitlePresetChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || _syncingSubtitleStyle)
         {
             return;
         }
 
+        var preset = ReferenceEquals(sender, SubtitlePresetOutline)
+            ? SubtitlePreset.Outline
+            : ReferenceEquals(sender, SubtitlePresetShadow)
+                ? SubtitlePreset.Shadow
+                : SubtitlePreset.Default;
+        ApplySubtitleStyleChange(style => style.Applying(preset));
+        RefreshSubtitleStyleFromSettings();
+    }
+
+    private void OnSubtitleFontChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_ready || _syncingSubtitleStyle ||
+            SubtitleFontBox.SelectedItem is not ComboBoxItem { Tag: string id })
+        {
+            return;
+        }
+
+        ApplySubtitleStyleChange(style => { style.Font = id; return style; });
+    }
+
+    private void OnSubtitleSwitchChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || _syncingSubtitleStyle)
+        {
+            return;
+        }
+
+        if (ReferenceEquals(sender, SubtitleBoldSwitch))
+        {
+            ApplySubtitleStyleChange(style =>
+            {
+                style.Bold = SubtitleBoldSwitch.IsChecked == true;
+                return style;
+            });
+        }
+        else if (ReferenceEquals(sender, SubtitleAssOverrideSwitch))
+        {
+            ApplySubtitleStyleChange(style =>
+            {
+                style.AssOverride = SubtitleAssOverrideSwitch.IsChecked == true;
+                return style;
+            });
+        }
+    }
+
+    private void OnSubtitleColorClick(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || _syncingSubtitleStyle ||
+            sender is not Button { Tag: string tag })
+        {
+            return;
+        }
+
+        // Tag = "outline:#FF000000" / "shadow:#99000000"。
+        var parts = tag.Split(':', 2);
+        if (parts.Length != 2)
+        {
+            return;
+        }
+
+        var hex = parts[1];
+        ApplySubtitleStyleChange(style =>
+        {
+            if (parts[0] == "outline")
+            {
+                style.OutlineColor = hex;
+            }
+            else
+            {
+                style.ShadowColor = hex;
+            }
+
+            return style;
+        });
+        RefreshSubtitleStyleFromSettings();
+    }
+
+    private void ApplySubtitleStyleChange(Func<SubtitleStyle, SubtitleStyle> mutate)
+    {
+        var settings = AppServices.Instance.Settings;
+        settings.SubtitleStyle = mutate(settings.EffectiveSubtitleStyle).Normalized();
         ScheduleExtraSave();
         foreach (var window in Application.Current.Windows.OfType<PlayWindow>())
         {
@@ -996,20 +1100,37 @@ public partial class SettingsPage : Page
         }
     }
 
-    /// <summary>用共享设置回填字幕样式滑杆（窗口重新激活时也走这里）。</summary>
+    /// <summary>用共享设置回填字幕样式（窗口重新激活时也走这里）。</summary>
     private void RefreshSubtitleStyleFromSettings()
     {
-        var settings = AppServices.Instance.Settings;
+        if (SubtitleScaleSettingSlider is null)
+        {
+            return;
+        }
+
+        var style = AppServices.Instance.Settings.EffectiveSubtitleStyle;
 
         _syncingSubtitleStyle = true;
         try
         {
-            SubtitleScaleSettingSlider.Value = Math.Clamp(settings.SubtitleScale, 0.6, 1.6);
-            SubtitlePositionSettingSlider.Value = Math.Clamp(settings.SubtitlePosition, 0, 100);
-            SecondarySubtitleRatioSettingSlider.Value =
-                Math.Clamp(settings.SecondarySubtitleRatio, 0.4, 1.2);
-            SecondarySubtitlePositionSettingSlider.Value =
-                Math.Clamp(settings.SecondarySubtitlePosition, 0, 100);
+            SubtitleScaleSettingSlider.Value = style.Size;
+            SubtitleOpacitySettingSlider.Value = style.Opacity;
+            SubtitlePositionSettingSlider.Value = style.Position;
+            SubtitleOutlineSizeSettingSlider.Value = style.OutlineSize;
+            SubtitleShadowOffsetSettingSlider.Value = style.ShadowOffset;
+            SubtitleShadowSizeSettingSlider.Value = style.ShadowSize;
+            SecondarySubtitleRatioSettingSlider.Value = style.SecondaryRatio;
+            SecondarySubtitlePositionSettingSlider.Value = style.SecondaryPosition;
+            SubtitleBoldSwitch.IsChecked = style.Bold;
+            SubtitleAssOverrideSwitch.IsChecked = style.AssOverride;
+            SelectTag(SubtitleFontBox, style.Font);
+            SubtitlePresetDefault.IsChecked = style.Preset == SubtitlePreset.Default;
+            SubtitlePresetOutline.IsChecked = style.Preset == SubtitlePreset.Outline;
+            SubtitlePresetShadow.IsChecked = style.Preset == SubtitlePreset.Shadow;
+            RebuildSubtitleColorRow(SubtitleOutlineColorRow, SubtitleStyle.OutlinePalette,
+                                    style.OutlineColor, "outline");
+            RebuildSubtitleColorRow(SubtitleShadowColorRow, SubtitleStyle.ShadowPalette,
+                                    style.ShadowColor, "shadow");
         }
         finally
         {
@@ -1019,9 +1140,68 @@ public partial class SettingsPage : Page
         UpdateSubtitleStyleSettingLabels();
     }
 
+    private void RebuildSubtitleColorRow(StackPanel panel, IReadOnlyList<string> colors,
+                                         string selected, string target)
+    {
+        panel.Children.Clear();
+        foreach (var hex in colors)
+        {
+            if (!SubtitleStyle.TryParseColor(hex, out var argb))
+            {
+                continue;
+            }
+
+            var color = Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16),
+                                       (byte)(argb >> 8), (byte)argb);
+            var cell = new Grid { Width = 28, Height = 28 };
+            cell.Children.Add(new Ellipse
+            {
+                Width = 20,
+                Height = 20,
+                Fill = new SolidColorBrush(color),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+
+            if (hex == selected)
+            {
+                cell.Children.Add(new Ellipse
+                {
+                    Width = 24,
+                    Height = 24,
+                    Stroke = (Brush)FindResource("TextBrush"),
+                    StrokeThickness = 1,
+                    Opacity = 0.45,
+                });
+                var luminance = 0.299 * color.R + 0.587 * color.G + 0.114 * color.B;
+                cell.Children.Add(new TextBlock
+                {
+                    Text = "\uE73E",
+                    FontFamily = (FontFamily)FindResource("IconFont"),
+                    FontSize = 9.5,
+                    Foreground = new SolidColorBrush(luminance > 150 ? Colors.Black : Colors.White),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+            }
+
+            var button = new Button
+            {
+                Content = cell,
+                Style = (Style)FindResource("SwatchButton"),
+                Tag = $"{target}:{hex}",
+                ToolTip = hex,
+            };
+            button.Click += OnSubtitleColorClick;
+            panel.Children.Add(button);
+        }
+    }
+
     private void UpdateSubtitleStyleSettingLabels()
     {
         if (SubtitleScaleSettingText is null || SubtitlePositionSettingText is null ||
+            SubtitleOpacitySettingText is null || SubtitleOutlineSizeSettingText is null ||
+            SubtitleShadowOffsetSettingText is null || SubtitleShadowSizeSettingText is null ||
             SecondarySubtitleRatioSettingText is null ||
             SecondarySubtitlePositionSettingText is null)
         {
@@ -1030,18 +1210,27 @@ public partial class SettingsPage : Page
 
         SubtitleScaleSettingText.Text =
             $"{Math.Round(SubtitleScaleSettingSlider.Value * 100)}%";
+        SubtitleOpacitySettingText.Text =
+            $"{Math.Round(SubtitleOpacitySettingSlider.Value * 100)}%";
         SubtitlePositionSettingText.Text =
             $"{Math.Round(SubtitlePositionSettingSlider.Value)}";
+        SubtitleOutlineSizeSettingText.Text =
+            $"{SubtitleOutlineSizeSettingSlider.Value:0.#}";
+        SubtitleShadowOffsetSettingText.Text =
+            $"{SubtitleShadowOffsetSettingSlider.Value:0.#}";
+        SubtitleShadowSizeSettingText.Text =
+            $"{SubtitleShadowSizeSettingSlider.Value:0.#}";
         SecondarySubtitleRatioSettingText.Text =
             $"{Math.Round(SecondarySubtitleRatioSettingSlider.Value * 100)}%";
         SecondarySubtitlePositionSettingText.Text =
             $"{Math.Round(SecondarySubtitlePositionSettingSlider.Value)}";
     }
 
-    /// <summary>恢复默认：主字幕 100% / 100，辅字幕 80% / 90。</summary>
+    /// <summary>恢复默认：预设默认、字号 100%、位置 100，辅字幕 80% / 90。</summary>
     private void OnResetSubtitleStyleSettingClick(object sender, RoutedEventArgs e)
     {
         var settings = AppServices.Instance.Settings;
+        settings.SubtitleStyle = SubtitleStyle.Default;
         settings.SubtitleScale = 1;
         settings.SubtitlePosition = 100;
         settings.SecondarySubtitleRatio = 0.8;

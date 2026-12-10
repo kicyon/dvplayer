@@ -2,6 +2,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace DvPlayer.Services;
 
@@ -96,6 +97,12 @@ public sealed class AppSettings
     public string? VideoAspect { get; set; }
 
     /// <summary>
+    /// 字幕外观（字体 / 字号 / 粗体 / 透明度 / 描边 / 阴影 / 预设）。
+    /// 新配置写这里；下面四项散字段只用于老配置迁移和旧版本回读。
+    /// </summary>
+    public SubtitleStyle? SubtitleStyle { get; set; }
+
+    /// <summary>
     /// 字幕外观：设置页「字幕」或播放页「字幕样式」里调，跨文件保留。
     /// 主字幕字号倍数（1 = 原字幕大小，0.6–1.6）；位置 0–100，0 = 最上，100 = 默认底部。
     /// </summary>
@@ -108,6 +115,25 @@ public sealed class AppSettings
     /// </summary>
     public double SecondarySubtitleRatio { get; set; } = 0.8;
     public double SecondarySubtitlePosition { get; set; } = 90;
+
+    /// <summary>真正生效的字幕样式：新配置用嵌套对象，老配置用散字段补齐。</summary>
+    [JsonIgnore]
+    public SubtitleStyle EffectiveSubtitleStyle
+    {
+        get
+        {
+            var style = SubtitleStyle?.Clone() ?? new DvPlayer.Services.SubtitleStyle();
+            if (SubtitleStyle is null)
+            {
+                style.Size = SubtitleScale;
+                style.Position = SubtitlePosition;
+                style.SecondaryRatio = SecondarySubtitleRatio;
+                style.SecondaryPosition = SecondarySubtitlePosition;
+            }
+
+            return style.Normalized();
+        }
+    }
 
     /// <summary>播放缓冲上限（MB）。默认 512，设置页可选 256 / 512 / 1024 / 2048 / 4096。</summary>
     public int BufferSizeMb { get; set; } = 512;
@@ -226,6 +252,7 @@ public sealed class AppSettings
                 var settings =
                     JsonSerializer.Deserialize<AppSettings>(text, Json) ?? new AppSettings();
                 settings.Unseal();
+                settings.SubtitleStyle = settings.SubtitleStyle?.Normalized();
                 settings.LibraryCollages ??= new();
                 var sourceIds = settings.Sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
                 settings.LibraryCollages = settings.LibraryCollages
@@ -286,6 +313,13 @@ public sealed class AppSettings
     private AppSettings SealedForStorage()
     {
         var copy = (AppSettings)MemberwiseClone();
+        // 同步散字段：新版写嵌套 subtitleStyle，旧版本仍读这四项，降级时不丢字号位置。
+        var subtitleStyle = EffectiveSubtitleStyle;
+        copy.SubtitleStyle = subtitleStyle;
+        copy.SubtitleScale = subtitleStyle.Size;
+        copy.SubtitlePosition = subtitleStyle.Position;
+        copy.SecondarySubtitleRatio = subtitleStyle.SecondaryRatio;
+        copy.SecondarySubtitlePosition = subtitleStyle.SecondaryPosition;
         copy.Sources = (Sources ?? new List<SourceConfig>())
             .Select(source => source with { Password = Seal(source.Password) })
             .ToList();

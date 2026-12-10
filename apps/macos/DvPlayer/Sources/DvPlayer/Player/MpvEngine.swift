@@ -118,6 +118,7 @@ final class MpvEngine {
     /// 主字幕字号倍数、垂直位置（0–100，0 = 最上，100 = 默认底部），
     /// 辅字幕相对主字幕的字号比例、垂直位置（0–100）。
     /// 用 `sub-scale` 而不是 `sub-font-size`：前者对内嵌 ASS 也生效。
+    private(set) var subtitleStyle: SubtitleStyle = .init()
     private(set) var subtitleScale: Double = 1
     private(set) var subtitlePosition: Double = 100
     private(set) var secondarySubtitleRatio: Double = 0.8
@@ -177,10 +178,12 @@ final class MpvEngine {
 
         // 字幕外观：默认值保持老观感（主字幕原样、辅字幕 0.8 倍并抬到 90）。
         // 夹取范围跟两端滑杆一致，手改配置的超范围值不会让起播值跟界面不一致。
-        subtitleScale = Self.clamp(settings.subtitleScale ?? 1, 0.6, 1.6)
-        subtitlePosition = Self.clamp(settings.subtitlePosition ?? 100, 0, 100)
-        secondarySubtitleRatio = Self.clamp(settings.secondarySubtitleRatio ?? 0.8, 0.4, 1.2)
-        secondarySubtitlePosition = Self.clamp(settings.secondarySubtitlePosition ?? 90, 0, 100)
+        let style = settings.effectiveSubtitleStyle
+        subtitleStyle = style
+        subtitleScale = style.size
+        subtitlePosition = style.position
+        secondarySubtitleRatio = style.secondaryRatio
+        secondarySubtitlePosition = style.secondaryPosition
 
         // 选项直接对应旧的命令行参数。和子进程时代相比去掉的：
         // `--input-ipc-server`（进程内了）、`--geometry` / `--screen` / `--ontop` /
@@ -226,6 +229,7 @@ final class MpvEngine {
             "secondary-sub-scale": Self.fmt(subtitleScale * secondarySubtitleRatio),
             "secondary-sub-pos": Self.fmt(secondarySubtitlePosition),
         ]
+        options.merge(Self.mpvOptions(for: style)) { _, new in new }
 
         // 自检 / A/B 用：注入任意 vf（`scripts/fel-ab.sh` 用它关掉增强层做对照）。
         if let vf = ProcessInfo.processInfo.environment["DVPLAYER_VF"], !vf.isEmpty {
@@ -647,29 +651,63 @@ final class MpvEngine {
         client.command(["set_property", "secondary-sub-ass-override", "scale"])
         client.command(["set_property", "secondary-sub-scale",
                         Self.fmt(subtitleScale * secondarySubtitleRatio)])
-        client.command(["set_property", "secondary-sub-pos", Self.fmt(secondarySubtitlePosition)])
+        client.command(["set_property", "secondary-sub-pos", Self.fmt(subtitleStyle.secondaryPosition)])
         client.command(["set_property", "secondary-sub-visibility", "yes"])
         client.command(["set_property", "secondary-sid", String(trackId)])
     }
 
-    /// 更新字幕外观（主字幕字号 / 位置、辅字幕相对字号 / 位置），立刻生效。
-    /// 只推属性、不挂轨：辅字幕没开时这些值等下次选轨再用；
-    /// 弹幕占着第二字幕槽时 override 是 `no`，不会被这里改坏。
-    func setSubtitleStyle(scale: Double, position: Double,
-                          secondaryRatio: Double, secondaryPosition: Double) {
-        // 夹取范围和两端滑杆一致：手改配置里的超范围值也按同一个范围生效，
-        // 不会出现 macOS 200%、Windows 160% 的差异。
-        subtitleScale = Self.clamp(scale, 0.6, 1.6)
-        subtitlePosition = Self.clamp(position, 0, 100)
-        secondarySubtitleRatio = Self.clamp(secondaryRatio, 0.4, 1.2)
-        secondarySubtitlePosition = Self.clamp(secondaryPosition, 0, 100)
+    /// 更新整套字幕外观，立刻生效。只推属性、不挂轨：辅字幕没开时这些值
+    /// 等下次选轨再用；弹幕占着第二字幕槽时 override 是 `no`，不会被这里改坏。
+    func setSubtitleStyle(_ style: SubtitleStyle) {
+        // 夹取范围跟设置页 / 播放页一致：手改配置里的超范围值也按同一个范围生效。
+        let normalized = style.normalized()
+        subtitleStyle = normalized
+        subtitleScale = normalized.size
+        subtitlePosition = normalized.position
+        secondarySubtitleRatio = normalized.secondaryRatio
+        secondarySubtitlePosition = normalized.secondaryPosition
 
-        client.command(["set_property", "sub-scale", Self.fmt(subtitleScale)])
-        client.command(["set_property", "sub-pos", Self.fmt(subtitlePosition)])
+        for (key, value) in Self.mpvOptions(for: normalized) {
+            client.command(["set_property", key, value])
+        }
+        client.command(["set_property", "sub-scale", Self.fmt(normalized.size)])
+        client.command(["set_property", "sub-pos", Self.fmt(normalized.position)])
         client.command(["set_property", "secondary-sub-scale",
-                        Self.fmt(subtitleScale * secondarySubtitleRatio)])
-        client.command(["set_property", "secondary-sub-pos", Self.fmt(secondarySubtitlePosition)])
+                        Self.fmt(normalized.size * normalized.secondaryRatio)])
+        client.command(["set_property", "secondary-sub-pos",
+                        Self.fmt(normalized.secondaryPosition)])
     }
+
+    /// 字体 / 粗体 / 透明度 / 描边 / 阴影 → mpv 属性。
+    /// 内嵌 ASS 默认只吃 scale（`sub-ass-override=scale`）；用户打开
+    /// 「覆盖 ASS 样式」才切到 force，把下面这些全部套上去。
+    private static func mpvOptions(for style: SubtitleStyle) -> [String: String] {
+        var options: [String: String] = [
+            "sub-bold": style.bold ? "yes" : "no",
+            "sub-color": SubtitleColor.white(alpha: style.opacity),
+            "sub-outline-size": fmt(style.outlineSize),
+            "sub-outline-color": style.outlineColor,
+            "sub-shadow-offset": fmt(style.shadowOffset),
+            "sub-shadow-color": style.shadowColor,
+            // mpv 没有独立的阴影大小，用边框高斯模糊近似「阴影柔和度」。
+            "sub-blur": fmt(style.shadowSize),
+            "sub-ass-override": style.assOverride ? "force" : "scale",
+        ]
+        // mpv 的 `sub-font` 是粘性属性，默认值就是 `sans-serif`；为空
+        // （「系统默认」）时也要显式下发，否则播放中切回默认字体不生效。
+        options["sub-font"] = Self.subtitleFontFamily(for: style)
+        return options
+    }
+
+    /// 字幕字体下发值：`sub-font` 是粘性属性，「系统默认」（空字族）也要显式
+    /// 下发默认族，否则同一次播放里从其它字体切回默认不会生效。
+    nonisolated static func subtitleFontFamily(for style: SubtitleStyle) -> String {
+        let family = style.resolvedFontFamily
+        return family.isEmpty ? defaultSubFontFamily : family
+    }
+
+    /// 「系统默认」字体下发给 mpv 的字族，和 mpv 的 `sub-font` 默认值一致。
+    private static let defaultSubFontFamily = "sans-serif"
 
     private static func clamp(_ value: Double, _ lower: Double, _ upper: Double) -> Double {
         Swift.min(upper, Swift.max(lower, value))

@@ -3975,21 +3975,20 @@ public partial class PlayWindow : Window
     private (double Scale, double Position, double Ratio, double SecondaryPosition)
         CurrentStyleValues()
     {
-        var settings = AppServices.Instance.Settings;
-        var globals = SubtitleStyleSettings.From(settings);
+        var style = AppServices.Instance.Settings.EffectiveSubtitleStyle;
         var pref = TrackPrefs.SubtitleStyle(_itemId);
         return (
-            pref?.Scale ?? globals.Scale,
-            pref?.Position ?? globals.Position,
-            pref?.SecondaryRatio ?? Math.Clamp(settings.SecondarySubtitleRatio, 0.4, 1.2),
-            pref?.SecondaryPosition ?? globals.SecondaryPosition);
+            pref?.Scale ?? style.Size,
+            pref?.Position ?? style.Position,
+            pref?.SecondaryRatio ?? style.SecondaryRatio,
+            pref?.SecondaryPosition ?? style.SecondaryPosition);
     }
 
     private SubtitleStyleSettings CurrentSubtitleStyle()
     {
         var (scale, position, ratio, secondaryPosition) = CurrentStyleValues();
-        return new SubtitleStyleSettings(scale, position,
-            Math.Clamp(scale * Math.Clamp(ratio, 0.4, 1.2), 0.15, 3), secondaryPosition);
+        return SubtitleStyleSettings.From(AppServices.Instance.Settings.EffectiveSubtitleStyle)
+            .With(scale, position, ratio, secondaryPosition);
     }
 
     /// <summary>两个后端起播时只有全局值，这里把按影片覆盖补上（都走同一条 IPC）。</summary>
@@ -4022,8 +4021,8 @@ public partial class PlayWindow : Window
             scale, position, ratio, secondaryPosition);
         _subtitleStyleItemId = _itemId;
 
-        PushSubtitleStyle(new SubtitleStyleSettings(scale, position,
-            Math.Clamp(scale * ratio, 0.15, 3), secondaryPosition));
+        PushSubtitleStyle(SubtitleStyleSettings.From(AppServices.Instance.Settings.EffectiveSubtitleStyle)
+            .With(scale, position, ratio, secondaryPosition));
         _subtitleStyleSaveTimer.Stop();
         _subtitleStyleSaveTimer.Start();
     }
@@ -4031,8 +4030,10 @@ public partial class PlayWindow : Window
     /// <summary>把当前样式推给 mpv，立刻生效。</summary>
     private void PushSubtitleStyle(SubtitleStyleSettings style)
     {
-        _ipc?.Command("set_property", "sub-scale", SubtitleStyleSettings.Format(style.Scale));
-        _ipc?.Command("set_property", "sub-pos", SubtitleStyleSettings.Format(style.Position));
+        foreach (var (name, value) in style.MainOptions())
+        {
+            _ipc?.Command("set_property", name, value);
+        }
 
         // 弹幕占着第二字幕槽时不要推 secondary：它被 ResetSecondarySubtitleStyle
         // 还原成 1 / 100 才不会被缩小，等辅字幕重新选上时再按设置摆好。
@@ -4041,10 +4042,10 @@ public partial class PlayWindow : Window
             return;
         }
 
-        _ipc?.Command("set_property", "secondary-sub-scale",
-            SubtitleStyleSettings.Format(style.SecondaryScale));
-        _ipc?.Command("set_property", "secondary-sub-pos",
-            SubtitleStyleSettings.Format(style.SecondaryPosition));
+        foreach (var (name, value) in style.SecondaryOptions())
+        {
+            _ipc?.Command("set_property", name, value);
+        }
     }
 
     /// <summary>用全局值 + 按影片覆盖回填面板滑杆（不触发用户改动）。</summary>
@@ -8581,18 +8582,23 @@ public partial class PlayWindow : Window
         double scale, double position, double ratio, double secondaryPosition)
     {
         var settings = AppServices.Instance.Settings;
-        settings.SubtitleScale = Math.Clamp(scale, 0.6, 1.6);
-        settings.SubtitlePosition = Math.Clamp(position, 0, 100);
-        settings.SecondarySubtitleRatio = Math.Clamp(ratio, 0.4, 1.2);
-        settings.SecondarySubtitlePosition = Math.Clamp(secondaryPosition, 0, 100);
+        // 新配置以嵌套 subtitleStyle 为准：Save 时 EffectiveSubtitleStyle 会用
+        // 嵌套值反向覆盖散字段，只写散字段的话第二次起巡检值会被旧样式顶掉。
+        var style = settings.EffectiveSubtitleStyle;
+        style.Size = Math.Clamp(scale, SubtitleStyle.MinSize, SubtitleStyle.MaxSize);
+        style.Position = Math.Clamp(position, 0, 100);
+        style.SecondaryRatio = Math.Clamp(
+            ratio, SubtitleStyle.MinSecondaryRatio, SubtitleStyle.MaxSecondaryRatio);
+        style.SecondaryPosition = Math.Clamp(secondaryPosition, 0, 100);
+        settings.SubtitleStyle = style;
         settings.Save();
 
         SyncSubtitleStylePanel();
         PushSubtitleStyle(SubtitleStyleSettings.From(settings));
-        Trace.Write($"subtitle style shot {settings.SubtitleScale:0.###}/" +
-                    $"{settings.SubtitlePosition:0.###}/" +
-                    $"{settings.SecondarySubtitleRatio:0.###}/" +
-                    $"{settings.SecondarySubtitlePosition:0.###}");
+        Trace.Write($"subtitle style shot {style.Size:0.###}/" +
+                    $"{style.Position:0.###}/" +
+                    $"{style.SecondaryRatio:0.###}/" +
+                    $"{style.SecondaryPosition:0.###}");
     }
 
     /// <summary>截图巡检用：直接打开字幕样式面板。</summary>
