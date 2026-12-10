@@ -683,6 +683,19 @@ final class AppState: ObservableObject {
         return (try? await core.inspectLines(config)) ?? []
     }
 
+    /// 读缓存的库统计（纯本地）；没有缓存返回 nil。
+    func cachedSourceCounts(_ config: SourceConfig) async -> SourceCounts? {
+        guard let core else { return nil }
+        return try? await core.cachedSourceCounts(config, cacheDir: AppSettings.directory.path)
+    }
+
+    /// 刷新库统计（缓存新鲜时核心直接回缓存，不联网）；拿不到返回 nil。
+    func refreshSourceCounts(_ config: SourceConfig, maxAgeMs: Int64 = 600_000) async -> SourceCounts? {
+        guard let core else { return nil }
+        return try? await core.sourceCounts(config, cacheDir: AppSettings.directory.path,
+                                            maxAgeMs: maxAgeMs)
+    }
+
     /// 逐条测速；失败返回 nil，界面显示「不可达」而不是弹错。
     func probeLines(_ config: SourceConfig) async -> LineProbeReport? {
         guard let core else { return nil }

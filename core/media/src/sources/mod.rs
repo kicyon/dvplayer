@@ -15,6 +15,8 @@ pub use fnos::FnOsSource;
 pub use jellyfin::JellyfinSource;
 pub use local::LocalSource;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MediaError, Result};
@@ -65,6 +67,13 @@ pub struct SourceConfig {
     /// 连不上时自动往下试，老配置为空就只用 `base`。
     #[serde(default)]
     pub lines: Vec<String>,
+    /// 线路的自定义显示名，键是配置里原样的 URL。
+    ///
+    /// 以 URL 为键而不是与 `lines` 并列的数组：切线路会把选中的 URL 从 `lines`
+    /// 挪到 `base`、自动换线也会重排顺序，数组下标会错位；URL 不会。老配置
+    /// 没有这个字段时按空表处理，旧核心读到新字段也会忽略（serde 默认）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub line_names: BTreeMap<String, String>,
 }
 
 impl SourceConfig {
@@ -188,6 +197,14 @@ pub trait MediaSource: Send + Sync {
     /// 演职人员（演员 / 导演 / 编剧）。没有这个概念就返回空列表。
     fn people(&self, _item_id: &str) -> Result<Vec<Person>> {
         Ok(Vec::new())
+    }
+
+    /// 库统计：电影 / 剧集数量。拿不到就返回错误，卡片整行不显示。
+    ///
+    /// 这是轻量接口，实现方应只发一两个请求并设置比普通列表更短的超时；
+    /// 默认实现表示「这个源没有统计」。
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        Err(MediaError::Other("这个服务器没有库统计".into()))
     }
 
     /// 详情页「媒体信息」：编码、分辨率、比特率、音轨明细。
@@ -706,6 +723,7 @@ mod line_tests {
             paths: Vec::new(),
             proxy: String::new(),
             lines: lines.iter().map(|line| line.to_string()).collect(),
+            line_names: Default::default(),
         }
     }
 

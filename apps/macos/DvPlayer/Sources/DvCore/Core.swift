@@ -149,6 +149,34 @@ public final class Core: @unchecked Sendable {
         return try Self.decodeEnvelope(LineProbeReport.self, from: text)
     }
 
+    /// 读上次缓存的库统计（纯本地，不联网）；没有缓存时抛错。
+    public func cachedSourceCounts(_ config: SourceConfig, cacheDir: String) async throws -> SourceCounts {
+        let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
+        let text = try await rawLines {
+            json.withCString { configPtr in
+                cacheDir.withCString { dirPtr in
+                    dv_source_counts_cached(configPtr, dirPtr)
+                }
+            }
+        }
+        return try Self.decodeEnvelope(SourceCounts.self, from: text)
+    }
+
+    /// 拉取库统计并写缓存。缓存还新鲜（`maxAgeMs > 0`）时核心直接回缓存，
+    /// 不联网。阻塞调用，走后台队列。
+    public func sourceCounts(_ config: SourceConfig, cacheDir: String,
+                             maxAgeMs: Int64 = 600_000) async throws -> SourceCounts {
+        let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
+        let text = try await rawLines {
+            json.withCString { configPtr in
+                cacheDir.withCString { dirPtr in
+                    dv_source_counts(configPtr, dirPtr, maxAgeMs)
+                }
+            }
+        }
+        return try Self.decodeEnvelope(SourceCounts.self, from: text)
+    }
+
     /// 线路接口不依赖 hub 句柄，走同一条并发队列，不挡主线程。
     private func rawLines(_ body: @escaping () -> UnsafeMutablePointer<CChar>?) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in

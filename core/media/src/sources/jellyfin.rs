@@ -24,6 +24,7 @@
 //! 服务器（和飞牛一致）。
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use reqwest::blocking::Client;
 use reqwest::Method;
@@ -1151,7 +1152,21 @@ impl JellyfinSource {
         query: &[(&str, String)],
         body: Option<&serde_json::Value>,
     ) -> Result<String> {
+        self.send_with_timeout(method, path, query, body, None)
+    }
+
+    fn send_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
         let mut request = self.http.request(method, self.url(path, query));
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         let client = self.client_header();
 
         // Jellyfin 12 只认 `Authorization`，旧的 X-Emby-* 头已经移除。
@@ -1194,6 +1209,19 @@ impl JellyfinSource {
         }
 
         Ok(text)
+    }
+
+    /// 库统计：`/Items/Counts` 一次拿到电影 / 剧集数量。
+    pub fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        let user = self.user_id()?.to_string();
+        let text = self.send_with_timeout(
+            Method::GET,
+            "/Items/Counts",
+            &[("userId", user)],
+            None,
+            Some(crate::stats::FETCH_TIMEOUT),
+        )?;
+        parse_counts(&text, &self.label)
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
@@ -1332,6 +1360,10 @@ impl MediaSource for JellyfinSource {
 
     fn libraries(&self) -> Result<Vec<MediaLibrary>> {
         JellyfinSource::libraries(self)
+    }
+
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        JellyfinSource::counts(self)
     }
 
     fn items(
@@ -1746,6 +1778,28 @@ fn new_session_id() -> String {
     format!("{nanos:032x}")
 }
 
+/// `/Items/Counts` 的解析。Jellyfin 各版本有的给 PascalCase、有的给 camelCase。
+fn parse_counts(text: &str, label: &str) -> Result<crate::stats::SourceCounts> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct CountsDto {
+        #[serde(default, alias = "movieCount")]
+        movie_count: Option<u64>,
+        #[serde(default, alias = "seriesCount")]
+        series_count: Option<u64>,
+    }
+
+    let dto: CountsDto = serde_json::from_str(text).map_err(|error| MediaError::Api {
+        code: 0,
+        msg: format!("{label} 统计接口返回无法解析：{error}"),
+    })?;
+    let counts = crate::stats::SourceCounts::new(dto.movie_count, dto.series_count);
+    if counts.is_empty() {
+        return Err(MediaError::Other(format!("{label} 没有返回库统计")));
+    }
+    Ok(counts)
+}
+
 fn truncate(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_string();
@@ -1864,5 +1918,18 @@ mod tests {
         assert!(image.url.contains("/Items/abc/Images/Backdrop/0"));
         assert!(image.url.contains("maxWidth=1600"));
         assert!(source().image_source("abc").is_err());
+    }
+
+    #[test]
+    fn counts_accept_pascal_and_camel_case() {
+        let counts = parse_counts(r#"{"MovieCount": 8963, "SeriesCount": 6132}"#, "Jellyfin").unwrap();
+        assert_eq!(counts.movies, Some(8963));
+        assert_eq!(counts.series, Some(6132));
+
+        let camel = parse_counts(r#"{"movieCount": 7, "seriesCount": 3}"#, "Jellyfin").unwrap();
+        assert_eq!(camel.movies, Some(7));
+        assert_eq!(camel.series, Some(3));
+
+        assert!(parse_counts(r#"{"EpisodeCount": 9}"#, "Jellyfin").is_err());
     }
 }

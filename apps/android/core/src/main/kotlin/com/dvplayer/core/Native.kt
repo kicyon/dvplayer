@@ -38,6 +38,15 @@ object Native {
     /// 逐条测速（TCP 建连），阻塞调用；`timeoutMs <= 0` 用默认 4000。
     external fun linesProbe(config: String, timeoutMs: Int): String
 
+    // —— 库统计 ——
+    // 卡片上的「电影:N 剧集:N」；缓存和联网刷新都在核心，Kotlin 只传缓存目录。
+
+    /// 读上次缓存的库统计，不联网；没有缓存时返回 ok=false。
+    external fun sourceCountsCached(config: String, cacheDir: String): String
+
+    /// 联网刷新库统计并写缓存；`maxAgeMs > 0` 且缓存新鲜时核心直接回缓存。
+    external fun sourceCounts(config: String, cacheDir: String, maxAgeMs: Long): String
+
     // —— 单源 ——
     external fun sourceKinds(): String
     external fun sourceCreate(config: String): Long

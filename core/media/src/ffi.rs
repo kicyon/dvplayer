@@ -23,6 +23,7 @@ use crate::models::{
     MediaLibrary, Paged, PlayRecord, PlaySource,
 };
 use crate::sources::{self, MediaSource, SourceConfig};
+use crate::stats;
 
 /// 句柄持有一个多态媒体源。具体是飞牛还是 Emby 由 `kind` 决定，
 /// 上层（C# / Swift / Kotlin）看到的接口完全一样。
@@ -137,6 +138,60 @@ pub extern "C" fn dv_lines_probe(config: *const c_char, timeout_ms: i32) -> *mut
                 reply(Ok(report))
             }
             Err(error) => reply::<serde_json::Value>(Err(error)),
+        }
+    })
+}
+
+/// 读上次缓存的库统计（电影 / 剧集数量）。纯本地，不联网。
+///
+/// `config` 是 SourceConfig 的 JSON，`cache_dir` 是应用缓存目录；没有缓存 /
+/// 文件损坏 / 源类型改过时返回 ok=false，界面按「还没有统计」处理。
+#[no_mangle]
+pub extern "C" fn dv_source_counts_cached(
+    config: *const c_char,
+    cache_dir: *const c_char,
+) -> *mut c_char {
+    guard("dv_source_counts_cached", || {
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let dir = read_cstr(cache_dir).unwrap_or_default();
+                match stats::cached(&source, &dir) {
+                    Some(counts) => reply(Ok(counts)),
+                    None => reply::<stats::SourceCounts>(Err(MediaError::Provider {
+                        code: "NO_STATS_CACHE",
+                        message: "还没有缓存过这个源的统计",
+                        retryable: false,
+                    })),
+                }
+            }
+            Err(error) => reply::<stats::SourceCounts>(Err(error)),
+        }
+    })
+}
+
+/// 拉取库统计（电影 / 剧集数量），成功时写回缓存。阻塞调用，界面放后台线程。
+///
+/// `max_age_ms > 0` 且缓存还新鲜时直接返回缓存、不联网；`<= 0` 强制刷新。
+/// 拿不到统计（源不支持 / 请求失败）返回 ok=false，界面整行不显示。
+#[no_mangle]
+pub extern "C" fn dv_source_counts(
+    config: *const c_char,
+    cache_dir: *const c_char,
+    max_age_ms: i64,
+) -> *mut c_char {
+    guard("dv_source_counts", || {
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let dir = read_cstr(cache_dir).unwrap_or_default();
+                reply(stats::refresh(&source, &dir, max_age_ms))
+            }
+            Err(error) => reply::<stats::SourceCounts>(Err(error)),
         }
     })
 }

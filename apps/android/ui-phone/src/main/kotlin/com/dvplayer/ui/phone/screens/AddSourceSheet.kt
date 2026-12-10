@@ -139,7 +139,14 @@ fun AddSourceSheet(
     // 网络源的备用线路：每行和主线路一样拆成「协议 / 主机 / 端口」，
     // 免得在小屏上改一条长 URL。平时收进一张摘要卡，点开才展开编辑。
     var extraLines by remember {
-        mutableStateOf(initial?.lines.orEmpty().map(::lineDraftOf))
+        mutableStateOf(
+            initial?.lines.orEmpty().map { url ->
+                lineDraftOf(url, initial?.lineNames?.get(url).orEmpty())
+            },
+        )
+    }
+    var mainLineName by remember {
+        mutableStateOf(initial?.let { it.lineNames[it.base] }.orEmpty())
     }
     var linesExpanded by remember { mutableStateOf(false) }
     // 刚添加的那一行：展开后请求焦点，键盘直接弹出来。
@@ -263,7 +270,8 @@ fun AddSourceSheet(
                             portText = parts.port?.toString().orEmpty()
                         }
                         pass = server.token
-                        extraLines = server.lines.map(::lineDraftOf)
+                        extraLines = server.lines.map { lineDraftOf(it) }
+                        mainLineName = ""
                     }
                     return@launch
                 }
@@ -324,6 +332,29 @@ fun AddSourceSheet(
                     extraLines.map { it.toUrl(fallback) }
                         .filter { it.isNotBlank() && it != base.trim() }
                         .distinct()
+                },
+                // 别名以 URL 为键：切线路 / 自动换线不会让名字错位。
+                // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名。
+                lineNames = if (isLocal) {
+                    emptyMap()
+                } else if (isPlex) {
+                    initial?.lineNames.orEmpty()
+                } else {
+                    buildMap {
+                        val primary = base.trim()
+                        val primaryName = mainLineName.trim()
+                        if (primary.isNotEmpty() && primaryName.isNotEmpty()) {
+                            put(primary, primaryName)
+                        }
+                        val fallback = if (editing) null else SourceAddress.defaultPort(kind)
+                        extraLines.forEach { draft ->
+                            val url = draft.toUrl(fallback).trim()
+                            val lineName = draft.name.trim()
+                            if (url.isNotEmpty() && url != primary && lineName.isNotEmpty()) {
+                                put(url, lineName)
+                            }
+                        }
+                    }
                 },
             ),
         )
@@ -547,6 +578,12 @@ fun AddSourceSheet(
                             },
                             onPort = { portText = it.filter(Char::isDigit) },
                         )
+                        Field(
+                            "主线路别名（可选）",
+                            mainLineName,
+                            { mainLineName = it },
+                            "主线路",
+                        )
                     }
                     if (isLocal) {
                         // 第二个目录起：一行一个，右侧「删除」。第一个目录（上面
@@ -694,7 +731,8 @@ fun AddSourceSheet(
                                             portText = parts.port?.toString().orEmpty()
                                         }
                                         pass = server.token
-                                        extraLines = server.lines.map(::lineDraftOf)
+                                        extraLines = server.lines.map { lineDraftOf(it) }
+                                        mainLineName = ""
                                     }
                                 },
                             )
@@ -944,6 +982,8 @@ private fun AddressFields(
  */
 private data class LineDraft(
     val id: String = UUID.randomUUID().toString().take(8),
+    /** 显示名（别名）；空 = 用核心默认名。 */
+    val name: String = "",
     val scheme: String = "http",
     val host: String = "",
     val port: String = "",
@@ -953,9 +993,10 @@ private data class LineDraft(
         SourceAddress.compose(scheme, host, port, fallbackPort)
 }
 
-private fun lineDraftOf(url: String): LineDraft {
+private fun lineDraftOf(url: String, name: String = ""): LineDraft {
     val parts = SourceAddress.parse(url)
     return LineDraft(
+        name = name,
         scheme = parts?.scheme ?: "http",
         host = parts?.host ?: url,
         port = parts?.port?.toString().orEmpty(),
@@ -992,7 +1033,7 @@ private fun BackupLines(
     val filled = lines.filter { it.host.isNotBlank() }
     val errorCount = errors.count { it != null }
     val preview = filled.take(2).joinToString(" · ") {
-        it.host + if (it.port.isNotBlank()) ":${it.port}" else ""
+        it.name.ifBlank { it.host + if (it.port.isNotBlank()) ":$it.port" else "" }
     }
 
     if (!expanded) {
@@ -1100,6 +1141,18 @@ private fun BackupLines(
                 LineAction("下移", index < lines.lastIndex) { onMove(index, index + 1) }
                 LineAction("删除", true) { onRemove(index) }
             }
+            OutlinedTextField(
+                value = line.name,
+                onValueChange = { onChange(index, line.copy(name = it)) },
+                singleLine = true,
+                label = { Text("别名（可选）", style = DvType.Micro, color = p.faint) },
+                placeholder = {
+                    Text("线路 ${index + 2}", style = DvType.Caption, color = p.faint)
+                },
+                textStyle = DvType.Caption.copy(color = p.text),
+                shape = RoundedCornerShape(9.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
             if (error != null) {
                 // 放在地址栏上面：键盘弹起时下面容易被挡住，这里始终看得见。
                 Text(error, style = DvType.Micro, color = p.danger)

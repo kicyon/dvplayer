@@ -335,16 +335,23 @@ private fun LineRowItem(
                     )
                 }
                 Spacer(Modifier.width(6.dp))
-                AddressWithPort(
-                    host = line.host,
-                    port = line.port,
+                // 所有显示线路的地方统一用别名；地址放下面一行。
+                Text(
+                    line.name,
+                    style = DvType.CardTitle.copy(fontWeight = FontWeight.SemiBold),
+                    color = p.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
             }
             Text(
-                if (line.scheme.isEmpty()) "地址格式无法解析" else "${line.scheme} · 端口 ${line.port}",
+                if (line.scheme.isEmpty()) "地址格式无法解析"
+                else "${line.address} · ${line.scheme}",
                 style = DvType.Micro,
                 color = p.faint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 2.dp),
             )
         }
@@ -380,89 +387,6 @@ private fun LineRowItem(
     }
 }
 
-/**
- * 地址列：主机名中间省略，端口单独固定显示。
- *
- * Compose 的 [TextOverflow.Ellipsis] 只做尾部省略，长 plex.direct 域名会把
- * 端口一起吃掉；这里按可用宽度对主机名做中间省略，`:port` 永远保留。
- */
-@Composable
-private fun AddressWithPort(
-    host: String,
-    port: Int,
-    modifier: Modifier = Modifier,
-) {
-    val p = DvTheme.palette
-    val style = DvType.CardTitle.copy(fontWeight = FontWeight.SemiBold)
-    val measurer = rememberTextMeasurer()
-    val suffix = ":$port"
-    val displayHost = if (host.contains(':')) "[$host]" else host
-    val suffixWidth = with(measurer) {
-        measure(AnnotatedString(suffix), style = style).size.width
-    }
-
-    BoxWithConstraints(modifier) {
-        val budget = (constraints.maxWidth - suffixWidth).coerceAtLeast(0)
-        val shownHost = remember(displayHost, budget) {
-            middleEllipsize(displayHost, budget, measurer, style)
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                shownHost,
-                style = style,
-                color = p.text,
-                maxLines = 1,
-                softWrap = false,
-            )
-            Text(
-                suffix,
-                style = style,
-                color = p.text,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-    }
-}
-
-/** 在 [maxWidth] 内保留首尾、用省略号连接；宽度不够时返回空串。 */
-private fun middleEllipsize(
-    text: String,
-    maxWidth: Int,
-    measurer: androidx.compose.ui.text.TextMeasurer,
-    style: TextStyle,
-): String {
-    if (maxWidth <= 0) {
-        return ""
-    }
-    if (measurer.measure(AnnotatedString(text), style = style).size.width <= maxWidth) {
-        return text
-    }
-
-    val ellipsis = "…"
-    var low = 0
-    var high = text.length
-    var best = ellipsis
-    while (low <= high) {
-        val keep = (low + high) / 2
-        val head = keep / 2
-        val tail = keep - head
-        val candidate = buildString {
-            append(text.take(head))
-            append(ellipsis)
-            if (tail > 0) {
-                append(text.takeLast(tail))
-            }
-        }
-        if (measurer.measure(AnnotatedString(candidate), style = style).size.width <= maxWidth) {
-            best = candidate
-            low = keep + 1
-        } else {
-            high = keep - 1
-        }
-    }
-    return best
-}
 
 /** 行首类型图标：房子 / 地球 / 中继，和 mac / Windows 同一套 14×14 线性路径。 */
 @Composable

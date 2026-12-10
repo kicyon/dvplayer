@@ -78,6 +78,9 @@ impl LineKind {
 pub struct LineInfo {
     /// 配置里原样的 URL，切线路时写回 `base`。
     pub url: String,
+    /// 显示名：用户自定义的别名；没起名时只有一条线路叫「主线路」，
+    /// 多条叫「线路 N」。三端都直接用它，不各自再算一遍。
+    pub name: String,
     /// `local` / `remote` / `relay`。
     pub kind: &'static str,
     /// 本地 / 远程 / 中继。
@@ -169,15 +172,43 @@ impl Endpoint {
 pub fn inspect(config: &SourceConfig) -> Vec<LineInfo> {
     let base = config.base.trim();
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut candidates = Vec::new();
     for url in config.line_candidates() {
         // 同一地址的尾斜杠 / 大小写写法合并成一条，别在选择器里重复出现。
-        if !seen.insert(line_key(&url)) {
-            continue;
+        if seen.insert(line_key(&url)) {
+            candidates.push(url);
         }
-        out.push(describe(&url, url.trim() == base));
     }
-    out
+    let total = candidates.len();
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, url)| {
+            let mut info = describe(url, url.trim() == base);
+            info.name = display_name(config, url, index, total);
+            info
+        })
+        .collect()
+}
+
+/// 线路的显示名：自定义别名优先；没起名时单线路叫「主线路」，
+/// 多线路按位置叫「线路 1」「线路 2」……
+///
+/// 这是三端唯一的默认名规则。线路以 URL 为键存别名，切线路 / 自动换线
+/// 不会让名字错位。
+pub fn display_name(config: &SourceConfig, url: &str, index: usize, total: usize) -> String {
+    let trimmed = url.trim();
+    if let Some(name) = config.line_names.get(trimmed).or_else(|| config.line_names.get(url)) {
+        let name = name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    if total <= 1 {
+        "主线路".to_string()
+    } else {
+        format!("线路 {}", index + 1)
+    }
 }
 
 /// 规范化成「协议 + 主机 + 端口 + 路径」用于去重；解析不了就按原文。
@@ -195,6 +226,9 @@ fn line_key(url: &str) -> String {
 }
 
 /// 单条线路的展示信息；无法解析时退化成一条「远程」记录。
+///
+/// `name` 默认留空，由 [`inspect`] 按配置和线路位置填上显示名；单独调用
+/// 这个函数（如测速测试）只关心类型 / 地址时不需要别名。
 pub fn describe(url: &str, current: bool) -> LineInfo {
     let current_line = url.trim().to_owned();
     match Endpoint::parse(url) {
@@ -208,6 +242,7 @@ pub fn describe(url: &str, current: bool) -> LineInfo {
                 host: endpoint.host.clone(),
                 port: endpoint.port,
                 url: current_line,
+                name: String::new(),
                 current,
             }
         }
@@ -219,6 +254,7 @@ pub fn describe(url: &str, current: bool) -> LineInfo {
             port: 0,
             address: url.trim().to_owned(),
             url: current_line,
+            name: String::new(),
             current,
         },
     }
@@ -438,6 +474,7 @@ mod tests {
             paths: Vec::new(),
             proxy: String::new(),
             lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+            line_names: Default::default(),
         }
     }
 
@@ -631,5 +668,63 @@ mod tests {
     fn empty_kind_set_is_stable() {
         let report = ProbeReport { lines: Vec::new(), best: None };
         assert!(kinds_in(&report).is_empty());
+    }
+
+    #[test]
+    fn single_line_defaults_to_main_line() {
+        let cfg = config("http://10.0.0.2:8096", &[]);
+        let lines = inspect(&cfg);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].name, "主线路");
+    }
+
+    #[test]
+    fn multiple_unnamed_lines_are_numbered() {
+        let cfg = config(
+            "http://10.0.0.2:8096",
+            &["https://media.example.com", "https://relay.example.com"],
+        );
+        let names: Vec<_> = inspect(&cfg).into_iter().map(|line| line.name).collect();
+        assert_eq!(names, vec!["线路 1", "线路 2", "线路 3"]);
+    }
+
+    #[test]
+    fn custom_aliases_win_and_are_trimmed() {
+        let mut cfg = config("http://10.0.0.2:8096", &["https://media.example.com"]);
+        cfg.line_names
+            .insert("http://10.0.0.2:8096".into(), "  家里  ".into());
+        cfg.line_names
+            .insert("https://media.example.com".into(), "公网".into());
+        let names: Vec<_> = inspect(&cfg).into_iter().map(|line| line.name).collect();
+        assert_eq!(names, vec!["家里", "公网"]);
+        // 空白别名按「没起名」处理，回落到默认名。
+        cfg.line_names
+            .insert("https://media.example.com".into(), "   ".into());
+        let names: Vec<_> = inspect(&cfg).into_iter().map(|line| line.name).collect();
+        assert_eq!(names, vec!["家里", "线路 2"]);
+    }
+
+    #[test]
+    fn old_config_without_line_names_still_deserializes() {
+        let cfg: SourceConfig = serde_json::from_value(serde_json::json!({
+            "id": "old", "name": "旧源", "kind": "emby",
+            "base": "http://10.0.0.2:8096", "lines": ["https://media.example.com"]
+        }))
+        .expect("旧配置必须还能读");
+        assert!(cfg.line_names.is_empty());
+        assert_eq!(inspect(&cfg)[0].name, "线路 1");
+    }
+
+    #[test]
+    fn empty_line_names_are_not_serialized() {
+        let cfg = config("http://10.0.0.2:8096", &[]);
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert!(value.get("lineNames").is_none(), "{value}");
+        let mut named = cfg;
+        named
+            .line_names
+            .insert("http://10.0.0.2:8096".into(), "家里".into());
+        let value = serde_json::to_value(&named).unwrap();
+        assert_eq!(value["lineNames"]["http://10.0.0.2:8096"], "家里");
     }
 }

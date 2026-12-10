@@ -173,6 +173,16 @@ struct IptvPage: View {
     private func subscriptionCard(_ sub: IptvSubscription) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
+                // 和服务器卡片同一套：左上类型图标（电视 + 天线），名称与地址在右。
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(IptvColors.accent.opacity(0.14))
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(IptvColors.accent)
+                }
+                .frame(width: 38, height: 38)
+
                 VStack(alignment: .leading, spacing: 4) {
                     Text(sub.name.isEmpty ? "直播订阅" : sub.name)
                         .font(.system(size: 16, weight: .semibold))
