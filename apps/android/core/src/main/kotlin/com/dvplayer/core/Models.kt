@@ -61,6 +61,8 @@ data class SourceConfig(
      * （单线路「主线路」，多线路「线路 N」）。
      */
     val lineNames: Map<String, String> = emptyMap(),
+    /** STRM 库是否允许联网刮削（TMDB）。默认关。 */
+    val onlineScrape: Boolean = false,
 ) {
     /** 所有线路：当前地址在前，其余按保存顺序，去空去重。 */
     val allLines: List<String>

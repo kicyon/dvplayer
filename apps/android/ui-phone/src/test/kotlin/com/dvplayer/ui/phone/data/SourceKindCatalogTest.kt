@@ -9,11 +9,11 @@ class SourceKindCatalogTest {
     @Test
     fun addableKindsKeepThreeEndOrder() {
         assertEquals(
-            listOf("local", "fnos", "emby", "jellyfin", "plex", "iptv"),
+            listOf("local", "strm", "fnos", "emby", "jellyfin", "plex", "iptv"),
             SourceKindCatalog.entries.map { it.id },
         )
         assertEquals(
-            listOf("本地文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV"),
+            listOf("本地文件夹", "STRM 文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV"),
             SourceKindCatalog.entries.map { it.label },
         )
     }
@@ -25,7 +25,7 @@ class SourceKindCatalogTest {
             SourceKindGroup.entries.map { it.title },
         )
         assertEquals(
-            listOf("local"),
+            listOf("local", "strm"),
             SourceKindCatalog.entries(SourceKindGroup.Storage).map { it.id },
         )
         assertEquals(

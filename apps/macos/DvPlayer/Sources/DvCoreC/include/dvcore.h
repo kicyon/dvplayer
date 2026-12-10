@@ -98,3 +98,9 @@ void dv_set_client_info(const char *device, const char *version);
 void dv_string_free(char *text);
 
 #endif
+
+/* —— 手动刮削 / WebDAV 选择性同步 —— */
+char *dv_scrape_run(const char *payload);
+char *dv_scrape_sync(const char *payload);
+char *dv_progress_sync(const char *payload);
+char *dv_sync_call(const char *op, const char *payload);

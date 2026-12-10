@@ -838,7 +838,7 @@ final class AppState: ObservableObject {
     func saveSource(_ incoming: SourceConfig, collage: LibraryCollageOptions? = nil) async {
         var config = incoming
         // 本地 / 文件协议源一定要有 data_dir，否则进度只活在内存里。
-        if (config.kind == "local" || MountSources.isMount(config.kind)),
+        if (config.kind == "local" || config.kind == "strm" || MountSources.isMount(config.kind)),
            (config.dataDir ?? "").isEmpty {
             config.dataDir = AppSettings.directory.path
         }

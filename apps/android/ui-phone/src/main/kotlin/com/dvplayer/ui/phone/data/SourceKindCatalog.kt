@@ -24,6 +24,7 @@ data class SourceKindEntry(
 object SourceKindCatalog {
     val entries: List<SourceKindEntry> = listOf(
         SourceKindEntry(id = "local", label = "本地文件夹", group = SourceKindGroup.Storage),
+        SourceKindEntry(id = "strm", label = "STRM 文件夹", group = SourceKindGroup.Storage),
         SourceKindEntry(id = "fnos", label = "飞牛影视", group = SourceKindGroup.Media),
         SourceKindEntry(id = "emby", label = "Emby", group = SourceKindGroup.Media),
         SourceKindEntry(id = "jellyfin", label = "Jellyfin", group = SourceKindGroup.Media),

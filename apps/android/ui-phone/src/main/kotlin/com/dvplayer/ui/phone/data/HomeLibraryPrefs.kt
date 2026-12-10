@@ -104,6 +104,12 @@ class HomeLibraryPrefs(context: Context) {
     var revision by mutableIntStateOf(0)
         private set
 
+    /** 同步应用时整段替换。 */
+    fun replace(sourceId: String, entries: List<HomeLibraryEntry>) {
+        prefs.edit().putString(KEY_HOME + sourceId, HomeLibraryStore.encode(entries)).apply()
+        revision += 1
+    }
+
     fun entries(sourceId: String): List<HomeLibraryEntry> =
         HomeLibraryStore.decode(prefs.getString(KEY_HOME + sourceId, null))
 

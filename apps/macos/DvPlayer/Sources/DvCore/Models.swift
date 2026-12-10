@@ -29,11 +29,17 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
     /// 线路的自定义显示名，键是配置里原样的 URL。缺省 = 用核心的默认名
     /// （单线路「主线路」，多线路「线路 N」）。
     public var lineNames: [String: String]?
+    /// STRM 库是否允许联网刮削（TMDB）。默认关；只影响手动刮削。
+    public var onlineScrape: Bool?
+
+    /// 是否是一个「文件夹型」源（本地 / STRM）。
+    public var isFolderKind: Bool { kind == "local" || kind == "strm" }
 
     public init(id: String = UUID().uuidString, name: String, kind: String = "fnos",
                 base: String, username: String = "", password: String = "",
                 dataDir: String? = nil, paths: [String]? = nil, proxy: String? = nil,
-                lines: [String]? = nil, lineNames: [String: String]? = nil) {
+                lines: [String]? = nil, lineNames: [String: String]? = nil,
+                onlineScrape: Bool? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -45,6 +51,7 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
         self.proxy = proxy
         self.lines = lines
         self.lineNames = lineNames
+        self.onlineScrape = onlineScrape
     }
 
     /// 所有线路：当前地址在前，其余按保存顺序，去空去重。
