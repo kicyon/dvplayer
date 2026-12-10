@@ -364,6 +364,10 @@ struct SourcesPage: View {
 
     /// 卡片副标题（当前线路别名）和库统计：先读缓存立即显示，再在后台刷新。
     /// 统计接口拿不到就保持空，不画 0 占位。
+    ///
+    /// `.task(id: cardDataKey)` 换 key 只取消旧 task，不会打断它已挂起的 await；
+    /// 旧 task 恢复后如果继续写，会把新 task 刚写的数据用旧快照盖掉，还可能对
+    /// 已删除的源发统计请求。所以每个 await 之后、写入之前都查一次取消。
     @MainActor
     private func loadCardData() async {
         let configs = state.settings.sources
@@ -374,11 +378,14 @@ struct SourcesPage: View {
         for config in configs {
             if Self.httpKinds.contains(config.kind) {
                 let lines = await state.inspectLines(config)
+                if Task.isCancelled { return }
                 if let current = lines.first(where: { $0.current }) {
                     lineNames[config.id] = current.name
                 }
             }
-            if let cached = await state.cachedSourceCounts(config) {
+            let cached = await state.cachedSourceCounts(config)
+            if Task.isCancelled { return }
+            if let cached {
                 sourceCounts[config.id] = cached
             }
         }
@@ -386,6 +393,9 @@ struct SourcesPage: View {
         // 一轮建连还没结束就别统计：每连上一个源都会触发这里，等全部落定再拉，
         // 避免同一次启动对服务器打十几轮请求。
         guard !state.connecting, state.pendingConnections.isEmpty else { return }
+        // 源列表一变（增删 / 改地址）cardDataKey 就变、本 task 被取消：
+        // 别再对可能已删除的源发起统计请求，结果也不该回写。
+        guard !Task.isCancelled else { return }
         await withTaskGroup(of: (String, SourceCounts?).self) { group in
             for config in configs
             where Self.httpKinds.contains(config.kind)
@@ -396,6 +406,7 @@ struct SourcesPage: View {
                 }
             }
             for await (id, counts) in group {
+                if Task.isCancelled { break }
                 if let counts {
                     sourceCounts[id] = counts
                 }

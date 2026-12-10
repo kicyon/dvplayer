@@ -120,8 +120,13 @@ fun SourceListScreen(
     var lineNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var sourceCounts by remember { mutableStateOf<Map<String, SourceCounts>>(emptyMap()) }
     val connectedKey = repo.connections.filterValues { it.ok }.keys.sorted().joinToString(",")
+    // lineNames 也要进 key：只改别名时 id / kind / base / lines 都不变，
+    // 不拼进去的话卡片会一直滞留旧别名。按 key 排序保证同一状态拼出同一个串。
     val cardDataKey = repo.configs.joinToString("|") {
-        "${it.id}:${it.kind}:${it.base}:${it.lines.joinToString(",")}"
+        val names = it.lineNames.entries
+            .sortedBy { entry -> entry.key }
+            .joinToString(",") { entry -> "${entry.key}=${entry.value}" }
+        "${it.id}:${it.kind}:${it.base}:${it.lines.joinToString(",")}:$names"
     } + "#" + connectedKey + "#" + repo.connecting + "#" + repo.reconnecting.size
 
     LaunchedEffect(cardDataKey) {

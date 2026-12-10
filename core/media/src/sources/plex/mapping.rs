@@ -61,7 +61,9 @@ impl PlexSource {
                 .ok()
                 .and_then(|value| {
                     let container = container(&value).ok()?;
-                    container["totalSize"].as_u64()
+                    // Plex 个别版本把 totalSize 回成字符串：用 number() 容错，
+                    // 和同文件分页校验读 totalSize 的口径一致（别静默跳过导致统计偏低）。
+                    number(&container["totalSize"])
                 });
             let Some(total) = total else { continue };
             if category == "movie" {

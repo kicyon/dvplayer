@@ -241,3 +241,19 @@ fn playback_uses_item_title_and_codecs_instead_of_source_name_and_container() {
     assert_eq!(played.overview.as_deref(), Some("A plot"));
     assert!(!played.url.contains(TOKEN));
 }
+
+#[test]
+fn counts_accept_string_total_size() {
+    let pms = Pms::start();
+    pms.set("/library/sections", 200, json!({"MediaContainer":{"Directory":[
+        {"type":"movie","key":"1","title":"Movies"},
+        {"type":"show","key":"2","title":"Shows"},
+    ]}}));
+    // Plex 个别版本把 totalSize 回成字符串：number() 要回退解析，
+    // 不能像 as_u64() 那样静默跳过导致统计偏低。
+    pms.set("/library/sections/1/all", 200, json!({"MediaContainer":{"totalSize":"42"}}));
+    pms.set("/library/sections/2/all", 200, json!({"MediaContainer":{"totalSize":7}}));
+    let counts = mapping::create(&pms.config()).counts().unwrap();
+    assert_eq!(counts.movies, Some(42));
+    assert_eq!(counts.series, Some(7));
+}

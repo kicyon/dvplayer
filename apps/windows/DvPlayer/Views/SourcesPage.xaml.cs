@@ -1018,7 +1018,18 @@ public partial class SourcesPage : Page
             {
                 return;
             }
-            _stats = cached;
+            // 只剔除已删除的源；拉取失败（没有缓存）的源保留上次成功值，
+            // 和 macOS / Android 的「按存活 id 过滤 + 增量更新」对齐，
+            // 避免一次统计失败把整行数字抹掉、下次刷新又跳出来。
+            var live = sources.Select(source => source.Id).ToHashSet();
+            foreach (var id in _stats.Keys.Where(id => !live.Contains(id)).ToList())
+            {
+                _stats.Remove(id);
+            }
+            foreach (var (id, counts) in cached)
+            {
+                _stats[id] = counts;
+            }
             _lineNames = names;
             RefreshSources();
         });
