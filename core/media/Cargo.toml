@@ -49,6 +49,19 @@ time = { version = "0.3", features = ["parsing"] }
 zeroize = "1"
 # 115 网盘取链的 m115 封包是 1024-bit RSA 公钥模幂；纯 Rust，不引 OpenSSL。
 num-bigint = "0.4"
+
+# —— WebDAV 配置同步（core/media/src/sync） ——
+# 口令派生：Argon2id（MIT OR Apache-2.0）。
+argon2 = "0.6.0"
+# 整包 AEAD：XChaCha20-Poly1305，24 字节随机 nonce（Apache-2.0 OR MIT）。
+chacha20poly1305 = "0.11.0"
+# 子密钥派生：HKDF-SHA256（MIT OR Apache-2.0）。
+hkdf = "0.12"
+# PROPFIND 207 解析；只按 local name 匹配，不解析 DTD/外部实体（MIT）。
+quick-xml = "0.42.0"
+# 口令 NFC 归一化，避免 macOS 组合字符与其它端不一致
+# （(MIT OR Apache-2.0) AND Unicode-3.0）。
+unicode-normalization = "0.1.26"
 # 连接测试的临时目录。
 [dev-dependencies]
 tempfile = "3"

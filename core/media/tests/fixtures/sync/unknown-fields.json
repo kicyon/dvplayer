@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "sections": {
+    "libraryCovers": {
+      "kind": "map",
+      "rev": {"t": 1765330001000, "c": 0, "d": "11111111"},
+      "items": [
+        {
+          "id": "A1B2C3D4-0000-4000-8000-000000000001",
+          "rev": {"t": 1765330001000, "c": 0, "d": "11111111"},
+          "data": {"enabled": true, "style": "cinemaGallery"}
+        }
+      ]
+    },
+    "sources": {
+      "kind": "list",
+      "rev": {"t": 1765330001000, "c": 0, "d": "11111111"},
+      "items": [
+        {
+          "id": "A1B2C3D4-0000-4000-8000-000000000001",
+          "rev": {"t": 1765330001000, "c": 0, "d": "11111111"},
+          "data": {
+            "name": "客厅 Emby",
+            "kind": "emby",
+            "base": "https://emby.example.com:8920",
+            "lineNames": {"https://emby.example.com:8920": "主线路"},
+            "futureKey": {"nested": [1, 2, 3]}
+          }
+        }
+      ]
+    },
+    "futureSection": {
+      "kind": "value",
+      "rev": {"t": 1765330001000, "c": 0, "d": "11111111"},
+      "data": {"newThing": true}
+    }
+  }
+}
