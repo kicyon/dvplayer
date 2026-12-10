@@ -31,8 +31,8 @@ public struct CloudLoginStart: Decodable, Sendable {
     public let hint: String
     public let pollAfterMs: Int
     public let expiresInMs: Int
-    public let app: String
-    public let appLabel: String
+    public let app: String?
+    public let appLabel: String?
     public let apps: [CloudLoginApp]
     public let account: CloudAccount?
     public let credential: String?

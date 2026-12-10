@@ -176,7 +176,7 @@ struct CloudLoginPanel: View {
                 switch result {
                 case .success(let start):
                     apps = start.apps
-                    if !start.app.isEmpty { self.app = start.app }
+                    if let app = start.app, !app.isEmpty { self.app = app }
                     if start.isAuthorized {
                         accept(start.credential, account: start.account)
                     } else {
