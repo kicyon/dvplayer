@@ -74,13 +74,13 @@ final class AppState: ObservableObject {
 
     /// 沉浸页（详情 / 推荐详情）正文与返回钮的左缘。
     ///
-    /// 详情压在首页 / 每日推荐上面时，全局顶栏还在，左上角胶囊属于顶栏，
-    /// 正文从顶栏下面开始——和普通页面一样用 `contentLeading`（40）。
+    /// 没有详情打开时全局顶栏还在，左上角胶囊属于顶栏，正文从顶栏下面
+    /// 开始——和普通页面一样用 `contentLeading`（40）。
     /// 详情接管顶栏时（`topBarVisible == false`：全局 `detailItemId` 路由，
-    /// 或首页本地 `homeDetailId` 路由），☰ 胶囊落到页面顶部、正好压在
-    /// 返回钮的位置，得让到 `contentLeadingTop`。
+    /// 或首页本地 `homeDetailId`、每日推荐本地 `dailyDetailItem` 路由），
+    /// ☰ 胶囊落到页面顶部、正好压在返回钮的位置，得让到 `contentLeadingTop`。
     var immersiveLeading: CGFloat {
-        (detailItemId == nil && homeDetailId == nil)
+        (detailItemId == nil && homeDetailId == nil && dailyDetailItem == nil)
             ? contentLeading
             : contentLeadingTop
     }
@@ -108,12 +108,14 @@ final class AppState: ObservableObject {
 
     @Published var page: Page = AppState.initialPage() {
         // 侧栏换页时收起详情，避免「搜索 → 详情 → 点记录」还停在详情上。
-        // 首页本地详情（homeDetailId）也一起收：它的存储不在页面里，
-        // 页面销毁不会替它清，留着会让新页面的顶栏一直藏着。
+        // 首页 / 每日推荐的本地详情（homeDetailId / dailyDetailItem）也一起收：
+        // 它们的存储不在页面里，页面销毁不会替它们清，留着会让新页面的
+        // 顶栏一直藏着。
         didSet {
             if page != oldValue {
                 detailItemId = nil
                 homeDetailId = nil
+                dailyDetailItem = nil
             }
         }
     }
@@ -162,6 +164,17 @@ final class AppState: ObservableObject {
     /// 否则首页进详情时顶栏不隐藏，源胶囊（与返回钮同一条 leading）
     /// 会盖住返回钮。换页时与 `detailItemId` 一起清空。
     @Published var homeDetailId: String?
+
+    /// 每日推荐（DailyPage）里打开的资料页条目（nil = 没开）。
+    ///
+    /// 资料页叠在推荐列表上面（保住分栏 / 滚动状态），不走全局
+    /// `detailItemId` 路由；外壳的顶栏显隐 / 沉浸左缘靠它判定，页面必须
+    /// 把打开状态记在这里——否则进资料页时顶栏不隐藏，顶栏一藏 52px
+    /// 让位也没了，返回钮会撞上左上角 ☰ 胶囊。存整个条目而不是 id：
+    /// 资料页要拿它铺首屏、做订阅对象，只存 id 还得回列表反查，
+    /// 列表一刷新就查无此项。换页时与 `detailItemId` / `homeDetailId`
+    /// 一起清空。
+    @Published var dailyDetailItem: DailyItem?
 
     func openDetail(_ itemId: String) {
         detailItemId = itemId

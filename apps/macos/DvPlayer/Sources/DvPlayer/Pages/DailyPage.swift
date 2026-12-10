@@ -8,8 +8,8 @@ struct DailyPage: View {
     @EnvironmentObject private var state: AppState
     @ObservedObject private var store = DailyStore.shared
 
-    /// 媒体源里没有的条目：点开后盖在列表上的资料页。
-    @State private var detailItem: DailyItem?
+    // 要打开的资料页（媒体源里没有的条目）存 AppState.dailyDetailItem
+    // （读写走 setDetail），外壳的顶栏显隐 / 沉浸左缘靠它判定。
 
     /// 分栏和手机端「发现」页同一套：热门电影 / 热门剧集 / 动漫 / 番剧 / 即将上映。
     @State private var tab: DailySection = .hotMovie
@@ -34,18 +34,18 @@ struct DailyPage: View {
     var body: some View {
         ZStack {
             list
-                .allowsHitTesting(detailItem == nil)
+                .allowsHitTesting(state.dailyDetailItem == nil)
 
-            if let detailItem {
+            if let item = state.dailyDetailItem {
                 // 换条目时整页重建：上一部的简介 / 演职人员不残留。
-                DailyDetailPage(item: detailItem,
-                                onBack: { self.detailItem = nil })
-                    .id(detailItem.id)
+                DailyDetailPage(item: item,
+                                onBack: { self.setDetail(nil) })
+                    .id(item.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.16), value: detailItem?.id)
+        .animation(.easeOut(duration: 0.16), value: state.dailyDetailItem?.id)
     }
 
     private var list: some View {
@@ -98,7 +98,7 @@ struct DailyPage: View {
             if let hit = store.items.first(where: {
                 $0.title.contains(wanted) && $0.matchedItemId == nil
             }) {
-                detailItem = hit
+                setDetail(hit)
                 return
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -256,6 +256,12 @@ struct DailyPage: View {
         }
     }
 
+    /// 资料页开 / 关的唯一出入口：写 AppState.dailyDetailItem（外壳的
+    /// topBarVisible / immersiveLeading 靠它判定），单一存储不会漂移。
+    private func setDetail(_ item: DailyItem?) {
+        state.dailyDetailItem = item
+    }
+
     private func activate(_ item: DailyItem) {
         // 媒体源里有：直接进详情。
         if let id = item.matchedItemId {
@@ -264,7 +270,7 @@ struct DailyPage: View {
         }
 
         // 媒体源里没有：先看豆瓣 / TMDB 的资料，订阅放进资料页里。
-        detailItem = item
+        setDetail(item)
     }
 }
 

@@ -89,10 +89,13 @@ struct ShellView: View {
     }
 
     /// 详情页自带全套浮层控制（返回 / 片名），不再压一条全局顶栏。
-    /// 首页本地详情（`homeDetailId`）叠在页面内部，顶栏同样要藏：
-    /// 否则源胶囊（与返回钮同一条 leading）会盖住返回钮。
+    /// 首页本地详情（`homeDetailId`）与每日推荐资料页（`dailyDetailItem`）
+    /// 叠在页面内部，外壳不知情时顶栏该藏没藏：首页还会被源胶囊
+    /// （与返回钮同一条 leading）盖住返回钮。每日推荐藏顶栏后 52px
+    /// 让位随之消失，返回钮改由 `immersiveLeading` 躲 ☰ 胶囊。
     private var topBarVisible: Bool {
         state.detailItemId == nil && state.homeDetailId == nil
+            && state.dailyDetailItem == nil
     }
 
     @ViewBuilder
