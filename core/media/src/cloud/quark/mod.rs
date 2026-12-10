@@ -42,6 +42,7 @@ use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{ACCEPT, COOKIE, LOCATION, ORIGIN, REFERER, USER_AGENT};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
+use zeroize::Zeroizing;
 
 use super::{
     default_limiter, drain_bounded, json_bool, json_i64, json_str, json_u64, network_error,
@@ -276,7 +277,7 @@ impl Quark {
         } else {
             None
         };
-        let response = self.send(cookie.as_deref(), || {
+        let response = self.send(cookie.as_deref().map(String::as_str), || {
             let mut request = self.http.api.request(method.clone(), url);
             if !query.is_empty() {
                 request = request.query(query);
@@ -440,12 +441,14 @@ impl Quark {
         changed
     }
 
-    pub(crate) fn cookie_snapshot(&self) -> CloudResult<String> {
+    /// Cookie 明文快照。评审 #13：返回 `Zeroizing` 包装，Drop 时
+    /// 清零——调用方只用于构造请求头，不让明文副本驻留。
+    pub(crate) fn cookie_snapshot(&self) -> CloudResult<Zeroizing<String>> {
         let state = lock_mutex(&self.credential);
         state
             .credential
             .as_ref()
-            .map(Credential::cookie_header)
+            .map(|credential| Zeroizing::new(credential.cookie_header()))
             .ok_or_else(CloudError::needs_auth)
     }
 
