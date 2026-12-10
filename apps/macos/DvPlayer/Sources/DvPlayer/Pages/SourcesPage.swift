@@ -466,7 +466,8 @@ struct SourcesPage: View {
             .help("重新连接全部")
 
             if !isEditing {
-                Button("添加") { state.addPickerOpen = true }
+                // 服务器页只加网盘 / NAS 与媒体服务器；直播去直播页加。
+                Button("添加") { state.openAddPicker([.storage, .media]) }
                     .buttonStyle(PrimaryButtonStyle())
             }
         }
@@ -483,7 +484,7 @@ struct SourcesPage: View {
             Text("支持飞牛影视、Emby、Jellyfin、Plex 与 SMB / NFS / WebDAV")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Theme.faint)
-            Button("添加") { state.addPickerOpen = true }
+            Button("添加") { state.openAddPicker([.storage, .media]) }
                 .buttonStyle(PrimaryButtonStyle())
                 .padding(.top, 6)
         }
