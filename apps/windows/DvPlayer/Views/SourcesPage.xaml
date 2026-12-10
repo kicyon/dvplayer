@@ -120,8 +120,8 @@
                 Click="OnReconnectClick" ToolTip="重新连接全部">
           <TextBlock Text="&#xE72C;" FontFamily="{StaticResource IconFont}" FontSize="14" />
         </Button>
-        <Button Content="添加服务器" Style="{StaticResource AccentButton}"
-                Click="OnAddToggleClick" Margin="8,0,0,0" Padding="14,7" FontSize="13.5" />
+        <Button Content="添加" Style="{StaticResource AccentButton}"
+                Click="OnAddPickClick" Margin="8,0,0,0" Padding="14,7" FontSize="13.5" />
       </StackPanel>
     </Grid>
 
@@ -168,7 +168,7 @@
         <StackPanel x:Name="EmptyState" Margin="0,60,0,0" Visibility="Collapsed">
           <TextBlock Text="&#xE774;" Style="{StaticResource EmptyIcon}" />
           <TextBlock Text="还没有服务器" Style="{StaticResource EmptyText}" />
-          <TextBlock Text="支持飞牛影视、Emby 与 Jellyfin" Style="{StaticResource EmptyText}"
+          <TextBlock Text="支持飞牛影视、Emby、Jellyfin 与 Plex" Style="{StaticResource EmptyText}"
                      FontSize="12.5" Margin="0,6,0,0" Foreground="{DynamicResource FaintBrush}" />
         </StackPanel>
 
@@ -180,51 +180,6 @@
             <TextBlock x:Name="FormHint" Text="飞牛影视用账号密码登录。"
                        Style="{StaticResource Caption}" Margin="0,5,0,0" TextWrapping="Wrap" />
 
-            <TextBlock Text="类型" Style="{StaticResource FieldLabel}" />
-            <!-- 媒体服务器和文件协议分两行：七个分段按钮挤一行会截字 -->
-            <Border x:Name="KindSegmentGroup" Style="{StaticResource SegmentGroup}" HorizontalAlignment="Left"
-                    Background="{DynamicResource SurfaceHoverBrush}">
-              <StackPanel>
-                <StackPanel Orientation="Horizontal">
-                  <RadioButton x:Name="KindFnos" Content="飞牛影视" GroupName="Kind"
-                               Checked="OnKindChanged"
-                               Style="{StaticResource SegmentItem}" IsChecked="True" />
-                  <RadioButton x:Name="KindEmby" Content="Emby" GroupName="Kind" Checked="OnKindChanged"
-                               Style="{StaticResource SegmentItem}" Margin="2,0,0,0" />
-                  <RadioButton x:Name="KindJellyfin" Content="Jellyfin" GroupName="Kind" Checked="OnKindChanged"
-                               Style="{StaticResource SegmentItem}" Margin="2,0,0,0" />
-                  <RadioButton x:Name="KindPlex" Content="Plex" GroupName="Kind" Checked="OnKindChanged"
-                               Style="{StaticResource SegmentItem}" Margin="2,0,0,0" />
-                  <RadioButton x:Name="KindLocal" Content="本地文件夹" GroupName="Kind"
-                               Style="{StaticResource SegmentItem}" Margin="2,0,0,0"
-                               Checked="OnKindChanged" />
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-                  <RadioButton x:Name="KindSmb" Content="SMB" GroupName="Kind"
-                               Checked="OnKindChanged"
-                               Style="{StaticResource SegmentItem}" />
-                  <RadioButton x:Name="KindNfs" Content="NFS" GroupName="Kind"
-                               Checked="OnKindChanged"
-                               Style="{StaticResource SegmentItem}" Margin="2,0,0,0" />
-                  <RadioButton x:Name="KindWebdav" Content="WebDAV" GroupName="Kind"
-                               Checked="OnKindChanged"
-                               Style="{StaticResource SegmentItem}" Margin="2,0,0,0" />
-                </StackPanel>
-              </StackPanel>
-            </Border>
-
-            <!-- 编辑已有源：类型只读，和卡片用同一套图标 + 中文名 -->
-            <Border x:Name="KindLocked" Style="{StaticResource SegmentGroup}" HorizontalAlignment="Left"
-                    Background="{DynamicResource SurfaceHoverBrush}" Padding="9,5"
-                    Visibility="Collapsed">
-              <StackPanel Orientation="Horizontal">
-                <Image x:Name="KindLockedIcon" Width="18" Height="18" />
-                <TextBlock x:Name="KindLockedLabel" Margin="7,0,0,0" VerticalAlignment="Center"
-                           FontSize="12.5" Foreground="{DynamicResource TextBrush}" />
-                <TextBlock Text="类型不可修改" Margin="12,0,0,0" VerticalAlignment="Center"
-                           FontSize="11.5" Foreground="{DynamicResource FaintBrush}" />
-              </StackPanel>
-            </Border>
 
             <TextBlock Text="名称" Style="{StaticResource FieldLabel}" />
             <!-- 留空就用服务器自己的名字（Emby / Jellyfin 从 /System/Info/Public 读）；
@@ -365,7 +320,7 @@
             <StackPanel Orientation="Horizontal" Margin="0,20,0,0">
               <Button x:Name="AddSubmitButton" Content="添加并连接" Click="OnAddClick"
                       Style="{StaticResource AccentButton}" />
-              <Button Content="取消" Click="OnAddToggleClick" Margin="10,0,0,0"
+              <Button Content="取消" Click="OnCancelAddClick" Margin="10,0,0,0"
                       Style="{StaticResource GhostButton}" />
             </StackPanel>
 

@@ -205,7 +205,7 @@ fun SettingsScreen(
                 ) {
                     IconBox(DvGlyph.Plus)
                     Spacer(Modifier.width(9.dp))
-                    Text("添加媒体源", style = DvType.Caption, color = p.accentInk)
+                    Text("添加", style = DvType.Caption, color = p.accentInk)
                 }
             }
         }

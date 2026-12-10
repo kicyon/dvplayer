@@ -6,6 +6,7 @@ using System.Text.Json;
 using DvPlayer.Player;
 using DvPlayer.Services;
 using System.Text;
+using DvPlayer.Views;
 
 var tests = new (string Name, Action Run)[]
 {
@@ -338,6 +339,40 @@ var tests = new (string Name, Action Run)[]
         var switched = restored.WithActiveLine("https://media.example.com");
         Require(switched.Base == "https://media.example.com");
         Require(switched.LineNames!["https://media.example.com"] == "公网");
+    }),
+    ("add source kinds keep three-end order and copy", () =>
+    {
+        Require(SourceKindCatalog.Entries.Select(entry => entry.Id)
+            .SequenceEqual(new[] { "local", "fnos", "emby", "jellyfin", "plex", "iptv" }));
+        Require(SourceKindCatalog.Entries.Select(entry => entry.Label)
+            .SequenceEqual(new[] { "本地文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV" }));
+    }),
+    ("add source groups hide unimplemented kinds", () =>
+    {
+        Require(SourceKindCatalog.Groups().Select(group => SourceKindCatalog.GroupTitle(group.Group))
+            .SequenceEqual(new[] { "网盘与 NAS", "媒体服务器", "直播" }));
+        Require(SourceKindCatalog.Groups()[0].Entries.Select(entry => entry.Id)
+            .SequenceEqual(new[] { "local" }));
+        Require(SourceKindCatalog.Groups()[1].Entries.Select(entry => entry.Id)
+            .SequenceEqual(new[] { "fnos", "emby", "jellyfin", "plex" }));
+        Require(SourceKindCatalog.Groups()[2].Entries.Select(entry => entry.Id)
+            .SequenceEqual(new[] { "iptv" }));
+        foreach (var kind in new[] { "115", "quark", "webdav", "smb", "nfs", "sftp" })
+            Require(SourceKindCatalog.Entry(kind) is null);
+    }),
+    ("add source aliases fall back to fnos", () =>
+    {
+        Require(SourceKindCatalog.Normalize("feiniu") == "fnos");
+        Require(SourceKindCatalog.Normalize("FNOS") == "fnos");
+        Require(SourceKindCatalog.Normalize("future") == "fnos");
+        Require(SourceKindCatalog.Entry("future") is null);
+    }),
+    ("editing keeps the original source kind", () =>
+    {
+        Require(SourceKindCatalog.FormKind("emby", "local") == "emby");
+        Require(SourceKindCatalog.FormKind("feiniu", "fnos") == "feiniu");
+        Require(SourceKindCatalog.FormKind(null, "plex") == "plex");
+        Require(SourceKindCatalog.FormKind(null, "future") == "fnos");
     }),
     ("source counts use plain integers without grouping", () =>
     {

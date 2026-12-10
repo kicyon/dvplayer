@@ -2,6 +2,12 @@ import Foundation
 import SwiftUI
 import DvCore
 
+/// 一次「添加」：弹框选完类型后，由对应页面消费并展开表单。
+struct AddSourceRequest: Identifiable {
+    let id = UUID()
+    let kind: String
+}
+
 /// 进程级状态：配置、连接、当前页。正式项目会用依赖注入，这里先保持简单。
 @MainActor
 final class AppState: ObservableObject {
@@ -118,6 +124,20 @@ final class AppState: ObservableObject {
                 dailyDetailItem = nil
             }
         }
+    }
+
+    /// 「添加」弹框是否打开。服务器页和直播页的添加入口都走它。
+    @Published var addPickerOpen = false
+
+    /// 弹框选完类型后的待办：对应页面出现时直接展开自己的表单。
+    @Published var addRequest: AddSourceRequest?
+
+    /// 在弹框里选了一个类型：先切到能承载它的页面，再让那个页面打开表单。
+    func requestAdd(kind: String) {
+        let normalized = SourceKindCatalog.normalize(kind)
+        addPickerOpen = false
+        addRequest = AddSourceRequest(kind: normalized)
+        page = normalized == "iptv" ? .iptv : .sources
     }
 
     init() {
@@ -365,6 +385,11 @@ final class AppState: ObservableObject {
 
     /// 启动时查一次；失败 / 没发布就当作没有更新（不弹错）。
     private func refreshUpdateAvailability() async {
+        // 截图巡检：`DVPLAYER_NO_UPDATE=1` 跳过联网检查，避免更新卡片盖住要截的弹框。
+        if ProcessInfo.processInfo.environment["DVPLAYER_NO_UPDATE"] == "1" {
+            return
+        }
+
         // 截图巡检：`DVPLAYER_FAKE_UPDATE=9.9.9` 直接把侧栏提示点亮，不依赖线上
         // 是否真有新版本（查更新要连 GitHub，截图机经常连不上）。
         if let fake = ProcessInfo.processInfo.environment["DVPLAYER_FAKE_UPDATE"],

@@ -14,5 +14,6 @@
     <Compile Include="../DvPlayer/Services/HeroResumeMatch.cs" Link="HeroResumeMatch.cs" />
     <Compile Include="../DvPlayer/Services/SourceTypeLock.cs" Link="SourceTypeLock.cs" />
     <Compile Include="../DvPlayer/Services/MediaCore.cs" Link="MediaCore.cs" />
+    <Compile Include="../DvPlayer/Views/SourceKindCatalog.cs" Link="SourceKindCatalog.cs" />
   </ItemGroup>
 </Project>

@@ -63,6 +63,20 @@ struct ShellView: View {
                                   })
             }
         }
+        // 统一「添加」弹框：服务器页 / 直播页的入口都只负责把它打开。
+        .overlay {
+            if state.addPickerOpen {
+                AddSourcePicker(onPick: { state.requestAdd(kind: $0) },
+                                onCancel: { state.addPickerOpen = false })
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: state.addPickerOpen)
+        // 截图巡检：`DVPLAYER_ADD_PICKER=1` 启动就打开添加弹框。
+        .task {
+            if ProcessInfo.processInfo.environment["DVPLAYER_ADD_PICKER"] == "1" {
+                state.addPickerOpen = true
+            }
+        }
         // 启动检测到新版本：盖在整窗上的更新卡片，可直接更新或自己去下载。
         .overlay {
             if let update = state.updatePrompt {

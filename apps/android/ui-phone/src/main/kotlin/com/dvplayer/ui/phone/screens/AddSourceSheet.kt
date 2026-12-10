@@ -16,8 +16,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -77,23 +75,15 @@ import com.dvplayer.design.pressScale
 import com.dvplayer.ui.phone.data.SourceAddress
 import com.dvplayer.ui.phone.data.LibraryCollageOptions
 import com.dvplayer.ui.phone.data.LibraryCollageStyle
+import com.dvplayer.ui.phone.data.SourceKindCatalog
 import com.dvplayer.ui.phone.data.lockedSourceKind
 import com.dvplayer.ui.phone.data.sourceKindLabel
 import com.dvplayer.ui.phone.ui.DvPill
-import com.dvplayer.ui.phone.ui.SourceIcon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
-
-private val SourceKinds = listOf(
-    "emby" to "Emby",
-    "jellyfin" to "Jellyfin",
-    "plex" to "Plex",
-    "fnos" to "FnOS",
-    "local" to "本地目录",
-)
 
 /**
  * 添加 / 编辑媒体源的底部抽屉。
@@ -109,20 +99,31 @@ private val SourceKinds = listOf(
  * 核心的 emby 适配器从配置里读。SMB / WebDAV 的凭据才走 Keystore 加密的
  * `CredentialStore`。改这条要动 Rust 侧，不在这一批。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AddSourceSheet(
     onDismiss: () -> Unit,
     onConfirm: (SourceConfig, LibraryCollageOptions) -> Unit,
     initial: SourceConfig? = null,
+    /** 新增时「添加」弹框选中的类型；编辑时以 [initial] 为准。 */
+    presetKind: String? = null,
     initialCollage: LibraryCollageOptions = LibraryCollageOptions(),
 ) {
     val p = DvTheme.palette
     val editing = initial != null
     // 旧配置里飞牛可能写成 `feiniu`，抽屉里统一归到 `fnos` 这一档。
-    val initialKind = initial?.kind?.let { if (it.equals("feiniu", true)) "fnos" else it.lowercase() }
-    var kind by remember { mutableStateOf(initialKind ?: "emby") }
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
+    // 新增类型由「添加」弹框选定，表单里不再切类型。
+    val startingKind = if (initial != null) {
+        initial.kind.let { if (it.equals("feiniu", true)) "fnos" else it.lowercase() }
+    } else {
+        SourceKindCatalog.normalize(presetKind ?: "emby")
+    }
+    var kind by remember { mutableStateOf(startingKind) }
+    var name by remember {
+        mutableStateOf(
+            initial?.name
+                ?: if (startingKind == "local") sourceKindLabel(startingKind) else "",
+        )
+    }
     // 地址拆成「协议 / 主机 / 端口」三栏：手机上敲 `http://` 很费劲，而且从
     // 别处复制来的地址通常已经带了协议，粘进主机栏也能自动拆开。
     val initialParts = remember { SourceAddress.parse(initial?.base.orEmpty()) }
@@ -177,15 +178,6 @@ fun AddSourceSheet(
             plexSession?.let { session ->
                 GlobalScope.launch(Dispatchers.IO) { PlexLogin.cancel(session) }
             }
-        }
-    }
-
-    // 编辑一个不在四档里的源（SMB / NFS 之类）时，把当前种类也列出来，别把选中态弄丢。
-    val kinds = remember(initialKind) {
-        if (initialKind != null && SourceKinds.none { it.first == initialKind }) {
-            SourceKinds + (initialKind to sourceKindLabel(initialKind))
-        } else {
-            SourceKinds
         }
     }
 
@@ -303,8 +295,13 @@ fun AddSourceSheet(
 
     fun submit() {
         if (!canSubmit) return
+        // 编辑已有源时类型锁定：沿用原类型（含 feiniu 旧别名），只有新增才用
+        // 弹框里选的类型。#26 的规则，和 PhoneRepository 保存前的兜底同一份。
+        val savedKind = lockedSourceKind(initial, kind)
+        val savedLocal = savedKind == "local"
+        val savedPlex = savedKind == "plex"
         // 本地源先把目录清单理干净：去空白、去重，第一个当 base。
-        val dirs = if (isLocal) {
+        val dirs = if (savedLocal) {
             (listOf(base) + moreDirs).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         } else {
             emptyList()
@@ -313,8 +310,7 @@ fun AddSourceSheet(
             SourceConfig(
                 id = initial?.id ?: "s-" + UUID.randomUUID().toString().take(8),
                 name = name.trim(),
-                // 编辑已有源时类型锁定：保存沿用原类型（界面已只读，这里再兜一层）。
-                kind = lockedSourceKind(initial, kind),
+                kind = savedKind,
                 base = dirs.firstOrNull() ?: base.trim(),
                 // 单目录只写 base（paths 为空），多目录才把全部路径存下来。
                 paths = if (dirs.size > 1) dirs else emptyList(),
@@ -325,19 +321,19 @@ fun AddSourceSheet(
                 proxy = proxy.trim(),
                 allowSelfSigned = allowSelfSigned,
                 // 备用线路也统一拼成完整 URL，去掉空行、和主线路重复的。
-                lines = if (isLocal) {
+                lines = if (savedLocal) {
                     emptyList()
                 } else {
-                    val fallback = if (editing) null else SourceAddress.defaultPort(kind)
+                    val fallback = if (editing) null else SourceAddress.defaultPort(savedKind)
                     extraLines.map { it.toUrl(fallback) }
                         .filter { it.isNotBlank() && it != base.trim() }
                         .distinct()
                 },
                 // 别名以 URL 为键：切线路 / 自动换线不会让名字错位。
                 // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名。
-                lineNames = if (isLocal) {
+                lineNames = if (savedLocal) {
                     emptyMap()
-                } else if (isPlex) {
+                } else if (savedPlex) {
                     initial?.lineNames.orEmpty()
                 } else {
                     buildMap {
@@ -346,7 +342,7 @@ fun AddSourceSheet(
                         if (primary.isNotEmpty() && primaryName.isNotEmpty()) {
                             put(primary, primaryName)
                         }
-                        val fallback = if (editing) null else SourceAddress.defaultPort(kind)
+                        val fallback = if (editing) null else SourceAddress.defaultPort(savedKind)
                         extraLines.forEach { draft ->
                             val url = draft.toUrl(fallback).trim()
                             val lineName = draft.name.trim()
@@ -475,7 +471,7 @@ fun AddSourceSheet(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            if (editing) "编辑媒体源" else "添加媒体源",
+                            (if (editing) "编辑 " else "添加 ") + sourceKindLabel(kind),
                             style = DvType.SectionTitle,
                             color = p.text,
                         )
@@ -484,6 +480,7 @@ fun AddSourceSheet(
                                 editing -> "只改要改的，密码留空表示不修改"
                                 // Plex 没有地址 / 密码可填：只有登录按钮。
                                 isPlex -> "登录 Plex 后自动带出服务器与线路"
+                                isLocal -> "本地目录直接读文件系统，不需要账号"
                                 else -> "填服务器地址和账号"
                             },
                             style = DvType.Micro,
@@ -511,38 +508,6 @@ fun AddSourceSheet(
                         .padding(horizontal = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
-                    if (editing) {
-                        // 编辑已有源：类型只读，和卡片用同一套图标 + 中文名。
-                        // 类型决定适配器与地址含义，改了等于换成另一个源。
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(p.surface)
-                                .border(1.dp, p.divider, RoundedCornerShape(10.dp))
-                                .padding(horizontal = 11.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            SourceIcon(kind, 18.dp)
-                            Text(
-                                sourceKindLabel(kind),
-                                style = DvType.Caption,
-                                color = p.text,
-                                modifier = Modifier.padding(start = 7.dp),
-                            )
-                            Spacer(Modifier.weight(1f))
-                            Text("类型不可修改", style = DvType.Micro, color = p.faint)
-                        }
-                    } else {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            kinds.forEach { (value, label) ->
-                                DvPill(label, selected = kind == value, onClick = { kind = value })
-                            }
-                        }
-                    }
 
                     Field("名称", name, { name = it }, if (usesServerName) "留空使用服务器名称" else "名称")
                     if (isLocal) {
@@ -870,7 +835,7 @@ fun AddSourceSheet(
                     horizontalArrangement = Arrangement.Center,
                 ) {
                     Text(
-                        if (editing) "保存" else "添加媒体源",
+                        if (editing) "保存" else "添加并连接",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (canSubmit) p.onAccent else p.faint,

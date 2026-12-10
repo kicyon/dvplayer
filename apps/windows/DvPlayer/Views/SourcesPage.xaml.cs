@@ -27,6 +27,9 @@ public partial class SourcesPage : Page
     /// <summary>正在编辑的源；null 表示是新增。</summary>
     private string? _editingId;
 
+    /// <summary>表单的类型：由「添加」弹框选定，编辑时沿用原类型，界面不再提供切换。</summary>
+    private string _formKind = "fnos";
+
     /// <summary>线路选择器当前对应的源；null 表示没打开。</summary>
     private string? _linePopupSourceId;
     /// <summary>最近一次测速结果（自动择优按钮复用）。</summary>
@@ -55,7 +58,6 @@ public partial class SourcesPage : Page
         AppServices.Instance.ConnectionChanged -= OnConnectionChanged;
         AppServices.Instance.ConnectionChanged += OnConnectionChanged;
 
-        FillKinds();
         RefreshSources();
         _ = RefreshCardDataAsync();
     }
@@ -72,82 +74,19 @@ public partial class SourcesPage : Page
             _ = RefreshCardDataAsync();
         });
 
-    /// <summary>类型按钮按核心支持的种类启用；核心没加载时至少保留飞牛。</summary>
-    private void FillKinds()
-    {
-        var kinds = MediaCore.SupportedKinds();
-        if (kinds.Count == 0)
-        {
-            kinds = new List<string> { "fnos" };
-        }
+    /// <summary>表单当前类型。新增由「添加」弹框选定；编辑沿用原类型。</summary>
+    private string SelectedKind() => _formKind;
 
-        KindFnos.IsEnabled = kinds.Contains("fnos");
-        KindEmby.IsEnabled = kinds.Contains("emby");
-        KindJellyfin.IsEnabled = kinds.Contains("jellyfin");
-        KindPlex.IsEnabled = kinds.Contains("plex");
-
-        // 本地文件夹和文件协议源都走核心的 local 扫描，核心支持 local 就能用。
-        var folder = kinds.Contains("local");
-        KindLocal.IsEnabled = folder;
-        KindSmb.IsEnabled = folder;
-        KindNfs.IsEnabled = folder;
-        KindWebdav.IsEnabled = folder;
-
-        if (KindFnos.IsEnabled)
-        {
-            KindFnos.IsChecked = true;
-        }
-        else if (KindEmby.IsEnabled)
-        {
-            KindEmby.IsChecked = true;
-        }
-        else if (KindJellyfin.IsEnabled)
-        {
-            KindJellyfin.IsChecked = true;
-        }
-        else if (KindPlex.IsEnabled)
-        {
-            KindPlex.IsChecked = true;
-        }
-    }
-
-    /// <summary>当前选中的类型。</summary>
-    private string SelectedKind() =>
-        KindEmby.IsChecked == true ? "emby"
-        : KindJellyfin.IsChecked == true ? "jellyfin"
-        : KindPlex.IsChecked == true ? "plex"
-        : KindSmb.IsChecked == true ? "smb"
-        : KindNfs.IsChecked == true ? "nfs"
-        : KindWebdav.IsChecked == true ? "webdav"
-        : KindLocal.IsChecked == true ? "local"
-        : "fnos";
-
+    /// <summary>设置表单类型；保留旧配置里的别名（feiniu / cifs），未知值原样留给表单兜底。</summary>
     private void SelectKind(string kind)
     {
-        KindFnos.IsChecked = kind == "fnos";
-        KindEmby.IsChecked = kind == "emby";
-        KindJellyfin.IsChecked = kind == "jellyfin";
-        KindPlex.IsChecked = kind == "plex";
-        KindSmb.IsChecked = kind is "smb" or "cifs";
-        KindNfs.IsChecked = kind == "nfs";
-        KindWebdav.IsChecked = kind == "webdav";
-        KindLocal.IsChecked = kind == "local";
-        UpdateKindUi();
-    }
-
-    /// <summary>编辑已有源：类型只读展示（图标 + 中文名）；新增时恢复分段按钮。</summary>
-    private void SetKindLocked(string kind, bool locked)
-    {
-        KindSegmentGroup.Visibility = locked ? Visibility.Collapsed : Visibility.Visible;
-        KindLocked.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
-        if (!locked)
+        _formKind = kind switch
         {
-            return;
-        }
-
-        // 飞牛老配置里的 `feiniu` 和图标走同一套别名，别把内部名直接显示给用户。
-        KindLockedIcon.Source = new BitmapImage(new Uri(SourceIcons.Pack(kind)));
-        KindLockedLabel.Text = MediaText.SourceKindLabel(SourceIcons.Name(kind));
+            "feiniu" => "fnos",
+            "cifs" => "smb",
+            _ => kind,
+        };
+        UpdateKindUi();
     }
 
     /// <summary>表单标题 / 默认名里的类型称呼。</summary>
@@ -157,6 +96,7 @@ public partial class SourcesPage : Page
         "smb" or "cifs" => "SMB",
         "nfs" => "NFS",
         "webdav" => "WebDAV",
+        "fnos" or "feiniu" => "飞牛影视",
         "emby" => "Emby",
         "jellyfin" => "Jellyfin",
         "plex" => "Plex",
@@ -164,8 +104,6 @@ public partial class SourcesPage : Page
     };
 
     private const string DefaultBase = "http://192.168.1.10:8005";
-
-    private void OnKindChanged(object sender, RoutedEventArgs e) => UpdateKindUi();
 
     /// <summary>每个类型要的字段不一样：本地要路径，文件协议要地址（加账号），服务器要地址加账号。</summary>
     private void UpdateKindUi()
@@ -329,7 +267,7 @@ public partial class SourcesPage : Page
         }
 
         if (string.IsNullOrWhiteSpace(NameBox.Text) ||
-            NameBox.Text == "飞牛影视" || NameBox.Text == "本地文件")
+            NameBox.Text is "飞牛影视" or "本地文件" or "本地文件夹")
         {
             NameBox.Text = System.IO.Path.GetFileName(
                 picked[0].TrimEnd(System.IO.Path.DirectorySeparatorChar));
@@ -1080,7 +1018,8 @@ public partial class SourcesPage : Page
         });
     }
 
-    private void OnAddToggleClick(object sender, RoutedEventArgs e)
+    /// <summary>工具条的「添加」：先选类型，再展开对应表单；已经展开时当作收起。</summary>
+    private void OnAddPickClick(object sender, RoutedEventArgs e)
     {
         if (AddPanel.Visibility == Visibility.Visible)
         {
@@ -1088,10 +1027,41 @@ public partial class SourcesPage : Page
             return;
         }
 
+        if (Window.GetWindow(this) is not MainWindow window)
+        {
+            return;
+        }
+
+        var kind = AddSourceDialog.Pick(window);
+        if (kind is null)
+        {
+            return;
+        }
+
+        // 直播的订阅表单在 IptvPage：那边会先切页，再展开编辑器。
+        if (kind == "iptv")
+        {
+            window.OpenAddIptv();
+            return;
+        }
+
+        ShowAddForm(kind);
+    }
+
+    /// <summary>按弹框选定的类型展开添加表单（切页过来时也走这里）。</summary>
+    public void ShowAddForm(string kind)
+    {
         ResetAddPanel();
+        SelectKind(kind);
+        if (SelectedKind() == "local" && string.IsNullOrWhiteSpace(NameBox.Text))
+        {
+            NameBox.Text = "本地文件夹";
+        }
         AddPanel.Visibility = Visibility.Visible;
         NameBox.Focus();
     }
+
+    private void OnCancelAddClick(object sender, RoutedEventArgs e) => CloseAddPanel();
 
     /// <summary>收起表单并回到「新增」状态。</summary>
     private void CloseAddPanel()
@@ -1104,7 +1074,7 @@ public partial class SourcesPage : Page
 
     private void ResetAddPanel()
     {
-        AddTitle.Text = "添加服务器";
+        AddTitle.Text = "添加";
         AddSubmitButton.Content = "添加并连接";
         AddStatus.Text = "";
         NameBox.Text = string.Empty;
@@ -1119,7 +1089,6 @@ public partial class SourcesPage : Page
         ResetPlexLogin();
         LoadCollageOptions(null);
         SelectKind("fnos");
-        SetKindLocked("fnos", false);
     }
 
     // —— Plex 网页登录 ——
@@ -1398,13 +1367,7 @@ public partial class SourcesPage : Page
     }
 
     /// <summary>截图巡检用：打开「添加服务器」并选中 Plex（只有登录按钮的表单）。</summary>
-    public void ShowPlexAddFormForShot()
-    {
-        ResetAddPanel();
-        AddPanel.Visibility = Visibility.Visible;
-        SelectKind("plex");
-        UpdateKindUi();
-    }
+    public void ShowPlexAddFormForShot() => ShowAddForm("plex");
 
     /// <summary>截图巡检用：打开第一个源的编辑表单。</summary>
     public void EditFirstSourceForShot()
@@ -1445,7 +1408,6 @@ public partial class SourcesPage : Page
 
         SelectKind(source.Kind);
         UpdateKindUi();
-        SetKindLocked(source.Kind, true);
 
         NameBox.Text = source.Name;
         BaseBox.Text = source.Base;
@@ -1901,7 +1863,7 @@ public partial class SourcesPage : Page
         var proxy = ProxyBox.Text.Trim();
         var user = UserBox.Text.Trim();
         var pass = PassBox.Password;
-        // 编辑已有源时类型锁定：沿用原类型；只有新增才采用界面选的类型。
+        // 编辑已有源时类型锁定：沿用原类型；只有新增才采用弹框里选的类型。
         var settings = AppServices.Instance.Settings;
         var editing = _editingId is null
             ? null
@@ -1930,7 +1892,7 @@ public partial class SourcesPage : Page
             var localSettings = AppServices.Instance.Settings;
             var localConfig = new SourceConfig(
                 _editingId ?? "src-" + Guid.NewGuid().ToString("N")[..8],
-                string.IsNullOrWhiteSpace(NameBox.Text) ? "本地文件" : NameBox.Text.Trim(),
+                string.IsNullOrWhiteSpace(NameBox.Text) ? "本地文件夹" : NameBox.Text.Trim(),
                 "local",
                 paths[0],
                 string.Empty,
@@ -1960,7 +1922,6 @@ public partial class SourcesPage : Page
                 _editingId = localConfig.Id;
                 AddTitle.Text = "编辑服务器";
                 AddSubmitButton.Content = "保存并连接";
-                SetKindLocked(localConfig.Kind, true);
                 AddStatus.Text = "添加失败：" + (localError ?? "读不到这个目录");
             }
 

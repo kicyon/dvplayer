@@ -99,7 +99,13 @@ private val IptvOnAccent = Color(0xFF1A1200)
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun IptvScreen(onPlay: (url: String, title: String, headersJson: String, proxy: String) -> Unit) {
+fun IptvScreen(
+    onPlay: (url: String, title: String, headersJson: String, proxy: String) -> Unit,
+    onAdd: () -> Unit,
+    /** 「添加」弹框选了直播：进入直播页后直接展开订阅表单。 */
+    openAdd: Boolean = false,
+    onOpenAddConsumed: () -> Unit = {},
+) {
     val context = LocalContext.current
     val core = remember { IptvCore(context.filesDir.absolutePath) }
     val p = DvTheme.palette
@@ -117,6 +123,13 @@ fun IptvScreen(onPlay: (url: String, title: String, headersJson: String, proxy: 
     var latency by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var epgFor by remember { mutableStateOf("") }
     var globalEpgOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openAdd) {
+        if (openAdd) {
+            editing = IptvSubscription()
+            onOpenAddConsumed()
+        }
+    }
 
     val active = list?.let { view ->
         view.subscriptions.firstOrNull { it.id == view.activeId } ?: view.subscriptions.firstOrNull()
@@ -217,11 +230,11 @@ fun IptvScreen(onPlay: (url: String, title: String, headersJson: String, proxy: 
                         Text("默认节目单", style = DvType.Caption)
                     }
                     Button(
-                        onClick = { editing = IptvSubscription() },
+                        onClick = onAdd,
                         shape = RoundedCornerShape(9.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = IptvAccent, contentColor = IptvOnAccent),
                     ) {
-                        Text("添加订阅", style = DvType.Caption, fontWeight = FontWeight.SemiBold)
+                        Text("添加", style = DvType.Caption, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -262,10 +275,10 @@ fun IptvScreen(onPlay: (url: String, title: String, headersJson: String, proxy: 
                     Text("还没有直播订阅", style = DvType.SectionTitle, color = p.muted)
                     Text("支持 M3U / M3U8 与 TXT（分组用 ,#genre#）", style = DvType.Caption, color = p.faint)
                     Button(
-                        onClick = { editing = IptvSubscription() },
+                        onClick = onAdd,
                         shape = RoundedCornerShape(9.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = IptvAccent, contentColor = IptvOnAccent),
-                    ) { Text("添加订阅", style = DvType.Caption) }
+                    ) { Text("添加", style = DvType.Caption) }
                 }
             }
         } else {

@@ -187,14 +187,10 @@ struct SourcesPage: View {
     }
 
     private static func typeNoun(_ kind: String) -> String {
-        switch kind {
-        case "local": return "本地文件夹"
-        case "smb", "cifs": return "SMB"
-        case "nfs": return "NFS"
-        case "webdav": return "WebDAV"
-        case "plex": return "Plex"
-        default: return "服务器"
-        }
+        if kind == "local" { return "本地文件夹" }
+        if kind == "smb" || kind == "cifs" { return "SMB" }
+        let label = MediaText.sourceKindLabel(kind)
+        return label == kind ? "服务器" : label
     }
 
     /// 新增时 `editing` 也有值（拿着表单的临时配置），别把标题写成「编辑」。
@@ -342,11 +338,7 @@ struct SourcesPage: View {
             // 截图巡检：`DVPLAYER_ADD=1` 启动就展开添加表单，`DVPLAYER_ADD_KIND=local` 切到本地文件夹。
             let env = ProcessInfo.processInfo.environment
             if env["DVPLAYER_ADD"] == "1" {
-                beginAdd()
-                if let wanted = env["DVPLAYER_ADD_KIND"], !wanted.isEmpty {
-                    kind = wanted
-                    name = Self.defaultName(for: wanted)
-                }
+                beginAdd(kind: env["DVPLAYER_ADD_KIND"] ?? "fnos")
             }
 
             if env["DVPLAYER_CONFIRM"] == "1" {
@@ -362,6 +354,12 @@ struct SourcesPage: View {
         }
         .task(id: cardDataKey) {
             await loadCardData()
+        }
+        // 弹框选了服务器类型：页面切过来后直接把对应表单展开。
+        .task(id: state.addRequest?.id) {
+            guard let request = state.addRequest, request.kind != "iptv" else { return }
+            state.addRequest = nil
+            beginAdd(kind: request.kind)
         }
     }
 
@@ -446,7 +444,7 @@ struct SourcesPage: View {
             .help("重新连接全部")
 
             if !isEditing {
-                Button("添加服务器") { beginAdd() }
+                Button("添加") { state.addPickerOpen = true }
                     .buttonStyle(PrimaryButtonStyle())
             }
         }
@@ -460,10 +458,10 @@ struct SourcesPage: View {
             Text("还没有服务器")
                 .font(.system(size: 14))
                 .foregroundStyle(Theme.muted)
-            Text("支持飞牛影视、Emby 与 Jellyfin")
+            Text("支持飞牛影视、Emby、Jellyfin 与 Plex")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Theme.faint)
-            Button("添加服务器") { beginAdd() }
+            Button("添加") { state.addPickerOpen = true }
                 .buttonStyle(PrimaryButtonStyle())
                 .padding(.top, 6)
         }
@@ -672,59 +670,6 @@ struct SourcesPage: View {
         return text.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
-    /// 服务器类型：和 Windows 一样分两行（媒体服务器在前，文件协议在后）。
-    private static let kindOptions: [(id: String, label: String)] = [
-        (id: "fnos", label: "飞牛影视"),
-        (id: "emby", label: "Emby"),
-        (id: "jellyfin", label: "Jellyfin"),
-        (id: "plex", label: "Plex"),
-        (id: "local", label: "本地文件夹"),
-        (id: "smb", label: "SMB"),
-        (id: "nfs", label: "NFS"),
-        (id: "webdav", label: "WebDAV"),
-    ]
-
-    private func kindButton(_ value: String, _ label: String) -> some View {
-        let active = kind == value
-
-        return Button {
-            kind = value
-            // 名称留空 = 用服务器自己的名字（Emby / Jellyfin 读 /System/Info/Public）。
-            // 以前切类型会填入「飞牛影视」/「Emby」，那会被当成用户取的名字存下来，
-            // 之后清空名称也拿不回真名。只有本地目录需要默认名（路径末段更好认）。
-            if value == "local", name.isEmpty {
-                name = Self.defaultName(for: "local")
-            } else if Self.defaultNames.contains(name) {
-                name = ""
-            }
-        } label: {
-            Text(label)
-                .font(.system(size: 12.5))
-                .foregroundStyle(active ? Theme.accentInk : Theme.muted)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(active ? Theme.accentSoft : Theme.surfaceHover,
-                            in: RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain)
-    }
-
-    /// 编辑已有源时类型只读：图标 + 名称，和卡片用同一套标识。
-    private var lockedKindRow: some View {
-        HStack(spacing: 8) {
-            SourceIcon(kind: kind, size: 18)
-            Text(MediaText.sourceKindLabel(SourceIcon.name(kind)))
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Theme.text)
-            Spacer(minLength: 8)
-            Text("类型不可修改")
-                .font(.system(size: 11.5))
-                .foregroundStyle(Theme.faint)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 7))
-    }
 
     private var form: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -738,26 +683,7 @@ struct SourcesPage: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 6) {
-                FieldLabel(text: "类型")
-                if isExisting {
-                    lockedKindRow
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 2) {
-                            ForEach(Self.kindOptions.prefix(4), id: \.id) { option in
-                                kindButton(option.id, option.label)
-                            }
-                        }
-                        HStack(spacing: 2) {
-                            ForEach(Self.kindOptions.dropFirst(4), id: \.id) { option in
-                                kindButton(option.id, option.label)
-                            }
-                        }
-                    }
-                }
-            }
 
-            VStack(alignment: .leading, spacing: 6) {
                 FieldLabel(text: "名称")
                 InputField(placeholder: usesServerName ? "留空使用服务器名称" : "名称", text: $name)
             }
@@ -976,10 +902,12 @@ struct SourcesPage: View {
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.radiusCard))
     }
 
-    private func beginAdd() {
-        editing = SourceConfig(name: "", kind: "fnos", base: "")
-        kind = "fnos"
-        name = ""
+    /// 类型由「添加」弹框选定；表单里不再放类型切换，编辑也沿用原类型。
+    private func beginAdd(kind requested: String) {
+        let selected = SourceKindCatalog.normalize(requested)
+        editing = SourceConfig(name: "", kind: selected, base: "")
+        kind = selected
+        name = selected == "local" ? Self.defaultName(for: selected) : ""
         base = ""
         folderPaths = [""]
         username = ""
@@ -992,7 +920,7 @@ struct SourcesPage: View {
 
     private static func defaultName(for kind: String) -> String {
         switch kind {
-        case "local": return "本地文件"
+        case "local": return "本地文件夹"
         case "smb", "cifs": return "SMB"
         case "nfs": return "NFS"
         case "webdav": return "WebDAV"
@@ -1001,11 +929,6 @@ struct SourcesPage: View {
     }
 
     private var defaultName: String { Self.defaultName(for: kind) }
-
-    /// 表单曾经的默认名：用户没真的取过名字的迹象（与核心 has_placeholder_name 对齐）。
-    private static let defaultNames: Set<String> = [
-        "飞牛影视", "Emby", "Jellyfin", "Plex", "SMB", "NFS", "WebDAV", "本地文件夹", "本地文件", "服务器",
-    ]
 
     /// 选目录或单个 ISO / 视频文件；可以一次选多个。
     private func chooseFolders() {
@@ -1052,7 +975,7 @@ struct SourcesPage: View {
 
     private func save() {
         guard var config = editing else { return }
-        // 编辑已有源时类型锁定：界面已只读，这里再兜一层，沿用保存前的类型。
+        // 编辑已有源时类型锁定：沿用保存前的类型，只有新增才用弹框里选的类型。
         config.kind = SourceTypeLock.effectiveKind(
             state.settings.sources.first(where: { $0.id == config.id }),
             selected: kind
