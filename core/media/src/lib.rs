@@ -12,6 +12,7 @@ pub mod iptv;
 pub mod layout;
 pub mod lines;
 pub mod models;
+pub mod scrape;
 pub mod sources;
 pub mod strm;
 pub mod stats;
