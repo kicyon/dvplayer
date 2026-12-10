@@ -18,14 +18,34 @@ class LibraryCollageOptionsTest {
     }
 
     @Test
+    fun `all seventeen style ids stay stable and selectable`() {
+        val expected = listOf(
+            "slice", "tilt", "cinemaGallery", "diagonalHero", "auroraFan",
+            "cinemaSlash", "editorialCinema", "infinityWall", "vintageFilm",
+            "mirrorCinema", "tripleScreen", "memoryAlbum", "comicPanels",
+            "collectorStack", "hexaMosaic", "orbitCinema", "isometricGrid",
+        )
+        assertEquals(expected, LibraryCollageStyle.entries.map { it.storedValue })
+        assertTrue(LibraryCollageStyle.entries.all { it.label.isNotBlank() })
+        assertEquals("斜切色幕", LibraryCollageStyle.Slice.label)
+        assertEquals("经典斜影", LibraryCollageStyle.Tilt.label)
+        assertTrue(LibraryCollageStyle.entries.all {
+            it.posterCount in 0..21 && it.backdropCount in 0..20 &&
+                it.posterCount + it.backdropCount > 0
+        })
+    }
+
+    @Test
     fun `cover cache separates servers style content and connection generations`() {
-        val original = LibraryCoverKey("one", "movies", "电影", LibraryCollageStyle.Slice, listOf("poster"), 1, 0)
+        val original = LibraryCoverKey("one", "movies", "电影", LibraryCollageStyle.Slice,
+            listOf("poster"), listOf("backdrop"), 1, 0)
         for (changed in listOf(
             original.copy(sourceId = "two"),
             original.copy(libraryId = "shows"),
             original.copy(title = "新电影"),
             original.copy(style = LibraryCollageStyle.Tilt),
-            original.copy(arts = listOf("new-poster")),
+            original.copy(posters = listOf("new-poster")),
+            original.copy(backdrops = listOf("new-backdrop")),
             original.copy(revision = 2),
             original.copy(refreshGeneration = 1),
         )) {
@@ -36,9 +56,9 @@ class LibraryCollageOptionsTest {
 
     @Test
     fun `poster sampling is bounded distinct and preserves order`() {
-        assertEquals(emptyList<String>(), collageArtPaths(listOf("", " ")))
-        assertEquals(listOf("one"), collageArtPaths(listOf("one", "one")))
-        assertEquals((1..8).map { "$it" }, collageArtPaths(listOf(" ", "1") + (1..100).map { "$it" }))
+        assertEquals(emptyList<String>(), collageArtPaths(listOf("", " "), 8))
+        assertEquals(listOf("one"), collageArtPaths(listOf("one", "one"), 8))
+        assertEquals((1..8).map { "$it" }, collageArtPaths(listOf(" ", "1") + (1..100).map { "$it" }, 8))
     }
 
     @Test

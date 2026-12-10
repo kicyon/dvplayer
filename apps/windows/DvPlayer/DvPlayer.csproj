@@ -80,6 +80,10 @@
   <ItemGroup>
     <None Update="Assets\Fonts\DouyinSansBold.ttf" CopyToOutputDirectory="PreserveNewest"
           CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Assets\Fonts\SmileySans-Oblique.otf" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Assets\Fonts\SmileySans-OFL.txt" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
     <None Include="..\..\..\assets\fonts\OFL.txt" Link="Assets\Fonts\OFL.txt"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- Plex 关闭海报墙后的统一回退图：随输出/发布目录一起走。

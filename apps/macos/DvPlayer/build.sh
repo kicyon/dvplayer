@@ -116,6 +116,9 @@ cp "$ROOT/assets/branding/DvPlayer-256.png" "$APP/Contents/Resources/"
 cp "$ROOT/assets/branding/plex-library-fallback.png" "$APP/Contents/Resources/"
 cp "$ROOT/assets/fonts/DouyinSansBold.ttf" "$APP/Contents/Resources/"
 cp "$ROOT/assets/fonts/OFL.txt" "$APP/Contents/Resources/DouyinSans-OFL.txt"
+# 封面标题：得意黑（OFL 1.1）。普通 UI 仍用系统字体。
+cp "$ROOT/assets/fonts/SmileySans-Oblique.otf" "$APP/Contents/Resources/"
+cp "$ROOT/assets/fonts/SmileySans-OFL.txt" "$APP/Contents/Resources/SmileySans-OFL.txt"
 
 # 服务器图标（飞牛 / Emby / Jellyfin / 本地 / SMB / NFS / WebDAV）：
 # 和 Windows 工程里同一份图，scripts/make-source-icons.py 生成。

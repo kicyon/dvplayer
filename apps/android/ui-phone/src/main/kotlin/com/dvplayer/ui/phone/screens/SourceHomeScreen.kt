@@ -146,6 +146,7 @@ fun SourceHomeScreen(
     val loaded = state.loaded
     // 每个库前三张海报，用来拼 macOS 那种「三格海报 + 库名」的大卡。
     val libArts = state.libArts
+    val libBackdrops = state.libBackdrops
 
     // 卡片尺寸：宽屏取 core 规格的原始值，窄屏按 core 给出的系数缩小。
     // 规则本身在 core/media/src/layout.rs，这里只做一次换算。
@@ -760,7 +761,8 @@ fun SourceHomeScreen(
                                         library = lib,
                                         cardWidth = libraryCardWidth,
                                         cardHeight = libraryCardHeight,
-                                        arts = libArts[lib.id].orEmpty(),
+                                        posters = libArts[lib.id].orEmpty(),
+                                        backdrops = libBackdrops[lib.id].orEmpty(),
                                         refreshGeneration = state.refreshTick,
                                         // 别名要传进封面生成链路：拼图卡上烙的库名
                                         // 和卡片下方的文字层必须是同一个名字。
@@ -802,7 +804,8 @@ fun SourceHomeScreen(
                                         library = lib,
                                         cardWidth = wallCardWidth,
                                         cardHeight = wallCardWidth * 0.5f,
-                                        arts = libArts[lib.id].orEmpty(),
+                                        posters = libArts[lib.id].orEmpty(),
+                                        backdrops = libBackdrops[lib.id].orEmpty(),
                                         refreshGeneration = state.refreshTick,
                                         displayTitle = titleOf(lib),
                                         onClick = { onOpenCategory(lib.id, titleOf(lib)) },
@@ -1006,7 +1009,8 @@ private fun LibraryCard(
     library: MediaLibrary,
     cardWidth: Dp = 300.dp,
     cardHeight: Dp = 150.dp,
-    arts: List<String>,
+    posters: List<String>,
+    backdrops: List<String>,
     refreshGeneration: Int,
     /** 本机显示名（别名或清洗过的原名）；null = 用服务器原名。 */
     displayTitle: String? = null,
@@ -1015,7 +1019,9 @@ private fun LibraryCard(
     val p = DvTheme.palette
     // 别名必须进封面生成链路：LibraryCollage 会把标题烙进拼图图里，
     // 不传的话图片里是旧库名、文字层是新别名，自相矛盾。
-    val request = repo.libraryCoverKey(library, arts, refreshGeneration, displayTitle)
+    val request = repo.libraryCoverKey(
+        library, posters, backdrops, refreshGeneration, displayTitle,
+    )
     var cover by remember(request) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(request) {
         cover = request?.let { repo.libraryCover(it) }
@@ -1060,7 +1066,7 @@ private fun LibraryCard(
             } else if (!library.posterPath.isNullOrBlank()) {
                 RemoteImage(library.posterPath, Modifier.fillMaxSize())
             } else Row(modifier = Modifier.fillMaxSize()) {
-                if (arts.isEmpty()) {
+                if (posters.isEmpty()) {
                     Box(
                         modifier = Modifier.fillMaxSize().background(
                             Brush.linearGradient(
@@ -1069,7 +1075,7 @@ private fun LibraryCard(
                         ),
                     )
                 } else {
-                    arts.take(3).forEach { art ->
+                    posters.take(3).forEach { art ->
                         RemoteImage(art, Modifier.weight(1f).fillMaxHeight())
                     }
                 }
@@ -1406,8 +1412,12 @@ private suspend fun loadSourceHome(
         // 下面每库一行只展示前 12 个，其余留给 hero 当候选。
         state.libRows = rows.mapValues { (_, items) -> items.take(12) }
         state.libArts = rows.mapValues { (_, items) ->
-            items.mapNotNull { it.posterPath?.takeIf(String::isNotBlank) ?: it.backdropPath }
-                .filter { it.isNotBlank() }.distinct().take(8)
+            items.mapNotNull { it.posterPath?.takeIf(String::isNotBlank) }
+                .filter { it.isNotBlank() }.distinct().take(24)
+        }
+        state.libBackdrops = rows.mapValues { (_, items) ->
+            items.mapNotNull { it.backdropPath?.takeIf(String::isNotBlank) }
+                .filter { it.isNotBlank() }.distinct().take(24)
         }
 
         // 和桌面一样：候选打散，不再固定拿每个库「最新入库」的前几条。
@@ -1601,6 +1611,7 @@ private class SourceHomeState {
     var heroManualTick by mutableIntStateOf(0)
     var libRows by mutableStateOf<Map<String, List<MediaItem>>>(emptyMap())
     var libArts by mutableStateOf<Map<String, List<String>>>(emptyMap())
+    var libBackdrops by mutableStateOf<Map<String, List<String>>>(emptyMap())
     var watches by mutableStateOf<List<PlayRecord>>(emptyList())
     var candidates by mutableStateOf<List<MediaItem>>(emptyList())
     var loaded by mutableStateOf(false)

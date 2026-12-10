@@ -7,29 +7,23 @@ using System.Windows.Media.Imaging;
 namespace DvPlayer.Services;
 
 /// <summary>
-/// 自动库封面：两种构图，共用同一套「标题画进图里」的规矩。
-///
-/// - <c>slice</c> 斜切海报墙：左侧整块主色板（右边缘是斜线），右侧一墙
-///   带圆角和投影的竖版海报斜着叠上去，背景是压暗加模糊的海报。
-/// - <c>tilt</c> 斜铺海报墙：整墙海报斜铺满、整体压暗，库名压左下角。
-///
-/// 两种都用 <c>DouyinSansBold</c>（抖音美好体，OFL）；字体文件随程序集发布，
-/// 找不到就退回微软雅黑，不因为字体缺失把整张封面丢掉。
+/// 17 款媒体库封面。布局参数按 1600x800 预览等比缩到 300x150 逻辑画布，
+/// 输出 600x300；算法来源与许可证见仓库根 THIRD-PARTY-NOTICES.md。
 /// </summary>
-internal static class LibraryCollage
+internal static partial class LibraryCollage
 {
-    /// <summary>合集卡画布:与「继续观看」卡同宽(300),2:1。与 core 的 layout.rs 一致。</summary>
     private const double Width = 300;
     private const double Height = 150;
-    private const double RenderScale = 2;
-    private const double CornerRadius = 12;
-
-    /// <summary>库名字号只跟卡高走,绝不随字数变化(同 mac)。</summary>
-    private const double TitleSizeRatio = 0.19;
-    private const double TitleLeftRatio = 0.055;
-    private const double TitleMaxWidthRatio = 0.44;
+    private const double K = 0.1875;
+    private const double TitleSize = Height * 0.12;
+    private const double TitleLeft = Width * 0.05;
+    private const double TitleBottom = Height * 0.93;
+    private const double TitleTop = Height * 0.055;
 
     private static readonly Lazy<FontFamily> CoverFont = new(LoadCoverFont);
+    private static readonly Typeface CoverTypeface =
+        new(CoverFont.Value, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+    private static readonly CultureInfo Culture = CultureInfo.CurrentUICulture;
 
     private const int CacheLimit = 32;
     private static readonly Dictionary<string, (BitmapSource Image, DateTime Created)> Cache = new();
@@ -61,61 +55,274 @@ internal static class LibraryCollage
         }
     }
 
-    public static BitmapSource? Compose(
-        IReadOnlyList<BitmapSource> images, string title, string? style)
+    private sealed class Material
     {
-        if (images.Count == 0 || images.Any(image => image.PixelWidth <= 0 || image.PixelHeight <= 0))
+        public required IReadOnlyList<BitmapSource> Posters { get; init; }
+        public required IReadOnlyList<BitmapSource> Backdrops { get; init; }
+        public bool IsEmpty => Posters.Count == 0 && Backdrops.Count == 0;
+
+        public BitmapSource Poster(int index)
+        {
+            var list = Posters.Count == 0 ? Backdrops : Posters;
+            return list[((index % list.Count) + list.Count) % list.Count];
+        }
+
+        public BitmapSource Backdrop(int index)
+        {
+            var list = Backdrops.Count == 0 ? Posters : Backdrops;
+            return list[((index % list.Count) + list.Count) % list.Count];
+        }
+    }
+
+    public static BitmapSource? Compose(
+        IReadOnlyList<BitmapSource> posters, IReadOnlyList<BitmapSource> backdrops,
+        string title, string? style)
+    {
+        var material = new Material { Posters = posters, Backdrops = backdrops };
+        if (material.IsEmpty) return null;
+        if (posters.Any(image => image.PixelWidth <= 0 || image.PixelHeight <= 0) ||
+            backdrops.Any(image => image.PixelWidth <= 0 || image.PixelHeight <= 0))
         {
             return null;
         }
 
+        var shown = string.IsNullOrWhiteSpace(title) ? "媒体库" : title.Trim();
         var visual = new DrawingVisual();
         RenderOptions.SetBitmapScalingMode(visual, BitmapScalingMode.HighQuality);
         using (var dc = visual.RenderOpen())
         {
-            dc.PushClip(new RectangleGeometry(new Rect(0, 0, Width, Height),
-                CornerRadius, CornerRadius));
-            if (string.Equals(style, LibraryCollageOptions.Tilt, StringComparison.OrdinalIgnoreCase))
+            dc.PushClip(new RectangleGeometry(new Rect(0, 0, Width, Height), 12, 12));
+            switch (style)
             {
-                DrawTilt(dc, images, title);
+                case LibraryCollageOptions.Slice: DrawSlice(dc, material, shown); break;
+                case LibraryCollageOptions.Tilt: DrawTilt(dc, material, shown, lighten: true); break;
+                case LibraryCollageOptions.CinemaGallery: DrawCinemaGallery(dc, material, shown); break;
+                case LibraryCollageOptions.DiagonalHero: DrawDiagonalHero(dc, material, shown); break;
+                case LibraryCollageOptions.AuroraFan: DrawAuroraFan(dc, material, shown); break;
+                case LibraryCollageOptions.CinemaSlash: DrawCinemaSlash(dc, material, shown); break;
+                case LibraryCollageOptions.EditorialCinema: DrawEditorial(dc, material, shown); break;
+                case LibraryCollageOptions.InfinityWall: DrawInfinityWall(dc, material, shown); break;
+                case LibraryCollageOptions.VintageFilm: DrawVintageFilm(dc, material, shown); break;
+                case LibraryCollageOptions.MirrorCinema: DrawMirrorCinema(dc, material, shown); break;
+                case LibraryCollageOptions.TripleScreen: DrawTripleScreen(dc, material, shown); break;
+                case LibraryCollageOptions.MemoryAlbum: DrawMemoryAlbum(dc, material, shown); break;
+                case LibraryCollageOptions.ComicPanels: DrawComicPanels(dc, material, shown); break;
+                case LibraryCollageOptions.CollectorStack: DrawCollectorStack(dc, material, shown); break;
+                case LibraryCollageOptions.HexaMosaic: DrawHexaMosaic(dc, material, shown); break;
+                case LibraryCollageOptions.OrbitCinema: DrawOrbitCinema(dc, material, shown); break;
+                case LibraryCollageOptions.IsometricGrid: DrawIsometricGrid(dc, material, shown); break;
+                default: DrawSlice(dc, material, shown); break;
             }
-            else
-            {
-                DrawSlice(dc, images, title);
-            }
-
             dc.Pop();
         }
 
         var bitmap = new RenderTargetBitmap(
-            (int)(Width * RenderScale), (int)(Height * RenderScale),
-            96 * RenderScale, 96 * RenderScale, PixelFormats.Pbgra32);
+            (int)(Width * 2), (int)(Height * 2), 192, 192, PixelFormats.Pbgra32);
         bitmap.Render(visual);
         bitmap.Freeze();
         return bitmap;
     }
 
-    // —— 斜切海报墙 ——
+    // ---------------------------------------------------------------- 基础绘制
 
-    private static void DrawSlice(DrawingContext dc, IReadOnlyList<BitmapSource> images, string title)
+    private static void Fill(DrawingContext dc, Rect rect, C color)
     {
-        var hue = DominantColor(images);
+        var brush = new SolidColorBrush(color.ToColor());
+        brush.Freeze();
+        dc.DrawRectangle(brush, null, rect);
+    }
 
-        // 整块画布先铺一层主色的竖向渐变：上亮下暗，保证不会露出黑底。
-        var baseBrush = new LinearGradientBrush(
-            Shade(hue, 1.06), Shade(hue, 0.62), 90);
-        baseBrush.Freeze();
-        dc.DrawRectangle(baseBrush, null, new Rect(0, 0, Width, Height));
+    private static void Clip(DrawingContext dc, Rect rect, double radius)
+    {
+        dc.PushClip(radius > 0
+            ? new RectangleGeometry(rect, radius, radius)
+            : new RectangleGeometry(rect));
+    }
 
-        // 右侧底图：拿第一张海报压到几十像素再放大，等于一次便宜的模糊。
-        DrawBlurredBackdrop(dc, images[0], 0.10);
-        dc.DrawRectangle(new SolidColorBrush(WithAlpha(hue, 0.42)), null,
-            new Rect(0, 0, Width, Height));
+    private static Rect CoverRect(BitmapSource image, Rect rect)
+    {
+        var factor = Math.Max(rect.Width / image.PixelWidth, rect.Height / image.PixelHeight);
+        var width = image.PixelWidth * factor;
+        var height = image.PixelHeight * factor;
+        return new Rect(rect.X + (rect.Width - width) / 2, rect.Y + (rect.Height - height) / 2,
+            width, height);
+    }
 
-        // 海报墙先画，色板盖在上面，那一刀才看得见；反过来海报会糊满整张卡。
+    private static void DrawCover(DrawingContext dc, BitmapSource image, Rect rect,
+        double radius = 0)
+    {
+        if (rect.Width <= 0 || rect.Height <= 0) return;
+        Clip(dc, rect, radius);
+        dc.DrawImage(image, CoverRect(image, rect));
+        dc.Pop();
+    }
+
+    private static void DrawCoverPath(DrawingContext dc, BitmapSource image, Rect rect,
+        Geometry clip)
+    {
+        dc.PushClip(clip);
+        dc.DrawImage(image, CoverRect(image, rect));
+        dc.Pop();
+    }
+
+    private static void DrawShadow(DrawingContext dc, Rect rect, double dx, double dy,
+        double blur, double opacity)
+    {
+        var shadow = new Rect(rect.X + dx - blur, rect.Y + dy - blur,
+            rect.Width + blur * 2, rect.Height + blur * 2);
+        var brush = new RadialGradientBrush
+        {
+            GradientOrigin = new Point(0.5, 0.5),
+            Center = new Point(0.5, 0.5),
+            RadiusX = 0.5,
+            RadiusY = 0.5,
+        };
+        brush.GradientStops.Add(new GradientStop(Color.FromArgb(
+            (byte)Math.Clamp(opacity * 255, 0, 255), 0, 0, 0), 0));
+        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 0, 0, 0), 1));
+        brush.Freeze();
+        dc.DrawRectangle(brush, null, shadow);
+    }
+
+    private static void VerticalGradient(DrawingContext dc, Rect rect, C top, C bottom)
+    {
+        var brush = new LinearGradientBrush(top.ToColor(), bottom.ToColor(),
+            new Point(0, 0), new Point(0, 1));
+        brush.Freeze();
+        dc.DrawRectangle(brush, null, rect);
+    }
+
+    private static void HorizontalGradient(DrawingContext dc, Rect rect, C left, C right)
+    {
+        var brush = new LinearGradientBrush(left.ToColor(), right.ToColor(),
+            new Point(0, 0), new Point(1, 0));
+        brush.Freeze();
+        dc.DrawRectangle(brush, null, rect);
+    }
+
+    private static void Mask(DrawingContext dc, Rect rect, int columns, int rows,
+        Func<double, double, double> alpha)
+    {
+        var w = Math.Max(2, columns);
+        var h = Math.Max(2, rows);
+        var stride = w * 4;
+        var data = new byte[stride * h];
+        for (var row = 0; row < h; row++)
+        {
+            for (var column = 0; column < w; column++)
+            {
+                var value = (byte)Math.Clamp(
+                    alpha((double)column / (w - 1), (double)row / (h - 1)) * 255, 0, 255);
+                var offset = row * stride + column * 4;
+                data[offset] = 0;
+                data[offset + 1] = 0;
+                data[offset + 2] = 0;
+                data[offset + 3] = value;
+            }
+        }
+        var bitmap = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, data, stride);
+        bitmap.Freeze();
+        dc.DrawImage(bitmap, rect);
+    }
+
+    private static void TitleScrim(DrawingContext dc, double widthRatio = 0.62,
+        double heightRatio = 0.36, double alpha = 228.0 / 255)
+    {
+        var w = Width * widthRatio;
+        var h = Height * heightRatio;
+        Mask(dc, new Rect(0, Height - h, w, h), 48, 24, (x, y) =>
+        {
+            var fx = Math.Pow(Math.Clamp(1 - x / 0.94, 0, 1), 0.55);
+            var fy = Math.Pow(Math.Clamp(y + 0.12, 0, 1), 0.85);
+            return fx * fy * alpha;
+        });
+    }
+
+    private static void TopScrim(DrawingContext dc)
+    {
+        var w = Width * 0.58;
+        var h = Height * 0.28;
+        Mask(dc, new Rect(0, 0, w, h), 48, 24, (x, y) =>
+        {
+            var fx = Math.Pow(Math.Clamp(1 - x / 0.92, 0, 1), 0.55);
+            var fy = Math.Pow(Math.Clamp(1 - y / 0.92, 0, 1), 0.75);
+            return fx * fy * (190.0 / 255);
+        });
+    }
+
+    private static void Halo(DrawingContext dc, double cx = Width * 0.13,
+        double cy = Height * 0.90, double rx = 330 * K, double ry = 190 * K,
+        double alpha = 190.0 / 255)
+    {
+        Mask(dc, new Rect(0, 0, Width, Height), 64, 32, (x, y) =>
+        {
+            var px = x * Width;
+            var py = y * Height;
+            var distance = Math.Sqrt(Math.Pow((px - cx) / rx, 2) + Math.Pow((py - cy) / ry, 2));
+            return Math.Pow(Math.Clamp(1 - distance, 0, 1), 1.5) * alpha;
+        });
+    }
+
+    private static void Vignette(DrawingContext dc, double strength)
+    {
+        Mask(dc, new Rect(0, 0, Width, Height), 64, 32, (x, y) =>
+        {
+            var px = x * Width;
+            var py = y * Height;
+            var distance = Math.Sqrt(
+                Math.Pow((px - Width / 2) / (Width * 0.62), 2) +
+                Math.Pow((py - Height / 2) / (Height * 0.62), 2));
+            return Math.Clamp((distance - 0.55) / 0.55, 0, 1) * strength;
+        });
+    }
+
+    private static void BottomScrim(DrawingContext dc, double heightRatio = 0.36,
+        double alpha = 205.0 / 255)
+    {
+        var h = Height * heightRatio;
+        VerticalGradient(dc, new Rect(0, Height - h, Width, h), new C(0, 0, 0, 0),
+            new C(0, 0, 0, alpha));
+    }
+
+    private static void LeftScrim(DrawingContext dc, double widthRatio, double alpha)
+    {
+        HorizontalGradient(dc, new Rect(0, 0, Width * widthRatio, Height),
+            new C(0, 0, 0, alpha), new C(0, 0, 0, 0));
+    }
+
+    private static BitmapSource Blurred(BitmapSource image, double radius)
+    {
+        if (radius <= 0.01) return image;
+        var width = Math.Max(32, image.PixelWidth / 4);
+        var height = Math.Max(16, (int)((double)image.PixelHeight * width / image.PixelWidth));
+        var scaled = new TransformedBitmap(image,
+            new ScaleTransform((double)width / image.PixelWidth,
+                (double)height / image.PixelHeight));
+        var converted = new FormatConvertedBitmap(scaled, PixelFormats.Bgra32, null, 0);
+        var stride = converted.PixelWidth * 4;
+        var pixels = new byte[stride * converted.PixelHeight];
+        converted.CopyPixels(pixels, stride, 0);
+        var pass = Math.Max(1, width / 80);
+        pixels = BoxBlur(pixels, converted.PixelWidth, converted.PixelHeight, stride, pass);
+        pixels = BoxBlur(pixels, converted.PixelWidth, converted.PixelHeight, stride, pass);
+        var output = BitmapSource.Create(converted.PixelWidth, converted.PixelHeight,
+            96, 96, PixelFormats.Bgra32, null, pixels, stride);
+        output.Freeze();
+        return output;
+    }
+
+    // ---------------------------------------------------------------- slice / tilt
+
+    private static void DrawSlice(DrawingContext dc, Material material, string title)
+    {
+        var images = Enumerable.Range(0, 9).Select(material.Poster).ToList();
+        var hue = DominantHue(images);
+        VerticalGradient(dc, new Rect(0, 0, Width, Height), hue.Shade(1.06), hue.Shade(0.62));
+        DrawCover(dc, Blurred(images[0], 10 * K),
+            new Rect(-Width * 0.08, -Height * 0.08, Width * 1.16, Height * 1.16));
+        Fill(dc, new Rect(0, 0, Width, Height), new C(hue.R, hue.G, hue.B, 0.42));
         DrawSliceWall(dc, images);
 
-        // 左侧主色板：右边缘从上到下向内收，就是「斜切」的那一刀。
         var edgeTop = Width * 0.475;
         var edgeBottom = Width * 0.425;
         var band = new StreamGeometry();
@@ -126,60 +333,49 @@ internal static class LibraryCollage
             ctx.LineTo(new Point(edgeBottom, Height), true, false);
             ctx.LineTo(new Point(0, Height), true, false);
         }
-
         band.Freeze();
-        var bandBrush = new LinearGradientBrush(
-            Shade(hue, 0.98), Shade(hue, 0.55), new Point(0, 0), new Point(1, 0));
+        var bandBrush = new LinearGradientBrush(hue.Shade(0.98).ToColor(),
+            hue.Shade(0.55).ToColor(), new Point(0, 0), new Point(1, 0));
         bandBrush.Freeze();
         dc.DrawGeometry(bandBrush, null, band);
 
-        // 斜边做成一条软过渡，免得像用剪刀裁出来的硬边。
-        var soft = new LinearGradientBrush(
-            WithAlpha(hue, 0.92), WithAlpha(hue, 0), new Point(0, 0), new Point(1, 0));
+        var soft = new StreamGeometry();
+        using (var ctx = soft.Open())
+        {
+            ctx.BeginFigure(new Point(edgeTop - Width * 0.05, 0), true, true);
+            ctx.LineTo(new Point(edgeTop + Width * 0.05, 0), true, false);
+            ctx.LineTo(new Point(edgeBottom + Width * 0.05, Height), true, false);
+            ctx.LineTo(new Point(edgeBottom - Width * 0.05, Height), true, false);
+        }
         soft.Freeze();
-        var pen = new Pen(soft, Width * 0.10);
-        dc.DrawLine(pen, new Point(edgeTop - Width * 0.045, -Height * 0.08),
-            new Point(edgeBottom - Width * 0.045, Height * 1.08));
-
-        // 左侧再压一点暗，让白字在任何海报上都立得住。
-        var veil = new LinearGradientBrush(
-            Color.FromArgb(92, 0, 0, 0), Color.FromArgb(0, 0, 0, 0),
+        var softBrush = new LinearGradientBrush(
+            new C(hue.R, hue.G, hue.B, 0.92).ToColor(),
+            new C(hue.R, hue.G, hue.B, 0).ToColor(),
             new Point(0, 0), new Point(1, 0));
-        veil.Freeze();
-        dc.DrawRectangle(veil, null, new Rect(0, 0, Width * 0.5, Height));
+        softBrush.Freeze();
+        dc.DrawGeometry(softBrush, null, soft);
 
-        var bottom = new LinearGradientBrush(
-            Color.FromArgb(0, 0, 0, 0), Color.FromArgb(96, 0, 0, 0), 90);
-        bottom.Freeze();
-        dc.DrawRectangle(bottom, null, new Rect(0, Height * 0.62, Width, Height * 0.38));
-
-        // 海报墙整体再压一层：参考图里海报是往后退的，标题才是主角。
-        var vignette = new LinearGradientBrush(
-            Color.FromArgb(0, 0, 0, 0), Color.FromArgb(76, 0, 0, 0),
-            new Point(0.18, 0), new Point(1, 0));
-        vignette.Freeze();
-        dc.DrawRectangle(vignette, null, new Rect(0, 0, Width, Height));
-
-        DrawSliceTitle(dc, title);
+        LeftScrim(dc, 0.5, 0.36);
+        VerticalGradient(dc, new Rect(0, 0, Width, Height), new C(0, 0, 0, 0),
+            new C(0, 0, 0, 0.42));
+        HorizontalGradient(dc, new Rect(Width * 0.18, 0, Width * 0.82, Height),
+            new C(0, 0, 0, 0), new C(0, 0, 0, 0.30));
+        DrawPanelTitle(dc, title);
     }
 
     private static void DrawSliceWall(DrawingContext dc, IReadOnlyList<BitmapSource> images)
     {
         const double tilt = -9;
         var posterHeight = Height * 0.52;
-        var posterWidth = posterHeight * 2.0 / 3.0;
+        var posterWidth = posterHeight * 2 / 3;
         var gap = posterHeight * 0.10;
         var stepX = posterWidth + gap;
         var stepY = posterHeight + gap;
-
-        dc.PushTransform(new RotateTransform(tilt, Width / 2, Height / 2));
-
-        // 从左边 0.22W 铺到右边界再多一列：旋转完四角也不露底。
+        var drift = new[] { 0.18, 0.02, 0.11, -0.03, 0.09, -0.05 };
+        dc.PushTransform(new RotateTransform(-tilt, Width / 2, Height / 2));
         var columns = (int)Math.Ceiling(Width * 0.92 / stepX) + 2;
         var rows = (int)Math.Ceiling(Height * 1.25 / stepY) + 2;
-        // 每一列上下错开，墙看起来是斜着落下来的，而不是对齐的表格。
-        var drift = new[] { 0.18, 0.02, 0.11, -0.03, 0.09, -0.05 };
-
+        var radius = posterHeight * 0.055;
         for (var column = 0; column < columns; column++)
         {
             var x = Width * 0.33 + column * stepX;
@@ -189,62 +385,32 @@ internal static class LibraryCollage
                 var y = -Height * 0.30 + row * stepY + offset;
                 var image = images[(column * 3 + row) % images.Count];
                 var wobble = ((column * 5 + row * 3) % 5 - 2) * 0.9;
-
-                dc.PushTransform(new RotateTransform(wobble, x + posterWidth / 2, y + posterHeight / 2));
                 var rect = new Rect(x, y, posterWidth, posterHeight);
-                var radius = posterHeight * 0.055;
-
-                dc.DrawRoundedRectangle(
-                    new SolidColorBrush(Color.FromArgb(90, 0, 0, 0)), null,
-                    new Rect(x, y + posterHeight * 0.035, posterWidth, posterHeight),
-                    radius, radius);
-                dc.PushClip(new RectangleGeometry(rect, radius, radius));
-                DrawCover(dc, image, rect);
-                dc.Pop();
-                // 发丝描边：卡片之间有条细亮边，叠在一起才分得清层次。
-                dc.DrawRoundedRectangle(null,
-                    new Pen(new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)), 0.7),
-                    rect, radius, radius);
+                dc.PushTransform(new RotateTransform(-wobble,
+                    rect.X + rect.Width / 2, rect.Y + rect.Height / 2));
+                DrawShadow(dc, rect, 0, posterHeight * 0.035, radius * 0.9, 0.35);
+                DrawCover(dc, image, rect, radius);
+                var pen = new Pen(new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)), 0.7);
+                pen.Freeze();
+                dc.DrawRoundedRectangle(null, pen, rect, radius, radius);
                 dc.Pop();
             }
         }
-
         dc.Pop();
     }
 
-    private static void DrawSliceTitle(DrawingContext dc, string title)
+    private static void DrawTilt(DrawingContext dc, Material material, string title,
+        bool lighten)
     {
-        var text = string.IsNullOrWhiteSpace(title) ? "媒体库" : title.Trim();
-        // 一行、字号只跟卡高走:所有卡片一样大,不随字数变。
-        // 放不下才按字符边界省略--名字再长也不会变成「一个字加省略号」。
-        var size = Height * TitleSizeRatio;
-        var maxWidth = Width * TitleMaxWidthRatio;
-        var shown = LibraryCollagePolicy.Ellipsize(text, maxWidth,
-            value => BuildText(value, size).WidthIncludingTrailingWhitespace);
-
-        var main = BuildText(shown, size);
-        var shadow = BuildText(shown, size, Color.FromArgb(150, 0, 0, 0));
-        var x = Width * TitleLeftRatio;
-        var y = (Height - main.Height) * 0.5;
-        dc.DrawText(shadow, new Point(x + 0.9, y + size * 0.06));
-        dc.DrawText(main, new Point(x, y));
-    }
-
-    // —— 斜铺海报墙（原来是唯一的一种，保持不动，只换字体）——
-
-    private static void DrawTilt(DrawingContext dc, IReadOnlyList<BitmapSource> images, string title)
-    {
-        dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(12, 12, 16)), null,
-            new Rect(0, 0, Width, Height));
-
+        var images = Enumerable.Range(0, 9).Select(material.Poster)
+            .Select(image => lighten ? Adjusted(image, 1.12, 1.15) : image).ToList();
+        Fill(dc, new Rect(0, 0, Width, Height), new C(12.0 / 255, 12.0 / 255, 16.0 / 255));
         const double tilt = -12;
-        const double posterAspect = 2.0 / 3.0;
-        var radians = Math.Abs(tilt) * Math.PI / 180.0;
+        var radians = Math.Abs(tilt) * Math.PI / 180;
         var coverWidth = Width * Math.Cos(radians) + Height * Math.Sin(radians);
         var coverHeight = Width * Math.Sin(radians) + Height * Math.Cos(radians);
-
         var posterHeight = Height * 0.5;
-        var posterWidth = posterHeight * posterAspect;
+        var posterWidth = posterHeight * 2 / 3;
         var gap = posterHeight * 0.09;
         var stepX = posterWidth + gap;
         var stepY = posterHeight + gap;
@@ -252,8 +418,7 @@ internal static class LibraryCollage
         var rows = (int)Math.Ceiling((coverHeight + gap) / stepY);
         var totalWidth = columns * stepX - gap;
         var totalHeight = rows * stepY - gap;
-
-        dc.PushTransform(new RotateTransform(tilt, Width / 2, Height / 2));
+        dc.PushTransform(new RotateTransform(-tilt, Width / 2, Height / 2));
         for (var row = 0; row < rows; row++)
         {
             var shift = row % 2 == 1 ? -stepX / 2 : 0;
@@ -262,230 +427,765 @@ internal static class LibraryCollage
                 var image = images[(column + row * 3) % images.Count];
                 var x = Width / 2 - totalWidth / 2 + column * stepX + shift;
                 var y = Height / 2 - totalHeight / 2 + row * stepY;
-                dc.PushClip(new RectangleGeometry(new Rect(x, y, posterWidth, posterHeight), 4, 4));
-                DrawCover(dc, image, new Rect(x, y, posterWidth, posterHeight));
-                dc.Pop();
+                DrawCover(dc, image, new Rect(x, y, posterWidth, posterHeight), 2);
             }
         }
-
         dc.Pop();
-
-        dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(110, 6, 6, 10)), null,
-            new Rect(0, 0, Width, Height));
-
-        var left = new LinearGradientBrush(
-            Color.FromArgb(122, 4, 4, 8), Color.FromArgb(0, 4, 4, 8), 0);
-        left.Freeze();
-        dc.DrawRectangle(left, null, new Rect(0, 0, Width * 0.46, Height));
-
-        var bottom = new LinearGradientBrush(
-            Color.FromArgb(0, 0, 0, 0), Color.FromArgb(198, 0, 0, 0), 90);
-        bottom.Freeze();
-        dc.DrawRectangle(bottom, null, new Rect(0, Height * 0.55, Width, Height * 0.45));
-
-        var text = string.IsNullOrWhiteSpace(title) ? "媒体库" : title.Trim();
-        var size = Height * 0.17;
-        var maxWidth = Width * 0.82;
-
-        var shadowText = BuildText(text, size, Color.FromArgb(170, 0, 0, 0), maxWidth);
-        var main = BuildText(text, size, Colors.White, maxWidth);
-        var sx = Width * 0.062;
-        var sy = Height - main.Height - Height * 0.078;
-        dc.DrawText(shadowText, new Point(sx + 1.2, sy + 1.8));
-        dc.DrawText(main, new Point(sx, sy));
-    }
-
-    // —— 共用 ——
-
-    /// <summary>把海报压到很小再铺满：便宜、稳定的背景虚化。</summary>
-    private static void DrawBlurredBackdrop(DrawingContext dc, BitmapSource image, double darken)
-    {
-        var scale = 56.0 / Math.Max(1, image.PixelWidth);
-        var small = new TransformedBitmap(image, new ScaleTransform(scale, scale));
-        small.Freeze();
-
-        var target = Math.Max(Width, Height) * 1.16;
-        var drawWidth = target * (image.PixelWidth / (double)image.PixelHeight);
-        var drawHeight = target;
-        if (drawWidth < Width * 1.16)
+        if (lighten)
         {
-            drawWidth = Width * 1.16;
-            drawHeight = drawWidth * (image.PixelHeight / (double)image.PixelWidth);
+            TitleScrim(dc, 0.62, 0.40, 246.0 / 255);
+            Halo(dc, alpha: 90.0 / 255);
+            DrawTitle(dc, title, TitleLeft, TitleBottom, TitleSize, Width * 0.46);
         }
-
-        dc.DrawImage(small, new Rect(
-            (Width - drawWidth) / 2, (Height - drawHeight) / 2, drawWidth, drawHeight));
-        dc.DrawRectangle(new SolidColorBrush(Color.FromArgb((byte)(darken * 255), 0, 0, 0)), null,
-            new Rect(0, 0, Width, Height));
+        else
+        {
+            Fill(dc, new Rect(0, 0, Width, Height), new C(6.0 / 255, 6.0 / 255,
+                10.0 / 255, 110.0 / 255));
+            LeftScrim(dc, 0.46, 122.0 / 255);
+            VerticalGradient(dc, new Rect(0, 0, Width, Height), new C(0, 0, 0, 0),
+                new C(0, 0, 0, 198.0 / 255));
+            DrawTitle(dc, title, Width * 0.062, Height * 0.922, Height * 0.17,
+                Width * 0.82);
+        }
     }
 
-    private static FormattedText BuildText(string text, double size, Color? color = null,
-        double maxWidth = double.PositiveInfinity)
+    // ---------------------------------------------------------------- 02 光影长廊
+
+    private static void DrawCinemaGallery(DrawingContext dc, Material material, string title)
     {
-        var formatted = new FormattedText(text, CultureInfo.CurrentUICulture,
-            FlowDirection.LeftToRight,
-            new Typeface(CoverFont.Value, FontStyles.Normal, FontWeights.Bold,
-                FontStretches.Normal),
-            size, new SolidColorBrush(color ?? Colors.White), 1.0)
+        Background(dc, material, 1, 5 * K, 0.04);
+        BottomScrim(dc, 0.46, 160.0 / 255);
+        var posterWidth = Width * 0.1456;
+        var posterHeight = posterWidth * 1.5;
+        var gap = 16.7 * K;
+        var top = Height * 0.54;
+        var total = 6 * posterWidth + 5 * gap;
+        var startX = (Width - total) / 2;
+        for (var index = 0; index < 6; index++)
         {
-            MaxLineCount = 1,
-            Trimming = TextTrimming.CharacterEllipsis,
+            var x = startX + index * (posterWidth + gap);
+            var rect = new Rect(x, top, posterWidth, posterHeight);
+            var radius = 15 * K;
+            DrawShadow(dc, rect, 0, 7 * K, 10 * K, 0.5);
+            DrawCover(dc, material.Poster(index), rect, radius);
+        }
+        DrawTopTitle(dc, title);
+    }
+
+    // ---------------------------------------------------------------- 03 锋芒
+
+    private static void DrawDiagonalHero(DrawingContext dc, Material material, string title)
+    {
+        var source = material.Backdrop(0);
+        var colors = VibrantColors(source);
+        var background = (colors.Count > 0 ? colors[0] : new C(126.0 / 255, 80.0 / 255,
+            60.0 / 255)).Shade(0.85);
+        DrawCover(dc, Blurred(source, Height * 0.046), new Rect(0, 0, Width, Height));
+        Fill(dc, new Rect(0, 0, Width, Height), new C(background.R, background.G,
+            background.B, 0.8));
+
+        var topX = Width * 0.55;
+        var bottomX = Width * 0.40;
+        var mask = new StreamGeometry();
+        using (var ctx = mask.Open())
+        {
+            ctx.BeginFigure(new Point(topX, 0), true, true);
+            ctx.LineTo(new Point(Width, 0), true, false);
+            ctx.LineTo(new Point(Width, Height), true, false);
+            ctx.LineTo(new Point(bottomX, Height), true, false);
+        }
+        mask.Freeze();
+        DrawCoverPath(dc, source, new Rect(Width * 0.40, 0, Width * 0.675, Height), mask);
+
+        var shadow = background.Shade(0.5).ToColor();
+        var pen = new Pen(new SolidColorBrush(Color.FromArgb(110, shadow.R, shadow.G,
+            shadow.B)), 4 * K);
+        pen.Freeze();
+        dc.DrawLine(pen, new Point(topX, 0), new Point(bottomX, Height));
+        LeftScrim(dc, 0.34, 70.0 / 255);
+        DrawPanelTitle(dc, title);
+    }
+
+    // ---------------------------------------------------------------- 04 流光叠影
+
+    private static void DrawAuroraFan(DrawingContext dc, Material material, string title)
+    {
+        var source = material.Backdrop(3);
+        var colors = VibrantColors(source);
+        var background = (colors.Count > 0 ? colors[0] : new C(120.0 / 255, 90.0 / 255,
+            70.0 / 255)).Shade(0.85);
+        var cardColors = new[]
+        {
+            colors.Count > 1 ? colors[1] : new C(186.0 / 255, 225.0 / 255, 255.0 / 255),
+            colors.Count > 2 ? colors[2] : new C(255.0 / 255, 223.0 / 255, 186.0 / 255),
         };
-        // FormattedText 不接受 ∞ 作为段落宽度：只有真的要限制行宽时才设。
-        if (!double.IsInfinity(maxWidth))
+        DrawCover(dc, Blurred(source, Height * 0.05), new Rect(0, 0, Width, Height));
+        Fill(dc, new Rect(0, 0, Width, Height), new C(background.R, background.G,
+            background.B, 0.8));
+
+        var cardSize = Height * 0.7;
+        var radius = cardSize / 8;
+        var square = CroppedSquare(source);
+        var center = new Point(Width - Height * 0.5, Height * 0.5);
+        var cards = new (BitmapSource Image, double Angle, double Dx, double Dy,
+            double Blur, double Opacity, C? Tint)[]
         {
-            formatted.MaxTextWidth = maxWidth;
-        }
-
-        return formatted;
-    }
-
-    private static void DrawCover(DrawingContext dc, ImageSource image, Rect rect)
-    {
-        var scale = Math.Max(rect.Width / image.Width, rect.Height / image.Height);
-        var drawWidth = image.Width * scale;
-        var drawHeight = image.Height * scale;
-        dc.DrawImage(image, new Rect(
-            rect.X + (rect.Width - drawWidth) / 2,
-            rect.Y + (rect.Height - drawHeight) / 2,
-            drawWidth,
-            drawHeight));
-    }
-
-    /// <summary>海报主色：取几张缩到 8×8 平均，饱和度不够就提上去，够艳才像封面。</summary>
-    private static Color DominantColor(IReadOnlyList<BitmapSource> images)
-    {
-        double red = 0, green = 0, blue = 0;
-        var count = 0;
-        foreach (var image in images.Take(4))
+            (Blurred(square, 16 * K), 36, 7 * K, 12 * K, 9 * K, 0.4, cardColors[1]),
+            (Blurred(square, 8 * K), 18, 11 * K, 16 * K, 11 * K, 0.5, cardColors[0]),
+            (square, 0, 15 * K, 19 * K, 13 * K, 0.6, null),
+        };
+        foreach (var card in cards)
         {
-            try
+            var rect = new Rect(-cardSize / 2, -cardSize / 2, cardSize, cardSize);
+            dc.PushTransform(new TranslateTransform(center.X, center.Y));
+            dc.PushTransform(new RotateTransform(-card.Angle));
+            DrawShadow(dc, rect, card.Dx, card.Dy, card.Blur, card.Opacity);
+            Clip(dc, rect, radius);
+            dc.DrawImage(card.Image, CoverRect(card.Image, rect));
+            if (card.Tint is { } tint)
             {
-                var scale = new ScaleTransform(8.0 / image.PixelWidth, 8.0 / image.PixelHeight);
-                var small = new TransformedBitmap(image, scale);
-                var converted = new FormatConvertedBitmap(small, PixelFormats.Bgra32, null, 0);
-                var stride = converted.PixelWidth * 4;
-                var pixels = new byte[stride * converted.PixelHeight];
-                converted.CopyPixels(pixels, stride, 0);
-                for (var i = 0; i < pixels.Length; i += 4)
-                {
-                    blue += pixels[i];
-                    green += pixels[i + 1];
-                    red += pixels[i + 2];
-                    count++;
-                }
+                Fill(dc, rect, new C(tint.R, tint.G, tint.B,
+                    card.Tint == cardColors[0] ? 0.5 : 0.6));
             }
-            catch (Exception)
+            dc.Pop();
+            dc.Pop();
+            dc.Pop();
+        }
+        Halo(dc);
+        DrawTitle(dc, title, TitleLeft, TitleBottom, TitleSize, Width * 0.46);
+    }
+
+    // ---------------------------------------------------------------- 05 银幕裂变
+
+    private static void DrawCinemaSlash(DrawingContext dc, Material material, string title)
+    {
+        Background(dc, material, 0, 2 * K, 0.58);
+        const int count = 6;
+        const double angle = -15;
+        var spacing = 10 * K;
+        var radians = angle * Math.PI / 180;
+        var offset = Math.Abs(Height * Math.Tan(radians));
+        var totalWidth = Width + offset;
+        var sliceWidth = (totalWidth - spacing * (count - 1)) / count;
+        var startX = angle < 0 ? 0 : -offset;
+        var shift = Height * Math.Tan(radians);
+        for (var index = 0; index < count; index++)
+        {
+            var x1 = startX + index * (sliceWidth + spacing);
+            var x2 = x1 + sliceWidth;
+            var path = new StreamGeometry();
+            using (var ctx = path.Open())
             {
-                // 个别海报格式怪就跳过，主色少一张不影响。
+                ctx.BeginFigure(new Point(x1, 0), true, true);
+                ctx.LineTo(new Point(x2, 0), true, false);
+                ctx.LineTo(new Point(x2 - shift, Height), true, false);
+                ctx.LineTo(new Point(x1 - shift, Height), true, false);
             }
+            path.Freeze();
+            var minX = Math.Min(x1, x1 - shift);
+            var maxX = Math.Max(x2, x2 - shift);
+            DrawCoverPath(dc, material.Poster(index),
+                new Rect(minX, 0, maxX - minX, Height), path);
+            var pen = new Pen(new SolidColorBrush(Color.FromArgb(150, 255, 255, 255)),
+                2 * K);
+            pen.Freeze();
+            dc.DrawLine(pen, new Point(x1, 0), new Point(x1 - shift, Height));
+            if (index == count - 1)
+                dc.DrawLine(pen, new Point(x2, 0), new Point(x2 - shift, Height));
         }
 
-        if (count == 0)
+        // 斜切条铺满画布，只在左下角压暗，渐变在右边和上边淡出。
+        TitleScrim(dc, 0.46, 0.34, 238.0 / 255);
+        DrawTitle(dc, title, TitleLeft, TitleBottom, TitleSize, Width * 0.46);
+    }
+
+    // ---------------------------------------------------------------- 06 电影杂志
+
+    private static void DrawEditorial(DrawingContext dc, Material material, string title)
+    {
+        Background(dc, material, 0, 2 * K, 0.7);
+        const double split = 0.60;
+        var gap = 5 * K;
+        var splitX = Width * split - gap / 2;
+        DrawCover(dc, material.Backdrop(1), new Rect(0, 0, splitX, Height));
+        var gridX = splitX + gap;
+        var gridWidth = Width - splitX - gap;
+        const int columns = 2;
+        const int rows = 2;
+        var cellWidth = (gridWidth - gap * (columns - 1)) / columns;
+        var cellHeight = (Height - gap * (rows - 1)) / rows;
+        for (var index = 0; index < 4; index++)
         {
-            return Color.FromRgb(126, 28, 32);
+            var column = index % columns;
+            var row = index / columns;
+            var rect = new Rect(gridX + column * (cellWidth + gap),
+                row * (cellHeight + gap), cellWidth, cellHeight);
+            DrawCover(dc, material.Poster(index + 2), rect);
+            var pen = new Pen(new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)),
+                2 * K);
+            pen.Freeze();
+            dc.DrawRectangle(null, pen, rect);
+        }
+        var hairline = new Pen(new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
+            2 * K);
+        hairline.Freeze();
+        dc.DrawLine(hairline, new Point(splitX, 0), new Point(splitX, Height));
+        DrawDefaultTitle(dc, title);
+    }
+
+    // ---------------------------------------------------------------- 07 无限长廊
+
+    private static void DrawInfinityWall(DrawingContext dc, Material material, string title)
+    {
+        Background(dc, material, 0, 4 * K, 0.55);
+        const int count = 8;
+        const double depth = 0.6;
+        var margin = 10 * K;
+        var factors = Enumerable.Range(0, count)
+            .Select(index => 1 - (double)index / count * depth).ToArray();
+        var unit = (Width - margin * (count + 1)) / factors.Sum();
+        var x = margin;
+        for (var index = 0; index < count; index++)
+        {
+            var factor = factors[index];
+            var slotWidth = factor * unit;
+            var slotHeight = Height * 0.8 * factor;
+            var y = (Height - slotHeight) / 2;
+            var rect = new Rect(x, y, slotWidth, slotHeight);
+            var image = material.Poster(index);
+            DrawCover(dc, image, rect);
+
+            var reflection = new Rect(x, y + slotHeight + 10 * K, slotWidth, slotHeight);
+            dc.PushOpacity(0.3 * factor);
+            dc.PushTransform(new ScaleTransform(1, -1, 0,
+                reflection.Y + reflection.Height / 2));
+            DrawCover(dc, Blurred(image, 2 * K), reflection);
+            dc.Pop();
+            dc.Pop();
+
+            DrawShadow(dc, rect, -8 * K, 6 * K, 14 * K, 0.55);
+            DrawCover(dc, image, rect);
+            var shade = (double)index / Math.Max(1, count) * 0.5;
+            if (shade > 0) Fill(dc, rect, new C(0, 0, 0, shade));
+            x += slotWidth + margin;
+        }
+        TitleScrim(dc, 0.46, 0.34, 238.0 / 255);
+        DrawTitle(dc, title, TitleLeft, TitleBottom, TitleSize, Width * 0.46);
+    }
+
+    // ---------------------------------------------------------------- 08 胶片时代
+
+    private static void DrawVintageFilm(DrawingContext dc, Material material, string title)
+    {
+        Background(dc, material, 2, 4 * K, 0.62);
+        const int count = 5;
+        var hole = Height * 0.05;
+        var holeMargin = hole * 0.8;
+        var stripPadding = hole + holeMargin * 2;
+        var stripTop = Height * 0.19;
+        var stripBottom = Height - 20 * K;
+        var stripHeight = stripBottom - stripTop;
+        var spacing = 10 * K;
+        var frameHeight = stripHeight - stripPadding * 2;
+        var frameWidth = (Width - spacing * (count + 1)) / count;
+
+        Fill(dc, new Rect(0, stripTop, Width, stripHeight),
+            new C(17.0 / 255, 17.0 / 255, 17.0 / 255));
+        var holeWidth = hole * 0.7;
+        var holeBrush = new SolidColorBrush(Color.FromArgb(58, 232, 232, 236));
+        holeBrush.Freeze();
+        var x = holeMargin;
+        while (x < Width)
+        {
+            dc.DrawRoundedRectangle(holeBrush, null,
+                new Rect(x, stripTop + holeMargin, holeWidth, hole), 3 * K, 3 * K);
+            dc.DrawRoundedRectangle(holeBrush, null,
+                new Rect(x, stripBottom - holeMargin - hole, holeWidth, hole),
+                3 * K, 3 * K);
+            x += hole * 2;
         }
 
-        var color = RgbToHsl((byte)(red / count), (byte)(green / count), (byte)(blue / count));
-        var hue = color.H;
-        var saturation = Math.Max(color.S, 0.66);
-        var lightness = Math.Clamp(color.L < 0.35 ? 0.46 : color.L, 0.38, 0.5);
-        return HslToColor(hue, saturation, lightness);
-    }
-
-    private static Color WithAlpha(Color color, double alpha) =>
-        Color.FromArgb((byte)Math.Clamp(alpha * 255, 0, 255), color.R, color.G, color.B);
-
-    private static Color Shade(Color color, double factor)
-    {
-        return Color.FromRgb(
-            (byte)Math.Clamp(color.R * factor, 0, 255),
-            (byte)Math.Clamp(color.G * factor, 0, 255),
-            (byte)Math.Clamp(color.B * factor, 0, 255));
-    }
-
-    private static Color HslToColor(double h, double s, double l)
-    {
-        double r, g, b;
-        if (s <= 0)
+        var pen = new Pen(Brushes.Black, 3 * K);
+        pen.Freeze();
+        for (var index = 0; index < count; index++)
         {
-            r = g = b = l;
+            var frameX = spacing + index * (frameWidth + spacing);
+            var rect = new Rect(frameX, stripTop + stripPadding, frameWidth, frameHeight);
+            DrawCover(dc, material.Poster(index), rect);
+            dc.DrawRectangle(null, pen, rect);
+        }
+        DrawTopTitle(dc, title);
+    }
+
+    // ---------------------------------------------------------------- 09 镜面影院
+
+    private static BitmapSource CropToRatio(BitmapSource image, double ratio)
+    {
+        var width = image.PixelWidth;
+        var height = image.PixelHeight;
+        int cropWidth, cropHeight;
+        if ((double)width / height > ratio)
+        {
+            cropHeight = height;
+            cropWidth = (int)(height * ratio);
         }
         else
         {
-            var q = l < 0.5 ? l * (1 + s) : l + s - l * s;
-            var p = 2 * l - q;
-            r = HueToRgb(p, q, h + 1.0 / 3);
-            g = HueToRgb(p, q, h);
-            b = HueToRgb(p, q, h - 1.0 / 3);
+            cropWidth = width;
+            cropHeight = (int)(width / ratio);
         }
-
-        return Color.FromRgb((byte)(r * 255), (byte)(g * 255), (byte)(b * 255));
+        return new CroppedBitmap(image, new Int32Rect((width - cropWidth) / 2,
+            (height - cropHeight) / 2, cropWidth, cropHeight));
     }
 
-    private static double HueToRgb(double p, double q, double t)
+    private static void DrawMirrorCinema(DrawingContext dc, Material material, string title)
     {
-        if (t < 0) t += 1;
-        if (t > 1) t -= 1;
-        if (t < 1.0 / 6) return p + (q - p) * 6 * t;
-        if (t < 1.0 / 2) return q;
-        if (t < 2.0 / 3) return p + (q - p) * (2.0 / 3 - t) * 6;
-        return p;
+        Fill(dc, new Rect(0, 0, Width, Height), new C(8.0 / 255, 8.0 / 255,
+            12.0 / 255));
+        const int count = 6;
+        var slotTotal = Height / 2;
+        var realHeight = slotTotal * 1.35;
+        var reflectionHeight = slotTotal * 0.68;
+        var slotWidth = Width / count;
+        var targetRatio = slotWidth / realHeight;
+        for (var index = 0; index < count; index++)
+        {
+            var cropped = CropToRatio(material.Poster(index), targetRatio);
+            var x = index * slotWidth;
+            var rect = new Rect(x + 0.6, 0, slotWidth - 1.2, realHeight);
+            DrawCover(dc, cropped, rect);
+
+            var reflection = new Rect(x, realHeight, slotWidth, reflectionHeight);
+            dc.PushTransform(new ScaleTransform(1, -1, 0,
+                reflection.Y + reflection.Height / 2));
+            DrawCover(dc, Blurred(cropped, 3.5 * K), reflection);
+            dc.Pop();
+            VerticalGradient(dc, reflection, new C(0, 0, 0, 0.1), new C(0, 0, 0, 1));
+        }
+        TitleScrim(dc, alpha: 244.0 / 255);
+        DrawTitle(dc, title, TitleLeft, TitleBottom, TitleSize, Width * 0.46);
     }
 
-    private static (double H, double S, double L) RgbToHsl(byte r, byte g, byte b)
+    // ---------------------------------------------------------------- 10 三联巨幕
+
+    private static void DrawTripleScreen(DrawingContext dc, Material material, string title)
     {
-        var rd = r / 255.0;
-        var gd = g / 255.0;
-        var bd = b / 255.0;
-        var max = Math.Max(rd, Math.Max(gd, bd));
-        var min = Math.Min(rd, Math.Min(gd, bd));
-        var l = (max + min) / 2;
-        if (Math.Abs(max - min) < 0.0001)
+        Background(dc, material, 0, 7 * K, 0);
+        Fill(dc, new Rect(0, 0, Width, Height), new C(0, 0, 0, 0.6));
+        const int count = 3;
+        var margin = 40 * K;
+        var bottom = Height * 0.24;
+        var gap = 20 * K;
+        var panelWidth = (Width - margin * 2 - gap * (count - 1)) / count;
+        var panelHeight = Height - margin - bottom;
+        for (var index = 0; index < count; index++)
         {
-            return (0, 0, l);
+            var x = margin + index * (panelWidth + gap);
+            var rect = new Rect(x, margin, panelWidth, panelHeight);
+            DrawShadow(dc, rect, 0, 10 * K, 18 * K, 0.55);
+            DrawCover(dc, material.Poster(index), rect);
         }
-
-        var d = max - min;
-        var s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-        double h;
-        if (max == rd)
-        {
-            h = (gd - bd) / d + (gd < bd ? 6 : 0);
-        }
-        else if (max == gd)
-        {
-            h = (bd - rd) / d + 2;
-        }
-        else
-        {
-            h = (rd - gd) / d + 4;
-        }
-
-        return (h / 6, s, l);
+        TitleScrim(dc, 0.64, 0.26, 235.0 / 255);
+        DrawTitle(dc, title, TitleLeft, TitleBottom, TitleSize, Width * 0.46);
     }
 
-    /// <summary>
-    /// 字体取「随包发布」的那份；取不到就退回雅黑，绝不让封面生成失败。
-    /// 用文件路径而不是 pack URI：FontFamily 的 baseUri + `./#Family` 是
-    /// WPF 唯一稳定支持「没装进系统也能用」的写法。
-    /// </summary>
+    // ---------------------------------------------------------------- 11 时光相册
+
+    private static void DrawMemoryAlbum(DrawingContext dc, Material material, string title)
+    {
+        var backdrops = material.Backdrops.Count == 0 ? material.Posters : material.Backdrops;
+        var backgroundIndex = 0;
+        var bestLuma = -1.0;
+        var start = backdrops.Count > 7 ? 6 : 0;
+        var end = backdrops.Count > 7 ? Math.Min(15, backdrops.Count) : backdrops.Count;
+        for (var index = start; index < end; index++)
+        {
+            var color = AverageColor(new[] { backdrops[index] }, 6);
+            var luma = 0.299 * color.R + 0.587 * color.G + 0.114 * color.B;
+            if (luma > bestLuma)
+            {
+                bestLuma = luma;
+                backgroundIndex = index;
+            }
+        }
+        Background(dc, material, backgroundIndex, 24 * K, 0.55);
+
+        var posterWidth = 340 * K;
+        var posterHeight = 401 * K;
+        var photoHeight = posterWidth * 0.95;
+        var layout = new (double Cx, double Cy, double Angle)[]
+        {
+            (330 * K, 230 * K, -3), (800 * K, 210 * K, 2), (1270 * K, 235 * K, -2),
+            (780 * K, 560 * K, 3), (1180 * K, 555 * K, -3),
+        };
+        var preferences = new[] { 0, 3, 4, 5, 6 };
+        for (var index = 0; index < 5; index++)
+        {
+            var source = material.Backdrop(preferences[index]);
+            var (cx, cy, angle) = layout[index];
+            var jitter = Math.Sin((index + 1) * 1.7) * 4;
+            dc.PushTransform(new TranslateTransform(cx + jitter, cy));
+            dc.PushTransform(new RotateTransform(-(angle + jitter)));
+            var card = new Rect(-posterWidth / 2, -posterHeight / 2,
+                posterWidth, posterHeight);
+            DrawShadow(dc, card, 4 * K, 8 * K, 18 * K, 0.5);
+            Fill(dc, card, new C(248.0 / 255, 248.0 / 255, 248.0 / 255));
+            var photo = new Rect(card.X + posterWidth * 0.06,
+                card.Y + posterWidth * 0.06, posterWidth * 0.88, photoHeight);
+            DrawCover(dc, source, photo);
+            var pen = new Pen(new SolidColorBrush(Color.FromArgb(28, 0, 0, 0)), 1);
+            pen.Freeze();
+            dc.DrawRectangle(null, pen, photo);
+            var tapeWidth = posterWidth * 0.34;
+            var tapeHeight = posterWidth * 0.06;
+            Fill(dc, new Rect(-tapeWidth / 2, card.Y - tapeHeight * 0.25,
+                tapeWidth, tapeHeight), new C(1, 250.0 / 255, 220.0 / 255, 0.43));
+            dc.Pop();
+            dc.Pop();
+        }
+        DrawDefaultTitle(dc, title);
+    }
+
+    // ---------------------------------------------------------------- 12 漫画分镜
+
+    private sealed class SeededRandom
+    {
+        private int _state;
+        public SeededRandom(int seed) => _state = seed * 1234;
+        public double Next()
+        {
+            _state = (_state * 9301 + 49297) % 233280;
+            return (double)_state / 233280;
+        }
+    }
+
+    private static void DrawComicPanels(DrawingContext dc, Material material, string title)
+    {
+        Fill(dc, new Rect(0, 0, Width, Height), new C(1, 1, 1));
+        if (material.Backdrops.Count > 0)
+        {
+            dc.PushOpacity(0.2);
+            DrawCover(dc, material.Backdrops[0], new Rect(0, 0, Width, Height));
+            dc.Pop();
+        }
+        var images = material.Backdrops.Count > 1
+            ? material.Backdrops.Skip(1).ToList()
+            : material.Posters.ToList();
+        var count = Math.Min(5, images.Count);
+        if (count == 0) return;
+        var margin = 20 * K;
+        var gutter = 8 * K;
+        var border = 3 * K;
+        var random = new SeededRandom(7);
+
+        var rows = new List<int>();
+        var used = 0;
+        while (used < count)
+        {
+            var remaining = count - used;
+            var columns = 1 + (int)(random.Next() * 3);
+            columns = Math.Min(columns, remaining);
+            if (remaining - columns == 1 && columns < 3) columns++;
+            else if (remaining - columns == 1) columns--;
+            rows.Add(Math.Max(1, columns));
+            used += columns;
+        }
+
+        var availableHeight = Height - margin * 2 - (rows.Count - 1) * gutter;
+        var rowHeight = availableHeight / rows.Count;
+        var index = 0;
+        var y = margin;
+        foreach (var columns in rows)
+        {
+            var availableWidth = Width - margin * 2 - (columns - 1) * gutter;
+            var ratios = Enumerable.Range(0, columns)
+                .Select(_ => 1 + random.Next() * 0.5).ToArray();
+            var total = ratios.Sum();
+            var x = margin;
+            for (var column = 0; column < columns; column++)
+            {
+                var cellWidth = ratios[column] / total * availableWidth;
+                if (index >= count) break;
+                var rect = new Rect(x, y, cellWidth, rowHeight);
+                DrawCover(dc, images[index], rect);
+                var pen = new Pen(Brushes.Black, border);
+                pen.Freeze();
+                dc.DrawRectangle(null, pen, rect);
+                index++;
+                x += cellWidth + gutter;
+            }
+            y += rowHeight + gutter;
+        }
+        DrawDefaultTitle(dc, title);
+    }
+
+    // ---------------------------------------------------------------- 13 典藏书架
+
+    private static void DrawCollectorStack(DrawingContext dc, Material material, string title)
+    {
+        Background(dc, material, 1, 24 * K, 0.58);
+        var heroWidth = 420 * K;
+        var heroHeight = 600 * K;
+        var backWidth = 400 * K;
+        var backHeight = 572 * K;
+        var center = new Point(Width * 0.55, Height * 0.5);
+        var offsets = new (double Dx, double Dy, double Angle)[]
+        {
+            (-78 * K, -40 * K, -7), (68 * K, -32 * K, 6), (-62 * K, 46 * K, 4),
+            (66 * K, 50 * K, -5), (0, 70 * K, 2),
+        };
+        Mask(dc, new Rect(0, 0, Width, Height), 64, 32, (x, y) =>
+        {
+            var px = x * Width;
+            var py = y * Height;
+            var distance = Math.Sqrt(Math.Pow((px - center.X) / (620 * K), 2) +
+                Math.Pow((py - center.Y) / (460 * K), 2));
+            return Math.Pow(Math.Clamp(1 - distance, 0, 1), 2) * (64.0 / 255);
+        });
+
+        var backIndices = new[] { 2, 4, 5, 6, 7 };
+        for (var index = 0; index < 5; index++)
+        {
+            var (dx, dy, angle) = offsets[index];
+            DrawStackCard(dc, material.Poster(backIndices[index]), backWidth, backHeight,
+                new Point(center.X + dx, center.Y + dy), angle, 18 * K, 10 * K);
+        }
+        DrawStackCard(dc, material.Poster(3), heroWidth, heroHeight, center, 0, 22 * K, 14 * K);
+        DrawDefaultTitle(dc, title);
+    }
+
+    private static void DrawStackCard(DrawingContext dc, BitmapSource source,
+        double cardWidth, double cardHeight, Point center, double angle,
+        double shadowBlur, double shadowOffset)
+    {
+        var padding = 4 * K;
+        var rect = new Rect(-cardWidth / 2, -cardHeight / 2, cardWidth, cardHeight);
+        dc.PushTransform(new TranslateTransform(center.X, center.Y));
+        dc.PushTransform(new RotateTransform(-angle));
+        DrawShadow(dc, rect, 6 * K, shadowOffset, shadowBlur, 0.55);
+        Fill(dc, rect, new C(246.0 / 255, 246.0 / 255, 246.0 / 255));
+        var photo = new Rect(rect.X + padding, rect.Y + padding,
+            rect.Width - padding * 2, rect.Height - padding * 2);
+        DrawCover(dc, source, photo);
+        var pen = new Pen(new SolidColorBrush(Color.FromArgb(36, 0, 0, 0)), 1);
+        pen.Freeze();
+        dc.DrawRectangle(null, pen, photo);
+        dc.Pop();
+        dc.Pop();
+    }
+
+    // ---------------------------------------------------------------- 14 蜂巢万象
+
+    private static Geometry HexPath(double cx, double cy, double radius)
+    {
+        var path = new StreamGeometry();
+        using (var ctx = path.Open())
+        {
+            for (var index = 0; index < 6; index++)
+            {
+                var angle = (30 + 60 * index) * Math.PI / 180;
+                var point = new Point(cx + radius * Math.Cos(angle),
+                    cy + radius * Math.Sin(angle));
+                if (index == 0) ctx.BeginFigure(point, true, true);
+                else ctx.LineTo(point, true, false);
+            }
+        }
+        path.Freeze();
+        return path;
+    }
+
+    private static void DrawHexaMosaic(DrawingContext dc, Material material, string title)
+    {
+        Background(dc, material, 2, 6 * K, 0.68);
+        const int count = 21;
+        var gap = 5 * K;
+        const int columns = 7;
+        const int rows = 3;
+        var radius = Math.Min(Width * 0.94 / (columns * Math.Sqrt(3)),
+            Height * 0.75 / (2 + 1.5 * (rows - 1)));
+        var hexWidth = Math.Sqrt(3) * radius;
+        var hexHeight = radius * 2;
+        var totalHeight = radius * 2 + (rows - 1) * 1.5 * radius;
+        var top = (Height - totalHeight) / 2 - 56 * K;
+        for (var row = 0; row < rows; row++)
+        {
+            var offset = row % 2 * hexWidth / 2;
+            var centers = Enumerable.Range(0, columns)
+                .Select(column => column * hexWidth + offset).ToArray();
+            var left = centers.Min() - hexWidth / 2;
+            var right = centers.Max() + hexWidth / 2;
+            var shift = (Width - (right - left)) / 2 - left;
+            var cy = top + radius + row * 1.5 * radius;
+            for (var column = 0; column < columns; column++)
+            {
+                var index = (row * columns + column) % count;
+                var cx = shift + centers[column];
+                var path = HexPath(cx, cy, radius - gap / 2);
+                DrawCoverPath(dc, material.Poster(index),
+                    new Rect(cx - hexWidth / 2, cy - hexHeight / 2, hexWidth, hexHeight),
+                    path);
+                var pen = new Pen(new SolidColorBrush(Color.FromArgb(70, 0, 0, 0)),
+                    2 * K);
+                pen.Freeze();
+                dc.DrawGeometry(null, pen, path);
+            }
+        }
+        DrawDefaultTitle(dc, title);
+    }
+
+    // ---------------------------------------------------------------- 15 星环影院
+
+    private static void DrawOrbitCinema(DrawingContext dc, Material material, string title)
+    {
+        Background(dc, material, 5, 24 * K, 0.84);
+        var heroSource = material.Poster(0);
+        var sides = new (double Angle, BitmapSource Image)[]
+        {
+            (-72, material.Poster(1)), (-45, material.Poster(2)),
+            (-22, material.Poster(3)), (22, material.Poster(4)),
+            (45, material.Poster(5)), (72, material.Poster(6)),
+        };
+        var cx = Width / 2;
+        var cy = Height * 0.35;
+        var rx = Width * 0.39;
+        var ry = Height * 0.225;
+        var heroWidth = Width * 0.2625;
+        var heroHeight = Height * 0.75;
+
+        Mask(dc, new Rect(0, 0, Width, Height), 64, 32, (x, y) =>
+        {
+            var px = x * Width;
+            var py = y * Height;
+            var distance = Math.Sqrt(Math.Pow((px - cx) / (560 * K), 2) +
+                Math.Pow((py - (cy + 325 * K)) / (75 * K), 2));
+            return Math.Pow(Math.Clamp(1 - distance, 0, 1), 1.5) * (120.0 / 255);
+        });
+
+        foreach (var (angle, source) in sides.OrderByDescending(item => Math.Abs(item.Angle)))
+        {
+            var radians = angle * Math.PI / 180;
+            var factor = 0.35 + 0.55 * Math.Cos(radians);
+            var itemWidth = heroWidth * factor;
+            var itemHeight = heroHeight * factor;
+            var x = cx + Math.Sin(radians) * rx;
+            var y = cy + Math.Cos(radians) * ry;
+            var opacity = 0.55 + 0.45 * Math.Cos(radians);
+            var border = Math.Max(2 * K, itemWidth * 0.008);
+            DrawOrbitCard(dc, source, new Point(x, y), itemWidth, itemHeight,
+                angle * 0.14, border, opacity);
+        }
+        DrawOrbitCard(dc, heroSource, new Point(cx, cy + ry), heroWidth, heroHeight,
+            0, 3 * K, 1);
+        Vignette(dc, 0.26);
+        DrawDefaultTitle(dc, title);
+    }
+
+    private static void DrawOrbitCard(DrawingContext dc, BitmapSource source, Point center,
+        double cardWidth, double cardHeight, double angle, double border, double opacity)
+    {
+        var rect = new Rect(-cardWidth / 2, -cardHeight / 2, cardWidth, cardHeight);
+        dc.PushTransform(new TranslateTransform(center.X, center.Y));
+        dc.PushTransform(new RotateTransform(-angle));
+        dc.PushOpacity(opacity);
+        var outer = new Rect(rect.X - border, rect.Y - border,
+            rect.Width + border * 2, rect.Height + border * 2);
+        DrawShadow(dc, outer, 0, 7 * K, 16 * K, 0.5);
+        Fill(dc, outer, new C(1, 1, 1));
+        DrawCover(dc, source, rect);
+        var pen = new Pen(new SolidColorBrush(Color.FromArgb(46, 0, 0, 0)), 1);
+        pen.Freeze();
+        dc.DrawRectangle(null, pen, rect);
+        dc.Pop();
+        dc.Pop();
+        dc.Pop();
+    }
+
+    // ---------------------------------------------------------------- 16 等距画廊
+
+    private static Geometry DiamondPath(double cx, double cy, double width, double height)
+    {
+        var path = new StreamGeometry();
+        using (var ctx = path.Open())
+        {
+            ctx.BeginFigure(new Point(cx, cy - height / 2), true, true);
+            ctx.LineTo(new Point(cx + width / 2, cy), true, false);
+            ctx.LineTo(new Point(cx, cy + height / 2), true, false);
+            ctx.LineTo(new Point(cx - width / 2, cy), true, false);
+        }
+        path.Freeze();
+        return path;
+    }
+
+    private static void DrawIsometricGrid(DrawingContext dc, Material material, string title)
+    {
+        Background(dc, material, 1, 24 * K, 0.48);
+        var images = Enumerable.Range(0, 20).Select(material.Backdrop).ToList();
+        var count = images.Count;
+        var tile = Height * 0.18;
+        var gap = 5 * K;
+        var isoWidth = tile * Math.Sqrt(3);
+        var isoHeight = tile;
+        const int columns = 4;
+        var rows = (int)Math.Ceiling((double)count / columns);
+        var gridCenterX = (columns - 1) / 2.0;
+        var gridCenterY = (rows - 1) / 2.0;
+        var originX = Width / 2 + 100 * K;
+        var originY = Height * 0.5;
+        var positions = new List<(double X, double Y, BitmapSource Image)>();
+        for (var row = 0; row < rows; row++)
+        {
+            for (var column = 0; column < columns; column++)
+            {
+                var index = row * columns + column;
+                if (index >= count) break;
+                var ii = column - gridCenterX;
+                var jj = row - gridCenterY;
+                var x = originX + (ii - jj) * (isoWidth + gap) / 2;
+                var y = originY + (ii + jj) * (isoHeight + gap) / 2;
+                positions.Add((x, y, images[index]));
+            }
+        }
+
+        var shadowBrush = new SolidColorBrush(Color.FromArgb(95, 0, 0, 0));
+        shadowBrush.Freeze();
+        foreach (var (x, y, _) in positions)
+        {
+            dc.DrawGeometry(shadowBrush, null,
+                DiamondPath(x, y + 9 * K, isoWidth, isoHeight));
+        }
+        var hairline = new Pen(new SolidColorBrush(Color.FromArgb(34, 255, 255, 255)),
+            2 * K);
+        hairline.Freeze();
+        foreach (var (x, y, image) in positions)
+        {
+            var path = DiamondPath(x, y, isoWidth, isoHeight);
+            DrawCoverPath(dc, Adjusted(image, 1.06, 1.04),
+                new Rect(x - isoWidth / 2, y - isoHeight / 2, isoWidth, isoHeight), path);
+            dc.DrawGeometry(null, hairline, path);
+        }
+        DrawDefaultTitle(dc, title);
+    }
+
+    // ---------------------------------------------------------------- 字体
+
     private static FontFamily LoadCoverFont()
     {
         try
         {
             var path = Path.Combine(AppContext.BaseDirectory,
-                "Assets", "Fonts", "DouyinSansBold.ttf");
+                "Assets", "Fonts", "SmileySans-Oblique.otf");
             if (File.Exists(path))
             {
-                return new FontFamily(new Uri(Path.GetDirectoryName(path)! + Path.DirectorySeparatorChar), "./#DouyinSans");
+                var glyph = new GlyphTypeface(new Uri(path));
+                var name = glyph.FamilyNames.Values.FirstOrDefault() ?? "Smiley Sans";
+                return new FontFamily(new Uri(Path.GetDirectoryName(path)! +
+                    Path.DirectorySeparatorChar), "./#" + name);
             }
         }
         catch (Exception)
         {
             // 落回系统字体。
         }
-
         return new FontFamily("Microsoft YaHei UI, Segoe UI");
     }
 }

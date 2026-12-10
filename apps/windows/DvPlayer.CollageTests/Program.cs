@@ -38,24 +38,60 @@ var tests = new (string Name, Action Run)[]
         var value = JsonSerializer.Deserialize<LibraryCollageOptions>("{\"autoLibraryCollage\":true,\"libraryCollageKinds\":[\"plex\"]}")!;
         Require(value.Enabled);
     }),
-    ("artwork prefers movies but retains other unique posters", () =>
+    ("artwork prefers movies and keeps posters and stills separate", () =>
     {
-        var paths = LibraryCollagePolicy.SelectArtwork(new (string?, string?, string?)[]
+        var items = new (string?, string?, string?)[]
         {
-            ("show", "show", null), ("movie", "movie", "backdrop"),
+            ("show", "show", "show-still"), ("movie", "movie", "backdrop"),
             ("movie", "movie", null), ("movie", " ", "fallback"), ("folder", null, null),
-        });
-        Require(paths.SequenceEqual(new[] { "movie", "fallback", "show" }));
+        };
+        Require(LibraryCollagePolicy.SelectPosters(items, 8)
+            .SequenceEqual(new[] { "movie", "show" }));
+        Require(LibraryCollagePolicy.SelectBackdrops(items, 8)
+            .SequenceEqual(new[] { "backdrop", "fallback", "show-still" }));
     }),
     ("empty and single image are accepted", () =>
     {
-        Require(LibraryCollagePolicy.SelectArtwork(Array.Empty<(string?, string?, string?)>()).Count == 0);
-        Require(LibraryCollagePolicy.SelectArtwork(new[] { ((string?)"show", (string?)"one", (string?)null) }).Count == 1);
+        var empty = Array.Empty<(string?, string?, string?)>();
+        Require(LibraryCollagePolicy.SelectPosters(empty, 8).Count == 0);
+        Require(LibraryCollagePolicy.SelectBackdrops(empty, 8).Count == 0);
+        var one = new[] { ((string?)"show", (string?)"one", (string?)null) };
+        Require(LibraryCollagePolicy.SelectPosters(one, 8).Count == 1);
+        Require(LibraryCollagePolicy.SelectBackdrops(one, 8).Count == 0);
     }),
     ("artwork requests stay bounded", () =>
     {
-        Require(LibraryCollagePolicy.SelectArtwork(Enumerable.Range(0, 10000)
-            .Select(i => ((string?)"movie", (string?)i.ToString(), (string?)null))).Count == 8);
+        var items = Enumerable.Range(0, 10000)
+            .Select(i => ((string?)"movie", (string?)i.ToString(), (string?)(i + "b")));
+        Require(LibraryCollagePolicy.SelectPosters(items, 21).Count == 21);
+        Require(LibraryCollagePolicy.SelectBackdrops(items, 20).Count == 20);
+    }),
+    ("bgra bytes keep red green blue channels", () =>
+    {
+        Require(LibraryCollagePolicy.BgraToRgb(0, 0, 255) == ((byte)255, (byte)0, (byte)0));
+        Require(LibraryCollagePolicy.BgraToRgb(0, 255, 0) == ((byte)0, (byte)255, (byte)0));
+        Require(LibraryCollagePolicy.BgraToRgb(255, 0, 0) == ((byte)0, (byte)0, (byte)255));
+    }),
+    ("all seventeen style ids stay stable", () =>
+    {
+        var expected = new[]
+        {
+            "slice", "tilt", "cinemaGallery", "diagonalHero", "auroraFan",
+            "cinemaSlash", "editorialCinema", "infinityWall", "vintageFilm",
+            "mirrorCinema", "tripleScreen", "memoryAlbum", "comicPanels",
+            "collectorStack", "hexaMosaic", "orbitCinema", "isometricGrid",
+        };
+        Require(LibraryCollageOptions.Styles.Select(item => item.Id).SequenceEqual(expected));
+        Require(LibraryCollageOptions.Styles.All(item => !string.IsNullOrWhiteSpace(item.Label)));
+        Require(LibraryCollageOptions.NormalizeStyle("TILT") == "tilt");
+        Require(LibraryCollageOptions.NormalizeStyle("unsupported") == "slice");
+        foreach (var style in expected)
+        {
+            var needs = LibraryCollageOptions.ArtworkNeeds(style);
+            Require(needs.Posters is >= 0 and <= 21);
+            Require(needs.Backdrops is >= 0 and <= 20);
+            Require(needs.Posters + needs.Backdrops > 0);
+        }
     }),
     ("cache keys include source credentials style title and order", () =>
     {

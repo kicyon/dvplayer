@@ -296,15 +296,30 @@
               <StackPanel>
                 <TextBlock Text="海报墙风格" FontSize="14"
                            Foreground="{DynamicResource TextBrush}" />
-                <TextBlock Text="斜切是横条斜切；斜铺是整屏倾斜铺排"
+                <TextBlock Text="17 款构图，按服务器分别保存"
                            FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
                            Margin="0,4,0,0" TextWrapping="Wrap" />
               </StackPanel>
               <ComboBox x:Name="LibraryCollageStyleBox" Grid.Column="1" Width="150" Height="34"
                         Style="{StaticResource Select}" VerticalAlignment="Center"
                         SelectedIndex="0">
-                <ComboBoxItem Content="斜切海报墙" Tag="slice" />
-                <ComboBoxItem Content="斜铺海报墙" Tag="tilt" />
+                <ComboBoxItem Content="斜切色幕" Tag="slice" />
+                <ComboBoxItem Content="经典斜影" Tag="tilt" />
+                <ComboBoxItem Content="光影长廊" Tag="cinemaGallery" />
+                <ComboBoxItem Content="锋芒" Tag="diagonalHero" />
+                <ComboBoxItem Content="流光叠影" Tag="auroraFan" />
+                <ComboBoxItem Content="银幕裂变" Tag="cinemaSlash" />
+                <ComboBoxItem Content="电影杂志" Tag="editorialCinema" />
+                <ComboBoxItem Content="无限长廊" Tag="infinityWall" />
+                <ComboBoxItem Content="胶片时代" Tag="vintageFilm" />
+                <ComboBoxItem Content="镜面影院" Tag="mirrorCinema" />
+                <ComboBoxItem Content="三联巨幕" Tag="tripleScreen" />
+                <ComboBoxItem Content="时光相册" Tag="memoryAlbum" />
+                <ComboBoxItem Content="漫画分镜" Tag="comicPanels" />
+                <ComboBoxItem Content="典藏书架" Tag="collectorStack" />
+                <ComboBoxItem Content="蜂巢万象" Tag="hexaMosaic" />
+                <ComboBoxItem Content="星环影院" Tag="orbitCinema" />
+                <ComboBoxItem Content="等距画廊" Tag="isometricGrid" />
               </ComboBox>
             </Grid>
 

@@ -128,7 +128,10 @@ class PhoneRepository(context: Context) {
     }
 
     internal fun libraryCoverKey(
-        library: MediaLibrary, arts: List<String>, refreshGeneration: Int,
+        library: MediaLibrary,
+        posters: List<String>,
+        backdrops: List<String>,
+        refreshGeneration: Int,
         /** 本机显示名（别名）；非空时烙进封面图，替代服务器原名。 */
         displayTitle: String? = null,
     ): LibraryCoverKey? {
@@ -136,14 +139,16 @@ class PhoneRepository(context: Context) {
         if (!options.enabled || connecting || library.sourceId in reconnecting) return null
         if (connections[library.sourceId]?.ok != true) return null
         if (configs.none { it.id == library.sourceId }) return null
+        val style = options.style
         return LibraryCoverKey(
             sourceId = library.sourceId,
             libraryId = library.id,
             // 别名是用户起好的名字，原样烙进封面；原名才需要剥「 · 服务器名」后缀。
             title = displayTitle?.takeIf { it.isNotBlank() }
                 ?: libraryCoverTitle(library.title, connections.values.map { it.name }),
-            style = options.style,
-            arts = collageArtPaths(arts),
+            style = style,
+            posters = collageArtPaths(posters, maxOf(1, style.posterCount)),
+            backdrops = collageArtPaths(backdrops, maxOf(1, style.backdropCount)),
             revision = sourceContentRevision(library.sourceId),
             refreshGeneration = refreshGeneration,
         )
@@ -159,7 +164,7 @@ class PhoneRepository(context: Context) {
         covers.get(key)?.let { return@withLock it }
         try {
             val cover = LibraryCollage.compose(
-                this, key.arts, key.title, key.style,
+                this, key.posters, key.backdrops, key.title, key.style,
                 "${key.sourceId}:${key.revision}:${key.refreshGeneration}",
             ) ?: return@withLock null
             currentCoroutineContext().ensureActive()

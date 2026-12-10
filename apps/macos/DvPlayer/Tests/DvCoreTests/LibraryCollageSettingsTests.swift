@@ -57,4 +57,35 @@ final class LibraryCollageSettingsTests: XCTestCase {
         XCTAssertEqual(settings.libraryCollages["b"], LibraryCollageOptions())
     }
 
+    func testAllStyleIDsStayStableAndSelectable() {
+        let expected = [
+            "slice", "tilt", "cinemaGallery", "diagonalHero", "auroraFan",
+            "cinemaSlash", "editorialCinema", "infinityWall", "vintageFilm",
+            "mirrorCinema", "tripleScreen", "memoryAlbum", "comicPanels",
+            "collectorStack", "hexaMosaic", "orbitCinema", "isometricGrid",
+        ]
+        XCTAssertEqual(LibraryCollageStyle.allCases.map(\.rawValue), expected)
+        XCTAssertEqual(Set(expected).count, 17)
+        XCTAssertTrue(LibraryCollageStyle.allCases.allSatisfy { !$0.label.isEmpty })
+        XCTAssertEqual(LibraryCollageStyle.slice.label, "斜切色幕")
+        XCTAssertEqual(LibraryCollageStyle.tilt.label, "经典斜影")
+    }
+
+    func testLegacyStoredStylesStillDecode() throws {
+        let tilt = try decode(#"{"libraryCollages":{"a":{"enabled":true,"style":"tilt"}}}"#)
+        XCTAssertEqual(tilt.libraryCollages["a"]?.style, .tilt)
+        let slice = try decode(#"{"libraryCollages":{"a":{"enabled":true,"style":"slice"}}}"#)
+        XCTAssertEqual(slice.libraryCollages["a"]?.style, .slice)
+    }
+
+    func testArtworkNeedsStayBounded() {
+        for style in LibraryCollageStyle.allCases {
+            let needs = style.artworkNeeds
+            XCTAssertGreaterThanOrEqual(needs.posters, 0)
+            XCTAssertGreaterThanOrEqual(needs.backdrops, 0)
+            XCTAssertLessThanOrEqual(needs.posters, 21)
+            XCTAssertLessThanOrEqual(needs.backdrops, 20)
+            XCTAssertGreaterThan(needs.posters + needs.backdrops, 0)
+        }
+    }
 }
