@@ -4,10 +4,12 @@
 //! 目录列举、播放直链。FFI、源注册和三端 UI 在后续 PR（等 #28 合并后），所以本模块
 //! 不碰 `sources` / `hub` / `ffi` 的运行时状态。
 //!
-//! 目录规划按调研文档 `.omp/research/cloud-drive-115-quark.md` §5.2：夸克将来放在
-//! 同级的 `cloud/quark/`，与 `p115` 共享本文件的错误分类、限速与 JSON 边界。
+//! 目录规划按调研文档 `.omp/research/cloud-drive-115-quark.md` §5.2：夸克在
+//! 同级的 `cloud/quark/`，与 `p115` 共享本文件的错误分类、限速、JSON 边界与
+//! 测试 mock（PR #31 评审修复：公共部分已从夸克分支提升到本文件）。
 
 pub mod p115;
+pub mod quark;
 
 #[cfg(test)]
 pub(crate) mod test_http;
@@ -142,7 +144,7 @@ impl CloudError {
     pub(crate) fn needs_auth() -> Self {
         Self::new(
             CloudErrorKind::AuthExpired,
-            "115 未登录或登录已失效，请先扫码登录",
+            "网盘未登录或登录已失效，请先扫码登录",
         )
     }
 }
@@ -159,7 +161,9 @@ pub type CloudResult<T> = Result<T, CloudError>;
 
 /// 把远端文案压成一行、限长，并在疑似包含凭据时整体隐藏。
 ///
-/// 115 的错误里偶尔会回显请求参数；Cookie / Authorization 绝不能进日志或界面。
+/// 115 / 夸克的错误里偶尔会回显请求参数；Cookie / Authorization 绝不能进
+/// 日志或界面。词表是两家接口字段的并集（115 的 `seid=` 等 + 夸克的
+/// `__pus` / `__puus` / `ctoken` / `service_ticket`）。
 pub(crate) fn sanitize_detail(raw: &str, limit: usize) -> String {
     let flat: String = raw
         .chars()
@@ -177,6 +181,10 @@ pub(crate) fn sanitize_detail(raw: &str, limit: usize) -> String {
         "access_token",
         "refresh_token",
         "set-cookie",
+        "__pus",
+        "__puus",
+        "ctoken",
+        "service_ticket",
     ];
     if sensitive.iter().any(|needle| lower.contains(needle)) {
         return "响应包含凭据字段，已隐藏".to_owned();
@@ -368,16 +376,28 @@ pub(crate) fn read_limited(
 pub(crate) fn too_large(limit: usize) -> CloudError {
     CloudError::new(
         CloudErrorKind::TooLarge,
-        format!("115 响应超过 {} 字节上限", limit),
+        format!("网盘响应超过 {} 字节上限", limit),
     )
+}
+
+/// 有界排空 429/5xx 的响应体。
+///
+/// 无界的 `response.bytes()` 与模块「响应大小上限」的约定不一致：这里最多读
+/// `limit` 字节——正文在上限内会读完（连接可干净地还给连接池），超过上限就
+/// 立即停手并让连接废弃。上限复用各客户端配置的 `max_json_bytes`（默认 8MB）：
+/// 错误正文通常只有几百字节，8MB 永远不会截断真实错误页，同时把最坏情况的
+/// 内存占用压在上限内。115 与夸克的 `send` / `execute` 重试环共用。
+pub(crate) fn drain_bounded(response: &mut reqwest::blocking::Response, limit: usize) {
+    let mut sink = std::io::sink();
+    let _ = std::io::copy(&mut response.take(limit as u64 + 1), &mut sink);
 }
 
 pub(crate) fn network_error(error: &reqwest::Error) -> CloudError {
     if error.is_timeout() {
-        return CloudError::new(CloudErrorKind::Timeout, "115 请求超时");
+        return CloudError::new(CloudErrorKind::Timeout, "网盘请求超时");
     }
     // 不把 URL 拼进错误：部分 115 接口的 query 里带会话参数。
-    CloudError::new(CloudErrorKind::Network, "无法连接 115 接口")
+    CloudError::new(CloudErrorKind::Network, "无法连接网盘接口")
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -443,6 +463,7 @@ pub(crate) fn json_scalar(value: Option<&serde_json::Value>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::test_http::{MockServer, Reply};
     use super::*;
 
     #[test]
@@ -451,6 +472,7 @@ mod tests {
         assert_eq!(CloudErrorKind::RateLimited.code(), "RATE_LIMITED");
         assert_eq!(CloudErrorKind::ProviderChanged.code(), "PROVIDER_CHANGED");
         assert!(!CloudErrorKind::AuthExpired.retryable());
+        assert!(!CloudErrorKind::RiskControl.retryable());
         assert!(CloudErrorKind::Timeout.retryable());
     }
 
@@ -458,6 +480,19 @@ mod tests {
     fn sanitize_hides_credential_like_text() {
         assert_eq!(
             sanitize_detail("bad cookie UID=1; SEID=abcdef", 80),
+            "响应包含凭据字段，已隐藏"
+        );
+        // 夸克侧凭据词（原 quark/error.rs 词表，合并进共享实现后逐一保留）。
+        assert_eq!(
+            sanitize_detail("bad cookie __puus=abcdef; __pus=abcdef", 80),
+            "响应包含凭据字段，已隐藏"
+        );
+        assert_eq!(
+            sanitize_detail("service_ticket=abc", 80),
+            "响应包含凭据字段，已隐藏"
+        );
+        assert_eq!(
+            sanitize_detail("leak ctoken=abc", 80),
             "响应包含凭据字段，已隐藏"
         );
         assert_eq!(sanitize_detail("line\ntwo", 80), "line two");
@@ -530,5 +565,30 @@ mod tests {
         assert_eq!(policy.delay(2), Duration::from_millis(20));
         assert_eq!(policy.delay(3), Duration::from_millis(25));
         assert_eq!(policy.delay(4), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn json_helpers_accept_string_and_number() {
+        assert_eq!(json_i64(Some(&serde_json::json!("12"))), Some(12));
+        assert_eq!(json_u64(Some(&serde_json::json!(12))), Some(12));
+        assert_eq!(json_bool(Some(&serde_json::json!("1"))), Some(true));
+        assert_eq!(json_bool(Some(&serde_json::json!(0))), Some(false));
+        assert_eq!(
+            json_scalar(Some(&serde_json::json!(12345678901234i64))),
+            Some("12345678901234".to_owned())
+        );
+    }
+
+    #[test]
+    fn drain_bounded_stops_at_limit() {
+        // 直接断言排空上限：drain_bounded 之后恰好消费 limit+1 字节，
+        // 剩余正文仍可读（无界的 response.bytes() 会吃光整个正文）。
+        let server = MockServer::start(vec![Reply::text(200, &"x".repeat(64 * 1024))]);
+        let client = reqwest::blocking::Client::new();
+        let mut response = client.get(server.base()).send().unwrap();
+        drain_bounded(&mut response, 1024);
+        let mut rest = Vec::new();
+        response.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest.len(), 64 * 1024 - 1025);
     }
 }

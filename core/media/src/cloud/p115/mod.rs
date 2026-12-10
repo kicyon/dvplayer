@@ -26,7 +26,6 @@ pub use login::{
     QrStatus,
 };
 
-use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,8 +35,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::{
-    default_limiter, json_bool, json_i64, json_str, json_u64, read_limited, sanitize_detail,
-    CloudError, CloudErrorKind, CloudResult, RateLimiter, RetryPolicy,
+    default_limiter, drain_bounded, json_bool, json_i64, json_str, json_u64, read_limited,
+    sanitize_detail, CloudError, CloudErrorKind, CloudResult, RateLimiter, RetryPolicy,
 };
 
 /// 115 Web API（登录、列目录、校验）的默认 UA。
@@ -491,18 +490,6 @@ impl P115 {
     }
 }
 
-/// 有界排空 429/5xx 的响应体。
-///
-/// 无界的 `response.bytes()` 与模块「响应大小上限」的约定不一致：这里最多读
-/// `limit` 字节——正文在上限内会读完（连接可干净地还给连接池），超过上限就
-/// 立即停手并让连接废弃。上限复用 [`P115Options::max_json_bytes`]（默认 8MB）：
-/// 115 的错误正文通常只有几百字节，8MB 永远不会截断真实错误页，同时把最坏
-/// 情况的内存占用压在上限内。
-fn drain_bounded(response: &mut Response, limit: usize) {
-    let mut sink = std::io::sink();
-    let _ = std::io::copy(&mut response.take(limit as u64 + 1), &mut sink);
-}
-
 fn build_client(options: &P115Options, policy: reqwest::redirect::Policy) -> CloudResult<Client> {
     let mut builder = Client::builder()
         .timeout(options.timeout)
@@ -721,20 +708,6 @@ pub(crate) fn trusted_115_url(raw: &str) -> CloudResult<url::Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud::test_http::{MockServer, Reply};
-
-    #[test]
-    fn drain_bounded_stops_at_limit() {
-        // 直接断言排空上限：drain_bounded 之后恰好消费 limit+1 字节，
-        // 剩余正文仍可读（无界的 response.bytes() 会吃光整个正文）。
-        let server = MockServer::start(vec![Reply::text(200, &"x".repeat(64 * 1024))]);
-        let client = reqwest::blocking::Client::new();
-        let mut response = client.get(server.base()).send().unwrap();
-        drain_bounded(&mut response, 1024);
-        let mut rest = Vec::new();
-        response.read_to_end(&mut rest).unwrap();
-        assert_eq!(rest.len(), 64 * 1024 - 1025);
-    }
 
     #[test]
     fn login_app_roundtrips_and_defaults_to_alipaymini() {
