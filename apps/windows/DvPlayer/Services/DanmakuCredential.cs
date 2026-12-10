@@ -14,7 +14,8 @@ namespace DvPlayer.Services;
 /// 让每个用户自己去开放平台申请既麻烦又不现实。这是公共凭据，所有用户共用，
 /// 所以只放在开发和打包环境，不进仓库、不进 settings.json。
 ///
-/// 普通 <c>dotnet build</c>（开发）没有这两个属性 → 弹幕安静关闭，不联网也不报错。
+/// 普通 <c>dotnet build</c>（开发）没有这两个属性 → 只有内置源跳过并提示；
+/// 自定义源（地址自带 token）照常请求。
 /// </summary>
 internal static class DanmakuCredential
 {

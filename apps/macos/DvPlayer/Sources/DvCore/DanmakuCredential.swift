@@ -7,8 +7,8 @@ import Foundation
 /// 让每个用户自己去开放平台申请既麻烦又不现实（个人申请要审核）。
 /// 这些值是公共凭据，所有用户共用同一份，所以只放在开发和打包环境，不进仓库。
 ///
-/// 直接用 `swift build` 出来的二进制没有 bundle，读不到键 → 弹幕安静关闭，
-/// 开发时不联网也不报错。
+/// 直接用 `swift build` 出来的二进制没有 bundle，读不到键 → 只有内置源跳过并
+/// 提示；自定义源（地址自带 token）照常请求。
 public enum DanmakuCredential {
     public static let appId: String = value(for: "DVDanmakuAppId")
     public static let appSecret: String = value(for: "DVDanmakuAppSecret")

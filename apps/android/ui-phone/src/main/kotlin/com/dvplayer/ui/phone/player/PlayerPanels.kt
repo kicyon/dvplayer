@@ -31,7 +31,10 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -312,42 +315,65 @@ fun PlayerRatioMenu(
 }
 
 /**
- * 弹幕小面板：开关 + 显示区域（预设 + 自定义滑杆）。
+ * 弹幕面板：本集开关 / 源 / 搜索 / 导入 / 显示设置 / 关键词。
  *
- * 显示区域是画面高度百分比（10–100，默认半屏），和桌面端同一个口径；
- * 拖动滑杆只重生成 ASS，不重新联网。
+ * 顶部的开关只控制这一次播放，不写设置页总开关；显示设置与设置页共用同一份
+ * [DanmakuSettings]，播放中只重排、不重新联网（换源 / 换简繁除外）。搜索是
+ * 手动的，结果按「片名 × 集」列出，点一条就把那一集的弹幕换上来。
  */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun PlayerDanmakuMenu(
-    enabled: Boolean,
-    area: Int,
+    settings: com.dvplayer.core.DanmakuSettings,
+    itemEnabled: Boolean,
     available: Boolean,
     status: String?,
+    searching: Boolean,
+    searchResults: List<com.dvplayer.ui.phone.danmaku.DanmakuSearchResult>,
+    searchError: String?,
+    /** 播放页自带的匹配信息，搜索框默认填它。 */
+    searchTitle: String?,
+    searchEpisode: Int?,
     onToggle: (Boolean) -> Unit,
-    onPickArea: (Int) -> Unit,
-    /** 面板显示的物理像素字号（按 720p 基准，12–36）。 */
-    fontPx: Int = DanmakuAss.fontPx(DanmakuAss.DEFAULT_FONT_SIZE),
-    onPickFontPx: (Int) -> Unit = {},
+    onChange: (com.dvplayer.core.DanmakuSettings) -> Unit,
+    onSearch: (String, Int?, Int?) -> Unit,
+    onPickResult: (com.dvplayer.ui.phone.danmaku.DanmakuSearchResult) -> Unit,
+    onImport: () -> Unit,
     backdrop: Backdrop?,
     modifier: Modifier = Modifier,
 ) {
+    var sourceOpen by remember { mutableStateOf(false) }
+    var showDisplay by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var title by remember { mutableStateOf(searchTitle.orEmpty()) }
+    var episode by remember { mutableStateOf(searchEpisode?.toString().orEmpty()) }
+    var year by remember { mutableStateOf("") }
+    var keyword by remember { mutableStateOf("") }
+    val sourceName = settings.sources.firstOrNull { it.url == settings.activeSourceUrl }?.name
+        ?: "弹弹play"
+
     PlayerGlass(
         backdrop = backdrop,
         shape = RoundedCornerShape(12.dp),
-        modifier = modifier.width(264.dp),
+        modifier = modifier.width(300.dp),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Column(
+            modifier = Modifier
+                .heightIn(max = 480.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("弹幕", color = text, fontSize = DvType.Body.fontSize, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = if (!available) "当前模式不支持弹幕" else "弹弹play · 自定义显示区域",
+                        text = if (!available) "当前模式不支持弹幕" else "$sourceName · 按「剧名 + 集号」匹配",
                         color = muted,
                         fontSize = DvType.Micro.fontSize,
                     )
                 }
                 Switch(
-                    checked = enabled && available,
+                    checked = itemEnabled && available,
                     onCheckedChange = onToggle,
                     enabled = available,
                 )
@@ -358,95 +384,289 @@ fun PlayerDanmakuMenu(
                     text = status,
                     color = muted,
                     fontSize = DvType.Micro.fontSize,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.height(10.dp))
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
-            Spacer(Modifier.height(10.dp))
-            Text("显示区域", color = text, fontSize = DvType.Caption.fontSize)
+            if (!available) return@Column
+
             Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PanelAction("导入") { onImport() }
+            }
+
+            SectionDivider()
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().clickableNoRipple { sourceOpen = true },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                listOf(100 to "全屏", 75 to "3/4", 50 to "半屏", 25 to "1/4").forEach { (percent, label) ->
-                    val selected = area == percent
-                    Text(
-                        text = label,
-                        color = if (selected) DvTheme.palette.accentInk else subtle,
-                        fontSize = DvType.Micro.fontSize,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(
-                                if (selected) DvTheme.palette.accent.copy(alpha = 0.18f)
-                                else Color.White.copy(alpha = 0.06f),
+                Text("弹幕源", color = text, fontSize = DvType.Caption.fontSize)
+                Spacer(Modifier.weight(1f))
+                Text(sourceName, color = muted, fontSize = DvType.Micro.fontSize)
+                Spacer(Modifier.width(5.dp))
+                Text("›", color = faintText, fontSize = 13.sp)
+                Box {
+                    androidx.compose.material3.DropdownMenu(
+                        expanded = sourceOpen,
+                        onDismissRequest = { sourceOpen = false },
+                    ) {
+                        settings.sources.forEach { source ->
+                            androidx.compose.material3.DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        source.name,
+                                        fontSize = DvType.Caption.fontSize,
+                                        color = if (source.url == settings.activeSourceUrl) {
+                                            DvTheme.palette.accentInk
+                                        } else {
+                                            DvTheme.palette.text
+                                        },
+                                    )
+                                },
+                                onClick = {
+                                    sourceOpen = false
+                                    onChange(settings.copy(sourceUrl = source.url))
+                                },
                             )
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                enabled = available,
-                                onClick = { onPickArea(percent) },
-                            )
-                            .padding(horizontal = 9.dp, vertical = 5.dp),
-                    )
+                        }
+                    }
                 }
             }
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Slider(
-                    value = area.toFloat(),
-                    onValueChange = { onPickArea(it.toInt()) },
-                    valueRange = 10f..100f,
-                    steps = 17,
-                    enabled = available,
-                    colors = SliderDefaults.colors(
-                        thumbColor = DvTheme.palette.accentInk,
-                        activeTrackColor = DvTheme.palette.accent,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "$area%",
-                    color = subtle,
-                    fontSize = DvType.Micro.fontSize,
-                    modifier = Modifier.width(40.dp),
-                )
+            Text(
+                "自定义源在设置页「弹幕」里添加。",
+                color = faintText,
+                fontSize = 10.sp,
+                lineHeight = 14.sp,
+            )
+
+            SectionDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth().clickableNoRipple { showSearch = !showSearch },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("手动搜索", color = text, fontSize = DvType.Caption.fontSize)
+                Spacer(Modifier.weight(1f))
+                Text(if (showSearch) "收起" else "展开", color = faintText, fontSize = DvType.Micro.fontSize)
             }
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "字号",
-                    color = subtle,
-                    fontSize = DvType.Micro.fontSize,
-                    modifier = Modifier.width(34.dp),
+            if (showSearch) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    PanelField(
+                        value = title,
+                        placeholder = "片名",
+                        onValueChange = { title = it.take(80) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    PanelField(
+                        value = episode,
+                        placeholder = "集",
+                        onValueChange = { episode = it.filter(Char::isDigit).take(5) },
+                        modifier = Modifier.width(44.dp),
+                    )
+                    PanelField(
+                        value = year,
+                        placeholder = "年",
+                        onValueChange = { year = it.filter(Char::isDigit).take(4) },
+                        modifier = Modifier.width(48.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (searching) "搜索中…" else "在弹弹play 里搜片名",
+                        color = faintText,
+                        fontSize = DvType.Micro.fontSize,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PanelAction(if (searching) "…" else "搜索") {
+                        if (!searching && title.isNotBlank()) {
+                            onSearch(
+                                title.trim(),
+                                episode.toIntOrNull()?.takeIf { it > 0 },
+                                year.toIntOrNull()?.takeIf { it in 1900..2100 },
+                            )
+                        }
+                    }
+                }
+                searchError?.let {
+                    Text(it, color = muted, fontSize = DvType.Micro.fontSize)
+                }
+                if (searchResults.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 132.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(top = 4.dp),
+                    ) {
+                        searchResults.forEach { result ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickableNoRipple {
+                                        showSearch = false
+                                        onPickResult(result)
+                                    }
+                                    .padding(vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        result.animeTitle +
+                                            (result.year?.let { " · $it" } ?: ""),
+                                        color = text,
+                                        fontSize = DvType.Caption.fontSize,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (result.episodeTitle.isNotBlank()) {
+                                        Text(
+                                            result.episodeTitle,
+                                            color = muted,
+                                            fontSize = DvType.Micro.fontSize,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            SectionDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth().clickableNoRipple { showDisplay = !showDisplay },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("显示设置", color = text, fontSize = DvType.Caption.fontSize)
+                Spacer(Modifier.weight(1f))
+                Text(if (showDisplay) "收起" else "展开", color = faintText, fontSize = DvType.Micro.fontSize)
+            }
+            if (showDisplay) {
+                Spacer(Modifier.height(6.dp))
+                DanmakuSettingsEditor(
+                    settings = settings,
+                    onChange = onChange,
+                    onResetAll = { onChange(settings.resetDisplay()) },
                 )
-                Slider(
-                    value = fontPx.toFloat(),
-                    onValueChange = { onPickFontPx(it.toInt()) },
-                    valueRange = DanmakuAss.MIN_FONT_PX.toFloat()..DanmakuAss.MAX_FONT_PX.toFloat(),
-                    // 每 2px 一档。
-                    steps = 11,
-                    enabled = available,
-                    colors = SliderDefaults.colors(
-                        thumbColor = DvTheme.palette.accentInk,
-                        activeTrackColor = DvTheme.palette.accent,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "$fontPx px",
-                    color = subtle,
-                    fontSize = DvType.Micro.fontSize,
-                    modifier = Modifier.width(48.dp),
-                )
+
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("过滤关键词", color = text, fontSize = DvType.Caption.fontSize)
+                    Spacer(Modifier.weight(1f))
+                    Text("${settings.blockKeywords.size} 个", color = faintText, fontSize = DvType.Micro.fontSize)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    PanelField(
+                        value = keyword,
+                        placeholder = "要屏蔽的词",
+                        onValueChange = { keyword = it.take(30) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    PanelAction("添加") {
+                        if (keyword.isNotBlank()) {
+                            onChange(settings.addingKeyword(keyword))
+                            keyword = ""
+                        }
+                    }
+                }
+                if (settings.blockKeywords.isNotEmpty()) {
+                    androidx.compose.foundation.layout.FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        settings.blockKeywords.forEach { word ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color.White.copy(alpha = 0.06f))
+                                    .clickableNoRipple {
+                                        onChange(
+                                            settings.copy(
+                                                blockKeywords = settings.blockKeywords - word,
+                                            ),
+                                        )
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(word, color = muted, fontSize = DvType.Micro.fontSize)
+                                Spacer(Modifier.width(4.dp))
+                                Text("×", color = faintText, fontSize = DvType.Micro.fontSize)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
+
+/** 面板里的小按钮：浅底胶囊，和滑杆 / 预设同一套观感。 */
+@Composable
+private fun PanelAction(label: String, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = DvTheme.palette.accentInk,
+        fontSize = DvType.Micro.fontSize,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color.White.copy(alpha = 0.07f))
+            .clickableNoRipple(onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+    )
+}
+
+@Composable
+private fun PanelField(
+    value: String,
+    placeholder: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color.White.copy(alpha = 0.05f))
+            .border(0.5.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 7.dp, vertical = 5.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (value.isEmpty()) {
+            Text(placeholder, color = muted, fontSize = DvType.Micro.fontSize)
+        }
+        androidx.compose.foundation.text.BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = androidx.compose.ui.text.TextStyle(
+                color = text,
+                fontSize = DvType.Micro.fontSize,
+            ),
+            cursorBrush = androidx.compose.ui.graphics.SolidColor(DvTheme.palette.accentInk),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun SectionDivider() {
+    Spacer(Modifier.height(9.dp))
+    Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
+    Spacer(Modifier.height(9.dp))
+}
+
+private val faintText = Color(0x8AFFFFFF)
 
 /** 列表区：高度跟着条数走，超过 [maxHeight] 才在内部滚动。 */
 @Composable

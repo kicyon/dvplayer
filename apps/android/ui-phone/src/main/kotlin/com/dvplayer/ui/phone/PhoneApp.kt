@@ -41,6 +41,7 @@ import com.dvplayer.ui.phone.data.HomeLibraryPrefs
 import com.dvplayer.ui.phone.data.LibraryPrefs
 import com.dvplayer.ui.phone.data.PlaybackPrefs
 import com.dvplayer.ui.phone.data.SubtitleStylePrefs
+import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
 import com.dvplayer.ui.phone.data.SearchPrefs
 import com.dvplayer.ui.phone.data.PhoneRepoHolder
 import com.dvplayer.ui.phone.data.PhoneRepository
@@ -108,6 +109,7 @@ fun PhoneApp(
     val homePrefs = remember { HomeLibraryPrefs(context) }
     val playbackPrefs = remember { PlaybackPrefs(context) }
     val subtitleStylePrefs = remember { SubtitleStylePrefs(context) }
+    val danmakuPrefs = remember { DanmakuPrefs(context) }
     val discoverPrefs = remember { DiscoverPrefs(context) }
     val searchPrefs = remember { SearchPrefs(context) }
     val discoverStore = remember { DiscoverStore(context, repo) }
@@ -217,6 +219,7 @@ fun PhoneApp(
                             appearance = appearance,
                             playback = playbackPrefs,
                             subtitleStyle = subtitleStylePrefs,
+                            danmaku = danmakuPrefs,
                             discover = discoverPrefs,
                             onAddSource = { addingSource = true },
                             onReconnect = { scope.launch { repo.reconnect(it) } },

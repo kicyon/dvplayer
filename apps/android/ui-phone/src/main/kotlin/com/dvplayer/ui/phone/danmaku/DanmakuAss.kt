@@ -1,5 +1,7 @@
 package com.dvplayer.ui.phone.danmaku
 
+import com.dvplayer.core.DanmakuFont
+import com.dvplayer.core.DanmakuSettings
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -9,8 +11,9 @@ import kotlin.math.roundToInt
  * 移植自桌面端 `DanmakuAss`（macOS Swift / Windows C# 同一套算法）：
  * - 显示区域是画面高度的百分比（10–100），只限制弹幕占用的高度；
  * - 全片均匀取样至多 [MAX_COMMENTS] 条，避免弹幕全堆在片头；
- * - 字号不随区域缩小，靠行距下限让小区域仍能多排几行；
- * - 用户可以按 [fontSize] 直接设 ASS 脚本字号（18–54，默认 24 = 面板 16px）。
+ * - 固定弹幕（顶 / 底）先占 4 秒轨道窗口，滚动弹幕整段避开；
+ * - 滚动按恒定像素速度移动（100% 时平均约 9 秒一屏），同轨前后两条不会追尾；
+ * - 轨道占满时丢弃这一条，不回落到第 0 轨硬叠。
  *
  * [plan] 是唯一排版来源：播放器 UI 用它在 Compose 里画弹幕；[build] 把同一份
  * 排版写成 ASS，给仍走 ASS 的调试 / 外部工具用。两个内核不再各自渲染 ASS，
@@ -29,8 +32,17 @@ object DanmakuAss {
     const val MIN_FONT_PX = 12
     const val MAX_FONT_PX = 36
 
-    /** 默认脚本字号，和 DanmakuPrefs 的默认值一致（720p 上 16px）。 */
+    /** 100% 字号对应的脚本字号，和 DanmakuSettings 的 fontPercent 一致。 */
     const val DEFAULT_FONT_SIZE = 24
+
+    /** 100% 速度下滚动弹幕的横向像素速度，平均一条约 9 秒划过一屏。 */
+    const val BASE_SCROLL_VELOCITY = 260.0
+
+    /** 同一条轨道上前后两条滚动弹幕之间至少留的像素空隙。 */
+    const val GAP_WIDTH = 72.0
+
+    /** 固定弹幕占用轨道的时长（秒）。 */
+    const val FIXED_SECONDS = 4.0
 
     /** 脚本字号 → 面板像素（按 720p 基准，和参考播放器口径一致）。 */
     fun fontPx(script: Int): Int =
@@ -40,10 +52,11 @@ object DanmakuAss {
     fun fontScript(px: Int): Int =
         (px * HEIGHT / 720.0).roundToInt().coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE)
 
-    /**
-     * 中文字体。Compose 用系统字体；ASS 里保留字体名给 libass / 外部工具。
-     */
-    private const val FONT = "Noto Sans CJK SC"
+    /** 字号百分比 → 脚本字号（100% = 24）。 */
+    fun scriptSize(fontPercent: Int): Int =
+        (DEFAULT_FONT_SIZE * fontPercent.coerceIn(
+            DanmakuSettings.MIN_FONT, DanmakuSettings.MAX_FONT,
+        ) / 100.0).roundToInt().coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE)
 
     /** 一条弹幕在画面坐标系（[WIDTH] × [HEIGHT]）里的排版结果。 */
     data class Event(
@@ -60,79 +73,140 @@ object DanmakuAss {
     data class Plan(
         val usableHeight: Double,
         val laneCount: Int,
-        /** 行距跟随字号，避免大字号压行。 */
+        /** 行距跟随字号与「行距」设置。 */
         val lineHeight: Double,
         val events: List<Event>,
+        /** 不透明度（0.2–1.0），覆盖层直接用。 */
+        val opacity: Float,
+        /** 描边宽度（0–6），覆盖层换算成像素。 */
+        val strokeWidth: Int,
+        val font: DanmakuFont,
     )
 
     /** 排版：两个内核共用，UI 按播放时间直接画。 */
-    fun plan(
-        comments: List<DanmakuComment>,
-        areaPercent: Int,
-        fontSize: Int = DEFAULT_FONT_SIZE,
-    ): Plan {
-        val area = areaPercent.coerceIn(10, 100)
-        val sorted = comments.sortedBy { it.time }
-        val sampled = uniformSample(sorted, MAX_COMMENTS)
-
-        // 区域 = 从画面顶部往下的一块。字号不随区域缩；行距跟随字号但有
-        // 46 的下限：默认 24 时落在该下限、小区域能排 5 行，大字号按 1.3 倍不压行。
+    fun plan(comments: List<DanmakuComment>, settings: DanmakuSettings): Plan {
+        val s = settings.normalized()
+        val area = s.areaPercent
         val scale = (area / 100.0).coerceIn(0.1, 1.0)
         val usableHeight = HEIGHT * scale
-        val lineHeight = (fontSize.coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE) * 1.3).coerceAtLeast(46.0)
-        val verticalMargin = 120 * scale
-        val laneCount = maxOf(1, ((usableHeight - verticalMargin) / lineHeight).toInt())
-        val edgeInset = maxOf(8.0, 40 * scale)
+        val script = scriptSize(s.fontPercent)
+        val fontScale = script / DEFAULT_FONT_SIZE.toDouble()
+        val lineHeight = (script * 1.3).coerceAtLeast(46.0) * s.lineSpacingPercent / 100.0
         val scrollInset = maxOf(6.0, 30 * scale)
 
-        val scrollFree = DoubleArray(laneCount)
-        val topFree = DoubleArray(maxOf(1, laneCount / 2))
-        val bottomFree = DoubleArray(maxOf(1, laneCount / 2))
-        val events = ArrayList<Event>(sampled.size)
+        val autoLanes = maxOf(
+            1,
+            ((usableHeight - scrollInset - lineHeight * 0.5) / lineHeight).toInt(),
+        )
+        val laneCount = if (s.lanes > 0) minOf(autoLanes, s.lanes) else autoLanes
+        val edgeInset = maxOf(8.0, 40 * scale)
 
+        val sampled = uniformSample(
+            comments
+                .filter { s.showsMode(it.mode) && !s.blocks(it.text) }
+                .sortedBy { it.time },
+            MAX_COMMENTS,
+        )
+
+        data class Item(
+            val start: Double,
+            val mode: Int,
+            val size: Int,
+            val text: String,
+            val color: Int,
+            val textWidth: Double,
+        )
+
+        val items = ArrayList<Item>(sampled.size)
         for (comment in sampled) {
             val text = sanitize(comment.text)
             if (text.isEmpty()) continue
-
             // 用户设的就是字号：默认弹幕直接用它，自带字号的弹幕按同一比例
             // 跟着变（相对关系与桌面端一致）。显示区域不影响字号。
             val nominal = if (comment.size > 0) minOf(64, maxOf(28, comment.size * 2)) else 48
-            val size = Math.round(fontSize.coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE) * nominal / 48.0)
-                .toInt().coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE)
-            val start = maxOf(0.0, comment.time)
-            val textWidth = text.length * size * 0.95
+            val size = Math.round(script * nominal / 48.0).toInt()
+                .coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE)
+            val start = maxOf(0.0, comment.time + s.delaySeconds)
+            items += Item(
+                start = start,
+                mode = s.effectiveMode(comment.mode),
+                size = size,
+                text = text,
+                color = comment.color,
+                textWidth = text.length * size * 0.95,
+            )
+        }
 
-            when (comment.mode) {
-                4, 5 -> {
-                    val isTop = comment.mode == 5
-                    val free = if (isTop) topFree else bottomFree
-                    var lane = free.indexOfFirst { it <= start }
-                    if (lane < 0) lane = 0
-                    val y = edgeInset + lane * lineHeight
-                    free[lane] = start + 4
-                    events += Event(start, start + 4, comment.mode, text, comment.color, size, y, textWidth)
-                }
+        val velocity = BASE_SCROLL_VELOCITY * s.speedPercent / 100.0
+        val gap = GAP_WIDTH * fontScale
 
-                else -> {
-                    var lane = scrollFree.indexOfFirst { it <= start }
-                    if (lane < 0) lane = 0
-                    val y = scrollInset + lane * lineHeight
-                    scrollFree[lane] = start + 9.0 * 0.45
-                    events += Event(start, start + 9, comment.mode, text, comment.color, size, y, textWidth)
+        // 固定弹幕优先：先给顶部 / 底部排 4 秒的轨道窗口，滚动弹幕再绕开。
+        // 否则密集滚动会一直占满每条轨道，顶部 / 底部弹幕几乎永远轮不到显示。
+        val fixedWindows = Array(laneCount) { ArrayList<Pair<Double, Double>>() }
+        val events = ArrayList<Event>(items.size)
+        for (item in items) {
+            if (item.mode != 4 && item.mode != 5) continue
+            val isTop = item.mode == 5
+            var lane = -1
+            for (i in 0 until laneCount) {
+                val index = if (isTop) i else laneCount - 1 - i
+                val windows = fixedWindows[index]
+                if ((windows.lastOrNull()?.second ?: 0.0) <= item.start) {
+                    lane = index
+                    break
                 }
             }
+            if (lane < 0) continue
+
+            val end = item.start + FIXED_SECONDS
+            val y = edgeInset + lane * lineHeight
+            events += Event(item.start, end, item.mode, item.text, item.color, item.size, y, item.textWidth)
+            fixedWindows[lane] += item.start to end
         }
-        return Plan(usableHeight, laneCount, lineHeight, events)
+
+        // 滚动弹幕：恒定像素速度，前一条尾巴进屏并留出空隙后，同一条轨道才放下一条。
+        val scrollFreeAt = DoubleArray(laneCount)
+        for (item in items) {
+            if (item.mode == 4 || item.mode == 5) continue
+            val releaseAfter = (item.textWidth + gap) / velocity
+            val clearAfter = (WIDTH + item.textWidth) / velocity
+            val end = item.start + clearAfter
+            var lane = -1
+            for (i in 0 until laneCount) {
+                if (scrollFreeAt[i] > item.start) continue
+                val overlaps = fixedWindows[i].any { it.first < end && it.second > item.start }
+                if (overlaps) continue
+                lane = i
+                break
+            }
+            if (lane < 0) continue
+
+            scrollFreeAt[lane] = item.start + releaseAfter
+            val y = scrollInset + lane * lineHeight
+            events += Event(item.start, end, 1, item.text, item.color, item.size, y, item.textWidth)
+        }
+
+        return Plan(
+            usableHeight = usableHeight,
+            laneCount = laneCount,
+            lineHeight = lineHeight,
+            events = events,
+            opacity = s.opacityPercent / 100f,
+            strokeWidth = s.strokeWidth,
+            font = s.font,
+        )
     }
 
     /** 把同一份排版写成 ASS（供调试 / 外部工具；App 本身不再用 ASS 渲染）。 */
-    fun build(
-        comments: List<DanmakuComment>,
-        areaPercent: Int,
-        fontSize: Int = DEFAULT_FONT_SIZE,
-    ): String {
-        val plan = plan(comments, areaPercent, fontSize)
+    fun build(comments: List<DanmakuComment>, settings: DanmakuSettings): String {
+        val s = settings.normalized()
+        val plan = plan(comments, s)
         val lines = ArrayList<String>(plan.events.size + 16)
+        val fontName = when (s.font) {
+            DanmakuFont.SERIF -> "Noto Serif CJK SC"
+            DanmakuFont.SYSTEM -> "Noto Sans CJK SC"
+        }
+        val alpha = ((100 - s.opacityPercent) * 255 / 100).coerceIn(0, 255)
         lines += "[Script Info]"
         lines += "ScriptType: v4.00+"
         lines += "PlayResX: ${WIDTH.toInt()}"
@@ -142,7 +216,9 @@ object DanmakuAss {
         lines += ""
         lines += "[V4+ Styles]"
         lines += "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
-        lines += "Style: DM,$FONT,$DEFAULT_FONT_SIZE,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,7,0,0,0,1"
+        lines += "Style: DM,$fontName,$DEFAULT_FONT_SIZE,&H${
+            String.format(Locale.US, "%02X", alpha)
+        }FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,${s.strokeWidth},0,7,0,0,0,1"
         lines += ""
         lines += "[Events]"
         lines += "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"

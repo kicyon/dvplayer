@@ -106,6 +106,10 @@ object PlaybackHolder {
         danmakuTitle: String? = null,
         /** 弹幕匹配：集号；null 表示电影。 */
         danmakuEpisode: Int? = null,
+        /** 弹幕匹配：年份（可选）。 */
+        danmakuYear: Int? = null,
+        /** 播放地址里已知的时长（毫秒）：短视频不自动加载弹幕。 */
+        mediaDurationMs: Long = 0,
     ): PlaybackSession {
         val appContext = context.applicationContext
         val proxyValue = proxy.trim()
@@ -142,6 +146,8 @@ object PlaybackHolder {
             allowSelfSigned = allowSelfSigned,
             danmakuTitle = danmakuTitle,
             danmakuEpisode = danmakuEpisode,
+            danmakuYear = danmakuYear,
+            mediaDurationMs = mediaDurationMs,
         )
         session = created
         closed = false

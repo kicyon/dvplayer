@@ -106,11 +106,20 @@ fun DanmakuOverlay(
     // 脚本坐标（1920×1080）→ 视频内容矩形；字号和位置用同一比例。
     val scale = contentHeight.value / DanmakuAss.HEIGHT
     val lineHeight = with(density) { (plan.lineHeight * scale).dp.toSp() }
+    val fontFamily = if (plan.font == com.dvplayer.core.DanmakuFont.SERIF) {
+        androidx.compose.ui.text.font.FontFamily.Serif
+    } else {
+        androidx.compose.ui.text.font.FontFamily.Default
+    }
     // 两层 Text 必须共用同一基准样式，否则 LocalTextStyle 的字距会让描边 /
     // 填充逐字错位。显式 0 字距，和 ASS 的普通弹幕一致。
-    val baseStyle = TextStyle(letterSpacing = 0.sp)
-    // Stroke 以字形轮廓为中心，可见外描边是 width/2；ASS Outline 2 对应 4。
-    val outline = Stroke(width = with(density) { (4 * scale).dp.toPx() })
+    val baseStyle = TextStyle(letterSpacing = 0.sp, fontFamily = fontFamily)
+    // Stroke 以字形轮廓为中心，可见外描边是 width/2；宽度 0 时不画描边。
+    val outline = if (plan.strokeWidth > 0) {
+        Stroke(width = with(density) { (2 * plan.strokeWidth * scale).dp.toPx() })
+    } else {
+        null
+    }
 
     Box(
         modifier = Modifier
@@ -142,22 +151,25 @@ fun DanmakuOverlay(
 
             // 两层：底层黑色描边，上层原色填充。Compose 的 drawStyle 是填充 /
             // 描边二选一，单层 Stroke 会丢掉填充和黑色描边。
+            if (outline != null) {
+                Text(
+                    text = event.text,
+                    color = Color.Black.copy(alpha = plan.opacity),
+                    fontSize = fontSize,
+                    lineHeight = lineHeight,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Visible,
+                    textAlign = align,
+                    style = baseStyle.copy(drawStyle = outline),
+                    modifier = modifier,
+                )
+            }
             Text(
                 text = event.text,
-                color = Color.Black,
-                fontSize = fontSize,
-                lineHeight = lineHeight,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Visible,
-                textAlign = align,
-                style = baseStyle.copy(drawStyle = outline),
-                modifier = modifier,
-            )
-            Text(
-                text = event.text,
-                // 弹幕颜色是 0xRRGGBB，Compose 要 ARGB：补上不透明 alpha。
-                color = Color(0xFF000000.toInt() or event.color),
+                // 弹幕颜色是 0xRRGGBB，Compose 要 ARGB：补上不透明 alpha，
+                // 再按「不透明度」设置压暗。
+                color = Color(0xFF000000.toInt() or event.color).copy(alpha = plan.opacity),
                 fontSize = fontSize,
                 lineHeight = lineHeight,
                 maxLines = 1,

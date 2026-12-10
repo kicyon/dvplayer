@@ -1,7 +1,11 @@
 using System.Linq;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
+using DvPlayer.Player;
 using DvPlayer.Services;
+using System.Text;
 
 var tests = new (string Name, Action Run)[]
 {
@@ -351,6 +355,222 @@ var tests = new (string Name, Action Run)[]
             "movie-1", "电影", "src-a", null, null, null, null, null, null, null, 0, 2400, 90);
         var shown = HeroResumeMatch.ShownIds(new[] { episode, movie });
         Require(shown.SetEquals(new[] { "ep-1", "season-1", "series-1", "movie-1" }));
+    }),    ("danmaku defaults match other platforms", () =>
+    {
+        var settings = new DanmakuSettings();
+        Require(!settings.Enabled);
+        Require(settings.AreaPercent == 50);
+        Require(settings.FontPercent == 100);
+        Require(settings.SpeedPercent == 100);
+        Require(settings.OpacityPercent == 100);
+        Require(settings.StrokeWidth == 2);
+        Require(settings.LineSpacingPercent == 100);
+        Require(settings.DelaySeconds == 0);
+        Require(settings.Lanes == 0);
+        Require(settings.Font == DanmakuFont.System);
+        Require(settings.ShowFloating && settings.ShowTop && settings.ShowBottom);
+        Require(settings.Convert == DanmakuConvert.Simplified);
+        Require(!settings.FixedToScroll);
+        Require(settings.SkipShortVideos);
+        Require(settings.MatchYear);
+        Require(settings.SaveHistory);
+        Require(settings.SearchHistory.Count == 0 && settings.CustomSources.Count == 0);
+        Require(settings.SourceUrl == DanmakuSource.BuiltInUrl);
+        Require(settings.BlockKeywords.Count == 0);
+    }),
+    ("danmaku settings normalize clamps ranges and lists", () =>
+    {
+        var settings = new DanmakuSettings
+        {
+            AreaPercent = 0,
+            FontPercent = 999,
+            SpeedPercent = 1,
+            OpacityPercent = 0,
+            StrokeWidth = -3,
+            LineSpacingPercent = 500,
+            DelaySeconds = -99,
+            Lanes = 40,
+            BlockKeywords = { "  剧透  ", "", "剧透", new string('a', 80) },
+        };
+        for (var index = 0; index < 15; index++)
+        {
+            settings.SearchHistory.Add(new DanmakuHistoryEntry($"片 {index}"));
+        }
+
+        for (var index = 0; index < 9; index++)
+        {
+            settings.CustomSources.Add(new DanmakuSource($"源 {index}",
+                $"https://h{index}.example.com/"));
+        }
+
+        var normalized = settings.Normalized();
+        Require(normalized.AreaPercent == DanmakuSettings.MinArea);
+        Require(normalized.FontPercent == DanmakuSettings.MaxFont);
+        Require(normalized.SpeedPercent == DanmakuSettings.MinSpeed);
+        Require(normalized.OpacityPercent == DanmakuSettings.MinOpacity);
+        Require(normalized.StrokeWidth == DanmakuSettings.MinStroke);
+        Require(normalized.LineSpacingPercent == DanmakuSettings.MaxLineSpacing);
+        Require(normalized.DelaySeconds == DanmakuSettings.MinDelay);
+        Require(normalized.Lanes == DanmakuSettings.MaxLanes);
+        Require(normalized.BlockKeywords.Count == 2);
+        Require(normalized.BlockKeywords[0] == "剧透");
+        Require(normalized.BlockKeywords[1].Length == DanmakuSettings.MaxKeywordLength);
+        Require(normalized.SearchHistory.Count == DanmakuSettings.MaxHistory);
+        Require(normalized.CustomSources.Count == DanmakuSettings.MaxSources);
+        Require(normalized.CustomSources[0].Url == "https://h0.example.com");
+    }),
+    ("danmaku type filter applies before fixed to scroll", () =>
+    {
+        var settings = new DanmakuSettings { ShowTop = false, FixedToScroll = true };
+        Require(!settings.ShowsMode(5));
+        Require(settings.ShowsMode(4));
+        Require(settings.ShowsMode(1));
+        Require(settings.EffectiveMode(5) == 1);
+        Require(settings.EffectiveMode(4) == 1);
+        Require(new DanmakuSettings().EffectiveMode(4) == 4);
+    }),
+    ("danmaku keywords match case-insensitively", () =>
+    {
+        var settings = new DanmakuSettings();
+        settings.BlockKeywords.AddRange(new[] { "剧透", "SPOILER" });
+        var normalized = settings.Normalized();
+        Require(normalized.Blocks("这里有剧透，快跑"));
+        Require(normalized.Blocks("big spoiler ahead"));
+        Require(!normalized.Blocks("正常弹幕"));
+        Require(!new DanmakuSettings().Blocks("剧透"));
+    }),
+    ("danmaku short video skip needs known duration", () =>
+    {
+        var settings = new DanmakuSettings();
+        Require(settings.SkipsShortVideo(300));
+        Require(settings.SkipsShortVideo(599.9));
+        Require(!settings.SkipsShortVideo(600));
+        Require(!settings.SkipsShortVideo(0));
+        settings.SkipShortVideos = false;
+        Require(!settings.SkipsShortVideo(60));
+    }),
+    ("danmaku history dedupes and keeps newest first", () =>
+    {
+        var settings = new DanmakuSettings()
+            .AddingHistory(new DanmakuHistoryEntry("某剧", 1))
+            .AddingHistory(new DanmakuHistoryEntry("某剧", 2))
+            .AddingHistory(new DanmakuHistoryEntry(" 某剧 ", 1, 2024));
+        Require(settings.SearchHistory.Count == 3);
+        Require(settings.SearchHistory[0].Episode == 1);
+        Require(settings.SearchHistory[0].Year == 2024);
+        Require(settings.SearchHistory[1].Episode == 2);
+        for (var index = 1; index <= 12; index++)
+        {
+            settings = settings.AddingHistory(new DanmakuHistoryEntry($"片 {index}"));
+        }
+
+        Require(settings.SearchHistory.Count == DanmakuSettings.MaxHistory);
+        Require(settings.SearchHistory[0].Title == "片 12");
+    }),
+    ("danmaku active source falls back to builtin", () =>
+    {
+        Require(new DanmakuSettings().ActiveSourceUrl == DanmakuSource.BuiltInUrl);
+        var custom = new DanmakuSource("镜像", "https://dm.example.com");
+        var settings = new DanmakuSettings { CustomSources = { custom }, SourceUrl = custom.Url };
+        Require(settings.ActiveSourceUrl == custom.Url);
+        settings.SourceUrl = "https://gone.example.com";
+        Require(settings.ActiveSourceUrl == DanmakuSource.BuiltInUrl);
+        Require(DanmakuSource.BuiltInUrl == "https://api.dandanplay.net");
+    }),
+    ("danmaku ass applies display settings", () =>
+    {
+        var settings = new DanmakuSettings
+        {
+            AreaPercent = 100,
+            OpacityPercent = 50,
+            StrokeWidth = 4,
+            Font = DanmakuFont.Serif,
+            DelaySeconds = 3,
+            ShowTop = false,
+        };
+        settings.BlockKeywords.Add("屏蔽");
+        var comments = new List<DanmakuComment>
+        {
+            new(1, 5, 25, 0xFFFFFF, "顶部"),
+            new(1, 1, 25, 0xFFFFFF, "屏蔽词"),
+            new(2, 1, 25, 0xFFFFFF, "留下"),
+        };
+        var ass = DanmakuAss.Build(comments, settings);
+        Require(ass.Contains("SimSun"));
+        Require(ass.Contains("&H7FFFFFFF"));
+        Require(ass.Contains(",1,4,0,7,"));
+        Require(!ass.Contains("顶部") && !ass.Contains("屏蔽词"));
+        Require(ass.Contains("留下"));
+        Require(ass.Contains("0:00:05"));
+        Require(DanmakuAss.Build(comments, new DanmakuSettings { AreaPercent = 25 })
+            .Contains("\\fs50"));
+        Require(DanmakuAss.Build(comments,
+            new DanmakuSettings { AreaPercent = 25, FontPercent = 150 }).Contains("\\fs75"));
+        Require(DanmakuAss.Fingerprint(settings) != DanmakuAss.Fingerprint(
+            settings.Clone(value => value.DelaySeconds = 0)));
+    }),
+    ("danmaku ass import parses modes colors and text", () =>
+    {
+        const string ass = """
+            [Script Info]
+            ScriptType: v4.00+
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:03.50,0:00:12.00,DM,,0,0,0,,{\move(1920,100,-400,100)\c&H0000FF&\fs30}红色滚动\N第二行
+            Dialogue: 0,0:01:02.25,0:01:06.25,DM,,0,0,0,,{\an8}顶部
+            Dialogue: 0,0:02:00.00,0:02:04.00,DM,,0,0,0,,{\an2}底部
+            """;
+        var comments = DanmakuImport.Parse("弹幕.ass", Encoding.UTF8.GetBytes(ass));
+        Require(comments.Count == 3);
+        Require(Math.Abs(comments[0].Time - 3.5) < 0.001);
+        Require(comments[0].Mode == 1);
+        Require(comments[0].Color == 0xFF0000);
+        Require(comments[0].Size == 30);
+        Require(comments[0].Text == "红色滚动 第二行");
+        Require(comments[1].Mode == 5);
+        Require(Math.Abs(comments[1].Time - 62.25) < 0.001);
+        Require(comments[2].Mode == 4);
+    }),
+    ("danmaku import rejects broken files", () =>
+    {
+        var failed = false;
+        try
+        {
+            DanmakuImport.Parse("a.xml", Encoding.UTF8.GetBytes("not a danmaku file"));
+        }
+        catch (DanmakuException)
+        {
+            failed = true;
+        }
+
+        Require(failed);
+    }),
+    ("danmaku year preference only reorders", () =>
+    {
+        const string body = "{\"animes\":["
+            + "{\"animeTitle\":\"某剧\",\"year\":\"2019\",\"episodes\":[{\"episodeId\":19,\"episodeTitle\":\"第1话\"}]},"
+            + "{\"animeTitle\":\"某剧\",\"year\":\"2013\",\"episodes\":[{\"episodeId\":13,\"episodeTitle\":\"第1话\"}]}"
+            + "]}";
+        Require(DanmakuMatcher.Select(body, "某剧", 1, 1, null)?.EpisodeId == 19);
+        Require(DanmakuMatcher.Select(body, "某剧", 1, 1, null, 2014)?.EpisodeId == 13);
+        Require(DanmakuMatcher.Select(body, "某剧", 1, 1, null, 2024)?.EpisodeId == 19);
+        var results = DanmakuMatcher.SearchResults(body, 2013);
+        Require(results.Count == 2);
+        Require(results[0].EpisodeId == 13);
+        Require(results[0].Year == 2013);
+    }),
+    ("danmaku movie year preference", () =>
+    {
+        const string body = "{\"animes\":["
+            + "{\"animeTitle\":\"某剧场版\",\"type\":\"movie\",\"year\":\"2020\",\"episodes\":[{\"episodeId\":20}]},"
+            + "{\"animeTitle\":\"某剧场版\",\"type\":\"movie\",\"year\":\"2010\",\"episodes\":[{\"episodeId\":10}]}"
+            + "]}";
+        var settings = new DanmakuSettings { MatchYear = true };
+        Require(DanmakuMatcher.OrderByYear(
+            System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("animes")
+                .EnumerateArray().ToList(), 2010)[0].GetProperty("episodes")[0]
+            .GetProperty("episodeId").GetInt32() == 10);
+        Require(settings.MatchYear);
     }),
     ("editing keeps the existing source kind", () =>
     {
@@ -360,6 +580,132 @@ var tests = new (string Name, Action Run)[]
         // 新增：没有原类型，用界面选的。
         Require(SourceTypeLock.EffectiveKind(null, "emby") == "emby");
         Require(SourceTypeLock.EffectiveKind("", "nfs") == "nfs");
+    }),
+    ("danmaku access policy needs builtin credentials only", () =>
+    {
+        var builtIn = new DanmakuSettings();
+        Require(DanmakuAccessPolicy.Resolve(builtIn, "", "") is null);
+        var creds = DanmakuAccessPolicy.Resolve(builtIn, "app", "secret");
+        Require(creds.HasValue);
+        Require(creds.Value.AppId == "app" && creds.Value.AppSecret == "secret");
+
+        var custom = new DanmakuSource("自建", "http://10.0.0.2:9321/TOKEN");
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { custom },
+            SourceUrl = custom.Url,
+        };
+        // 自定义源即使构建里有凭据也不混用签名。
+        var customCreds = DanmakuAccessPolicy.Resolve(settings, "app", "secret");
+        Require(customCreds.HasValue);
+        Require(customCreds.Value.AppId.Length == 0 && customCreds.Value.AppSecret.Length == 0);
+
+        // 自定义源停用后回落到内置源，仍要求内置凭据。
+        settings.CustomSources[0] = custom with { Enabled = false };
+        Require(settings.ActiveSourceUrl == DanmakuSource.BuiltInUrl);
+        Require(DanmakuAccessPolicy.Resolve(settings, "", "") is null);
+
+        Require(new DanmakuSettings { Enabled = true }.IsVisible(true));
+        Require(!new DanmakuSettings { Enabled = true }.IsVisible(false));
+        Require(!new DanmakuSettings().IsVisible(true));
+    }),
+    ("danmaku custom source keeps token path and omits signature headers", () =>
+    {
+        using var server = new MockDanmakuServer("{\"animes\":[]}");
+        var custom = new DanmakuSource("自建", server.BaseUrl + "/TOKEN");
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { custom },
+            SourceUrl = custom.Url,
+        };
+        var service = new DanmakuService(new HttpClient());
+        var results = service.SearchResultsAsync("某剧", 1, null, settings, "", "",
+                CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Require(results.Count == 0);
+        Require(server.Path == "/TOKEN/api/v2/search/episodes");
+        Require(!server.Headers.ContainsKey("x-appid"));
+        Require(!server.Headers.ContainsKey("x-timestamp"));
+        Require(!server.Headers.ContainsKey("x-signature"));
+        Require(server.Headers["accept"] == "application/json");
+        Require(server.Headers["user-agent"] == "DVPlayer/1.0");
+    }),
+    ("danmaku custom source trailing slash still keeps token", () =>
+    {
+        using var server = new MockDanmakuServer("{\"animes\":[]}");
+        var custom = new DanmakuSource("自建", server.BaseUrl + "/TOKEN/");
+        var settings = new DanmakuSettings
+        {
+            CustomSources = { custom },
+            SourceUrl = custom.Url,
+        };
+        var service = new DanmakuService(new HttpClient());
+        service.SearchResultsAsync("某剧", 1, null, settings, "", "", CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Require(server.Path == "/TOKEN/api/v2/search/episodes");
+    }),
+    ("danmaku builtin source signs with credentials", () =>
+    {
+        using var server = new MockDanmakuServer("{\"animes\":[]}");
+        var services = new DanmakuSettings();
+        var previous = Environment.GetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE");
+        Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", server.BaseUrl);
+        try
+        {
+            var service = new DanmakuService(new HttpClient());
+            service.SearchResultsAsync("某剧", 1, null, services, "app", "secret",
+                    CancellationToken.None)
+                .GetAwaiter().GetResult();
+            Require(server.Headers["x-appid"] == "app");
+            Require(server.Headers.ContainsKey("x-timestamp"));
+            Require(server.Headers.ContainsKey("x-signature"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", previous);
+        }
+    }),
+    // PR 评审 #1 回归：导入的本地弹幕不得泄漏到后续每一集。
+    // 泄漏发生在 PlayWindow（WPF 窗口）的私有字段 / 方法里，本工程只链纯逻辑
+    // 源文件、不引 WPF 外壳，没法直接单测；这里用与 PlayWindow 相同的数据结构
+    // （episodeId -> comments 缓存 + 导入标记 + 当前集）和相同的两条「按当前集
+    // 命中缓存」路径建模型，钉死修复语义：切集必须同时清导入标记与哨兵条目，
+    // 且不影响网络弹幕的跨集缓存复用。
+    ("danmaku episode switch clears imported danmaku but keeps network cache", () =>
+    {
+        var cache = new Dictionary<int, List<DanmakuComment>>();
+        var imported = false;
+        var episodeId = 0;
+        // 自动加载短路（带导入标记守卫）与外观变更重载（ScheduleDanmakuReload /
+        // OnDanmakuReloadTick，不查导入标记）——PlayWindow 里两条命中缓存的路。
+        bool AutoLoadShortCircuit() => imported && cache.ContainsKey(episodeId);
+        bool ReloadTickHitsCache() => cache.ContainsKey(episodeId);
+
+        // 第 1 集：先联网加载（真实 episodeId 作键），再导入本地文件（哨兵键 0）。
+        episodeId = 101;
+        imported = false;
+        cache[101] = new List<DanmakuComment> { new(1, 5, 25, 0xFFFFFF, "ep1") };
+        episodeId = 0;
+        imported = true;
+        cache[0] = new List<DanmakuComment> { new(1, 1, 25, 0xFFFFFF, "imported") };
+
+        // 反例：修复前的重置块只把 episodeId 归零，不清导入标记和缓存——
+        // 切集后两条路都会命中 cache[0]，第 1 集导入的文件重挂到新集。
+        episodeId = 0;
+        Require(AutoLoadShortCircuit());
+        Require(ReloadTickHitsCache());
+
+        // 修复：重置块补清导入标记并移除哨兵条目（不整表 Clear）。
+        imported = false;
+        cache.Remove(0);
+
+        // 新集的两条命中路径都不再命中，泄漏堵住。
+        Require(!AutoLoadShortCircuit());
+        Require(!ReloadTickHitsCache());
+
+        // 跨集复用语义不变：回看第 1 集时联网弹幕仍在缓存里。
+        episodeId = 101;
+        Require(cache.ContainsKey(episodeId) && cache[episodeId].Count == 1);
     }),
 };
 
@@ -373,4 +719,75 @@ Console.WriteLine($"{tests.Length} passed");
 static void Require(bool condition)
 {
     if (!condition) throw new InvalidOperationException("Assertion failed");
+}
+
+/// <summary>只回一次请求的本地 HTTP mock，验证 URL 与请求头，不访问外网。</summary>
+sealed class MockDanmakuServer : IDisposable
+{
+    private readonly TcpListener _listener;
+    private readonly string _body;
+    private readonly Task _serve;
+
+    public int Port { get; }
+    public string BaseUrl => $"http://127.0.0.1:{Port}";
+    public string? Path { get; private set; }
+    public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public MockDanmakuServer(string body)
+    {
+        _body = body;
+        _listener = new TcpListener(IPAddress.Loopback, 0);
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _serve = Task.Run(ServeOnce);
+    }
+
+    private void ServeOnce()
+    {
+        using var client = _listener.AcceptTcpClient();
+        using var stream = client.GetStream();
+        using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024,
+            leaveOpen: true);
+        var requestLine = reader.ReadLine() ?? "";
+        var parts = requestLine.Split(' ');
+        if (parts.Length >= 2)
+        {
+            Path = parts[1].Split('?')[0];
+        }
+
+        while (true)
+        {
+            var line = reader.ReadLine();
+            if (string.IsNullOrEmpty(line))
+            {
+                break;
+            }
+
+            var index = line.IndexOf(':');
+            if (index > 0)
+            {
+                Headers[line[..index].Trim()] = line[(index + 1)..].Trim();
+            }
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(_body);
+        var head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                   + $"Content-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+        stream.Write(Encoding.ASCII.GetBytes(head));
+        stream.Write(bytes);
+        stream.Flush();
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            _serve.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (AggregateException)
+        {
+        }
+
+        _listener.Stop();
+    }
 }

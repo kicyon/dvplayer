@@ -16,6 +16,10 @@ public sealed record DanmakuComment(double Time, int Mode, int Size, int Color, 
 /// <summary>匹配到的一集：episodeId，以及命中的作品 / 集标题（日志和自检用）。</summary>
 public sealed record DanmakuMatch(int EpisodeId, string AnimeTitle, string EpisodeTitle);
 
+/// <summary>手动搜索的一条候选：片名 + 年份 + 这一集的标题。</summary>
+public sealed record DanmakuSearchResult(string AnimeTitle, int? Year, string EpisodeTitle,
+    int EpisodeId);
+
 /// <summary>已排进 ASS 的一条弹幕，自检用它验证同一条轨道上没有重叠。</summary>
 public sealed record DanmakuLayoutEvent(
     double Start, double End, int Lane, double TextWidth, bool Fixed, double Velocity);
@@ -41,30 +45,59 @@ public sealed class DanmakuService
 {
     public static DanmakuService Shared { get; } = new();
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(20) };
+    private readonly HttpClient _http;
 
-    private static string BaseUrl =>
-        Environment.GetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE")
-        ?? "https://api.dandanplay.net";
+    public DanmakuService(HttpClient? http = null)
+    {
+        _http = http ?? new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+    }
 
-    /// <summary>签名 = Base64(SHA256(AppId + Timestamp + Path + AppSecret))。</summary>
+    /// <summary>搜索响应上限；弹幕体上限放宽到 8 MB，连通检测只读 64 KB。</summary>
+    private const long SearchLimit = 512 * 1024;
+    private const long CommentLimit = 8 * 1024 * 1024;
+    private const long PingLimit = 64 * 1024;
+
+    /// <summary>内置源允许用环境变量指到本地 mock（自检 / 调试）；自定义源用用户填的地址。</summary>
+    private static string BaseUrlFor(DanmakuSettings settings)
+    {
+        var selected = settings.ActiveSourceUrl;
+        if (selected != DanmakuSource.BuiltInUrl)
+        {
+            return selected.TrimEnd('/');
+        }
+
+        var overridden = Environment.GetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE");
+        var value = string.IsNullOrWhiteSpace(overridden) ? selected : overridden;
+        return value.TrimEnd('/');
+    }
+
+    /// <summary>
+    /// 签名 = Base64(SHA256(AppId + Timestamp + Path + AppSecret))。
+    /// 自定义源没有内置凭据时只发通用头，不把内置凭据签给第三方地址。
+    /// </summary>
     private static Dictionary<string, string> Headers(string path, string appId, string appSecret)
     {
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
-        var raw = appId + timestamp + path + appSecret;
-        var signature = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
-        return new Dictionary<string, string>
+        var headers = new Dictionary<string, string>
         {
-            ["X-AppId"] = appId,
-            ["X-Timestamp"] = timestamp,
-            ["X-Signature"] = signature,
             ["Accept"] = "application/json",
             ["User-Agent"] = "DVPlayer/1.0",
         };
+        if (string.IsNullOrWhiteSpace(appId) || string.IsNullOrWhiteSpace(appSecret))
+        {
+            return headers;
+        }
+
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+        var raw = appId + timestamp + path + appSecret;
+        headers["X-AppId"] = appId;
+        headers["X-Timestamp"] = timestamp;
+        headers["X-Signature"] =
+            Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+        return headers;
     }
 
     private async Task<string> GetAsync(string url, string path, string appId, string appSecret,
-        CancellationToken token)
+        CancellationToken token, long limit)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         foreach (var (key, value) in Headers(path, appId, appSecret))
@@ -85,7 +118,19 @@ public sealed class DanmakuService
                 : $"弹弹play 返回 HTTP {(int)response.StatusCode}（{detail}）");
         }
 
-        return await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+        // 先看 Content-Length，再按实际字节数兜一次：每个下载都有大小上限。
+        if (response.Content.Headers.ContentLength is { } declared && declared > limit)
+        {
+            throw new DanmakuException("弹幕接口返回过大");
+        }
+
+        var bytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
+        if (bytes.Length > limit)
+        {
+            throw new DanmakuException("弹幕接口返回过大");
+        }
+
+        return Encoding.UTF8.GetString(bytes);
     }
 
     /// <summary>
@@ -95,23 +140,27 @@ public sealed class DanmakuService
     /// <param name="season">季号；未分季的目录为空。</param>
     /// <param name="absoluteEpisode">整部剧里的第几集：单作品连续编号的剧（遮天 196 话）靠它对齐。</param>
     public async Task<DanmakuMatch> MatchEpisodeAsync(string anime, int? season, int episode,
-        int? absoluteEpisode, string appId, string appSecret, CancellationToken token)
+        int? absoluteEpisode, int? year, DanmakuSettings settings, string appId,
+        string appSecret, CancellationToken token)
     {
+        var preferYear = settings.MatchYear ? year : null;
         // 作品名本身带季，先用「剧名 + 第N季」精确搜一次：命中就不用在结果里猜。
         // 季号照旧传下去：引擎可能只把「神墓」还回来，那不能当第二季用。
         foreach (var name in SeasonNames(anime, season))
         {
-            var seasonBody = await SearchAsync(name, null, appId, appSecret, token)
+            var seasonBody = await SearchAsync(name, null, settings, appId, appSecret, token)
                 .ConfigureAwait(false);
-            var hit = DanmakuMatcher.Select(seasonBody, name, season, episode, absoluteEpisode);
+            var hit = DanmakuMatcher.Select(seasonBody, name, season, episode, absoluteEpisode,
+                preferYear);
             if (hit is not null)
             {
                 return hit;
             }
         }
 
-        var body = await SearchAsync(anime, null, appId, appSecret, token).ConfigureAwait(false);
-        return DanmakuMatcher.Select(body, anime, season, episode, absoluteEpisode)
+        var body = await SearchAsync(anime, null, settings, appId, appSecret, token)
+            .ConfigureAwait(false);
+        return DanmakuMatcher.Select(body, anime, season, episode, absoluteEpisode, preferYear)
                ?? throw new DanmakuException("弹弹play 没匹配到这一集");
     }
 
@@ -163,11 +212,11 @@ public sealed class DanmakuService
     /// 结果里常有同名 TV 动画（搜「进击的巨人」会带出「进击的巨人 剧场版」），
     /// 挂错弹幕比没有更糟，所以片名不是完全对得上就放弃。
     /// </summary>
-    public async Task<int> MovieEpisodeIdAsync(string title, string appId, string appSecret,
-        CancellationToken token)
+    public async Task<int> MovieEpisodeIdAsync(string title, int? year, DanmakuSettings settings,
+        string appId, string appSecret, CancellationToken token)
     {
         using var doc = ParseSearch(
-            await SearchAsync(title, 1, appId, appSecret, token).ConfigureAwait(false));
+            await SearchAsync(title, 1, settings, appId, appSecret, token).ConfigureAwait(false));
         if (!doc.RootElement.TryGetProperty("animes", out var animes) ||
             animes.ValueKind != JsonValueKind.Array)
         {
@@ -175,7 +224,9 @@ public sealed class DanmakuService
         }
 
         var wanted = DanmakuMatcher.Normalize(title);
-        foreach (var animeItem in animes.EnumerateArray())
+        var preferYear = settings.MatchYear ? year : null;
+        var ordered = DanmakuMatcher.OrderByYear(animes.EnumerateArray().ToList(), preferYear);
+        foreach (var animeItem in ordered)
         {
             if (!animeItem.TryGetProperty("type", out var type) || type.GetString() != "movie")
             {
@@ -203,17 +254,18 @@ public sealed class DanmakuService
     }
 
     /// <summary>搜索接口的原始响应；<paramref name="episode"/> 为空时不带集号（要拿整部作品的集列表）。</summary>
-    private async Task<string> SearchAsync(string anime, int? episode, string appId,
-        string appSecret, CancellationToken token)
+    private async Task<string> SearchAsync(string anime, int? episode, DanmakuSettings settings,
+        string appId, string appSecret, CancellationToken token)
     {
         var path = "/api/v2/search/episodes";
-        var url = BaseUrl + path + "?anime=" + Uri.EscapeDataString(anime);
+        var url = BaseUrlFor(settings) + path + "?anime=" + Uri.EscapeDataString(anime);
         if (episode is { } number)
         {
             url += "&episode=" + number.ToString(CultureInfo.InvariantCulture);
         }
 
-        return await GetAsync(url, path, appId, appSecret, token).ConfigureAwait(false);
+        return await GetAsync(url, path, appId, appSecret, token, SearchLimit)
+            .ConfigureAwait(false);
     }
 
     /// <summary>搜索结果不是 JSON 时当成「没匹配到」，别把解析异常抛给用户。</summary>
@@ -230,12 +282,19 @@ public sealed class DanmakuService
     }
 
     /// <summary>取一集的弹幕并解析。</summary>
-    public async Task<List<DanmakuComment>> CommentsAsync(int episodeId, string appId,
-        string appSecret, CancellationToken token)
+    public async Task<List<DanmakuComment>> CommentsAsync(int episodeId, DanmakuSettings settings,
+        string appId, string appSecret, CancellationToken token)
     {
         var path = $"/api/v2/comment/{episodeId}";
-        var url = BaseUrl + path + "?withRelated=true&chConvert=1";
-        var body = await GetAsync(url, path, appId, appSecret, token).ConfigureAwait(false);
+        var chConvert = settings.Normalized().Convert switch
+        {
+            DanmakuConvert.None => 0,
+            DanmakuConvert.Traditional => 2,
+            _ => 1,
+        };
+        var url = BaseUrlFor(settings) + path + "?withRelated=true&chConvert=" + chConvert;
+        var body = await GetAsync(url, path, appId, appSecret, token, CommentLimit)
+            .ConfigureAwait(false);
 
         var comments = DanmakuParser.Parse(body);
         if (comments.Count == 0)
@@ -244,6 +303,50 @@ public sealed class DanmakuService
         }
 
         return comments;
+    }
+
+    /// <summary>手动搜索：把结果拍平成「一部片 × 一集」的候选（最多 60 条）。</summary>
+    public async Task<List<DanmakuSearchResult>> SearchResultsAsync(string title, int? episode,
+        int? year, DanmakuSettings settings, string appId, string appSecret,
+        CancellationToken token)
+    {
+        var body = await SearchAsync(title, episode ?? 1, settings, appId, appSecret, token)
+            .ConfigureAwait(false);
+        var preferYear = settings.MatchYear ? year : null;
+        return DanmakuMatcher.SearchResults(body, preferYear);
+    }
+
+    /// <summary>
+    /// 检测源是否连通：任意 HTTP 响应都算「连通」（401/400 说明服务在），
+    /// 超时 / DNS 失败才算不通。结果直接给用户看，不落日志。
+    /// </summary>
+    public async Task<string> PingAsync(string url)
+    {
+        var trimmed = (url ?? "").Trim().TrimEnd('/');
+        var target = trimmed + "/api/v2/search/episodes?anime=test&episode=1";
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, target);
+            using var response = await _http
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                .ConfigureAwait(false);
+            if (response.Content.Headers.ContentLength is { } declared && declared > PingLimit)
+            {
+                return "响应过大";
+            }
+
+            var code = (int)response.StatusCode;
+            return code >= 500 ? $"HTTP {code}" : $"连通（HTTP {code}）";
+        }
+        catch (OperationCanceledException)
+        {
+            return "连接超时";
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
     }
 }
 
@@ -270,7 +373,7 @@ public static class DanmakuMatcher
 
     /// <summary>在搜索结果里挑出这一集；挑不到返回 null（调用方决定报错还是换名字再搜）。</summary>
     public static DanmakuMatch? Select(string body, string anime, int? season, int episode,
-        int? absoluteEpisode)
+        int? absoluteEpisode, int? preferYear = null)
     {
         JsonDocument doc;
         try
@@ -290,7 +393,7 @@ public static class DanmakuMatcher
                 return null;
             }
 
-            var works = new List<(string Title, List<JsonElement> Episodes, int Score)>();
+            var works = new List<(string Title, List<JsonElement> Episodes, int Score, int? Year)>();
             foreach (var work in animes.EnumerateArray())
             {
                 if (!work.TryGetProperty("episodes", out var episodes) ||
@@ -308,11 +411,14 @@ public static class DanmakuMatcher
                 var title = work.TryGetProperty("animeTitle", out var titleElement)
                     ? titleElement.GetString() ?? ""
                     : "";
-                works.Add((title, list, Score(title, anime, season)));
+                works.Add((title, list, Score(title, anime, season), YearOf(work)));
             }
 
-            foreach (var (title, episodes, _) in PickPool(works, anime)
-                         .OrderByDescending(item => item.Score))
+            foreach (var (title, episodes, _, _) in PickPool(works, anime)
+                         .OrderByDescending(item => preferYear is { } wanted
+                             && item.Year is { } found
+                             && Math.Abs(found - wanted) <= 1)
+                         .ThenByDescending(item => item.Score))
             {
                 var workSeason = SeasonOf(title);
 
@@ -365,8 +471,8 @@ public static class DanmakuMatcher
     /// 引擎偶尔会把别的作品排在前面（同名 / 同拼音），季号一对上就会整季抢走。
     /// 一个都对不上时（用英文译名搜中文作品）只能信引擎的顺序。
     /// </summary>
-    private static List<(string Title, List<JsonElement> Episodes, int Score)> PickPool(
-        List<(string Title, List<JsonElement> Episodes, int Score)> works, string anime)
+    private static List<(string Title, List<JsonElement> Episodes, int Score, int? Year)> PickPool(
+        List<(string Title, List<JsonElement> Episodes, int Score, int? Year)> works, string anime)
     {
         var related = works.Where(item => IsRelated(item.Title, anime)).ToList();
         return related.Count > 0 ? related : works;
@@ -494,6 +600,110 @@ public static class DanmakuMatcher
         }
 
         return false;
+    }
+
+    /// <summary>作品的年份；没有 / 不合法返回 null（年份只参与排序，不淘汰候选）。</summary>
+    public static int? YearOf(JsonElement work)
+    {
+        if (!work.TryGetProperty("year", out var element))
+        {
+            return null;
+        }
+
+        var raw = element.ValueKind == JsonValueKind.Number
+            ? element.GetRawText()
+            : element.ValueKind == JsonValueKind.String
+                ? element.GetString()
+                : null;
+        if (raw is null || raw.Length < 4 || !int.TryParse(raw[..4], out var year))
+        {
+            return null;
+        }
+
+        return year is >= 1900 and <= 2100 ? year : null;
+    }
+
+    /// <summary>年份优先：同年（±1）的候选排前面；一条带年份的都没有就维持原顺序。</summary>
+    public static List<JsonElement> OrderByYear(List<JsonElement> animes, int? preferYear)
+    {
+        if (preferYear is not { } wanted)
+        {
+            return animes;
+        }
+
+        var matched = new List<JsonElement>();
+        var rest = new List<JsonElement>();
+        foreach (var anime in animes)
+        {
+            if (YearOf(anime) is { } year && Math.Abs(year - wanted) <= 1)
+            {
+                matched.Add(anime);
+            }
+            else
+            {
+                rest.Add(anime);
+            }
+        }
+
+        matched.AddRange(rest);
+        return matched;
+    }
+
+    /// <summary>手动搜索：把 animes 拍平成「一部片 × 一集」的候选（最多 60 条）。</summary>
+    public static List<DanmakuSearchResult> SearchResults(string body, int? preferYear)
+    {
+        var output = new List<DanmakuSearchResult>();
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(body);
+        }
+        catch (JsonException)
+        {
+            return output;
+        }
+
+        using (doc)
+        {
+            if (!doc.RootElement.TryGetProperty("animes", out var animes) ||
+                animes.ValueKind != JsonValueKind.Array)
+            {
+                return output;
+            }
+
+            foreach (var anime in OrderByYear(animes.EnumerateArray().ToList(), preferYear))
+            {
+                var title = anime.TryGetProperty("animeTitle", out var titleElement)
+                    ? titleElement.GetString() ?? ""
+                    : "";
+                var year = YearOf(anime);
+                if (!anime.TryGetProperty("episodes", out var episodes) ||
+                    episodes.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (var episode in episodes.EnumerateArray())
+                {
+                    if (!episode.TryGetProperty("episodeId", out var idElement))
+                    {
+                        continue;
+                    }
+
+                    var episodeTitle = episode.TryGetProperty("episodeTitle", out var titleValue)
+                        ? titleValue.GetString() ?? ""
+                        : "";
+                    output.Add(new DanmakuSearchResult(title, year, episodeTitle,
+                        idElement.GetInt32()));
+                    if (output.Count >= 60)
+                    {
+                        return output;
+                    }
+                }
+            }
+        }
+
+        return output;
     }
 
     /// <summary>阿拉伯数字或中文数字（一 … 二十）。</summary>
@@ -657,6 +867,146 @@ public static class DanmakuParser
     }
 }
 
+/// <summary>
+/// 本地弹幕文件导入：xml / json / ass（ssa）。
+///
+/// 只在本次播放生效，不写设置。文件大小上限 20 MB，解析条数上限 10 万；
+/// 排版本来只取 1000 条，这里防的是损坏 / 恶意文件。
+/// </summary>
+public static class DanmakuImport
+{
+    public const int MaxBytes = 20 * 1024 * 1024;
+    private const int MaxComments = 100_000;
+
+    private static readonly Regex TagPattern = new(@"\{[^}]*\}", RegexOptions.Compiled);
+    private static readonly Regex ColorPattern = new(@"\\c&H([0-9A-Fa-f]{6})&", RegexOptions.Compiled);
+    private static readonly Regex SizePattern = new(@"\\fs(\d+)", RegexOptions.Compiled);
+
+    public static List<DanmakuComment> Parse(string fileName, byte[] bytes)
+    {
+        if (bytes.Length > MaxBytes)
+        {
+            throw new DanmakuException("文件超过 20 MB，未导入");
+        }
+
+        var text = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
+        if (text.Length == 0)
+        {
+            throw new DanmakuException("文件是空的");
+        }
+
+        var extension = Path.GetExtension(fileName).TrimStart('.').ToLowerInvariant();
+        var comments = extension switch
+        {
+            "ass" or "ssa" => ParseAss(text),
+            "xml" or "json" => DanmakuParser.Parse(text),
+            _ => text.Contains("[Events]", StringComparison.OrdinalIgnoreCase)
+                ? ParseAss(text)
+                : DanmakuParser.Parse(text),
+        };
+
+        if (comments.Count > MaxComments)
+        {
+            comments = comments.Take(MaxComments).ToList();
+        }
+
+        if (comments.Count == 0)
+        {
+            throw new DanmakuException("无法识别的弹幕文件（支持 xml / json / ass）");
+        }
+
+        return comments;
+    }
+
+    private static List<DanmakuComment> ParseAss(string text)
+    {
+        var output = new List<DanmakuComment>();
+        foreach (var line in text.Split('\n'))
+        {
+            var trimmed = line.TrimStart();
+            if (!trimmed.StartsWith("Dialogue:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // 前 9 段是时间 / 样式 / 边距，最后一段是文本；文本里的逗号不算分隔符。
+            var fields = trimmed["Dialogue:".Length..].Split(',', 10);
+            if (fields.Length < 10 || AssSeconds(fields[1]) is not { } start)
+            {
+                continue;
+            }
+
+            var rawText = fields[9];
+            var body = Clean(rawText);
+            if (body.Length == 0)
+            {
+                continue;
+            }
+
+            var mode = rawText.Contains(@"\move(", StringComparison.Ordinal) ? 1
+                : rawText.Contains(@"\an8", StringComparison.Ordinal) ? 5
+                : rawText.Contains(@"\an2", StringComparison.Ordinal) ? 4
+                : 1;
+            var color = 0xFFFFFF;
+            var colorMatch = ColorPattern.Match(rawText);
+            if (colorMatch.Success
+                && int.TryParse(colorMatch.Groups[1].Value, NumberStyles.HexNumber,
+                    CultureInfo.InvariantCulture, out var bgr))
+            {
+                color = ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF);
+            }
+
+            var size = 0;
+            var sizeMatch = SizePattern.Match(rawText);
+            if (sizeMatch.Success
+                && int.TryParse(sizeMatch.Groups[1].Value, out var parsedSize))
+            {
+                size = Math.Clamp(parsedSize, 0, 200);
+            }
+
+            output.Add(new DanmakuComment(start, mode, size, color, body));
+        }
+
+        return output;
+    }
+
+    /// <summary>`h:mm:ss.cc` → 秒；按实际段数从右往左读。</summary>
+    private static double? AssSeconds(string raw)
+    {
+        var parts = raw.Trim().Replace(',', '.').Split(':');
+        if (parts.Length is < 2 or > 3)
+        {
+            return null;
+        }
+
+        if (!double.TryParse(parts[^1], NumberStyles.Float, CultureInfo.InvariantCulture,
+                out var seconds)
+            || !double.TryParse(parts[^2], NumberStyles.Float, CultureInfo.InvariantCulture,
+                out var minutes))
+        {
+            return null;
+        }
+
+        var hours = 0.0;
+        if (parts.Length == 3
+            && !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture,
+                out hours))
+        {
+            return null;
+        }
+
+        return hours * 3600 + minutes * 60 + seconds;
+    }
+
+    /// <summary>去掉 ASS 样式标签与换行转义，留纯文本给弹幕层。</summary>
+    private static string Clean(string text) => TagPattern.Replace(text, "")
+        .Replace(@"\N", " ")
+        .Replace(@"\n", " ")
+        .Replace("\r", " ")
+        .Replace("\n", " ")
+        .Trim();
+}
+
 /// <summary>弹幕 → ASS。滚动 / 顶部 / 底部三种，按行错开，避免同一秒叠在一起。</summary>
 public static class DanmakuAss
 {
@@ -673,7 +1023,7 @@ public static class DanmakuAss
     private const double GapWidth = 72;
 
     /// <summary>排版版本：算法变了就换缓存名，旧缓存不能再被读到。</summary>
-    private const int LayoutVersion = 2;
+    private const int LayoutVersion = 3;
 
     public static string CacheFolder
     {
@@ -688,24 +1038,23 @@ public static class DanmakuAss
     }
 
     /// <summary>
-    /// 写进缓存目录，返回文件路径。缓存名带区域 / 字号 / 速度：
+    /// 写进缓存目录，返回文件路径。缓存名带设置指纹：
     /// 任意一项变了就是另一份 ASS，不会读到旧设置的文件。
     /// </summary>
     public static string Write(IReadOnlyList<DanmakuComment> comments, int episodeId,
-        int areaPercent = 50, int fontPercent = 100, int speedPercent = 100)
+        DanmakuSettings settings)
     {
-        var area = Math.Clamp(areaPercent, 10, 100);
-        var font = Math.Clamp(fontPercent, 70, 150);
-        var speed = Math.Clamp(speedPercent, 50, 200);
+        var normalized = settings.Normalized();
         var path = Path.Combine(CacheFolder,
-            $"DVPlayer-danmaku-{episodeId}-v{LayoutVersion}-a{area}-f{font}-s{speed}.ass");
-        var (ass, stats) = Layout(comments, area, font, speed);
+            $"DVPlayer-danmaku-{episodeId}-v{LayoutVersion}-{Fingerprint(normalized)}.ass");
+        var (ass, stats) = Layout(comments, normalized);
         File.WriteAllText(path, ass, new UTF8Encoding(false));
         CleanupOlderCaches(episodeId, path);
         // 密集段落丢了几条、用了多少轨道，写进日志才能区分「丢了」和「还在叠」。
-        Trace.Write($"danmaku ass area={area} font={font} speed={speed} " +
-                    $"lanes={stats.Lanes} shown={stats.Shown} dropped={stats.Dropped} " +
-                    $"file={Path.GetFileName(path)}");
+        Trace.Write($"danmaku ass area={normalized.AreaPercent} font={normalized.FontPercent} "
+                    + $"speed={normalized.SpeedPercent} delay={normalized.DelaySeconds} "
+                    + $"lanes={stats.Lanes} shown={stats.Shown} dropped={stats.Dropped} "
+                    + $"file={Path.GetFileName(path)}");
         return path;
     }
 
@@ -736,15 +1085,41 @@ public static class DanmakuAss
         }
     }
 
-    public static string Build(IReadOnlyList<DanmakuComment> comments, int areaPercent = 50,
-        int fontPercent = 100, int speedPercent = 100)
-        => Layout(comments, areaPercent, fontPercent, speedPercent).Ass;
+    public static string Build(IReadOnlyList<DanmakuComment> comments, DanmakuSettings settings)
+        => Layout(comments, settings.Normalized()).Ass;
 
     /// <summary>自检用：和 ASS 一起返回排版统计（轨道数、显示 / 丢弃条数、每条落点）。</summary>
     public static (string Ass, DanmakuLayoutStats Stats) BuildDetailed(
-        IReadOnlyList<DanmakuComment> comments, int areaPercent = 50,
-        int fontPercent = 100, int speedPercent = 100)
-        => Layout(comments, areaPercent, fontPercent, speedPercent);
+        IReadOnlyList<DanmakuComment> comments, DanmakuSettings settings)
+        => Layout(comments, settings.Normalized());
+
+    /// <summary>设置指纹：影响 ASS 的字段全算进去，改一项就换缓存名。</summary>
+    public static string Fingerprint(DanmakuSettings settings)
+    {
+        var raw = string.Join("|",
+            settings.AreaPercent.ToString(CultureInfo.InvariantCulture),
+            settings.FontPercent.ToString(CultureInfo.InvariantCulture),
+            settings.SpeedPercent.ToString(CultureInfo.InvariantCulture),
+            settings.OpacityPercent.ToString(CultureInfo.InvariantCulture),
+            settings.StrokeWidth.ToString(CultureInfo.InvariantCulture),
+            settings.LineSpacingPercent.ToString(CultureInfo.InvariantCulture),
+            settings.DelaySeconds.ToString(CultureInfo.InvariantCulture),
+            settings.Lanes.ToString(CultureInfo.InvariantCulture),
+            settings.Font.ToString().ToLowerInvariant(),
+            settings.ShowFloating ? "1" : "0",
+            settings.ShowTop ? "1" : "0",
+            settings.ShowBottom ? "1" : "0",
+            settings.FixedToScroll ? "1" : "0",
+            string.Join("\u001F", settings.BlockKeywords));
+        var hash = 1469598103934665603UL;
+        foreach (var value in Encoding.UTF8.GetBytes(raw))
+        {
+            hash ^= value;
+            hash *= 1099511628211UL;
+        }
+
+        return (hash & 0xFFFFFFFFUL).ToString("x8", CultureInfo.InvariantCulture);
+    }
 
     /// <summary>
     /// 统一轨道排版：滚动 / 顶部 / 底部共用同一份轨道。
@@ -754,18 +1129,25 @@ public static class DanmakuAss
     /// 轨道占满时丢弃这一条，不再回落到第 0 轨硬叠。
     /// </summary>
     private static (string Ass, DanmakuLayoutStats Stats) Layout(
-        IReadOnlyList<DanmakuComment> comments, int areaPercent, int fontPercent,
-        int speedPercent)
+        IReadOnlyList<DanmakuComment> comments, DanmakuSettings settings)
     {
-        var area = Math.Clamp(areaPercent, 10, 100);
+        var area = Math.Clamp(settings.AreaPercent, 10, 100);
         var scale = area / 100.0;
         // 只用画面上方这一条带：B 站的 1/4 / 半屏 / 3/4 / 全屏就是按高度收缩。
-        // 区域只收缩可用高度，不再连带缩小字号——字号由单独设置控制，
-        // 否则 1/4 屏会把弹幕缩成一半大（用户看到的「过小」就是这个原因）。
+        // 区域只收缩可用高度，不再连带缩小字号——字号由单独设置控制。
         var usableHeight = Height * scale;
-        var fontScale = Math.Clamp(fontPercent, 70, 150) / 100.0;
-        var lineHeight = (int)Math.Clamp(Math.Round(62 * fontScale), 40, 108);
-        var scrollInset = (int)Math.Clamp(Math.Round(30 * scale), 6, 30);
+        var fontScale = Math.Clamp(settings.FontPercent, 70, 150) / 100.0;
+        var baseLine = Math.Clamp(Math.Round(62 * fontScale), 40, 108);
+        var lineHeight = Math.Clamp(
+            Math.Round(baseLine * Math.Clamp(settings.LineSpacingPercent, 80, 160) / 100),
+            32, 160);
+        var scrollInset = Math.Clamp(Math.Round(30 * scale), 6, 30);
+        var autoLanes = Math.Max(1,
+            (int)((usableHeight - scrollInset - lineHeight * 0.5) / lineHeight));
+        var lanes = settings.Lanes > 0 ? Math.Min(autoLanes, settings.Lanes) : autoLanes;
+
+        var alpha = (100 - Math.Clamp(settings.OpacityPercent, 20, 100)) * 255 / 100;
+        var fontName = settings.Font == DanmakuFont.Serif ? "SimSun" : "Microsoft YaHei";
 
         var sb = new StringBuilder();
         sb.AppendLine("[Script Info]");
@@ -777,19 +1159,21 @@ public static class DanmakuAss
         sb.AppendLine();
         sb.AppendLine("[V4+ Styles]");
         sb.AppendLine("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding");
-        sb.AppendLine("Style: DM,Microsoft YaHei,48,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,7,0,0,0,1");
+        sb.AppendLine($"Style: DM,{fontName},48,&H{alpha:X2}FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,{settings.StrokeWidth},0,7,0,0,0,1");
         sb.AppendLine();
         sb.AppendLine("[Events]");
         sb.AppendLine("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text");
-
-        var lanes = Math.Max(1,
-            (int)((usableHeight - scrollInset - lineHeight * 0.5) / lineHeight));
 
         // 字号 / 颜色的组合就那么几种，缓存整段 {\fs..\c..}，别让 1000 条各格式化一次。
         var styleCache = new Dictionary<(int Size, int Color), string>();
         var items = new List<(double Start, int Mode, int Size, string Text, string Style)>();
         foreach (var comment in Sample(comments))
         {
+            if (!settings.ShowsMode(comment.Mode) || settings.Blocks(comment.Text))
+            {
+                continue;
+            }
+
             var text = Sanitize(comment.Text);
             if (text.Length == 0)
             {
@@ -808,7 +1192,8 @@ public static class DanmakuAss
                 styleCache[styleKey] = style;
             }
 
-            items.Add((Math.Max(0, comment.Time), comment.Mode, size, text, style));
+            items.Add((Math.Max(0, comment.Time + settings.DelaySeconds),
+                settings.EffectiveMode(comment.Mode), size, text, style));
         }
 
         // 固定弹幕优先：先给顶部 / 底部排 4 秒的轨道窗口，滚动弹幕再绕开。
@@ -865,7 +1250,7 @@ public static class DanmakuAss
 
         // 滚动弹幕：恒定像素速度（100% 平均约 9 秒一屏，50% 更慢，200% 更快）。
         // 前一条尾巴进屏并留出空隙后，同一条轨道才放下一条；固定弹幕的 4 秒窗口整段避开。
-        var velocity = BaseScrollVelocity * Math.Clamp(speedPercent, 50, 200) / 100.0;
+        var velocity = BaseScrollVelocity * Math.Clamp(settings.SpeedPercent, 50, 200) / 100.0;
         var gap = GapWidth * fontScale;
         var scrollFreeAt = new double[lanes];
 

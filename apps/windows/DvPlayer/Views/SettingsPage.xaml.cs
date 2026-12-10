@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using DvPlayer.Player;
@@ -20,6 +21,12 @@ public partial class SettingsPage : Page
 
     /// <summary>字幕样式滑杆正在按设置回填：别把回填当成用户改动。</summary>
     private bool _syncingSubtitleStyle;
+
+    /// <summary>弹幕控件正在回填：别把回填当成用户改动。</summary>
+    private bool _danmakuSyncing;
+    /// <summary>自定义源检测结果（按地址）与进行中的地址。</summary>
+    private readonly Dictionary<string, string> _danmakuChecks = new();
+    private readonly HashSet<string> _danmakuChecking = new();
     private bool _updateAutoChecked;
     private bool _checkingUpdate;
     private bool _installingUpdate;
@@ -114,10 +121,7 @@ public partial class SettingsPage : Page
     private void OnWindowActivated(object? sender, EventArgs e)
     {
         RefreshSubtitleStyleFromSettings();
-        LoadDanmakuArea(AppServices.Instance.Settings.DanmakuAreaPercent);
-        LoadDanmakuFontSpeed(
-            AppServices.Instance.Settings.DanmakuFontScalePercent,
-            AppServices.Instance.Settings.DanmakuSpeedPercent);
+        RefreshDanmakuSettings();
     }
 
     private void LoadValues()
@@ -155,10 +159,7 @@ public partial class SettingsPage : Page
         RefreshSubtitleStyleFromSettings();
         LoadVideoAdapters();
 
-        DanmakuSwitch.IsChecked = settings.DanmakuEnabled ?? false;
-        LoadDanmakuArea(settings.DanmakuAreaPercent);
-        LoadDanmakuFontSpeed(
-            settings.DanmakuFontScalePercent, settings.DanmakuSpeedPercent);
+        RefreshDanmakuSettings();
         TraktEnabledSwitch.IsChecked = settings.TraktEnabled ?? true;
         TraktIdBox.Text = settings.TraktClientId ?? "";
         TraktSecretBox.Password = settings.TraktClientSecret ?? "";
@@ -193,144 +194,499 @@ public partial class SettingsPage : Page
         box.SelectedIndex = 0;
     }
 
-    /// <summary>回填弹幕区域：命中 B 站四档就选预设，否则落到自定义百分比。</summary>
-    private void LoadDanmakuArea(int percent)
+    /// <summary>回填弹幕设置：加减行、字体 / 类型 / 简繁、开关、搜索记录、源、关键词。</summary>
+    private void RefreshDanmakuSettings()
     {
-        var value = Math.Clamp(percent, 10, 100);
-        DanmakuAreaSlider.Value = value;
-        DanmakuAreaText.Text = $"{value}%";
-
-        var preset = value is 100 or 75 or 50 or 25;
-        SelectTag(DanmakuAreaBox, preset
-            ? value.ToString(CultureInfo.InvariantCulture)
-            : "custom");
-        // 预设档位不让拖滑杆：要改就先切到「自定义」。
-        DanmakuAreaSlider.IsEnabled = !preset;
-    }
-
-    /// <summary>回填弹幕字号 / 速度（都在各自滑杆范围内夹紧）。</summary>
-    private void LoadDanmakuFontSpeed(int fontPercent, int speedPercent)
-    {
-        var font = Math.Clamp(fontPercent, 70, 150);
-        var speed = Math.Clamp(speedPercent, 50, 200);
-        DanmakuFontSlider.Value = font;
-        DanmakuFontText.Text = $"{font}%";
-        DanmakuSpeedSlider.Value = speed;
-        DanmakuSpeedText.Text = $"{speed}%";
-    }
-
-    private void OnDanmakuAreaComboChanged(object sender, SelectionChangedEventArgs e)
-    {
-        // XAML 初始化期间控件字段可能还没赋值，先挡住。
-        if (!_ready || DanmakuAreaBox is null)
+        if (DanmakuSwitch is null || DanmakuSteppersPanel is null)
         {
             return;
         }
 
-        var tag = (DanmakuAreaBox.SelectedItem as ComboBoxItem)?.Tag as string;
-        if (tag is null)
+        var settings = AppServices.Instance.Settings.EffectiveDanmaku;
+        _danmakuSyncing = true;
+        try
         {
+            DanmakuSwitch.IsChecked = settings.Enabled;
+            DanmakuFontBox.SelectedIndex = settings.Font == DanmakuFont.Serif ? 1 : 0;
+            DanmakuShowFloatingSwitch.IsChecked = settings.ShowFloating;
+            DanmakuShowTopSwitch.IsChecked = settings.ShowTop;
+            DanmakuShowBottomSwitch.IsChecked = settings.ShowBottom;
+            SelectTag(DanmakuConvertBox, settings.Convert switch
+            {
+                DanmakuConvert.None => "none",
+                DanmakuConvert.Traditional => "traditional",
+                _ => "simplified",
+            });
+            DanmakuMatchYearSwitch.IsChecked = settings.MatchYear;
+            DanmakuSkipShortSwitch.IsChecked = settings.SkipShortVideos;
+            DanmakuFixedScrollSwitch.IsChecked = settings.FixedToScroll;
+            DanmakuSaveHistorySwitch.IsChecked = settings.SaveHistory;
+            BuildDanmakuSteppers(settings);
+            BuildDanmakuHistory(settings);
+            BuildDanmakuSources(settings);
+            BuildDanmakuKeywords(settings);
+        }
+        finally
+        {
+            _danmakuSyncing = false;
+        }
+    }
+
+    private void BuildDanmakuSteppers(DanmakuSettings settings)
+    {
+        DanmakuSteppersPanel.Children.Clear();
+        AddDanmakuStepper("延迟", value => value.DelaySeconds,
+            (value, next) => value.DelaySeconds = next, DanmakuSettings.MinDelay,
+            DanmakuSettings.MaxDelay, DanmakuSettings.StepDelay, 0,
+            $"{settings.DelaySeconds} 秒");
+        AddDanmakuStepper("字号", value => value.FontPercent,
+            (value, next) => value.FontPercent = next, DanmakuSettings.MinFont,
+            DanmakuSettings.MaxFont, DanmakuSettings.StepFont, 100,
+            $"{settings.FontPercent}%");
+        AddDanmakuStepper("描边", value => value.StrokeWidth,
+            (value, next) => value.StrokeWidth = next, DanmakuSettings.MinStroke,
+            DanmakuSettings.MaxStroke, DanmakuSettings.StepStroke, 2,
+            settings.StrokeWidth == 0 ? "无" : settings.StrokeWidth.ToString());
+        AddDanmakuStepper("行距", value => value.LineSpacingPercent,
+            (value, next) => value.LineSpacingPercent = next, DanmakuSettings.MinLineSpacing,
+            DanmakuSettings.MaxLineSpacing, DanmakuSettings.StepLineSpacing, 100,
+            $"{settings.LineSpacingPercent}%");
+        AddDanmakuStepper("速度", value => value.SpeedPercent,
+            (value, next) => value.SpeedPercent = next, DanmakuSettings.MinSpeed,
+            DanmakuSettings.MaxSpeed, DanmakuSettings.StepSpeed, 100,
+            $"{settings.SpeedPercent}%");
+        AddDanmakuStepper("不透明度", value => value.OpacityPercent,
+            (value, next) => value.OpacityPercent = next, DanmakuSettings.MinOpacity,
+            DanmakuSettings.MaxOpacity, DanmakuSettings.StepOpacity, 100,
+            $"{settings.OpacityPercent}%");
+        AddDanmakuStepper("显示区域", value => value.AreaPercent,
+            (value, next) => value.AreaPercent = next, DanmakuSettings.MinArea,
+            DanmakuSettings.MaxArea, DanmakuSettings.StepArea, 50,
+            settings.AreaPercent == 100 ? "全屏" : $"{settings.AreaPercent}%");
+        AddDanmakuStepper("行数", value => value.Lanes,
+            (value, next) => value.Lanes = next, 0, DanmakuSettings.MaxLanes,
+            DanmakuSettings.StepLanes, 0,
+            settings.Lanes == 0 ? "自动" : $"{settings.Lanes} 行");
+    }
+
+    private void AddDanmakuStepper(string title, Func<DanmakuSettings, int> get,
+        Action<DanmakuSettings, int> set, int min, int max, int step, int defaultValue,
+        string text)
+    {
+        var row = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+        row.ColumnDefinitions.Add(new ColumnDefinition());
+        for (var i = 0; i < 4; i++)
+        {
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        }
+
+        row.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 14,
+            Foreground = (Brush)FindResource("TextBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+
+        var current = get(AppServices.Instance.Settings.EffectiveDanmaku);
+        var minus = new Button
+        {
+            Content = "−",
+            Style = (Style)FindResource("GhostButton"),
+            Padding = new Thickness(7, 2, 7, 2),
+            FontSize = 13,
+            MinWidth = 28,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsEnabled = current > min,
+        };
+        Grid.SetColumn(minus, 1);
+        row.Children.Add(minus);
+
+        var valueText = new TextBlock
+        {
+            Text = text,
+            FontSize = 12,
+            Foreground = (Brush)FindResource("FaintBrush"),
+            Width = 68,
+            TextAlignment = TextAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(valueText, 2);
+        row.Children.Add(valueText);
+
+        var plus = new Button
+        {
+            Content = "+",
+            Style = (Style)FindResource("GhostButton"),
+            Padding = new Thickness(7, 2, 7, 2),
+            FontSize = 13,
+            MinWidth = 28,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsEnabled = current < max,
+        };
+        Grid.SetColumn(plus, 3);
+        row.Children.Add(plus);
+
+        var reset = new Button
+        {
+            Content = "↺",
+            Style = (Style)FindResource("GhostButton"),
+            Padding = new Thickness(5, 2, 5, 2),
+            FontSize = 11,
+            Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = "恢复默认",
+            Visibility = current == defaultValue ? Visibility.Collapsed : Visibility.Visible,
+        };
+        Grid.SetColumn(reset, 4);
+        row.Children.Add(reset);
+
+        DanmakuSteppersPanel.Children.Add(row);
+
+        void Change(int delta)
+        {
+            var settings = AppServices.Instance.Settings.EffectiveDanmaku;
+            var target = Math.Clamp(get(settings) + delta, min, max);
+            UpdateDanmakuSettings(settings.Clone(value => set(value, target)));
+        }
+
+        minus.Click += (_, _) => Change(-step);
+        plus.Click += (_, _) => Change(step);
+        reset.Click += (_, _) => UpdateDanmakuSettings(
+            AppServices.Instance.Settings.EffectiveDanmaku
+                .Clone(value => set(value, defaultValue)));
+    }
+
+    private void BuildDanmakuHistory(DanmakuSettings settings)
+    {
+        DanmakuHistoryPanel.Children.Clear();
+        DanmakuHistoryClearButton.Visibility = settings.SearchHistory.Count == 0
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        if (settings.SearchHistory.Count == 0)
+        {
+            DanmakuHistoryPanel.Children.Add(new TextBlock
+            {
+                Text = "还没有搜索记录；播放页「弹幕 → 搜索」里搜过的片会记在这里。",
+                FontSize = 12,
+                Foreground = (Brush)FindResource("FaintBrush"),
+                TextWrapping = TextWrapping.Wrap,
+            });
             return;
         }
 
+        foreach (var entry in settings.SearchHistory)
+        {
+            var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var label = entry.Title
+                        + (entry.Year is { } year ? $" · {year}" : "")
+                        + (entry.Episode is { } episode ? $" 第 {episode} 集" : "");
+            row.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 12,
+                Foreground = (Brush)FindResource("TextBrush"),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            var remove = new Button
+            {
+                Content = "×",
+                Tag = entry,
+                Style = (Style)FindResource("GhostButton"),
+                Padding = new Thickness(6, 1, 6, 1),
+                FontSize = 12,
+            };
+            remove.Click += (_, _) =>
+            {
+                var current = AppServices.Instance.Settings.EffectiveDanmaku;
+                UpdateDanmakuSettings(current.Clone(value => value.SearchHistory.Remove(entry)));
+            };
+            Grid.SetColumn(remove, 1);
+            row.Children.Add(remove);
+            DanmakuHistoryPanel.Children.Add(row);
+        }
+    }
+
+    private void BuildDanmakuSources(DanmakuSettings settings)
+    {
+        DanmakuSourcesPanel.Children.Clear();
+        foreach (var source in settings.CustomSources)
+        {
+            var row = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var info = new StackPanel();
+            info.Children.Add(new TextBlock
+            {
+                Text = source.Name,
+                FontSize = 13,
+                Foreground = (Brush)FindResource(source.Enabled ? "TextBrush" : "FaintBrush"),
+            });
+            info.Children.Add(new TextBlock
+            {
+                Text = source.Url,
+                FontSize = 11.5,
+                Foreground = (Brush)FindResource("FaintBrush"),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            if (_danmakuChecks.TryGetValue(source.Url, out var status))
+            {
+                info.Children.Add(new TextBlock
+                {
+                    Text = status,
+                    FontSize = 11.5,
+                    Foreground = (Brush)FindResource("FaintBrush"),
+                });
+            }
+            else if (_danmakuChecking.Contains(source.Url))
+            {
+                info.Children.Add(new TextBlock
+                {
+                    Text = "检测中…",
+                    FontSize = 11.5,
+                    Foreground = (Brush)FindResource("FaintBrush"),
+                });
+            }
+
+            row.Children.Add(info);
+            var check = new Button
+            {
+                Content = "检测",
+                Tag = source.Url,
+                Style = (Style)FindResource("GhostButton"),
+                Padding = new Thickness(8, 3, 8, 3),
+                FontSize = 12,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            check.Click += OnDanmakuSourceCheckClick;
+            Grid.SetColumn(check, 1);
+            row.Children.Add(check);
+
+            var toggle = new ToggleButton
+            {
+                Tag = source.Url,
+                Style = (Style)FindResource("Switch"),
+                IsChecked = source.Enabled,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0),
+            };
+            toggle.Click += OnDanmakuSourceToggleClick;
+            Grid.SetColumn(toggle, 2);
+            row.Children.Add(toggle);
+
+            var remove = new Button
+            {
+                Content = "×",
+                Tag = source.Url,
+                Style = (Style)FindResource("GhostButton"),
+                Padding = new Thickness(6, 1, 6, 1),
+                FontSize = 12,
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            remove.Click += OnDanmakuSourceDeleteClick;
+            Grid.SetColumn(remove, 3);
+            row.Children.Add(remove);
+            DanmakuSourcesPanel.Children.Add(row);
+        }
+    }
+
+    private void BuildDanmakuKeywords(DanmakuSettings settings)
+    {
+        DanmakuKeywordPanel.Children.Clear();
+        foreach (var word in settings.BlockKeywords)
+        {
+            var chip = new Button
+            {
+                Content = $"{word}  ×",
+                Tag = word,
+                Style = (Style)FindResource("GhostButton"),
+                Padding = new Thickness(8, 3, 8, 3),
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 6, 6),
+            };
+            chip.Click += (_, _) =>
+            {
+                var current = AppServices.Instance.Settings.EffectiveDanmaku;
+                UpdateDanmakuSettings(current.Clone(value =>
+                    value.BlockKeywords = value.BlockKeywords
+                        .Where(item => item != word).ToList()));
+            };
+            DanmakuKeywordPanel.Children.Add(chip);
+        }
+    }
+
+    private void UpdateDanmakuSettings(DanmakuSettings next)
+    {
+        var normalized = next.Normalized();
         var settings = AppServices.Instance.Settings;
-        if (tag == "custom")
-        {
-            DanmakuAreaSlider.IsEnabled = true;
-            settings.DanmakuAreaPercent = (int)Math.Round(DanmakuAreaSlider.Value / 5) * 5;
-        }
-        else if (int.TryParse(tag, NumberStyles.Integer, CultureInfo.InvariantCulture, out var preset))
-        {
-            DanmakuAreaSlider.IsEnabled = false;
-            DanmakuAreaSlider.Value = preset;
-            settings.DanmakuAreaPercent = preset;
-        }
-        else
-        {
-            return;
-        }
-
-        DanmakuAreaText.Text = $"{settings.DanmakuAreaPercent}%";
+        settings.Danmaku = normalized;
         settings.Save();
         StatusText.Text = "已保存";
+        RefreshDanmakuSettings();
         NotifyDanmakuChanged();
     }
 
-    private void OnDanmakuAreaSliderValueChanged(
-        object sender, RoutedPropertyChangedEventArgs<double> e)
+    private void OnDanmakuFontChanged(object sender, SelectionChangedEventArgs e)
     {
-        // XAML 加载时 Slider 首次赋值就会触发 ValueChanged，此时 TextBlock 还没生成；
-        // 不挡住会在设置页构造阶段空引用崩溃。
-        if (!_ready || DanmakuAreaText is null || DanmakuAreaSlider is null)
+        if (_danmakuSyncing || DanmakuFontBox.SelectedItem is not ComboBoxItem item)
         {
             return;
         }
 
-        UpdateDanmakuAreaText();
-        if (!DanmakuAreaSlider.IsEnabled)
-        {
-            return;
-        }
-
-        var value = (int)Math.Round(DanmakuAreaSlider.Value / 5) * 5;
-        var settings = AppServices.Instance.Settings;
-        if (settings.DanmakuAreaPercent == value)
-        {
-            return;
-        }
-
-        // 拖滑块时每帧都写盘太频繁：走已有的 500ms 去抖保存。
-        settings.DanmakuAreaPercent = value;
-        ScheduleExtraSave();
-        NotifyDanmakuChanged();
+        var font = (item.Tag as string) == "serif" ? DanmakuFont.Serif : DanmakuFont.System;
+        UpdateDanmakuSettings(AppServices.Instance.Settings.EffectiveDanmaku
+            .Clone(value => value.Font = font));
     }
 
-    private void UpdateDanmakuAreaText() =>
-        DanmakuAreaText.Text = $"{(int)Math.Round(DanmakuAreaSlider.Value / 5) * 5}%";
-
-    private void OnDanmakuFontSliderValueChanged(
-        object sender, RoutedPropertyChangedEventArgs<double> e)
+    private void OnDanmakuTypeChanged(object sender, RoutedEventArgs e)
     {
-        if (!_ready || DanmakuFontText is null || DanmakuFontSlider is null)
+        if (_danmakuSyncing || DanmakuShowFloatingSwitch is null)
         {
             return;
         }
 
-        var value = (int)Math.Round(DanmakuFontSlider.Value / 5) * 5;
-        DanmakuFontText.Text = $"{value}%";
-
-        var settings = AppServices.Instance.Settings;
-        if (settings.DanmakuFontScalePercent == value)
+        UpdateDanmakuSettings(AppServices.Instance.Settings.EffectiveDanmaku.Clone(value =>
         {
-            return;
-        }
-
-        settings.DanmakuFontScalePercent = value;
-        ScheduleExtraSave();
-        NotifyDanmakuChanged();
+            value.ShowFloating = DanmakuShowFloatingSwitch.IsChecked == true;
+            value.ShowTop = DanmakuShowTopSwitch.IsChecked == true;
+            value.ShowBottom = DanmakuShowBottomSwitch.IsChecked == true;
+        }));
     }
 
-    private void OnDanmakuSpeedSliderValueChanged(
-        object sender, RoutedPropertyChangedEventArgs<double> e)
+    private void OnDanmakuConvertChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_ready || DanmakuSpeedText is null || DanmakuSpeedSlider is null)
+        if (_danmakuSyncing || DanmakuConvertBox.SelectedItem is not ComboBoxItem item)
         {
             return;
         }
 
-        var value = (int)Math.Round(DanmakuSpeedSlider.Value / 10) * 10;
-        DanmakuSpeedText.Text = $"{value}%";
-
-        var settings = AppServices.Instance.Settings;
-        if (settings.DanmakuSpeedPercent == value)
+        var convert = (item.Tag as string) switch
         {
-            return;
-        }
-
-        settings.DanmakuSpeedPercent = value;
-        ScheduleExtraSave();
-        NotifyDanmakuChanged();
+            "none" => DanmakuConvert.None,
+            "traditional" => DanmakuConvert.Traditional,
+            _ => DanmakuConvert.Simplified,
+        };
+        UpdateDanmakuSettings(AppServices.Instance.Settings.EffectiveDanmaku
+            .Clone(value => value.Convert = convert));
     }
+
+    private void OnDanmakuSwitchChanged(object sender, RoutedEventArgs e)
+    {
+        if (_danmakuSyncing || DanmakuMatchYearSwitch is null)
+        {
+            return;
+        }
+
+        UpdateDanmakuSettings(AppServices.Instance.Settings.EffectiveDanmaku.Clone(value =>
+        {
+            value.MatchYear = DanmakuMatchYearSwitch.IsChecked == true;
+            value.SkipShortVideos = DanmakuSkipShortSwitch.IsChecked == true;
+            value.FixedToScroll = DanmakuFixedScrollSwitch.IsChecked == true;
+            value.SaveHistory = DanmakuSaveHistorySwitch.IsChecked == true;
+        }));
+    }
+
+    private void OnDanmakuHistoryClearClick(object sender, RoutedEventArgs e)
+    {
+        UpdateDanmakuSettings(AppServices.Instance.Settings.EffectiveDanmaku
+            .Clone(value => value.SearchHistory.Clear()));
+    }
+
+    private void OnDanmakuSourceAddClick(object sender, RoutedEventArgs e)
+    {
+        var source = new DanmakuSource(DanmakuSourceNameBox.Text, DanmakuSourceUrlBox.Text)
+            .Normalized();
+        var settings = AppServices.Instance.Settings.EffectiveDanmaku;
+        if (source is null)
+        {
+            DanmakuSourceError.Text = "名称不能为空，地址要以 http(s):// 开头";
+            return;
+        }
+
+        if (settings.CustomSources.Any(item => item.Url == source.Url))
+        {
+            DanmakuSourceError.Text = "这个地址已经加过了";
+            return;
+        }
+
+        DanmakuSourceError.Text = "";
+        DanmakuSourceNameBox.Text = "";
+        DanmakuSourceUrlBox.Text = "";
+        UpdateDanmakuSettings(settings.Clone(value => value.CustomSources.Add(source)));
+    }
+
+    private void OnDanmakuSourceToggleClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ToggleButton { Tag: string url } toggle)
+        {
+            return;
+        }
+
+        var settings = AppServices.Instance.Settings.EffectiveDanmaku;
+        UpdateDanmakuSettings(settings.Clone(value =>
+        {
+            var index = value.CustomSources.FindIndex(item => item.Url == url);
+            if (index >= 0)
+            {
+                value.CustomSources[index] =
+                    value.CustomSources[index] with { Enabled = toggle.IsChecked == true };
+            }
+        }));
+    }
+
+    private void OnDanmakuSourceDeleteClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string url })
+        {
+            return;
+        }
+
+        var settings = AppServices.Instance.Settings.EffectiveDanmaku;
+        UpdateDanmakuSettings(settings.Clone(value =>
+        {
+            value.CustomSources.RemoveAll(item => item.Url == url);
+            if (value.SourceUrl == url) value.SourceUrl = DanmakuSource.BuiltInUrl;
+        }));
+    }
+
+    /// <summary>检测连通：后台跑，结果只留在界面状态里，不落盘、不写日志。</summary>
+    private async void OnDanmakuSourceCheckClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string url } || !_danmakuChecking.Add(url))
+        {
+            return;
+        }
+
+        RefreshDanmakuSourcesOnly();
+        var result = await DanmakuService.Shared.PingAsync(url);
+        _danmakuChecking.Remove(url);
+        _danmakuChecks[url] = result;
+        RefreshDanmakuSourcesOnly();
+    }
+
+    private void RefreshDanmakuSourcesOnly()
+        => BuildDanmakuSources(AppServices.Instance.Settings.EffectiveDanmaku);
+
+    private void OnDanmakuKeywordAddClick(object sender, RoutedEventArgs e)
+    {
+        var settings = AppServices.Instance.Settings.EffectiveDanmaku;
+        var next = settings.AddingKeyword(DanmakuKeywordBox.Text);
+        DanmakuKeywordBox.Text = "";
+        if (next != settings)
+        {
+            UpdateDanmakuSettings(next);
+        }
+    }
+
+    private void OnDanmakuResetClick(object sender, RoutedEventArgs e)
+        => UpdateDanmakuSettings(new DanmakuSettings());
 
     /// <summary>设置页改了任一项弹幕外观：复用音量 / 字幕那套同步，让开着的播放窗立刻重载。</summary>
     private static void NotifyDanmakuChanged()
@@ -881,7 +1237,8 @@ public partial class SettingsPage : Page
         settings.ResumePlayback = ResumeSwitch.IsChecked == true;
         settings.PrefetchNextEpisode = PrefetchSwitch.IsChecked == true;
         settings.LibraryShuffle = ShuffleSwitch.IsChecked == true;
-        settings.DanmakuEnabled = DanmakuSwitch.IsChecked == true;
+        settings.Danmaku = settings.EffectiveDanmaku
+            .Clone(value => value.Enabled = DanmakuSwitch.IsChecked == true);
         settings.TraktEnabled = TraktEnabledSwitch.IsChecked == true;
         settings.StartPage = (StartPageBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "libraries";
 
@@ -918,10 +1275,15 @@ public partial class SettingsPage : Page
         // 「关闭时最小化到托盘」开关：立刻让托盘图标跟着出现 / 消失。
         (Window.GetWindow(this) as MainWindow)?.SyncTrayIcon();
 
-        // 播放窗还开着的话，亮度参考立刻生效，不用等下一次播放。
+        // 播放窗还开着的话，亮度参考立刻生效；弹幕总开关同样即时同步。
+        var danmakuChanged = ReferenceEquals(sender, DanmakuSwitch);
         foreach (var window in Application.Current.Windows.OfType<PlayWindow>())
         {
             window.ApplyHdrPeakFromSettings();
+            if (danmakuChanged)
+            {
+                window.ApplyDanmakuSettings();
+            }
         }
     }
 
@@ -1330,8 +1692,8 @@ public partial class SettingsPage : Page
 
         var settings = AppServices.Instance.Settings;
         DanmakuHint.Text = DanmakuCredential.IsConfigured
-            ? "已内置：播放页打开弹幕时会按「剧名 + 集号」自动匹配。"
-            : "这个构建没有内置弹幕凭据（开发版）：打开弹幕不会联网。";
+            ? "已内置：内置源会按「剧名 + 集号」自动匹配。"
+            : "这个构建没有内置弹幕凭据：内置源不会联网；自定义源不受影响。";
 
         var hasSubtitle = !string.IsNullOrWhiteSpace(settings.OpenSubtitlesApiKey);
         SubtitleHint.Text = hasSubtitle
