@@ -531,6 +531,20 @@ struct SourcesPage: View {
 
             HStack(spacing: 2) {
                 Spacer(minLength: 0)
+                if config.kind == "strm" {
+                    Button {
+                        scrape(config)
+                    } label: {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 26, height: 26)
+                            .background(Theme.surfaceHover,
+                                        in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .help("刮削并缓存：只读已扫描的文件名与同目录 NFO/海报")
+                }
                 Button {
                     beginEdit(config)
                 } label: {
@@ -945,6 +959,33 @@ struct SourcesPage: View {
         formFlip = 90
         resetPlexLogin()
         editing = nil
+    }
+
+    /// 手动刮削：核心重新登录扫描这个 STRM 库，只读文件名 / NFO / 海报。
+    private func scrape(_ config: SourceConfig) {
+        guard let json = SyncBridge.object(config) as? [String: Any] else {
+            state.showToast("这个源无法序列化")
+            return
+        }
+        state.showToast("正在刮削「\(config.name)」…")
+        let settings = state.settings
+        Task.detached(priority: .userInitiated) {
+            let result = SyncBridge.scrapeSource([
+                "config": json,
+                "online": config.onlineScrape ?? false,
+                "tmdbApiKey": settings.tmdbApiKey ?? "",
+                "language": "zh-CN",
+                "proxy": settings.tmdbProxy ?? "",
+            ])
+            await MainActor.run {
+                if result["ok"] as? Bool == true,
+                   let data = result["data"] as? [String: Any] {
+                    state.showToast("已刮削 \(data["scraped"] as? Int ?? 0) 条")
+                } else {
+                    state.showToast(result["error"] as? String ?? "刮削失败")
+                }
+            }
+        }
     }
 
     /// 类型由「添加」弹框选定；表单里不再放类型切换，编辑也沿用原类型。

@@ -16,6 +16,10 @@ public enum SyncBridge {
         call(payload) { dv_scrape_run($0) }
     }
 
+    public static func scrapeSource(_ payload: [String: Any]) -> [String: Any] {
+        call(payload) { dv_scrape_source($0) }
+    }
+
     public static func scrapeSync(_ payload: [String: Any]) -> [String: Any] {
         call(payload) { dv_scrape_sync($0) }
     }

@@ -830,6 +830,10 @@ public sealed class MediaCore : IDisposable
     private static extern IntPtr dv_scrape_run(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string payload);
 
+    [DllImport(Lib, EntryPoint = "dv_scrape_source", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_scrape_source(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string payload);
+
     [DllImport(Lib, EntryPoint = "dv_scrape_sync", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_scrape_sync(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string payload);
@@ -843,6 +847,8 @@ public sealed class MediaCore : IDisposable
         TakeString(dv_sync_call(op, payload));
 
     public static string ScrapeRun(string payload) => TakeString(dv_scrape_run(payload));
+
+    public static string ScrapeSource(string payload) => TakeString(dv_scrape_source(payload));
 
     public static string ScrapeSync(string payload) => TakeString(dv_scrape_sync(payload));
 
