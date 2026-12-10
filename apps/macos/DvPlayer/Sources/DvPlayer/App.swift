@@ -868,31 +868,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                          color: 255, text: "底部\(i)"))
         }
 
+        func settings(area: Int, font: Int = 100, speed: Int = 100) -> DanmakuSettings {
+            var value = DanmakuSettings()
+            value.areaPercent = area
+            value.fontPercent = font
+            value.speedPercent = speed
+            return value
+        }
+
         for area in [25, 100] {
-            let stats = DanmakuAss.buildDetailed(stress, area: area,
-                                                 fontPercent: 100, speedPercent: 100).stats
+            let stats = DanmakuAss.buildDetailed(stress, settings: settings(area: area)).stats
             let overlaps = Self.countDanmakuLaneOverlaps(stats)
             NSLog("[DanmakuCheck] area=\(area) lanes=\(stats.lanes) shown=\(stats.shown) "
                   + "dropped=\(stats.dropped) overlap=\(overlaps)")
             check("area=\(area) 同轨重叠 = 0", overlaps == 0)
         }
         check("25% 密集段有丢弃（不回落硬叠）",
-              DanmakuAss.buildDetailed(stress, area: 25, fontPercent: 100,
-                                       speedPercent: 100).stats.dropped > 0)
+              DanmakuAss.buildDetailed(stress, settings: settings(area: 25)).stats.dropped > 0)
 
         let sample = [DanmakuComment(time: 1.5, mode: 1, size: 25, color: 16777215,
                                      text: "滚动弹幕")]
         check("25% 区域字号仍是基准 \\fs50",
-              DanmakuAss.build(sample, area: 25, fontPercent: 100, speedPercent: 100)
-                  .contains("\\fs50"))
+              DanmakuAss.build(sample, settings: settings(area: 25)).contains("\\fs50"))
         check("fontPercent=150 → \\fs75",
-              DanmakuAss.build(sample, area: 25, fontPercent: 150, speedPercent: 100)
+              DanmakuAss.build(sample, settings: settings(area: 25, font: 150))
                   .contains("\\fs75"))
 
-        let slow = DanmakuAss.buildDetailed(sample, area: 100, fontPercent: 100,
-                                            speedPercent: 50).stats.events
-        let fast = DanmakuAss.buildDetailed(sample, area: 100, fontPercent: 100,
-                                            speedPercent: 200).stats.events
+        let slow = DanmakuAss.buildDetailed(sample, settings: settings(area: 100, speed: 50)).stats.events
+        let fast = DanmakuAss.buildDetailed(sample, settings: settings(area: 100, speed: 200)).stats.events
         if let s = slow.first(where: { !$0.fixed }), let f = fast.first(where: { !$0.fixed }) {
             check("50% 明显慢于 200%（>3.5 倍）",
                   s.end - s.start > (f.end - f.start) * 3.5)
@@ -900,10 +903,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             check("恒速样例存在滚动事件", false)
         }
 
-        if let url = DanmakuAss.write(comments: sample, episodeId: 999999, area: 50,
-                                      fontPercent: 100, speedPercent: 100) {
-            check("缓存名带 -v2-a50-f100-s100",
-                  url.lastPathComponent.contains("-v2-a50-f100-s100"))
+        var delayed = settings(area: 100)
+        delayed.delaySeconds = 3
+        if let event = DanmakuAss.buildDetailed([DanmakuComment(time: 2, mode: 1, size: 25,
+                                                               color: 16777215, text: "延迟")],
+                                                settings: delayed).stats.events.first {
+            check("延迟 3 秒 → 开始 5 秒", abs(event.start - 5) < 0.001)
+        } else {
+            check("延迟样例存在", false)
+        }
+
+        var filtered = settings(area: 100)
+        filtered.showTop = false
+        filtered.blockKeywords = ["屏蔽"]
+        let filterSample = [
+            DanmakuComment(time: 1, mode: 5, size: 25, color: 16777215, text: "顶部"),
+            DanmakuComment(time: 1, mode: 1, size: 25, color: 16777215, text: "屏蔽词"),
+            DanmakuComment(time: 1, mode: 1, size: 25, color: 16777215, text: "留下"),
+        ]
+        let filteredAss = DanmakuAss.build(filterSample, settings: filtered)
+        check("类型筛选 + 关键词生效",
+              !filteredAss.contains("顶部") && !filteredAss.contains("屏蔽词")
+                  && filteredAss.contains("留下"))
+
+        var styled = settings(area: 100)
+        styled.opacityPercent = 50
+        styled.strokeWidth = 4
+        styled.font = .serif
+        let styledAss = DanmakuAss.build(sample, settings: styled)
+        check("不透明度 / 描边 / 字体写进 ASS",
+              styledAss.contains("&H7FFFFFFF") && styledAss.contains("Songti SC")
+                  && styledAss.contains(",1,4,0,7,"))
+
+        if let url = DanmakuAss.write(comments: sample, episodeId: 999999,
+                                      settings: settings(area: 50)) {
+            check("缓存名带 -v3- 指纹", url.lastPathComponent.contains("-v3-"))
+            let other = DanmakuAss.write(comments: sample, episodeId: 999999,
+                                         settings: settings(area: 75))
+            check("设置变了缓存名也变",
+                  other != nil && other?.lastPathComponent != url.lastPathComponent)
         } else {
             check("ASS 写入成功", false)
         }

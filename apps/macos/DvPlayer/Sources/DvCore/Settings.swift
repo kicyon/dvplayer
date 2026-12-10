@@ -85,6 +85,10 @@ public struct AppSettings: Codable, Sendable {
     public var secondarySubtitleRatio: Double?
     public var secondarySubtitlePosition: Double?
 
+    /// 弹幕设置（开关 / 显示 / 源 / 关键词）。新配置写这里；
+    /// 下面四个散字段只用于老配置迁移和旧版本回读。
+    public var danmaku: DanmakuSettings?
+
     /// 弹幕默认开关。凭据不在这里：打包时写进 Info.plist（见 DanmakuCredential）。
     public var danmakuEnabled: Bool?
     /// 弹幕显示区域占画面的百分比（10–100，默认 50 = 半屏）。
@@ -170,6 +174,8 @@ public struct AppSettings: Codable, Sendable {
         subtitlePosition = try c.decodeIfPresent(Double.self, forKey: .subtitlePosition)
         secondarySubtitleRatio = try c.decodeIfPresent(Double.self, forKey: .secondarySubtitleRatio)
         secondarySubtitlePosition = try c.decodeIfPresent(Double.self, forKey: .secondarySubtitlePosition)
+        // 嵌套弹幕设置坏了只回退弹幕，不能让整份设置解码失败（失败会被 save() 清空）。
+        danmaku = (try? c.decodeIfPresent(DanmakuSettings.self, forKey: .danmaku)) ?? nil
         danmakuEnabled = try c.decodeIfPresent(Bool.self, forKey: .danmakuEnabled)
         danmakuAreaPercent = try c.decodeIfPresent(Int.self, forKey: .danmakuAreaPercent) ?? 50
         danmakuFontScalePercent = try c.decodeIfPresent(Int.self, forKey: .danmakuFontScalePercent) ?? 100
@@ -201,6 +207,15 @@ public struct AppSettings: Codable, Sendable {
                 .normalized()
         }
         return style.normalized()
+    }
+
+    /// 真正生效的弹幕设置：新配置用嵌套对象；老配置用散字段补齐。
+    public var effectiveDanmaku: DanmakuSettings {
+        if let settings = danmaku { return settings.normalized() }
+        return DanmakuSettings(legacyEnabled: danmakuEnabled,
+                               legacyArea: danmakuAreaPercent,
+                               legacyFont: danmakuFontScalePercent,
+                               legacySpeed: danmakuSpeedPercent).normalized()
     }
 
     public static var directory: URL {
@@ -245,6 +260,13 @@ public struct AppSettings: Codable, Sendable {
             snapshot.subtitlePosition = style.position
             snapshot.secondarySubtitleRatio = style.secondaryRatio
             snapshot.secondarySubtitlePosition = style.secondaryPosition
+            // 弹幕同理：新版写嵌套 danmaku，旧版本仍读这四个散字段。
+            let danmaku = effectiveDanmaku
+            snapshot.danmaku = danmaku
+            snapshot.danmakuEnabled = danmaku.enabled
+            snapshot.danmakuAreaPercent = danmaku.areaPercent
+            snapshot.danmakuFontScalePercent = danmaku.fontPercent
+            snapshot.danmakuSpeedPercent = danmaku.speedPercent
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(snapshot).write(to: Self.fileURL, options: .atomic)

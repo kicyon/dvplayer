@@ -331,16 +331,20 @@ final class PlayerSession: ObservableObject {
     @Published var showSkipOutro = false
 
     // —— 弹幕 ——
-    @Published private(set) var danmakuEnabled: Bool
-    /// 当前弹幕区域（百分比）：面板绑它，避免 UI 直接读全局设置造成漂移。
-    @Published private(set) var danmakuArea: Int
-    /// 当前弹幕字号倍数（70–150）：区域只控高度，字号单独调。
-    @Published private(set) var danmakuFont: Int
-    /// 当前弹幕滚动速度（50–200）。
-    @Published private(set) var danmakuSpeed: Int
+    /// 弹幕设置（开关 / 显示 / 源 / 关键词）：设置页与播放页面板共用一份。
+    @Published private(set) var danmakuSettings: DanmakuSettings
+    /// 开关（UI 少写一层 `danmakuSettings`，改动仍走 `danmakuSettings` 的发布）。
+    var danmakuEnabled: Bool { danmakuSettings.enabled }
     @Published private(set) var danmakuStatus: String?
+    /// 手动搜索：进行中 / 结果 / 失败原因。
+    @Published private(set) var danmakuSearching = false
+    @Published private(set) var danmakuSearchResults: [DanmakuSearchResult] = []
+    @Published private(set) var danmakuSearchError: String?
     private var danmakuTask: Task<Void, Never>?
+    private var danmakuSearchTask: Task<Void, Never>?
     private var danmakuNoticeShown = false
+    /// 这份弹幕是不是本地导入的（导入后改设置只重排，不重新联网覆盖）。
+    private var danmakuImported = false
     /// 本会话内按 episodeId 缓存最近解析的弹幕：改区域只重生成 ASS，不再联网。
     /// 和 Windows 一样最多留 8 集，长剧连续切集不会一直堆内存。
     private static let danmakuCacheLimit = 8
@@ -460,10 +464,7 @@ final class PlayerSession: ObservableObject {
         self.prefetchEnabled = settings.prefetchNextEpisode
         self.volume = Double(min(100, max(0, settings.playerVolume ?? 60)))
         self.aspect = PlayerAspect(rawValue: settings.videoAspect ?? "") ?? .fit
-        self.danmakuEnabled = settings.danmakuEnabled ?? false
-        self.danmakuArea = Self.clampArea(settings.danmakuAreaPercent)
-        self.danmakuFont = Self.clampFont(settings.danmakuFontScalePercent)
-        self.danmakuSpeed = Self.clampSpeed(settings.danmakuSpeedPercent)
+        self.danmakuSettings = settings.effectiveDanmaku
         self.traktEnabled = settings.traktEnabled ?? true
         self.audioPassthrough = settings.audioPassthrough ?? false
         self.hdrPassthrough = settings.hdrPassthrough ?? false
@@ -714,6 +715,11 @@ final class PlayerSession: ObservableObject {
         markers = SkipMarkerStore.marker(for: markerKey)
         danmakuTask?.cancel()
         danmakuAreaTask?.cancel()
+        danmakuSearchTask?.cancel()
+        danmakuSearching = false
+        danmakuSearchResults = []
+        danmakuSearchError = nil
+        danmakuImported = false
         danmakuEpisodeId = nil
         danmakuStatus = nil
 
@@ -808,6 +814,11 @@ final class PlayerSession: ObservableObject {
         markers = SkipMarkerStore.marker(for: markerKey)
         danmakuTask?.cancel()
         danmakuAreaTask?.cancel()
+        danmakuSearchTask?.cancel()
+        danmakuSearching = false
+        danmakuSearchResults = []
+        danmakuSearchError = nil
+        danmakuImported = false
         danmakuEpisodeId = nil
         danmakuStatus = nil
 
@@ -2268,19 +2279,21 @@ final class PlayerSession: ObservableObject {
         return Int(digits)
     }
 
+    /// 开关弹幕（播放页「弹」按钮 / 自检）。[persist] 为 false 时只改本次会话，
+    /// 用于辅字幕抢占槽位这种自动让位。
     func setDanmaku(enabled: Bool, persist: Bool = true) {
-        danmakuEnabled = enabled
+        var next = danmakuSettings
+        next.enabled = enabled
+        let changed = next != danmakuSettings
+        danmakuSettings = next.normalized()
+        if persist {
+            persistDanmaku(danmakuSettings)
+        }
         // 还没触发的区域重载别在开关后冒出来覆盖新状态。
         danmakuAreaTask?.cancel()
-        if persist {
-            var settings = AppSettings.load()
-            settings.danmakuEnabled = enabled
-            settings.save()
-        }
+        guard changed else { return }
 
-        // 让位时弹的是「辅字幕已关闭…」，别再被常规开关提示盖掉。
         var yielded = false
-
         if enabled {
             NSLog("[Danmaku] enabled")
             if !DanmakuCredential.isConfigured {
@@ -2293,7 +2306,7 @@ final class PlayerSession: ObservableObject {
                 toast("辅字幕已关闭：弹幕要占用同一条字幕槽")
                 yielded = true
             }
-            loadDanmakuIfNeeded()
+            loadDanmakuIfNeeded(manual: true)
         } else {
             NSLog("[Danmaku] disabled")
             danmakuTask?.cancel()
@@ -2307,11 +2320,66 @@ final class PlayerSession: ObservableObject {
         showChrome()
     }
 
+    /// 写回弹幕设置：改显示项只重排；换源 / 换简繁会清掉旧弹幕重新联网。
+    /// 设置页与播放页面板都走这里。
+    func updateDanmakuSettings(_ value: DanmakuSettings, persist: Bool = true) {
+        let old = danmakuSettings
+        let next = value.normalized()
+        guard next != old else { return }
+        danmakuSettings = next
+        if persist {
+            persistDanmaku(next)
+        }
+        danmakuAreaTask?.cancel()
+
+        if next.enabled != old.enabled {
+            if next.enabled {
+                if !DanmakuCredential.isConfigured {
+                    toast("这个构建没有内置弹幕凭据")
+                }
+                loadDanmakuIfNeeded(manual: true)
+            } else {
+                danmakuTask?.cancel()
+                danmakuStatus = nil
+                mpv.removeDanmakuTrack()
+            }
+            return
+        }
+        guard next.enabled else { return }
+        // 换源 / 换简繁：已经拿到的弹幕是按旧参数取的，作废重取。
+        if next.activeSourceUrl != old.activeSourceUrl || next.convert != old.convert {
+            danmakuCommentsCache.removeAll()
+            danmakuEpisodeId = nil
+            danmakuImported = false
+            loadDanmakuIfNeeded(manual: true)
+            return
+        }
+        scheduleDanmakuReload()
+    }
+
+    /// 只写设置、不碰弹幕轨（搜索记录这类不影响画面的改动）。
+    private func persistDanmaku(_ settings: DanmakuSettings) {
+        AppState.shared.settings.danmaku = settings
+        AppState.shared.settings.save()
+    }
+
     /// 按「剧名 + 集号」去弹弹play 找弹幕，写成 ASS 交给 mpv 当第二字幕。
     /// 打包时没注入凭据（开发版）就安静跳过，日志里留一行，不打扰观看。
-    private func loadDanmakuIfNeeded() {
+    ///
+    /// [manual] 为 false 时是「打开播放页自动加载」，受「短视频不自动加载」限制。
+    private func loadDanmakuIfNeeded(manual: Bool = false) {
         danmakuTask?.cancel()
-        guard danmakuEnabled else { return }
+        let settings = danmakuSettings
+        guard settings.enabled else { return }
+        if !manual && settings.skipsShortVideo(durationSeconds: duration) {
+            danmakuStatus = "视频不足 10 分钟，未自动加载弹幕"
+            return
+        }
+        if danmakuImported, let episodeId = danmakuEpisodeId,
+           danmakuCommentsCache[episodeId] != nil {
+            Task { [weak self] in await self?.reloadDanmaku() }
+            return
+        }
         guard let series = seriesTitle else {
             NSLog("[Danmaku] 没有剧名，跳过")
             return
@@ -2330,40 +2398,19 @@ final class PlayerSession: ObservableObject {
         }
 
         let item = itemId
+        let year = seriesYear
         danmakuTask = Task { [weak self] in
             do {
-                let episodeId: Int
-                if let episode {
-                    episodeId = try await DanmakuService.shared.episodeId(
-                        anime: series, episode: episode, appId: appId, appSecret: secret)
-                } else {
-                    // 电影：按片名找剧场版；库里没有就报「没有这部片」。
-                    guard let movie = try await DanmakuService.shared.movieEpisodeId(
-                        title: series, appId: appId, appSecret: secret) else {
-                        throw DanmakuError.noMovie
-                    }
-                    episodeId = movie
-                }
+                let result = try await DanmakuService.shared.fetch(
+                    title: series, episode: episode, year: year, settings: settings,
+                    appId: appId, appSecret: secret)
                 try Task.checkCancellation()
 
-                // 同一会话里改区域 / 重开弹幕直接复用已解析的弹幕，不再联网。
-                let comments: [DanmakuComment]
-                if let cached = self?.danmakuCommentsCache[episodeId] {
-                    comments = cached
-                } else {
-                    comments = try await DanmakuService.shared.comments(
-                        episodeId: episodeId, appId: appId, appSecret: secret)
-                }
-                try Task.checkCancellation()
-
-                let settings = AppSettings.load()
-                let area = Self.clampArea(settings.danmakuAreaPercent)
-                let font = Self.clampFont(settings.danmakuFontScalePercent)
-                let speed = Self.clampSpeed(settings.danmakuSpeedPercent)
+                let episodeId = result.episodeId
+                let comments = result.comments
                 // 排序 + 取样 + 拼接 + 同步写盘都在后台，别卡首帧。
                 let url = await Task.detached(priority: .userInitiated) {
-                    DanmakuAss.write(comments: comments, episodeId: episodeId, area: area,
-                                     fontPercent: font, speedPercent: speed)
+                    DanmakuAss.write(comments: comments, episodeId: episodeId, settings: settings)
                 }.value
                 try Task.checkCancellation()
 
@@ -2374,9 +2421,11 @@ final class PlayerSession: ObservableObject {
                     self.danmakuCommentsCache.removeValue(forKey: oldest)
                 }
                 self.danmakuEpisodeId = episodeId
+                self.danmakuImported = false
                 self.mpv.addSecondarySubtitle(url.path)
                 self.danmakuStatus = "弹幕 \(comments.count)"
-                NSLog("[Danmaku] loaded \(comments.count) item=\(item) episodeId=\(episodeId) area=\(area)")
+                NSLog("[Danmaku] loaded \(comments.count) item=\(item) episodeId=\(episodeId) "
+                    + "area=\(settings.areaPercent) source=\(settings.activeSourceName)")
             } catch is CancellationError {
                 return
             } catch {
@@ -2388,38 +2437,139 @@ final class PlayerSession: ObservableObject {
         }
     }
 
-    /// 设置页 / 播放页改弹幕区域：写全局设置，防抖 350ms 后只重生成 ASS，
-    /// 不重新联网（弹幕已在 `danmakuCommentsCache` 里）。
-    func setDanmakuArea(_ percent: Int) {
-        let area = Self.clampArea(percent)
-        // 改共享设置实例再落盘：另 load 一份整份写回会覆盖主界面未落盘的字段。
-        AppState.shared.settings.danmakuAreaPercent = area
-        AppState.shared.settings.save()
-        danmakuArea = area
-        scheduleDanmakuReload()
+    /// 手动搜索：结果列在播放页面板里，选中后走 [loadDanmakuResult]。
+    func searchDanmaku(title: String, episode: Int?, year: Int?) {
+        let appId = DanmakuCredential.appId
+        let secret = DanmakuCredential.appSecret
+        guard !appId.isEmpty, !secret.isEmpty else {
+            danmakuSearchError = "这个构建没有内置弹幕凭据"
+            return
+        }
+        let settings = danmakuSettings
+        danmakuSearchTask?.cancel()
+        danmakuSearching = true
+        danmakuSearchError = nil
+        danmakuSearchResults = []
+        danmakuSearchTask = Task { [weak self] in
+            do {
+                let results = try await DanmakuService.shared.search(
+                    title: title, episode: episode, year: year, settings: settings,
+                    appId: appId, appSecret: secret)
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.danmakuSearchResults = results
+                if results.isEmpty { self.danmakuSearchError = "没有搜到结果" }
+                self.danmakuSearching = false
+                self.recordDanmakuHistory(title, episode: episode, year: year)
+            } catch is CancellationError {
+                return
+            } catch {
+                NSLog("[Danmaku] 搜索失败：\(error.localizedDescription)")
+                guard let self else { return }
+                self.danmakuSearchFailed(error)
+            }
+        }
     }
 
-    /// 改弹幕字号倍数（70–150）：和区域一样防抖后只重生成 ASS。
-    func setDanmakuFont(_ percent: Int) {
-        let font = Self.clampFont(percent)
-        AppState.shared.settings.danmakuFontScalePercent = font
-        AppState.shared.settings.save()
-        danmakuFont = font
-        scheduleDanmakuReload()
+    private func danmakuSearchFailed(_ error: Error) {
+        danmakuSearchError = error.localizedDescription
+        danmakuSearching = false
     }
 
-    /// 改弹幕滚动速度（50–200）：和区域一样防抖后只重生成 ASS。
-    func setDanmakuSpeed(_ percent: Int) {
-        let speed = Self.clampSpeed(percent)
-        AppState.shared.settings.danmakuSpeedPercent = speed
-        AppState.shared.settings.save()
-        danmakuSpeed = speed
-        scheduleDanmakuReload()
+    /// 选中一条搜索结果：取这一集的弹幕，替换当前弹幕。
+    func loadDanmakuResult(_ result: DanmakuSearchResult) {
+        let appId = DanmakuCredential.appId
+        let secret = DanmakuCredential.appSecret
+        guard !appId.isEmpty, !secret.isEmpty else {
+            danmakuStatus = "这个版本没有内置弹幕凭据"
+            return
+        }
+        let settings = danmakuSettings
+        danmakuTask?.cancel()
+        danmakuStatus = "加载弹幕…"
+        danmakuTask = Task { [weak self] in
+            do {
+                let comments = try await DanmakuService.shared.comments(
+                    episodeId: result.episodeId, settings: settings,
+                    appId: appId, appSecret: secret)
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.danmakuCommentsCache[result.episodeId] = comments
+                self.danmakuEpisodeId = result.episodeId
+                self.danmakuImported = false
+                await self.applyDanmaku(comments, episodeId: result.episodeId, settings: settings)
+                self.danmakuStatus = "弹幕 \(comments.count)"
+                self.recordDanmakuHistory(result.animeTitle, episode: nil, year: result.year,
+                                          episodeId: result.episodeId)
+            } catch is CancellationError {
+                return
+            } catch {
+                NSLog("[Danmaku] 加载失败：\(error.localizedDescription)")
+                guard let self else { return }
+                self.danmakuStatus = error.localizedDescription
+            }
+        }
     }
 
-    /// 区域 / 字号 / 速度任一变化都走这里：防抖 350ms，只重生成一次 ASS。
+    /// 导入本地 xml / json / ass：只影响本次播放，不写设置、不联网。
+    func importDanmaku(fileName: String, data: Data) {
+        danmakuTask?.cancel()
+        let settings = danmakuSettings
+        danmakuTask = Task { [weak self] in
+            do {
+                let comments = try await Task.detached(priority: .userInitiated) {
+                    try DanmakuImport.parse(fileName: fileName, data: data)
+                }.value
+                try Task.checkCancellation()
+                guard let self else { return }
+                if !self.danmakuSettings.enabled {
+                    // 导入后直接显示：用户已经明确要这份弹幕了。
+                    var next = self.danmakuSettings
+                    next.enabled = true
+                    self.danmakuSettings = next.normalized()
+                    self.persistDanmaku(self.danmakuSettings)
+                }
+                self.danmakuCommentsCache[0] = comments
+                self.danmakuEpisodeId = 0
+                self.danmakuImported = true
+                await self.applyDanmaku(comments, episodeId: 0, settings: settings)
+                self.danmakuStatus = "导入 \(comments.count) 条"
+                NSLog("[Danmaku] imported \(comments.count)")
+            } catch is CancellationError {
+                return
+            } catch {
+                NSLog("[Danmaku] 导入失败：\(error.localizedDescription)")
+                guard let self else { return }
+                self.danmakuStatus = error.localizedDescription
+            }
+        }
+    }
+
+    /// 把一份弹幕按当前设置写成 ASS 挂到第二字幕轨。
+    private func applyDanmaku(_ comments: [DanmakuComment], episodeId: Int,
+                              settings: DanmakuSettings) async {
+        let item = itemId
+        let url = await Task.detached(priority: .userInitiated) {
+            DanmakuAss.write(comments: comments, episodeId: episodeId, settings: settings)
+        }.value
+        guard !Task.isCancelled, itemId == item, let url else { return }
+        mpv.addSecondarySubtitle(url.path)
+    }
+
+    /// 搜索记录：开了「保存搜索记录」才写，只更新设置，不动弹幕轨。
+    private func recordDanmakuHistory(_ title: String, episode: Int?, year: Int?,
+                                      episodeId: Int? = nil) {
+        guard danmakuSettings.saveHistory else { return }
+        let next = danmakuSettings.addingHistory(
+            DanmakuHistoryEntry(title: title, episode: episode, year: year, episodeId: episodeId))
+        guard next != danmakuSettings else { return }
+        danmakuSettings = next.normalized()
+        persistDanmaku(danmakuSettings)
+    }
+
+    /// 显示设置任一变化都走这里：防抖 350ms，只重生成一次 ASS。
     private func scheduleDanmakuReload() {
-        guard danmakuEnabled else { return }
+        guard danmakuSettings.enabled else { return }
         danmakuAreaTask?.cancel()
         danmakuAreaTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
@@ -2428,39 +2578,20 @@ final class PlayerSession: ObservableObject {
         }
     }
 
-    /// 用内存里的弹幕按当前区域 / 字号 / 速度重新生成 ASS 再挂上；
+    /// 用内存里的弹幕按当前设置重新生成 ASS 再挂上；
     /// `addSecondarySubtitle` 会先移除旧轨。
     private func reloadDanmaku() async {
-        guard danmakuEnabled,
+        let settings = danmakuSettings
+        guard settings.enabled,
               let episodeId = danmakuEpisodeId,
               let comments = danmakuCommentsCache[episodeId] else {
             // 弹幕还在解析中：走正常加载，生成的 ASS 用的是最新设置。
-            loadDanmakuIfNeeded()
+            loadDanmakuIfNeeded(manual: true)
             return
         }
-        let item = itemId
-        let area = danmakuArea
-        let font = danmakuFont
-        let speed = danmakuSpeed
-        let url = await Task.detached(priority: .userInitiated) {
-            DanmakuAss.write(comments: comments, episodeId: episodeId, area: area,
-                             fontPercent: font, speedPercent: speed)
-        }.value
-        guard !Task.isCancelled, self.itemId == item, let url else { return }
-        self.mpv.addSecondarySubtitle(url.path)
-        NSLog("[Danmaku] 重载 area=\(area) font=\(font) speed=\(speed) episodeId=\(episodeId)")
-    }
-
-    private static func clampArea(_ value: Int?) -> Int {
-        min(100, max(10, value ?? 50))
-    }
-
-    private static func clampFont(_ value: Int?) -> Int {
-        min(150, max(70, value ?? 100))
-    }
-
-    private static func clampSpeed(_ value: Int?) -> Int {
-        min(200, max(50, value ?? 100))
+        await applyDanmaku(comments, episodeId: episodeId, settings: settings)
+        NSLog("[Danmaku] 重载 area=\(settings.areaPercent) font=\(settings.fontPercent) "
+            + "speed=\(settings.speedPercent) episodeId=\(episodeId)")
     }
 
     private func clock(_ seconds: Double) -> String {

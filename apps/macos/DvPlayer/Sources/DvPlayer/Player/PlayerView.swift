@@ -13,6 +13,12 @@ struct PlayerView: View {
     @State private var viewWidth: CGFloat = 0
     /// 浮层高度：右侧面板高度跟着它走，矮窗口里别被上下切掉。
     @State private var viewHeight: CGFloat = 0
+    /// 弹幕面板：手动搜索 / 关键词输入。
+    @State private var danmakuSearchOpen = false
+    @State private var danmakuSearchTitle = ""
+    @State private var danmakuSearchEpisode = ""
+    @State private var danmakuSearchYear = ""
+    @State private var danmakuKeyword = ""
 
     /// 盘内菜单的鼠标坐标：mpv 的 `discnav` 要 0..1 相对**视频画面**，
     /// 不是整个窗口。窗口比例和视频不一样时有黑边，直接除窗口宽高会点偏。
@@ -1048,15 +1054,21 @@ struct PlayerView: View {
         }
     }
 
-    /// 弹幕设置：控制条「弹」关→开时自动弹出，也可从「更多」进入。
-    /// 区域 / 字号 / 速度改值都走 `session.setDanmaku*`：写全局设置 + 防抖重挂 ASS，不重新联网。
+    /// 弹幕面板：开关 / 源 / 搜索 / 导入 / 显示设置 / 关键词 / 关闭。
+    /// 显示设置与设置页共用 `DanmakuDisplayEditor`；改任何一项只重排，不重新联网。
     private var danmakuAreaPanel: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("弹幕设置")
+            HStack(spacing: 10) {
+                Text("弹幕")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Theme.text)
                 Spacer()
+                Toggle("", isOn: Binding(
+                    get: { session.danmakuEnabled },
+                    set: { session.setDanmaku(enabled: $0) }))
+                    .labelsHidden()
+                    .toggleStyle(DvSwitchStyle())
+                    .controlSize(.mini)
                 Button {
                     session.panel = .none
                 } label: {
@@ -1065,69 +1077,203 @@ struct PlayerView: View {
                         .foregroundStyle(Theme.faint)
                 }
                 .buttonStyle(.plain)
-                .padding(.leading, 8)
             }
             .padding(.horizontal, 14)
             .padding(.top, 12)
             .padding(.bottom, 8)
 
-            VStack(alignment: .leading, spacing: 12) {
-                Text("从画面顶部往下，播放中改立即生效")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Theme.faint)
-                    .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("\(session.danmakuSettings.activeSourceName) · 按「剧名 + 集号」匹配")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.faint)
 
-                HStack(spacing: 6) {
-                    ForEach([100, 75, 50, 25], id: \.self) { value in
-                        Button {
-                            session.setDanmakuArea(value)
-                        } label: {
-                            Group {
-                                if area == value {
-                                    Label(areaPresetLabel(value), systemImage: "checkmark")
-                                } else {
-                                    Text(areaPresetLabel(value))
+                    if let status = session.danmakuStatus {
+                        Text(status)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.faint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("导入本地文件…") { importDanmakuFile() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.white.opacity(0.07)))
+                            .foregroundStyle(Theme.accentInk)
+                        Button("关闭弹幕") { session.setDanmaku(enabled: false) }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.white.opacity(0.07)))
+                            .foregroundStyle(Theme.accentInk)
+                            .disabled(!session.danmakuEnabled)
+                            .opacity(session.danmakuEnabled ? 1 : 0.45)
+                        Spacer()
+                        Menu {
+                            ForEach(session.danmakuSettings.sources) { source in
+                                Button {
+                                    var next = session.danmakuSettings
+                                    next.sourceUrl = source.url
+                                    session.updateDanmakuSettings(next)
+                                } label: {
+                                    if source.url == session.danmakuSettings.activeSourceUrl {
+                                        Label(source.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(source.name)
+                                    }
                                 }
                             }
+                        } label: {
+                            Text("源：\(session.danmakuSettings.activeSourceName)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.text)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                    }
+
+                    Divider().overlay(Theme.line)
+
+                    Button(danmakuSearchOpen ? "收起搜索" : "手动搜索…") {
+                        danmakuSearchOpen.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.accentInk)
+
+                    if danmakuSearchOpen {
+                        HStack(spacing: 6) {
+                            TextField("片名", text: $danmakuSearchTitle)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5))
+                            TextField("集", text: $danmakuSearchEpisode)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5))
+                                .frame(width: 42)
+                            TextField("年", text: $danmakuSearchYear)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5))
+                                .frame(width: 50)
+                            Button("搜索") {
+                                session.searchDanmaku(
+                                    title: danmakuSearchTitle.trimmingCharacters(
+                                        in: .whitespacesAndNewlines),
+                                    episode: Int(danmakuSearchEpisode),
+                                    year: Int(danmakuSearchYear))
+                            }
+                            .buttonStyle(.plain)
                             .font(.system(size: 11.5))
-                            .frame(maxWidth: .infinity)
+                            .foregroundStyle(Theme.accentInk)
+                            .disabled(session.danmakuSearching
+                                      || danmakuSearchTitle.trimmingCharacters(
+                                        in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if session.danmakuSearching {
+                            Text("搜索中…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.faint)
+                        }
+                        if let error = session.danmakuSearchError {
+                            Text(error)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.faint)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        ForEach(Array(session.danmakuSearchResults.enumerated()),
+                                id: \.offset) { _, result in
+                            Button {
+                                session.loadDanmakuResult(result)
+                                danmakuSearchOpen = false
+                            } label: {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(result.animeTitle
+                                         + (result.year.map { " · \($0)" } ?? ""))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(Theme.text)
+                                        .lineLimit(1)
+                                    if !result.episodeTitle.isEmpty {
+                                        Text(result.episodeTitle)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(Theme.faint)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Divider().overlay(Theme.line)
+
+                    DanmakuDisplayEditor(settings: session.danmakuSettings) { next in
+                        session.updateDanmakuSettings(next)
+                    }
+
+                    Divider().overlay(Theme.line)
+
+                    HStack {
+                        Text("过滤关键词")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Theme.text)
+                        Spacer()
+                        Text("\(session.danmakuSettings.blockKeywords.count) 个")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Theme.faint)
+                    }
+                    HStack(spacing: 6) {
+                        TextField("要屏蔽的词", text: $danmakuKeyword)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5))
+                        Button("添加") {
+                            let next = session.danmakuSettings.addingKeyword(danmakuKeyword)
+                            if next != session.danmakuSettings {
+                                session.updateDanmakuSettings(next)
+                            }
+                            danmakuKeyword = ""
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(area == value ? Theme.accentInk : Theme.text)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(Color.white.opacity(area == value ? 0.16 : 0.06))
-                        )
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.accentInk)
+                    }
+                    if !session.danmakuSettings.blockKeywords.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(session.danmakuSettings.blockKeywords, id: \.self) { word in
+                                    Button {
+                                        var next = session.danmakuSettings
+                                        next.blockKeywords.removeAll { $0 == word }
+                                        session.updateDanmakuSettings(next)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(word)
+                                            Text("×")
+                                        }
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Theme.text)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(RoundedRectangle(cornerRadius: 6)
+                                            .fill(Color.white.opacity(0.06)))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
                     }
                 }
-
-                // 三个滑杆贴成一簇：组间距比区块间距更小，面板不显松散。
-                VStack(alignment: .leading, spacing: 8) {
-                    subtitleStyleSlider(
-                        title: "自定义区域",
-                        value: Binding(get: { Double(area) },
-                                       set: { session.setDanmakuArea(Int($0.rounded())) }),
-                        range: 10...100, step: 5,
-                        valueText: "\(area)%")
-
-                    subtitleStyleSlider(
-                        title: "弹幕字号",
-                        value: Binding(get: { Double(session.danmakuFont) },
-                                       set: { session.setDanmakuFont(Int($0.rounded())) }),
-                        range: 70...150, step: 5,
-                        valueText: "\(session.danmakuFont)%")
-
-                    subtitleStyleSlider(
-                        title: "弹幕速度",
-                        value: Binding(get: { Double(session.danmakuSpeed) },
-                                       set: { session.setDanmakuSpeed(Int(($0 / 10).rounded() * 10)) }),
-                        range: 50...200, step: 10,
-                        valueText: "\(session.danmakuSpeed)%")
-                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 14)
+            .frame(maxHeight: 480)
         }
         .frame(width: panelWidth)
         .background(Theme.onImagePanelBg,
@@ -1138,7 +1284,25 @@ struct PlayerView: View {
         }
     }
 
-    private var area: Int { session.danmakuArea }
+    /// 导入本地弹幕：先看文件大小上限，再交给会话解析（xml / json / ass）。
+    private func importDanmakuFile() {
+        let panel = NSOpenPanel()
+        panel.allowedFileTypes = ["xml", "json", "ass", "ssa"]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard size <= DanmakuImport.maxBytes else {
+                session.toast("文件超过 20 MB，未导入")
+                return
+            }
+            let data = try Data(contentsOf: url)
+            session.importDanmaku(fileName: url.lastPathComponent, data: data)
+        } catch {
+            session.toast("读不到这个文件：\(error.localizedDescription)")
+        }
+    }
 
     private func areaPresetLabel(_ value: Int) -> String {
         switch value {
@@ -1152,7 +1316,8 @@ struct PlayerView: View {
 
     /// 「更多」菜单里显示当前档：命中预设显示档名，否则显示自定义百分比。
     private var areaLabel: String {
-        [100, 75, 50, 25].contains(area) ? areaPresetLabel(area) : "自定义 \(area)%"
+        let area = session.danmakuSettings.areaPercent
+        return [100, 75, 50, 25].contains(area) ? areaPresetLabel(area) : "自定义 \(area)%"
     }
 
     private var episodesPanel: some View {
