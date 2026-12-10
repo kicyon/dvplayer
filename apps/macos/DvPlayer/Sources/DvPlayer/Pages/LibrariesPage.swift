@@ -490,7 +490,7 @@ struct LibrariesPage: View {
             Text("接入第一个媒体库")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Theme.text)
-            Caption(text: "添加 Emby / Jellyfin / 飞牛 / SMB 服务器，海报墙立刻长出来。", size: 12.5)
+            Caption(text: "添加 飞牛影视 / Emby / Jellyfin / Plex 服务器，海报墙立刻长出来。", size: 12.5)
 
             Button {
                 state.page = .sources

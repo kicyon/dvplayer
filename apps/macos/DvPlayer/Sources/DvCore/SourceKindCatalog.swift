@@ -65,9 +65,4 @@ public enum SourceKindCatalog {
         addable.filter { $0.group == group }
     }
 
-    /// 保存时用的类型：编辑已有源沿用原类型（连旧别名一起保留），新增才用刚选的类型。
-    /// 表单已经不再显示类型切换，这是状态被绕过时的最后一道保护。
-    public static func formKind(original: String?, selected: String) -> String {
-        original ?? normalize(selected)
-    }
 }

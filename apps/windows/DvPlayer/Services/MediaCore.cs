@@ -59,19 +59,6 @@ public sealed class MediaCore : IDisposable
         }
     }
 
-    /// <summary>核心支持的适配器类型（"fnos" / 以后的 "emby"）。</summary>
-    public static List<string> SupportedKinds()
-    {
-        try
-        {
-            return ReadEnvelope<List<string>>(dv_source_kinds()) ?? new List<string>();
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
-        {
-            return new List<string>();
-        }
-    }
-
     /// <summary>
     /// 注入客户端标识（设备名 / 应用版本）：启动时调一次，见 Rust <c>dv_set_client_info</c>。
     /// 空串表示该项用编译期兜底；核心没加载时不拦着启动。
@@ -662,9 +649,6 @@ public sealed class MediaCore : IDisposable
 
     [DllImport(Lib, EntryPoint = "dv_hub_sources", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_hub_sources(HubHandle handle);
-
-    [DllImport(Lib, EntryPoint = "dv_source_kinds", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr dv_source_kinds();
 
     [DllImport(Lib, EntryPoint = "dv_set_client_info", CallingConvention = CallingConvention.Cdecl)]
     private static extern void dv_set_client_info(

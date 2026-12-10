@@ -367,13 +367,6 @@ var tests = new (string Name, Action Run)[]
         Require(SourceKindCatalog.Normalize("future") == "fnos");
         Require(SourceKindCatalog.Entry("future") is null);
     }),
-    ("editing keeps the original source kind", () =>
-    {
-        Require(SourceKindCatalog.FormKind("emby", "local") == "emby");
-        Require(SourceKindCatalog.FormKind("feiniu", "fnos") == "feiniu");
-        Require(SourceKindCatalog.FormKind(null, "plex") == "plex");
-        Require(SourceKindCatalog.FormKind(null, "future") == "fnos");
-    }),
     ("source counts use plain integers without grouping", () =>
     {
         Require(new SourceCountsDto(5234, 859).DisplayText == "电影:5234  剧集:859");

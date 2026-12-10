@@ -17,54 +17,56 @@ struct AddSourcePicker: View {
     )
 
     var body: some View {
-        ZStack {
-            // 压暗整窗；卡片外面的点击等于取消。
-            Color.black.opacity(0.45)
-                .ignoresSafeArea()
-                .onTapGesture(perform: onCancel)
+        GeometryReader { geo in
+            ZStack {
+                // 压暗整窗；卡片外面的点击等于取消。
+                Color.black.opacity(0.45)
+                    .ignoresSafeArea()
+                    .onTapGesture(perform: onCancel)
 
-            VStack(alignment: .leading, spacing: 0) {
-                Text("添加")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(Theme.text)
-                Text("选择要添加的类型")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Theme.faint)
-                    .padding(.top, 4)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("添加")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(Theme.text)
+                    Text("选择要添加的类型")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.faint)
+                        .padding(.top, 4)
 
-                ForEach(SourceKindGroup.allCases) { group in
-                    let entries = SourceKindCatalog.entries(in: group)
-                    if !entries.isEmpty {
-                        Text(group.title)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Theme.faint)
-                            .padding(.leading, 2)
-                            .padding(.top, 18)
-                            .padding(.bottom, 8)
+                    ForEach(SourceKindGroup.allCases) { group in
+                        let entries = SourceKindCatalog.entries(in: group)
+                        if !entries.isEmpty {
+                            Text(group.title)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.faint)
+                                .padding(.leading, 2)
+                                .padding(.top, 18)
+                                .padding(.bottom, 8)
 
-                        LazyVGrid(columns: columns, spacing: 10) {
-                            ForEach(entries) { entry in
-                                tile(entry)
+                            LazyVGrid(columns: columns, spacing: 10) {
+                                ForEach(entries) { entry in
+                                    tile(entry)
+                                }
                             }
                         }
                     }
-                }
 
-                HStack {
-                    Spacer()
-                    Button("取消", action: onCancel)
-                        .buttonStyle(SecondaryButtonStyle())
-                        .keyboardShortcut(.cancelAction)
+                    HStack {
+                        Spacer()
+                        Button("取消", action: onCancel)
+                            .buttonStyle(SecondaryButtonStyle())
+                            .keyboardShortcut(.cancelAction)
+                    }
+                    .padding(.top, 22)
                 }
-                .padding(.top, 22)
+                .padding(24)
+                .frame(width: min(560, geo.size.width - 48), alignment: .leading)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.55), radius: 26, x: 0, y: 10)
             }
-            .padding(24)
-            .frame(width: 560, alignment: .leading)
-            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.55), radius: 26, x: 0, y: 10)
         }
         .transition(.opacity)
     }

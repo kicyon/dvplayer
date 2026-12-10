@@ -63,10 +63,4 @@ public static class SourceKindCatalog
     /// <summary>内部别名归一到注册表 id（feiniu → fnos）；未知类型兜底到飞牛影视。</summary>
     public static string Normalize(string? kind) => Entry(kind)?.Id ?? "fnos";
 
-    /// <summary>
-    /// 保存时用的类型：编辑已有源沿用原类型（含旧别名），新增才用刚选的类型。
-    /// 表单已经不再显示类型切换，这是状态被绕过时的最后一道保护。
-    /// </summary>
-    public static string FormKind(string? originalKind, string selected) =>
-        string.IsNullOrWhiteSpace(originalKind) ? Normalize(selected) : originalKind;
 }

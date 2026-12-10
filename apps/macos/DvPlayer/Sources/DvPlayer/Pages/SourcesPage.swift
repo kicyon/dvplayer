@@ -951,7 +951,7 @@ struct SourcesPage: View {
         var seen = Set<String>()
         folderPaths = folderPaths.filter { seen.insert($0).inserted }
 
-        if name.isEmpty || name == defaultName || name == "飞牛影视" {
+        if name.isEmpty || name == defaultName {
             name = panel.urls[0].lastPathComponent
         }
     }
