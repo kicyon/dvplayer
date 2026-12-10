@@ -13,7 +13,9 @@ cd "$(dirname "$0")"
 
 ROOT="$(cd ../../.. && pwd)"
 CORE_LIB="$ROOT/core/target/release/libdvplayer_media.dylib"
-PREFIX_LIB="$ROOT/prefix/lib"
+# prefix 可能是软链（worktree 里常软链到主仓库的 prefix 复用依赖）：解析成物理路径，
+# 才能和 dylib 内嵌的依赖路径（主仓库绝对路径）匹配上；目录不存在时退回逻辑路径，让后面的检查报友好错误
+PREFIX_LIB="$(cd "$ROOT/prefix/lib" 2>/dev/null && pwd -P || printf '%s' "$ROOT/prefix/lib")"
 APP="$PWD/build/DV Player.app"
 EXE="$APP/Contents/MacOS/DV Player"
 FRAMEWORKS="$APP/Contents/Frameworks"
