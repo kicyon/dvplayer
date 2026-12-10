@@ -772,6 +772,42 @@ var tests = new (string Name, Action Run)[]
         Require(baseline != LibraryCollagePolicy.ArtworkScope("1", "src-1", "[s1]", "[c2]", "False"));
         Require(baseline != LibraryCollagePolicy.ArtworkScope("1", "src-1", "[s1]", "[c1]", "True"));
     }),
+    // —— 条目 113 ③：海报磁盘缓存键不得含鉴权头（token 随登录会话轮换）——
+    ("poster disk key is stable across auth token rotation", () =>
+    {
+        // 磁盘键以前含 Authorization 头：token 每次登录都换 → 重启后拼贴海报
+        // 在磁盘上全部 miss、整组重下（FIX-REPORT §2.5 的代价）。现在键只看
+        // scope / url / proxy：两个会话请求同一张图（headers 只差 token）必须
+        // 命中同一份磁盘文件。
+        const string scope = "artwork-scope-abc";
+        const string url = "http://nas.example:5666/v/api/v1/sys/img/lib1/a.webp?w=240";
+        var session1 = new List<HttpHeaderDto> { new("Authorization", "token-aaa") };
+        var session2 = new List<HttpHeaderDto> { new("Authorization", "token-bbb") };
+
+        var key1 = LibraryCollagePolicy.PosterDiskKey(scope, url, session1, null);
+        var key2 = LibraryCollagePolicy.PosterDiskKey(scope, url, session2, null);
+        Require(key1 == key2);
+
+        // 纯函数且跨进程稳定：同输入反复采样同值——重启后同一作用域要能
+        // 命中同一份磁盘文件（键里不含 Guid / 时间 / 指针量）。
+        Require(key1 == LibraryCollagePolicy.PosterDiskKey(scope, url, session1, null));
+
+        // headers 从「带 token」变「空」（无鉴权源、或核心还没给头）也不换键：
+        // 键从不看凭据，凭据只影响鉴权，鉴权失败走不到写盘。
+        Require(key1 == LibraryCollagePolicy.PosterDiskKey(scope, url, null, null));
+    }),
+    ("poster disk key changes with url / scope / proxy", () =>
+    {
+        // 内容可能变的维度必须换键：图片 URL（不同图 / 不同缩放宽度）、
+        // 缓存作用域（核心实例 / 源配置变化）、代理任一不同都是不同键。
+        const string scope = "artwork-scope-abc";
+        const string url = "http://nas.example:5666/v/api/v1/sys/img/lib1/a.webp?w=240";
+        var headers = new List<HttpHeaderDto> { new("Authorization", "token-aaa") };
+        var baseline = LibraryCollagePolicy.PosterDiskKey(scope, url, headers, null);
+        Require(baseline != LibraryCollagePolicy.PosterDiskKey(scope, url + "&w=480", headers, null));
+        Require(baseline != LibraryCollagePolicy.PosterDiskKey(scope + "-other", url, headers, null));
+        Require(baseline != LibraryCollagePolicy.PosterDiskKey(scope, url, headers, "http://proxy.example:8080"));
+    }),
     // —— PR #32 分诊 #7：自定义源地址（常带 token）不得明文落盘 ——
     ("danmaku custom source urls sealed for storage", () =>
     {
