@@ -2194,6 +2194,59 @@ public partial class MainWindow : FluentWindow
                     }
                 }
 
+                // --select-episode S:EE：模拟单击选中某一集，验证选中高亮 /
+                // 媒体信息跟随选中集 / 播放按钮文案。截图存 series-selected.png。
+                if (ArgumentAfter("--select-episode") is { Length: > 0 } selectArg &&
+                    ContentFrame.Content is SeriesPage selectPage)
+                {
+                    var pair = selectArg.Split(':');
+                    if (pair.Length == 2 &&
+                        int.TryParse(pair[0], out var selSeason) &&
+                        int.TryParse(pair[1], out var selEpisode))
+                    {
+                        // 集可能还没补页补到：找不到就重试几轮。
+                        for (var attempt = 0; attempt < 12 &&
+                             !selectPage.ClickEpisodeForShot(selSeason, selEpisode);
+                             attempt++)
+                        {
+                            await Task.Delay(1000);
+                        }
+
+                        // 给选中集的媒体信息留取数 / 渲染时间。
+                        await Task.Delay(2500);
+                        UiCapture.Save(this, Path.Combine(dir, "series-selected.png"));
+                    }
+                }
+
+                // --double-click-episode S:EE：模拟双击起播（真实双击同一条路径），
+                // 播几秒自动关窗（--double-click-close 可调）后回详情截图：
+                // 验证「双击才播放」和「播完刷新跟随刚播的那集」。
+                if (ArgumentAfter("--double-click-episode") is { Length: > 0 } doubleArg &&
+                    ContentFrame.Content is SeriesPage doublePage)
+                {
+                    var pair = doubleArg.Split(':');
+                    if (pair.Length == 2 &&
+                        int.TryParse(pair[0], out var ddSeason) &&
+                        int.TryParse(pair[1], out var ddEpisode))
+                    {
+                        var closeAfter = double.TryParse(ArgumentAfter("--double-click-close"),
+                            out var ddSeconds) ? ddSeconds : 8;
+                        for (var attempt = 0; attempt < 12; attempt++)
+                        {
+                            if (await doublePage.DoubleClickEpisodeForShotAsync(
+                                    ddSeason, ddEpisode, closeAfter))
+                            {
+                                break;
+                            }
+
+                            await Task.Delay(1000);
+                        }
+
+                        await Task.Delay(1500);
+                        UiCapture.Save(this, Path.Combine(dir, "series-after-double-play.png"));
+                    }
+                }
+
                 // --series-play [秒]：从详情页真的点一次「播放」，播几秒后关窗，
                 // 再等页面刷新完截图。验证「看完一集回详情，续播点/继续观看已更新」。
                 if (ArgumentAfter("--series-play") is { Length: > 0 } playArg &&
