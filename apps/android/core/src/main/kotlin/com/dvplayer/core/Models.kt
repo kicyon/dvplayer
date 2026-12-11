@@ -413,6 +413,8 @@ data class Person(
 @Serializable
 data class MediaInfo(
     val path: String? = null,
+    /** 文件大小（字节）：服务器流信息或本地 stat；缓存预算的码率估算用（item 164）。 */
+    val sizeBytes: Long? = null,
     val video: VideoInfo? = null,
     val audios: List<AudioInfo> = emptyList(),
     val subtitles: List<SubtitleInfo> = emptyList(),

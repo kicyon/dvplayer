@@ -103,7 +103,8 @@ class TvPlaybackSession(
     val error: StateFlow<String?> = _error
 
     val engine: PlayerEngine = when (engineId) {
-        EngineId.MEDIA3 -> Media3Player(appContext, 512)
+        // TV 骨架暂未接「缓存时长」设置：固定 512MB 预算（等价旧行为）。
+        EngineId.MEDIA3 -> Media3Player(appContext, 512L * 1024 * 1024)
         EngineId.MPV -> MpvPlayer()
     }
 

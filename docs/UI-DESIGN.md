@@ -552,10 +552,15 @@ DvPlayer.exe --window-test
 `#4A4B50`（两段都用不透明色，白色半透会和画面混色、亮场景下两段分不开）；
 缓冲位置取 `demuxer-cache-time` 与 `demuxer-cache-duration` 的较大者。
 
-**播放缓冲（手机设置）**：设置 → 播放里的「播放缓冲」，256 MB / 512 MB / 1 GB /
-2 GB / 4 GB，默认 512 MB，存 `dv_playback`。mpv 写 `cache=yes` +
-`demuxer-max-bytes`（回看缓存给一半），Media3 写 `targetBufferBytes`（平台上限
-2 GB）。改完在下一次新建播放会话时生效。
+**播放缓冲与缓存时长（手机设置）**：设置 → 播放里，「缓存时长」按分钟约束预读
+（2 / 5 / 10 / 30 分钟与「无限制」，默认 10 分钟），「播放缓冲」是单文件缓存的
+MB 硬上限（256 MB / 512 MB / 1 GB / 2 GB / 4 GB，默认 512 MB），都存 `dv_playback`。
+预读预算 = min(MB 硬上限, 估算码率 × 缓存分钟数)：码率取服务器流码率或文件大小 /
+时长，拿不到时按临时默认 2 Mbps，起播后 mpv 再用 file-size / duration 精化
+（`demuxer-max-bytes` 可运行时改）。mpv 写 `cache=yes` + `demuxer-max-bytes`
+（回看缓存为预算一半、下限 64MB），Media3 写 `targetBufferBytes`（平台上限
+2 GB，LoadControl 建好不可改、无运行时精化）。小体积片不再秒拉满缓存；
+改完在下一次新建播放会话时生效。
 
 **播放失败（手机）**：不整页换掉，只在画面上压 90% 黑：「播放失败」+ 一句
 人话原因 + 「重试」「返回」。「重试」留在播放页重新打开同一个地址，不清进度；

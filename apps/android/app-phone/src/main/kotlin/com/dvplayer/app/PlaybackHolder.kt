@@ -136,6 +136,9 @@ object PlaybackHolder {
         }
 
         Log.i(TAG, "新建会话：${source.url} · $engineId")
+        // 播放缓冲 / 缓存时长在 open() 时读设置：改动从下一次新建会话生效，
+        // 播放中不热切换（播放页也进不了设置）。
+        val playbackPrefs = com.dvplayer.data.PlaybackPrefs(appContext)
         val created = PlaybackSession(
             appContext,
             source,
@@ -145,7 +148,8 @@ object PlaybackHolder {
             preferredAudioIndex = com.dvplayer.data.TrackPrefs.audioIndex(appContext),
             preferredSubtitleIndex = com.dvplayer.data.TrackPrefs.subtitleIndex(appContext),
             proxy = proxyValue,
-            bufferSizeMb = com.dvplayer.data.PlaybackPrefs(appContext).bufferSizeMb,
+            bufferSizeMb = playbackPrefs.bufferSizeMb,
+            cacheMinutes = playbackPrefs.cacheMinutes,
             serverInfo = mediaInfo,
             allowSelfSigned = allowSelfSigned,
             danmakuTitle = danmakuTitle,

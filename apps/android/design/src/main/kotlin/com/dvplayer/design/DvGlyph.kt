@@ -27,7 +27,7 @@ enum class DvGlyph {
     Back, ChevronRight, ChevronDown, More, Refresh, Plus,
     Heart, HeartFilled, CheckCircle, Check, Restart,
     Audio, Subtitle, Trakt, Grid, ListRows, Eye, EyeOff, Filter, Sort, Play,
-    Folder, Star, StarFilled, StarOutline, Trash, Link, Live,
+    Folder, Star, StarFilled, StarOutline, Trash, Link, Live, Clock,
 }
 
 @Composable
@@ -306,6 +306,12 @@ private fun DrawScope.drawGlyph(glyph: DvGlyph, c: Color, u: Float, stroke: Stro
             line(0.30f, 0.78f, 0.70f, 0.78f)
             line(0.43f, 0.40f, 0.43f, 0.68f)
             line(0.57f, 0.40f, 0.57f, 0.68f)
+        }
+        DvGlyph.Clock -> {
+            // 钟面 + 时分针：缓存时长。
+            drawCircle(c, u * 0.34f, center, style = stroke)
+            line(0.50f, 0.50f, 0.50f, 0.31f)
+            line(0.50f, 0.50f, 0.63f, 0.56f)
         }
     }
 }
