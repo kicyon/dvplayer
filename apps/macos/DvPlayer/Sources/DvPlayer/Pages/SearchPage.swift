@@ -99,7 +99,7 @@ struct SearchPage: View {
         .onAppear {
             history = state.settings.searchHistory
             // 截图巡检：`DVPLAYER_SEARCH=<关键词>` 优先；
-            // 否则接着上次的查询词，切页 / 重启回来还在。
+            // 否则接着上次的查询词，切页回来还在（重启不带，见 AppState）。
             let env = ProcessInfo.processInfo.environment
             if let pick = env["DVPLAYER_SEARCH_PICK"], !pick.isEmpty {
                 // 和点「最近搜索」标签走同一条路径。
@@ -377,6 +377,12 @@ struct SettingsPage: View {
                                 .toggleStyle(DvSwitchStyle())
                                 .help("本集快播完时提前取好下一集的地址并预热连接，连播时衔接更快")
 
+                            Toggle("媒体库随机播放", isOn: $state.settings.libraryShuffle)
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.text)
+                                .toggleStyle(DvSwitchStyle())
+                                .help("开了首页库封面右下角出随机播放按钮，点一下从库里随机挑一条直接起播")
+
                             // v3：分辨率角标全线撤掉，设置项一并移除（旧配置字段仍兼容读取）。
 
                             Toggle("启动时自动连接所有源", isOn: $state.settings.autoConnect)
@@ -450,8 +456,7 @@ struct SettingsPage: View {
                                         .frame(width: 54, alignment: .trailing)
                                 }
 
-                                Slider(value: playerVolumeBinding, in: 0...100, step: 1)
-                                    .tint(Theme.accent)
+                                ThemedSlider(value: playerVolumeBinding, in: 0...100, step: 1)
                             }
 
                             VStack(alignment: .leading, spacing: 8) {
@@ -477,14 +482,11 @@ struct SettingsPage: View {
                                 }
 
                                 HStack(spacing: 10) {
-                                    Slider(value: hdrPeakSlider, in: 60...200, step: 5,
-                                           onEditingChanged: { editing in
-                                               if !editing { applyHdrPeakToPlayer() }
-                                           })
-                                        // 默认的滑块在浅色下是整条灰，看不出「可调」；
-                                        // 用强调色填充，和 Windows 的 Slider 一致。
-                                        .tint(Theme.accent)
-                                        .disabled(hdrPeakAuto.wrappedValue)
+                                    ThemedSlider(value: hdrPeakSlider, in: 60...200, step: 5,
+                                                 onEditingChanged: { editing in
+                                                     if !editing { applyHdrPeakToPlayer() }
+                                                 },
+                                                 isEnabled: !hdrPeakAuto.wrappedValue)
                                     Text(hdrPeakText)
                                         .font(.system(size: 12.5, design: .monospaced))
                                         .foregroundStyle(Theme.faint)
@@ -498,36 +500,131 @@ struct SettingsPage: View {
                     SurfaceCard(padding: 18) {
                         VStack(alignment: .leading, spacing: 14) {
                             SectionTitle(text: "字幕")
-                            Text("字号按原字幕缩放；位置 0 在最上、100 在底部（默认），主字幕默认 100，"
-                                 + "辅字幕默认 90（压在主字幕上方）。辅字幕字号是相对主字幕的比例。")
+                            Text("预设只改描边 / 阴影；字体、字号、粗体和透明度会保留。"
+                                 + "位置 0 在最上、100 在底部（默认）。"
+                                 + "内嵌 ASS 默认尊重脚本样式，打开「覆盖 ASS 样式」后才套用下面设置。")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(Theme.faint)
                                 .fixedSize(horizontal: false, vertical: true)
 
-                            subtitleSlider(
-                                title: "主字幕字号",
-                                value: subtitleScaleBinding,
-                                range: 0.6...1.6, step: 0.05,
-                                valueText: "\(Int((subtitleScaleBinding.wrappedValue * 100).rounded()))%")
+                            HStack(spacing: 8) {
+                                Text("预设")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(Theme.text)
+                                Spacer()
+                                HStack(spacing: 6) {
+                                    ForEach(SubtitlePreset.allCases, id: \.self) { preset in
+                                        subtitlePresetChip(preset)
+                                    }
+                                }
+                            }
+
+                            HStack(spacing: 12) {
+                                Text("字体")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(Theme.text)
+                                Spacer()
+                                Picker("", selection: subtitleFontBinding) {
+                                    ForEach(SubtitleStyle.fontOptions) { option in
+                                        Text(option.label).tag(option.id)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .frame(width: 132)
+                            }
+
+                            Toggle("粗体", isOn: subtitleBoldBinding)
+                                .toggleStyle(DvSwitchStyle())
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.text)
 
                             subtitleSlider(
-                                title: "主字幕位置",
+                                title: "字号",
+                                value: subtitleSizeBinding,
+                                range: SubtitleStyle.sizeRange, step: 0.05,
+                                valueText: "\(Int((subtitleSizeBinding.wrappedValue * 100).rounded()))%")
+
+                            subtitleSlider(
+                                title: "不透明度",
+                                value: subtitleOpacityBinding,
+                                range: SubtitleStyle.opacityRange, step: 0.05,
+                                valueText: "\(Int((subtitleOpacityBinding.wrappedValue * 100).rounded()))%")
+
+                            subtitleSlider(
+                                title: "位置",
                                 value: subtitlePositionBinding,
-                                range: 0...100, step: 1,
+                                range: SubtitleStyle.positionRange, step: 1,
                                 valueText: "\(Int(subtitlePositionBinding.wrappedValue.rounded()))")
 
                             Divider().overlay(Theme.line)
 
+                            Text("描边")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Theme.text)
+
+                            subtitleSlider(
+                                title: "描边大小",
+                                value: subtitleOutlineSizeBinding,
+                                range: SubtitleStyle.outlineSizeRange, step: 0.25,
+                                valueText: subtitleDecimalText(subtitleOutlineSizeBinding.wrappedValue))
+
+                            subtitleColorRow(
+                                title: "描边颜色",
+                                colors: SubtitlePalette.outline,
+                                selected: subtitleOutlineColorBinding.wrappedValue,
+                                pick: { subtitleOutlineColorBinding.wrappedValue = $0 })
+
+                            Divider().overlay(Theme.line)
+
+                            Text("阴影")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Theme.text)
+
+                            subtitleSlider(
+                                title: "阴影位置",
+                                value: subtitleShadowOffsetBinding,
+                                range: SubtitleStyle.shadowOffsetRange, step: 0.5,
+                                valueText: subtitleDecimalText(subtitleShadowOffsetBinding.wrappedValue))
+
+                            subtitleSlider(
+                                title: "阴影柔和度",
+                                value: subtitleShadowSizeBinding,
+                                range: SubtitleStyle.shadowSizeRange, step: 0.5,
+                                valueText: subtitleDecimalText(subtitleShadowSizeBinding.wrappedValue))
+
+                            subtitleColorRow(
+                                title: "阴影颜色",
+                                colors: SubtitlePalette.shadow,
+                                selected: subtitleShadowColorBinding.wrappedValue,
+                                pick: { subtitleShadowColorBinding.wrappedValue = $0 })
+
+                            Toggle("覆盖 ASS 样式", isOn: subtitleAssOverrideBinding)
+                                .toggleStyle(DvSwitchStyle())
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.text)
+                            Text("关闭时只缩放内嵌 ASS；打开后字体、粗体、颜色、描边和阴影也会强制套用，"
+                                 + "少数复杂特效字幕可能变形。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.faint)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Divider().overlay(Theme.line)
+
+                            Text("辅字幕")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Theme.text)
+
                             subtitleSlider(
                                 title: "辅字幕字号",
                                 value: secondarySubtitleRatioBinding,
-                                range: 0.4...1.2, step: 0.05,
+                                range: SubtitleStyle.secondaryRatioRange, step: 0.05,
                                 valueText: "\(Int((secondarySubtitleRatioBinding.wrappedValue * 100).rounded()))%")
 
                             subtitleSlider(
                                 title: "辅字幕位置",
                                 value: secondarySubtitlePositionBinding,
-                                range: 0...100, step: 1,
+                                range: SubtitleStyle.positionRange, step: 1,
                                 valueText: "\(Int(secondarySubtitlePositionBinding.wrappedValue.rounded()))")
 
                             HStack {
@@ -541,24 +638,7 @@ struct SettingsPage: View {
                     }
 
                     SurfaceCard(padding: 18) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            SectionTitle(text: "弹幕（弹弹play）")
-                            Text("弹幕凭据已经内置在应用里，不用填任何东西；打开播放页「更多」里的"
-                                 + "弹幕开关，会按「剧名 + 集号」自动匹配。")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Theme.faint)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Toggle("打开播放页时默认开弹幕", isOn: boolBinding(\.danmakuEnabled))
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-                                .toggleStyle(DvSwitchStyle())
-
-                            Text(danmakuHint)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Theme.faint)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        DanmakuSettingsCard()
                     }
 
                     DailySettingsCard()
@@ -657,7 +737,13 @@ struct SettingsPage: View {
                                     .frame(width: 72, alignment: .leading)
 
                                 HStack(spacing: 7) {
-                                    if checkingUpdate || installerBusy {
+                                    if installer.phase == .downloading, let fraction = installer.fraction {
+                                        // 下载阶段有真实进度：显示确定进度条。
+                                        ProgressView(value: fraction)
+                                            .frame(width: 72)
+                                            .tint(Theme.accent)
+                                    } else if checkingUpdate || installerBusy {
+                                        // 检查 / 安装阶段没有可换算的进度，保持不定量。
                                         ProgressView()
                                             .controlSize(.small)
                                             .tint(Theme.accentInk)
@@ -698,6 +784,7 @@ struct SettingsPage: View {
             }
         }
         .onChange(of: state.settings.resumePlayback) { _ in state.settings.save() }
+        .onChange(of: state.settings.libraryShuffle) { _ in state.settings.save() }
         .onChange(of: state.settings.prefetchNextEpisode) { _ in state.settings.save() }
         .onChange(of: state.settings.showResolution) { _ in state.settings.save() }
         .onChange(of: state.settings.autoConnect) { _ in state.settings.save() }
@@ -705,10 +792,6 @@ struct SettingsPage: View {
         .onChange(of: state.settings.bufferSizeMb) { _ in state.settings.save() }
         .onChange(of: state.settings.hdrPeakNits) { _ in state.settings.save() }
         .onChange(of: state.settings.playerVolume) { _ in state.settings.save() }
-        .onChange(of: state.settings.subtitleScale) { _ in scheduleSubtitleStyleSave() }
-        .onChange(of: state.settings.subtitlePosition) { _ in scheduleSubtitleStyleSave() }
-        .onChange(of: state.settings.secondarySubtitleRatio) { _ in scheduleSubtitleStyleSave() }
-        .onChange(of: state.settings.secondarySubtitlePosition) { _ in scheduleSubtitleStyleSave() }
         // 进设置页自动查一次（有 10 分钟缓存，切页面不会反复打接口）。
         .task {
             if updateState == nil {
@@ -782,7 +865,7 @@ struct SettingsPage: View {
         case .idle:
             return nil
         case .downloading:
-            return "正在下载 v\(version)…"
+            return "正在下载 v\(version) · \(installer.downloadDetail)"
         case .installing:
             return "正在安装，完成后会自动重启…"
         case .done:
@@ -918,56 +1001,121 @@ struct SettingsPage: View {
 
     // MARK: - 字幕样式
 
-    /// 和滑杆 / 播放窗一致的范围：手改配置里的超范围值按这里夹回来，
-    /// 标签显示的就是真正生效的值。
-    private static func clamp(_ value: Double, _ lower: Double, _ upper: Double) -> Double {
-        Swift.min(upper, Swift.max(lower, value))
+    private var currentSubtitleStyle: SubtitleStyle {
+        state.settings.effectiveSubtitleStyle
     }
 
-    private var subtitleScaleBinding: Binding<Double> {
-        Binding(
-            get: { Self.clamp(state.settings.subtitleScale ?? 1, 0.6, 1.6) },
-            set: { value in
-                state.settings.subtitleScale = value
-                PlayerLauncher.shared.current?.setSubtitleScale(value)
-            })
+    /// 改一项样式：写回嵌套对象、推给正在播的播放器、400ms 后落盘。
+    private func mutateSubtitleStyle(_ body: (inout SubtitleStyle) -> Void) {
+        var style = currentSubtitleStyle
+        body(&style)
+        state.settings.subtitleStyle = style.normalized()
+        PlayerLauncher.shared.current?.applyPerItemSubtitleStyle()
+        scheduleSubtitleStyleSave()
     }
 
-    private var subtitlePositionBinding: Binding<Double> {
+    private func subtitleStyleBinding(_ keyPath: WritableKeyPath<SubtitleStyle, Double>) -> Binding<Double> {
         Binding(
-            get: { Self.clamp(state.settings.subtitlePosition ?? 100, 0, 100) },
-            set: { value in
-                state.settings.subtitlePosition = value
-                PlayerLauncher.shared.current?.setSubtitlePosition(value)
-            })
+            get: { currentSubtitleStyle[keyPath: keyPath] },
+            set: { value in mutateSubtitleStyle { $0[keyPath: keyPath] = value } })
     }
 
-    private var secondarySubtitleRatioBinding: Binding<Double> {
+    private func subtitleStyleBinding(_ keyPath: WritableKeyPath<SubtitleStyle, String>) -> Binding<String> {
         Binding(
-            get: { Self.clamp(state.settings.secondarySubtitleRatio ?? 0.8, 0.4, 1.2) },
-            set: { value in
-                state.settings.secondarySubtitleRatio = value
-                PlayerLauncher.shared.current?.setSecondarySubtitleRatio(value)
-            })
+            get: { currentSubtitleStyle[keyPath: keyPath] },
+            set: { value in mutateSubtitleStyle { $0[keyPath: keyPath] = value } })
     }
 
-    private var secondarySubtitlePositionBinding: Binding<Double> {
+    private func subtitleStyleBinding(_ keyPath: WritableKeyPath<SubtitleStyle, Bool>) -> Binding<Bool> {
         Binding(
-            get: { Self.clamp(state.settings.secondarySubtitlePosition ?? 90, 0, 100) },
-            set: { value in
-                state.settings.secondarySubtitlePosition = value
-                PlayerLauncher.shared.current?.setSecondarySubtitlePosition(value)
-            })
+            get: { currentSubtitleStyle[keyPath: keyPath] },
+            set: { value in mutateSubtitleStyle { $0[keyPath: keyPath] = value } })
+    }
+
+    private var subtitleSizeBinding: Binding<Double> { subtitleStyleBinding(\.size) }
+    private var subtitleOpacityBinding: Binding<Double> { subtitleStyleBinding(\.opacity) }
+    private var subtitlePositionBinding: Binding<Double> { subtitleStyleBinding(\.position) }
+    private var subtitleFontBinding: Binding<String> { subtitleStyleBinding(\.font) }
+    private var subtitleBoldBinding: Binding<Bool> { subtitleStyleBinding(\.bold) }
+    private var subtitleOutlineSizeBinding: Binding<Double> { subtitleStyleBinding(\.outlineSize) }
+    private var subtitleOutlineColorBinding: Binding<String> { subtitleStyleBinding(\.outlineColor) }
+    private var subtitleShadowOffsetBinding: Binding<Double> { subtitleStyleBinding(\.shadowOffset) }
+    private var subtitleShadowSizeBinding: Binding<Double> { subtitleStyleBinding(\.shadowSize) }
+    private var subtitleShadowColorBinding: Binding<String> { subtitleStyleBinding(\.shadowColor) }
+    private var subtitleAssOverrideBinding: Binding<Bool> { subtitleStyleBinding(\.assOverride) }
+    private var secondarySubtitleRatioBinding: Binding<Double> { subtitleStyleBinding(\.secondaryRatio) }
+    private var secondarySubtitlePositionBinding: Binding<Double> { subtitleStyleBinding(\.secondaryPosition) }
+
+    private func subtitlePresetChip(_ preset: SubtitlePreset) -> some View {
+        let selected = currentSubtitleStyle.preset == preset
+        return Button {
+            mutateSubtitleStyle { $0 = $0.applying(preset) }
+        } label: {
+            Text(preset.label)
+                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Theme.accentInk : Theme.faint)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(selected ? Theme.accent.opacity(0.18) : Color.white.opacity(0.05),
+                            in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func subtitleColorRow(title: String, colors: [String], selected: String,
+                                  pick: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 14))
+                .foregroundStyle(Theme.text)
+            Spacer()
+            HStack(spacing: 7) {
+                ForEach(colors, id: \.self) { hex in
+                    subtitleColorSwatch(hex, selected: hex == selected) { pick(hex) }
+                }
+            }
+        }
+    }
+
+    private func subtitleColorSwatch(_ hex: String, selected: Bool,
+                                     pick: @escaping () -> Void) -> some View {
+        let color = SubtitleColor(hex: hex)
+        let fill = color.map { Color(red: $0.red, green: $0.green, blue: $0.blue, opacity: $0.alpha) }
+            ?? Theme.faint
+        let luminance = color.map { 0.299 * $0.red + 0.587 * $0.green + 0.114 * $0.blue } ?? 1
+        return Button(action: pick) {
+            Circle()
+                .fill(fill)
+                .frame(width: 18, height: 18)
+                .overlay {
+                    Circle()
+                        .strokeBorder(selected ? Theme.text.opacity(0.9) : Color.white.opacity(0.16),
+                                      lineWidth: selected ? 1.5 : 1)
+                }
+                .overlay {
+                    if selected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(luminance > 0.6 ? Color.black : Color.white)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func subtitleDecimalText(_ value: Double) -> String {
+        String(format: "%.1f", value)
     }
 
     /// 恢复默认：和播放页「字幕样式 → 恢复默认」一致。
     private func resetSubtitleStyle() {
-        state.settings.subtitleScale = 1
-        state.settings.subtitlePosition = 100
-        state.settings.secondarySubtitleRatio = 0.8
-        state.settings.secondarySubtitlePosition = 90
+        subtitleSaveTask?.cancel()
+        subtitleSaveTask = nil
+        subtitleStyleDirty = false
+        state.settings.subtitleStyle = SubtitleStyle()
         state.settings.save()
-        PlayerLauncher.shared.current?.resetSubtitleStyle()
+        // 设置页只改全局；当前影片若有按影片覆盖，继续以覆盖为准。
+        PlayerLauncher.shared.current?.applyPerItemSubtitleStyle()
     }
 
     private func subtitleSlider(title: String, value: Binding<Double>,
@@ -985,8 +1133,7 @@ struct SettingsPage: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .frame(width: 54, alignment: .trailing)
             }
-            Slider(value: value, in: range, step: step)
-                .tint(Theme.accent)
+            ThemedSlider(value: value, in: range, step: step)
         }
     }
 
@@ -1049,12 +1196,6 @@ struct SettingsPage: View {
 
     /// 版本号统一由 `AppState` 提供（侧栏更新提示用的是同一个值）。
     private var appVersion: String { state.appVersion }
-
-    private var danmakuHint: String {
-        DanmakuCredential.isConfigured
-            ? "已内置：播放页打开弹幕时会按「剧名 + 集号」自动匹配。"
-            : "这个构建没有内置弹幕凭据（开发版）：打开弹幕不会联网。"
-    }
 
     private var subtitleHint: String {
         (state.settings.openSubtitlesApiKey ?? "").isEmpty

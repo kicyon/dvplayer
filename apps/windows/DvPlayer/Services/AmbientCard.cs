@@ -14,10 +14,17 @@ namespace DvPlayer.Services;
 /// </summary>
 public static class AmbientCard
 {
-    /// <summary>低清铺底层：整图压到 32px 宽（等比，别把横竖比拉歪）。</summary>
-    public static BitmapSource Tile(BitmapSource source)
+    /// <summary>低清铺底层：整图压到 32px 宽（等比，别把横竖比拉歪）。卡片用。</summary>
+    public static BitmapSource Tile(BitmapSource source) => Tile(source, 32);
+
+    /// <summary>
+    /// 指定宽度的低清铺底层。详情页氛围层用更宽的副本：32px 拉到整屏后
+    /// 色块太大、色相被吃掉，看着就是一片中性灰；宽度提上来才映得出氛围色。
+    /// </summary>
+    public static BitmapSource Tile(BitmapSource source, int width)
     {
-        var scale = 32.0 / source.PixelWidth;
+        if (width <= 0 || source.PixelWidth <= 0) return source;
+        var scale = (double)width / source.PixelWidth;
         var tile = new TransformedBitmap(source, new ScaleTransform(scale, scale));
         tile.Freeze();
         return tile;

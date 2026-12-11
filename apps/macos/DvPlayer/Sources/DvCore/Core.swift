@@ -131,6 +131,67 @@ public final class Core: @unchecked Sendable {
         return try Self.decodeEnvelope([SourceConnection].self, from: text)
     }
 
+    // MARK: - 线路（多地址）
+
+    /// 一个源的全部线路：类型 / 协议 / 主机 / 端口 / 当前。不联网。
+    public func inspectLines(_ config: SourceConfig) async throws -> [LineInfo] {
+        let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
+        let text = try await rawLines { json.withCString { dv_lines_inspect($0) } }
+        return try Self.decodeEnvelope(LineInfoList.self, from: text).lines
+    }
+
+    /// 逐条测速（TCP 建连耗时），返回可达性与最快线路。最长约 `timeoutMs`。
+    public func probeLines(_ config: SourceConfig, timeoutMs: Int = 4000) async throws -> LineProbeReport {
+        let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
+        let text = try await rawLines {
+            json.withCString { dv_lines_probe($0, Int32(timeoutMs)) }
+        }
+        return try Self.decodeEnvelope(LineProbeReport.self, from: text)
+    }
+
+    /// 读上次缓存的库统计（纯本地，不联网）；没有缓存时抛错。
+    public func cachedSourceCounts(_ config: SourceConfig, cacheDir: String) async throws -> SourceCounts {
+        let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
+        let text = try await rawLines {
+            json.withCString { configPtr in
+                cacheDir.withCString { dirPtr in
+                    dv_source_counts_cached(configPtr, dirPtr)
+                }
+            }
+        }
+        return try Self.decodeEnvelope(SourceCounts.self, from: text)
+    }
+
+    /// 拉取库统计并写缓存。缓存还新鲜（`maxAgeMs > 0`）时核心直接回缓存，
+    /// 不联网。阻塞调用，走后台队列。
+    public func sourceCounts(_ config: SourceConfig, cacheDir: String,
+                             maxAgeMs: Int64 = 600_000) async throws -> SourceCounts {
+        let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
+        let text = try await rawLines {
+            json.withCString { configPtr in
+                cacheDir.withCString { dirPtr in
+                    dv_source_counts(configPtr, dirPtr, maxAgeMs)
+                }
+            }
+        }
+        return try Self.decodeEnvelope(SourceCounts.self, from: text)
+    }
+
+    /// 线路接口不依赖 hub 句柄，走同一条并发队列，不挡主线程。
+    private func rawLines(_ body: @escaping () -> UnsafeMutablePointer<CChar>?) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                guard let pointer = body() else {
+                    continuation.resume(throwing: ApiError("核心返回了空指针"))
+                    return
+                }
+                let text = String(cString: pointer)
+                dv_string_free(pointer)
+                continuation.resume(returning: text)
+            }
+        }
+    }
+
     public func sources() async throws -> [SourceInfo] {
         try await perform { hub in dv_hub_sources(hub) }
     }
@@ -151,6 +212,11 @@ public final class Core: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// 随机播放：库顶层条目里均匀随机挑一条可播的（核心分页拉取 + 过滤目录）。
+    public func shufflePick(_ libraryId: String) async throws -> MediaItem {
+        try await perform { hub in libraryId.withCString { dv_hub_shuffle_pick(hub, $0) } }
     }
 
     public func children(_ parentId: String, page: Int = 1, pageSize: Int = 200,
@@ -346,11 +412,21 @@ public final class Core: @unchecked Sendable {
         return try Self.decodeEnvelope(T.self, from: text)
     }
 
-    /// 只关心 ok / error 的调用（收藏、标记看过这些没有 data）。
+    /// 只关心 ok / error 的调用（收藏、标记看过、删记录这些没有 data）。
+    ///
+    /// 不能走 `decodeEnvelope`：它要求 `data` 非空，而这类操作核心返回
+    /// `data: null`，会一律抛「核心没有返回数据」。直接解 `EnvelopeNoData`
+    /// （只读 ok / error，忽略 data）。
     private func performVoid(_ body: @escaping (DVHub) -> UnsafeMutablePointer<CChar>?)
         async throws {
         let text = try await raw(body)
-        let envelope = try Self.decodeEnvelope(EnvelopeNoData.self, from: text)
+        let envelope: EnvelopeNoData
+        do {
+            envelope = try JSONDecoder().decode(EnvelopeNoData.self, from: Data(text.utf8))
+        } catch {
+            NSLog("[DvCore] 解码无 data 返回失败：\(error)")
+            throw ApiError("核心返回的不是合法 JSON：\(text.prefix(120))")
+        }
         guard envelope.ok else {
             throw ApiError(envelope.error ?? "未知错误")
         }

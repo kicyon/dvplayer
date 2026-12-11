@@ -17,6 +17,10 @@ smbj = "0.13.0"
 # 1.0.2 是最后一条用 Kotlin 2.2.21 编译的版本，与当前工具链一致。
 backdrop = "1.0.2"
 junit = "4.13.2"
+# 渲染回归测试要在 JVM 上真跑 android.graphics。4.16 是与本项目 Gradle 8.13 /
+# AGP 8.13 最接近的稳定线（4.17+ 用 Gradle 9 构建）；模拟 SDK 36+ 需要
+# Java 21，所以测试固定 @Config(sdk = [35])（JDK 17 可跑）。
+robolectric = "4.16.1"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -41,6 +45,8 @@ kyant-backdrop = { module = "io.github.kyant0:backdrop", version.ref = "backdrop
 
 # 纯 JVM 单测（local unit test），不依赖设备
 junit = { module = "junit:junit", version.ref = "junit" }
+# 渲染回归（LibraryCollageRenderTest）：JVM 上的真 android.graphics 实现。
+robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 
 # build-logic 用
 android-gradlePlugin = { module = "com.android.tools.build:gradle", version.ref = "agp" }

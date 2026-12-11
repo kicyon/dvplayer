@@ -95,6 +95,64 @@ pub extern "system" fn Java_com_dvplayer_core_Native_sourceKinds<'l>(
     unsafe { take(&mut env, core::dv_source_kinds()) }
 }
 
+/// `com.dvplayer.core.Native.linesInspect(config)`
+///
+/// 线路列表（类型 / 协议 / 主机 / 端口 / 当前），不联网。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_linesInspect<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+) -> jstring {
+    let json = read(&mut env, &config);
+    unsafe { take(&mut env, core::dv_lines_inspect(cstr(&json))) }
+}
+
+/// `com.dvplayer.core.Native.linesProbe(config, timeoutMs)`
+///
+/// 逐条测速；阻塞调用，Kotlin 侧放 IO 线程。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_linesProbe<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+    timeout_ms: jint,
+) -> jstring {
+    let json = read(&mut env, &config);
+    unsafe { take(&mut env, core::dv_lines_probe(cstr(&json), timeout_ms)) }
+}
+
+/// `com.dvplayer.core.Native.sourceCountsCached(config, cacheDir)`
+///
+/// 读上次缓存的库统计（电影 / 剧集数量），不联网。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_sourceCountsCached<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+    cache_dir: JString<'l>,
+) -> jstring {
+    let json = read(&mut env, &config);
+    let dir = read(&mut env, &cache_dir);
+    unsafe { take(&mut env, core::dv_source_counts_cached(cstr(&json), cstr(&dir))) }
+}
+
+/// `com.dvplayer.core.Native.sourceCounts(config, cacheDir, maxAgeMs)`
+///
+/// 刷新库统计并写缓存；阻塞调用，Kotlin 侧放 IO 线程。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_sourceCounts<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+    cache_dir: JString<'l>,
+    max_age_ms: jlong,
+) -> jstring {
+    let json = read(&mut env, &config);
+    let dir = read(&mut env, &cache_dir);
+    unsafe { take(&mut env, core::dv_source_counts(cstr(&json), cstr(&dir), max_age_ms)) }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_dvplayer_core_Native_sourceCreate<'l>(
     mut env: JNIEnv<'l>,
@@ -767,4 +825,66 @@ pub extern "system" fn Java_com_dvplayer_core_Native_coreVersion<'l>(
     _this: JObject<'l>,
 ) -> jstring {
     unsafe { take(&mut env, core::dv_version()) }
+}
+
+// —— Plex 网页登录 ——
+//
+// 和桌面端一样：核心持有 PIN 流程，这里只转发。三个函数都返回 JSON 字符串，
+// Kotlin 侧解析；错误码是字符串（`SESSION_UNKNOWN` / `RATE_LIMITED`…）。
+
+/// `Native.plexLoginStart(config)`：开始登录，返回 session 与 authUrl。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_plexLoginStart<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    config: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &config);
+    unsafe { take(&mut env, core::dv_plex_login_start(cstr(&value))) }
+}
+
+/// `Native.plexLoginPoll(session)`：轮询一次登录状态。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_plexLoginPoll<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    session: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &session);
+    unsafe { take(&mut env, core::dv_plex_login_poll(cstr(&value))) }
+}
+
+/// `Native.plexLoginCancel(session)`：放弃会话，幂等。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_plexLoginCancel<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    session: JString<'l>,
+) -> jstring {
+    let value = read(&mut env, &session);
+    unsafe { take(&mut env, core::dv_plex_login_cancel(cstr(&value))) }
+}
+
+/// `dv_ui_layout` 的 JNI 版本：三端共享的界面规格（尺寸 + 五级字号）。
+/// Kotlin 侧只在启动时读一次，避免把 300×150 / 16 / 12.5 抄进 UI 代码。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_uiLayout<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+) -> jstring {
+    unsafe { take(&mut env, core::dv_ui_layout()) }
+}
+
+/// `Native.iptvCall(op, payload)`：IPTV 订阅 / 频道 / EPG 的统一入口。
+/// 业务逻辑在 `dvplayer_media::iptv`，这里只转发 JSON。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_iptvCall<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    op: JString<'l>,
+    payload: JString<'l>,
+) -> jstring {
+    let op = read(&mut env, &op);
+    let payload = read(&mut env, &payload);
+    unsafe { take(&mut env, core::dv_iptv_call(cstr(&op), cstr(&payload))) }
 }

@@ -23,12 +23,55 @@ final class UpdateInstaller: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     /// 正在处理的版本，界面用来避免把旧状态画到新弹窗上。
     @Published private(set) var version: String?
+    /// 下载进度；由 URLSession delegate 回主线程更新（每 ≥0.25 秒一次）。
+    @Published private(set) var downloadedBytes: Int64 = 0
+    @Published private(set) var totalBytes: Int64 = 0
+    @Published private(set) var speedBytesPerSecond: Double = 0
+
+    /// 0...1；总量未知时为 nil（UI 退回不定量进度条）。
+    var fraction: Double? {
+        guard totalBytes > 0 else { return nil }
+        return min(1, max(0, Double(downloadedBytes) / Double(totalBytes)))
+    }
+
+    /// `45% · 12.3 / 27.1 MB · 3.2 MB/s`；总量未知时退回「已下载 12.3 MB」。
+    var downloadDetail: String {
+        var parts: [String] = []
+        if let fraction {
+            parts.append("\(Int((fraction * 100).rounded()))%")
+        }
+        if totalBytes > 0 {
+            parts.append("\(Self.byteText(downloadedBytes)) / \(Self.byteText(totalBytes))")
+        } else {
+            parts.append("已下载 \(Self.byteText(downloadedBytes))")
+        }
+        if let speedText {
+            parts.append(speedText)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var speedText: String? {
+        guard speedBytesPerSecond > 0 else { return nil }
+        return "\(Self.byteText(Int64(speedBytesPerSecond.rounded())))/s"
+    }
+
+    private static func byteText(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 KB" }
+        let value = Double(bytes)
+        if value >= 1_000_000_000 { return String(format: "%.1f GB", value / 1_000_000_000) }
+        if value >= 1_000_000 { return String(format: "%.1f MB", value / 1_000_000) }
+        return String(format: "%.0f KB", value / 1_000)
+    }
 
     private init() {}
 
     func reset() {
         phase = .idle
         version = nil
+        downloadedBytes = 0
+        totalBytes = 0
+        speedBytesPerSecond = 0
     }
 
     func install(_ update: AvailableUpdate, proxy: String?) async {
@@ -53,23 +96,25 @@ final class UpdateInstaller: ObservableObject {
         }
 
         phase = .downloading
+        downloadedBytes = 0
+        totalBytes = 0
+        speedBytesPerSecond = 0
+
         let fm = FileManager.default
         let zip = fm.temporaryDirectory
             .appendingPathComponent("DvPlayerUpdate-\(UUID().uuidString).zip")
+        try? fm.removeItem(at: zip)
+        defer { try? fm.removeItem(at: zip) }
 
         do {
             let url = UpdateProxy.apply(asset.url, proxy: proxy)
             NSLog("[Update] download \(url.absoluteString)")
-            let (downloaded, response) = try await URLSession.shared.download(from: url)
-            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                throw UpdateError.download("服务器返回 HTTP \(http.statusCode)")
-            }
+            try await download(url, to: zip, fallbackSize: asset.size)
             try Task.checkCancellation()
-
-            // `URLSession` 的临时文件没有扩展名，先挪到带 `.zip` 的路径再解压。
-            try? fm.removeItem(at: zip)
-            try fm.moveItem(at: downloaded, to: zip)
-            defer { try? fm.removeItem(at: zip) }
+            // 节流可能漏掉最后一次回调：收尾时补成 100% 并清掉速度。
+            // 总量未知时别把已下载字节清零，否则文案会退回「已下载 0 KB」。
+            if totalBytes > 0 { downloadedBytes = totalBytes }
+            speedBytesPerSecond = 0
             NSLog("[Update] downloaded \(zip.path)")
 
             // 摘要来自直连的 GitHub API：代理即使换了包，这里也过不去。
@@ -89,6 +134,45 @@ final class UpdateInstaller: ObservableObject {
         } catch {
             NSLog("[Update] failed: \(error.localizedDescription)")
             phase = .failed(error.localizedDescription)
+        }
+    }
+
+    /// 带进度的下载。`URLSession.shared.download(from:)` 不暴露进度，改用自定义
+    /// session + delegate；取消、HTTP 检查、搬运临时文件都还在这里。
+    private func download(_ url: URL, to destination: URL, fallbackSize: Int64?) async throws {
+        let delegate = UpdateDownloadDelegate(destination: destination)
+        delegate.onProgress = { [weak self] written, expected, speed in
+            Task { @MainActor [weak self] in
+                guard let self, self.phase == .downloading else { return }
+                self.downloadedBytes = written
+                // 服务端没给 Content-Length 时回退到 GitHub API 里的 size。
+                if expected > 0 {
+                    self.totalBytes = expected
+                } else if self.totalBytes <= 0, let fallbackSize {
+                    self.totalBytes = fallbackSize
+                }
+                self.speedBytesPerSecond = speed
+            }
+        }
+
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        // URLSession 强引用 delegate；不 invalidate 会随每次更新尝试泄漏一个会话。
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.downloadTask(with: URLRequest(url: url))
+        delegate.bind(task)
+
+        _ = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                delegate.setCompletion(cont)
+                task.resume()
+            }
+        } onCancel: {
+            delegate.cancelTask()
+        }
+
+        try Task.checkCancellation()
+        if let http = task.response as? HTTPURLResponse, http.statusCode != 200 {
+            throw UpdateError.download("服务器返回 HTTP \(http.statusCode)")
         }
     }
 
@@ -191,6 +275,106 @@ final class UpdateInstaller: ObservableObject {
             throw UpdateError.install(
                 "\(URL(fileURLWithPath: path).lastPathComponent) 失败（\(process.terminationStatus)）")
         }
+    }
+}
+
+/// 下载进度代理：每次写入的字节数先在这里算好速度（0.25 秒节流），
+/// 再交回 `UpdateInstaller` 切主线程写 `@Published`。
+private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
+    private let lock = NSLock()
+    private var completion: CheckedContinuation<URL, Error>?
+    private var task: URLSessionDownloadTask?
+    private var finished = false
+
+    /// (已写字节, 期望总字节：-1 表示未知, 平滑后的每秒字节数)。
+    var onProgress: (@Sendable (Int64, Int64, Double) -> Void)?
+
+    private var lastBytes: Int64 = 0
+    private var lastTime: TimeInterval = 0
+    private var lastReport: TimeInterval = 0
+    private var smoothedSpeed: Double = 0
+
+    init(destination: URL) { self.destination = destination }
+
+    func bind(_ task: URLSessionDownloadTask) {
+        lock.lock(); self.task = task; lock.unlock()
+    }
+
+    func cancelTask() {
+        lock.lock(); let task = self.task; lock.unlock()
+        task?.cancel()
+    }
+
+    func setCompletion(_ completion: CheckedContinuation<URL, Error>) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            completion.resume(throwing: UpdateError.download("下载已结束"))
+            return
+        }
+        self.completion = completion
+        lock.unlock()
+    }
+
+    // MARK: - URLSessionDownloadDelegate
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        let now = ProcessInfo.processInfo.systemUptime
+        // 采样点只在真正计算速度时推进：高速下载时 didWriteData 间隔常 <50ms，
+        // 每次回调都重置 lastTime 会让瞬时速度永远算不出来。
+        if lastTime == 0 {
+            lastTime = now
+            lastBytes = totalBytesWritten
+        } else if now - lastTime >= 0.05 {
+            let elapsed = now - lastTime
+            let instant = Double(totalBytesWritten - lastBytes) / elapsed
+            smoothedSpeed = smoothedSpeed <= 0 ? instant : smoothedSpeed * 0.7 + instant * 0.3
+            lastTime = now
+            lastBytes = totalBytesWritten
+        }
+
+        // 高频写 @Published 会把主线程刷爆；0.25 秒报一次足够顺滑。
+        guard now - lastReport >= 0.25 else { return }
+        lastReport = now
+        onProgress?(totalBytesWritten, totalBytesExpectedToWrite, smoothedSpeed)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        do {
+            // URLSession 的临时文件在代理返回后就被删掉，必须先搬到自己的路径。
+            try FileManager.default.moveItem(at: location, to: destination)
+            onProgress?(downloadTask.countOfBytesReceived,
+                        downloadTask.countOfBytesExpectedToReceive, smoothedSpeed)
+            finish(.success(destination))
+        } catch {
+            finish(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error {
+            finish(.failure(error))
+        } else {
+            // 成功路径在 didFinishDownloadingTo 里已经结束；能走到这里说明
+            // 服务端没给文件（比如 204），按失败处理。
+            finish(.failure(UpdateError.download("下载没有返回文件")))
+        }
+    }
+
+    private func finish(_ result: Result<URL, Error>) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        finished = true
+        let continuation = self.completion
+        self.completion = nil
+        self.task = nil
+        lock.unlock()
+        continuation?.resume(with: result)
     }
 }
 

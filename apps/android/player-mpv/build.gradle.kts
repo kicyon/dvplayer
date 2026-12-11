@@ -39,4 +39,5 @@ android {
 
 dependencies {
     api(project(":player"))
+    implementation(project(":core"))
 }

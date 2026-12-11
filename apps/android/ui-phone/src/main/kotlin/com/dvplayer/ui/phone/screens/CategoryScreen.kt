@@ -46,7 +46,6 @@ import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.data.DvRepository
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.ScreenHeader
-import com.dvplayer.ui.phone.ui.cleanTitle
 import com.dvplayer.ui.phone.ui.PosterCard
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -205,7 +204,7 @@ fun CategoryScreen(
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             ScreenHeader(
-                title = cleanTitle(title),
+                title = title,
                 subtitle = buildString {
                     if (total > 0) append("$total 部")
                     if (total > 0) append(" · ")
@@ -305,6 +304,8 @@ fun CategoryScreen(
                     // 首屏逐张淡入（每张晚 26ms），滚回来不重播。
                     modifier = Modifier.appearStagger(index),
                     fillWidth = true,
+                    // 库内 Grid 开「已看」角标（D6 仅两处之一）。
+                    showsWatchedBadge = true,
                 )
             }
 

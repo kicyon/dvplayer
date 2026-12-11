@@ -18,6 +18,7 @@ use crate::sources::{
 };
 
 const API_PREFIX: &str = "/v/api/v1";
+
 const SIGN_SALT: &str = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh";
 const SIGN_API_KEY: &str = "16CCEB3D-AB42-077D-36A1-F355324E4237";
 
@@ -155,7 +156,7 @@ impl FnOsSource {
             media_cache: Mutex::new(HashMap::new()),
             play_cache: Mutex::new(PlayCache::default()),
             play_idle: Condvar::new(),
-            http: super::http_client(&proxy),
+            http: super::authenticated_http_client(&proxy),
             proxy,
         }
     }
@@ -217,6 +218,41 @@ impl FnOsSource {
                 category: l.category.unwrap_or_default(),
             })
             .collect())
+    }
+
+    /// 库统计：`/item/list` 按类型取总数，电影 / 剧集各一次请求。
+    pub fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        let movies = self.count_items("Movie")?;
+        let series = self.count_items("TV")?;
+        Ok(crate::stats::SourceCounts::new(Some(movies), Some(series)))
+    }
+
+    fn count_items(&self, kind: &str) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct ListDto {
+            #[serde(default)]
+            total: i64,
+        }
+
+        // 不带 ancestor_guid：飞牛的 /item/list 不认 guid，返回全站列表；
+        // tags.type 把范围收在电影 / 剧集，page_size=1 只要 total。
+        let body = compact_json(&serde_json::json!({
+            "page": 1,
+            "page_size": 1,
+            "tags": { "type": [kind] },
+        }))?;
+        let env: ApiEnvelope<ListDto> = self.send_with_timeout(
+            Method::POST,
+            "/item/list",
+            &BTreeMap::new(),
+            Some(&body),
+            Some(crate::stats::FETCH_TIMEOUT),
+        )?;
+        let data = env.data.ok_or_else(|| MediaError::Api {
+            code: env.code,
+            msg: env.msg.unwrap_or_else(|| "no data".into()),
+        })?;
+        Ok(data.total.max(0) as u64)
     }
 
     pub fn items(
@@ -464,6 +500,7 @@ impl FnOsSource {
                         .filter(|v| *v > 0)
                         .or_else(|| parse_episode_number(&d.title)),
                     poster_path: d.poster.or_else(|| d.poster_list.and_then(|p| p.into_iter().next())),
+                    backdrop_path: None,
                     // 飞牛把「看到第几秒」放在 ts，watched 只表示是否看完。
                     position_seconds: d.ts.unwrap_or(0).max(0) as u64,
                     duration_seconds: duration,
@@ -576,6 +613,25 @@ impl FnOsSource {
         Ok(())
     }
 
+    /// 播放结束 / 关窗：先写续播点，看到片尾附近再标已观看。
+    ///
+    /// 飞牛的进度接口只写 `ts`，「看完」要另调 `/item/watched`——Emby /
+    /// Jellyfin 服务端收到 Stopped 会顺手标，飞牛不会，客户端补上这一步。
+    /// 阈值见 [`Self::finished`]；时长未知时不猜，宁可漏标不误标。
+    pub fn report_stopped(&self, item_id: &str, position: i64, duration: i64) -> Result<()> {
+        self.report_progress(item_id, position, duration)?;
+        if Self::finished(position, duration) {
+            self.set_watched(item_id, true)?;
+        }
+        Ok(())
+    }
+
+    /// 「看完」的阈值：看到片长的 90% 及以上就算。播完时 position 就是片长，
+    /// 差几秒手动关窗的也算；中途关窗（<90%）不碰已看标记。
+    fn finished(position: i64, duration: i64) -> bool {
+        duration > 0 && position * 10 >= duration * 9
+    }
+
     /// 丢掉某一部片的 `/play/info` + `/stream` 短缓存。
     ///
     /// 只在缓存正好是这一部片时才清：别的片的缓存跟这次回写无关。
@@ -674,6 +730,7 @@ impl FnOsSource {
             runtime_seconds: (duration > 0).then_some(duration as u64),
             progress,
             is_favorite: d.is_favorite.unwrap_or(0) > 0,
+            is_watched: d.watched.map(|v| v > 0),
             overview: empty_to_none(d.overview.unwrap_or_default()),
             resolution,
             last_played: d.watched_ts.filter(|v| *v > 0),
@@ -1433,6 +1490,17 @@ impl FnOsSource {
         query: &BTreeMap<String, String>,
         body_json: Option<&str>,
     ) -> Result<ApiEnvelope<T>> {
+        self.send_with_timeout(method, path, query, body_json, None)
+    }
+
+    fn send_with_timeout<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &BTreeMap<String, String>,
+        body_json: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<ApiEnvelope<T>> {
         let full_path = format!("{}{}", API_PREFIX, path);
         let qs = build_query(query);
         let url = if qs.is_empty() {
@@ -1442,6 +1510,9 @@ impl FnOsSource {
         };
 
         let mut request = self.http.request(method.clone(), &url);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
 
         if let Some(token) = &self.token {
             request = request.header("Authorization", token);
@@ -1769,6 +1840,10 @@ impl MediaSource for FnOsSource {
         FnOsSource::libraries(self)
     }
 
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        FnOsSource::counts(self)
+    }
+
     fn items(
         &self,
         library_id: &str,
@@ -1807,6 +1882,10 @@ impl MediaSource for FnOsSource {
 
     fn report_progress(&self, item_id: &str, position: i64, duration: i64) -> Result<()> {
         FnOsSource::report_progress(self, item_id, position, duration)
+    }
+
+    fn report_stopped(&self, item_id: &str, position: i64, duration: i64) -> Result<()> {
+        FnOsSource::report_stopped(self, item_id, position, duration)
     }
 
     fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<()> {
@@ -1887,6 +1966,19 @@ mod tests {
         assert!(!cache.ready);
     }
 
+    /// `report_stopped` 标已看的阈值：≥90% 才算看完；时长未知不猜。
+    #[test]
+    fn finished_threshold_only_marks_near_the_end() {
+        assert!(FnOsSource::finished(100, 100), "播完必须算");
+        assert!(FnOsSource::finished(90, 100), "90% 算看完");
+        assert!(!FnOsSource::finished(89, 100), "89% 不算");
+        assert!(!FnOsSource::finished(50, 100));
+        assert!(!FnOsSource::finished(0, 100));
+        assert!(!FnOsSource::finished(-5, 100));
+        assert!(!FnOsSource::finished(100, 0), "时长未知不猜");
+        assert!(!FnOsSource::finished(100, -1));
+    }
+
     /// 别的片正在播时清缓存，不能把它的数据一起丢了。
     #[test]
     fn invalidating_one_item_keeps_another_items_cache() {
@@ -1908,5 +2000,21 @@ mod tests {
         assert_eq!(pick_duration(Some(7519), Some(166)), 7519);
         assert_eq!(pick_duration(Some(0), None), 0);
         assert_eq!(pick_duration(Some(-5), Some(-1)), 0);
+    }
+
+    /// 飞牛列表的 `watched` 透传到 `is_watched`（选集「已看」角标靠它）；
+    /// 字段缺失（源不给）时是 None，不能误判成已看 / 未看。
+    #[test]
+    fn watched_flag_maps_to_is_watched() {
+        let dto: ItemDto =
+            serde_json::from_str(r#"{"guid":"g1","title":"T","watched":1}"#).unwrap();
+        assert_eq!(source().map_item(dto).is_watched, Some(true));
+
+        let dto: ItemDto =
+            serde_json::from_str(r#"{"guid":"g2","title":"T","watched":0}"#).unwrap();
+        assert_eq!(source().map_item(dto).is_watched, Some(false));
+
+        let dto: ItemDto = serde_json::from_str(r#"{"guid":"g3","title":"T"}"#).unwrap();
+        assert_eq!(source().map_item(dto).is_watched, None);
     }
 }

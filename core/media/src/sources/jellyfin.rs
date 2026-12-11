@@ -24,6 +24,7 @@
 //! 服务器（和飞牛一致）。
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use reqwest::blocking::Client;
 use reqwest::Method;
@@ -106,7 +107,7 @@ impl JellyfinSource {
             token: None,
             user_id: None,
             legacy: false,
-            http: super::http_client(&proxy),
+            http: super::authenticated_http_client(&proxy),
             proxy,
             play: Mutex::new(None),
         }
@@ -125,6 +126,7 @@ impl JellyfinSource {
             self.token = Some(key);
             self.user_id = Some(self.current_user_id()?);
             self.legacy = self.detect_legacy();
+            self.adopt_public_name();
             return Ok(());
         }
 
@@ -150,7 +152,8 @@ impl JellyfinSource {
             .header("Authorization", client)
             .header("Content-Type", "application/json")
             .body(body.to_string())
-            .send()?;
+            .send()
+            .map_err(super::http_error)?;
         super::ensure_same_host(&response, &self.base)?;
 
         // 401 时把请求地址、状态码和最终地址一起写进错误：反代把 http 301 到
@@ -195,8 +198,39 @@ impl JellyfinSource {
             _ => Some(self.current_user_id()?),
         };
         self.legacy = self.detect_legacy();
+        self.adopt_public_name();
 
         Ok(())
+    }
+
+    /// Emby / Jellyfin 的 `/System/Info/Public` 不需要登录就能读到服务器名。
+    /// 用户没填名称（或只留了类型名）时用它，别把「Jellyfin」当成服务器名。
+    fn adopt_public_name(&mut self) {
+        if !self.has_placeholder_name() {
+            return;
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct PublicInfo {
+            #[serde(default)]
+            server_name: String,
+        }
+
+        let Ok(info) = self.get::<PublicInfo>("/System/Info/Public", &[]) else {
+            return;
+        };
+        let name = info.server_name.trim();
+        if !name.is_empty() {
+            self.name = name.to_string();
+        }
+    }
+
+    /// 名字是空的、或者只是产品名（`Emby` / `Jellyfin`）或表单占位符时，
+    /// 说明用户没真的选过名字，可以用服务器自己的名字覆盖。
+    fn has_placeholder_name(&self) -> bool {
+        // 口径集中在 sources::is_placeholder_name，各端判断必须与它一致。
+        super::is_placeholder_name(&self.name, &self.label)
     }
 
     /// 当前用户 id：API Key 模式与登录后补查都走这里。
@@ -257,10 +291,18 @@ impl JellyfinSource {
         }
 
         let user = self.user_id()?;
+        // 两个端点都默认不带 `ImageTags`：合集库的封面在 Primary 上，必须显式要图。
+        let mut query = vec![
+            ("Fields", "ImageTags,PrimaryImageAspectRatio".to_string()),
+            ("EnableImages", "true".to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+            ("EnableImageTypes", "Primary".to_string()),
+        ];
         let views: ViewsDto = if self.legacy {
-            self.get(&format!("/Users/{user}/Views"), &[])?
+            self.get(&format!("/Users/{user}/Views"), &query)?
         } else {
-            self.get("/UserViews", &[("userId", user.to_string())])?
+            query.push(("userId", user.to_string()));
+            self.get("/UserViews", &query)?
         };
 
         Ok(views
@@ -501,6 +543,8 @@ impl JellyfinSource {
                     season_number: d.parent_index_number.filter(|v| *v > 0),
                     episode_number: d.index_number.filter(|v| *v > 0),
                     poster_path: item.poster_path,
+                    // 和 Emby 同构：这一集自己的横版剧照。
+                    backdrop_path: item.backdrop_path.clone(),
                     position_seconds: position.min(duration),
                     duration_seconds: duration,
                     last_played: d
@@ -1017,7 +1061,7 @@ impl JellyfinSource {
             title,
             kind,
             source_id: self.id.clone(),
-            poster_path: has_image(d, "Primary").then(|| format!("{}/Primary", d.id)),
+            poster_path: item_poster(d, kind),
             parent_id: d.parent_id.clone().filter(|s| !s.is_empty()),
             parent_title: d
                 .series_name
@@ -1028,6 +1072,7 @@ impl JellyfinSource {
             runtime_seconds: (duration > 0).then_some(duration as u64),
             progress,
             is_favorite: user.map(|u| u.is_favorite).unwrap_or(false),
+            is_watched: user.map(|u| u.played),
             overview: d.overview.clone().filter(|s| !s.is_empty()),
             resolution: None,
             last_played: user
@@ -1107,7 +1152,21 @@ impl JellyfinSource {
         query: &[(&str, String)],
         body: Option<&serde_json::Value>,
     ) -> Result<String> {
+        self.send_with_timeout(method, path, query, body, None)
+    }
+
+    fn send_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
         let mut request = self.http.request(method, self.url(path, query));
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         let client = self.client_header();
 
         // Jellyfin 12 只认 `Authorization`，旧的 X-Emby-* 头已经移除。
@@ -1119,7 +1178,7 @@ impl JellyfinSource {
                 .body(body.to_string());
         }
 
-        let response = request.send()?;
+        let response = request.send().map_err(super::http_error)?;
         super::ensure_same_host(&response, &self.base)?;
         self.read_body(response)
     }
@@ -1150,6 +1209,19 @@ impl JellyfinSource {
         }
 
         Ok(text)
+    }
+
+    /// 库统计：`/Items/Counts` 一次拿到电影 / 剧集数量。
+    pub fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        let user = self.user_id()?.to_string();
+        let text = self.send_with_timeout(
+            Method::GET,
+            "/Items/Counts",
+            &[("userId", user)],
+            None,
+            Some(crate::stats::FETCH_TIMEOUT),
+        )?;
+        parse_counts(&text, &self.label)
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
@@ -1288,6 +1360,10 @@ impl MediaSource for JellyfinSource {
 
     fn libraries(&self) -> Result<Vec<MediaLibrary>> {
         JellyfinSource::libraries(self)
+    }
+
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        JellyfinSource::counts(self)
     }
 
     fn items(
@@ -1603,6 +1679,18 @@ fn has_image(item: &ItemDto, kind: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 合集（BoxSet）常常只有 backdrop、没有 Primary 海报。用 backdrop 当封面，
+/// 别让卡片只剩一块渐变占位。
+fn item_poster(item: &ItemDto, kind: MediaKind) -> Option<String> {
+    if has_image(item, "Primary") {
+        return Some(format!("{}/Primary", item.id));
+    }
+    if kind == MediaKind::Folder && has_backdrop(item) {
+        return Some(format!("{}/Backdrop/0", item.id));
+    }
+    None
+}
+
 fn has_backdrop(item: &ItemDto) -> bool {
     item.backdrop_image_tags
         .as_ref()
@@ -1688,6 +1776,28 @@ fn new_session_id() -> String {
         .unwrap_or(0);
 
     format!("{nanos:032x}")
+}
+
+/// `/Items/Counts` 的解析。Jellyfin 各版本有的给 PascalCase、有的给 camelCase。
+fn parse_counts(text: &str, label: &str) -> Result<crate::stats::SourceCounts> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct CountsDto {
+        #[serde(default, alias = "movieCount")]
+        movie_count: Option<u64>,
+        #[serde(default, alias = "seriesCount")]
+        series_count: Option<u64>,
+    }
+
+    let dto: CountsDto = serde_json::from_str(text).map_err(|error| MediaError::Api {
+        code: 0,
+        msg: format!("{label} 统计接口返回无法解析：{error}"),
+    })?;
+    let counts = crate::stats::SourceCounts::new(dto.movie_count, dto.series_count);
+    if counts.is_empty() {
+        return Err(MediaError::Other(format!("{label} 没有返回库统计")));
+    }
+    Ok(counts)
 }
 
 fn truncate(text: &str, limit: usize) -> String {
@@ -1808,5 +1918,18 @@ mod tests {
         assert!(image.url.contains("/Items/abc/Images/Backdrop/0"));
         assert!(image.url.contains("maxWidth=1600"));
         assert!(source().image_source("abc").is_err());
+    }
+
+    #[test]
+    fn counts_accept_pascal_and_camel_case() {
+        let counts = parse_counts(r#"{"MovieCount": 8963, "SeriesCount": 6132}"#, "Jellyfin").unwrap();
+        assert_eq!(counts.movies, Some(8963));
+        assert_eq!(counts.series, Some(6132));
+
+        let camel = parse_counts(r#"{"movieCount": 7, "seriesCount": 3}"#, "Jellyfin").unwrap();
+        assert_eq!(camel.movies, Some(7));
+        assert_eq!(camel.series, Some(3));
+
+        assert!(parse_counts(r#"{"EpisodeCount": 9}"#, "Jellyfin").is_err());
     }
 }

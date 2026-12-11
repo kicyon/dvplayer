@@ -11,10 +11,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::MediaError;
 use crate::hub::MediaHub;
+use crate::lines::{self, ProbeReport};
 use crate::models::{
     Person,
     MediaInfo,
@@ -22,6 +23,7 @@ use crate::models::{
     MediaLibrary, Paged, PlayRecord, PlaySource,
 };
 use crate::sources::{self, MediaSource, SourceConfig};
+use crate::stats;
 
 /// 句柄持有一个多态媒体源。具体是飞牛还是 Emby 由 `kind` 决定，
 /// 上层（C# / Swift / Kotlin）看到的接口完全一样。
@@ -83,6 +85,115 @@ where
         }
     }
     out
+}
+
+fn invalid_config() -> MediaError {
+    MediaError::Provider {
+        code: "INVALID_CONFIG",
+        message: "invalid source config",
+        retryable: false,
+    }
+}
+
+/// 一个源的全部线路：类型（本地 / 远程 / 中继）、协议、主机、端口、
+/// 哪条是当前线路。`config` 是 SourceConfig 的 JSON。
+///
+/// 返回 `{"lines":[{url,kind,kindLabel,scheme,host,port,address,current}]}`。
+/// 不联网，界面点开线路选择器时先调它，再调 [`dv_lines_probe`] 测速。
+#[no_mangle]
+pub extern "C" fn dv_lines_inspect(config: *const c_char) -> *mut c_char {
+    guard("dv_lines_inspect", || {
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let lines = lines::inspect(&source);
+                reply(Ok(serde_json::json!({ "lines": lines })))
+            }
+            Err(error) => reply::<serde_json::Value>(Err(error)),
+        }
+    })
+}
+
+/// 逐条测速（TCP 建连耗时），返回同样的线路信息加上
+/// `reachable` / `latencyMs`，以及延迟最低且可达的 `best`。
+/// `timeout_ms` <= 0 时用默认 4000ms。阻塞调用，界面放后台线程。
+#[no_mangle]
+pub extern "C" fn dv_lines_probe(config: *const c_char, timeout_ms: i32) -> *mut c_char {
+    guard("dv_lines_probe", || {
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let timeout = if timeout_ms <= 0 {
+                    lines::DEFAULT_PROBE_TIMEOUT_MS
+                } else {
+                    u32::try_from(timeout_ms).unwrap_or(lines::DEFAULT_PROBE_TIMEOUT_MS)
+                }
+                .clamp(300, 15_000);
+                let report: ProbeReport =
+                    lines::probe(&source, std::time::Duration::from_millis(timeout.into()));
+                reply(Ok(report))
+            }
+            Err(error) => reply::<serde_json::Value>(Err(error)),
+        }
+    })
+}
+
+/// 读上次缓存的库统计（电影 / 剧集数量）。纯本地，不联网。
+///
+/// `config` 是 SourceConfig 的 JSON，`cache_dir` 是应用缓存目录；没有缓存 /
+/// 文件损坏 / 源类型改过时返回 ok=false，界面按「还没有统计」处理。
+#[no_mangle]
+pub extern "C" fn dv_source_counts_cached(
+    config: *const c_char,
+    cache_dir: *const c_char,
+) -> *mut c_char {
+    guard("dv_source_counts_cached", || {
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let dir = read_cstr(cache_dir).unwrap_or_default();
+                match stats::cached(&source, &dir) {
+                    Some(counts) => reply(Ok(counts)),
+                    None => reply::<stats::SourceCounts>(Err(MediaError::Provider {
+                        code: "NO_STATS_CACHE",
+                        message: "还没有缓存过这个源的统计",
+                        retryable: false,
+                    })),
+                }
+            }
+            Err(error) => reply::<stats::SourceCounts>(Err(error)),
+        }
+    })
+}
+
+/// 拉取库统计（电影 / 剧集数量），成功时写回缓存。阻塞调用，界面放后台线程。
+///
+/// `max_age_ms > 0` 且缓存还新鲜时直接返回缓存、不联网；`<= 0` 强制刷新。
+/// 拿不到统计（源不支持 / 请求失败）返回 ok=false，界面整行不显示。
+#[no_mangle]
+pub extern "C" fn dv_source_counts(
+    config: *const c_char,
+    cache_dir: *const c_char,
+    max_age_ms: i64,
+) -> *mut c_char {
+    guard("dv_source_counts", || {
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let dir = read_cstr(cache_dir).unwrap_or_default();
+                reply(stats::refresh(&source, &dir, max_age_ms))
+            }
+            Err(error) => reply::<stats::SourceCounts>(Err(error)),
+        }
+    })
 }
 
 /// 支持的适配器类型，返回 `["fnos"]`。界面用它填「添加源」的下拉框。
@@ -633,6 +744,24 @@ pub extern "C" fn dv_hub_items(
     })
 }
 
+/// 随机播放：库顶层条目里均匀随机挑一条可播的（见 [`MediaHub::shuffle_pick`]）。
+#[no_mangle]
+pub extern "C" fn dv_hub_shuffle_pick(
+    handle: *const HubHandle,
+    library_id: *const c_char,
+) -> *mut c_char {
+    guard("dv_hub_shuffle_pick", || {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return reply::<MediaItem>(Err(MediaError::Other("null handle".into())));
+        };
+        let Some(id) = read_cstr(library_id) else {
+            return reply::<MediaItem>(Err(MediaError::Other("null library id".into())));
+        };
+        let _gate = h.lists.enter();
+        reply(h.read().shuffle_pick(&id))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn dv_hub_search(handle: *const HubHandle, query: *const c_char) -> *mut c_char {
     guard("dv_hub_search", || {
@@ -953,6 +1082,114 @@ pub extern "C" fn dv_version() -> *mut c_char {
     write_json(&Envelope::ok(env!("CARGO_PKG_VERSION")))
 }
 
+/// 三端共享的界面规格（尺寸 + 五级字号）。
+///
+/// 各端启动时读一次，别把 300×150 / 16 / 12.5 这类数字抄进各自源码——
+/// 抄一份就多一处会漂移的地方。
+#[no_mangle]
+pub extern "C" fn dv_ui_layout() -> *mut c_char {
+    write_json(&Envelope::ok(crate::layout::Layout::default()))
+}
+
+// —— Plex 网页登录 ——
+//
+// Plex 没有「用户名 + 密码」接口，账号授权只能在 Plex 官方页面完成。这三个
+// 函数把 PIN 流程封在核心：`dv_plex_login_start` 给出浏览器地址，UI 打开它、
+// 然后按 `poll_after_ms` 反复调 `dv_plex_login_poll`，授权成功后一次拿到
+// 账号可见的服务器（地址 + token），直接拼成普通的 Plex 源配置。
+//
+// 设备密钥只在进程内存里，不落盘：进程重启就重新登录一次，不存在「本机残留
+// 密钥被当成已登录」的状态。
+
+/// 进程内唯一的登录会话表。
+fn plex_login() -> &'static crate::sources::plex::login::Login {
+    static LOGIN: std::sync::LazyLock<crate::sources::plex::login::Login> =
+        std::sync::LazyLock::new(Default::default);
+    &LOGIN
+}
+
+/// Plex 登录的错误码是字符串（`SESSION_UNKNOWN` / `RATE_LIMITED`…），而通用
+/// `Envelope::code` 是 i64。这三个接口单独输出，把 code 作为字符串带给界面，
+/// 不改动其它 `dv_*` 调用的既有语义。
+fn plex_reply(result: Result<serde_json::Value, crate::sources::plex::error::ApiError>) -> *mut c_char {
+    let text = match result {
+        Ok(data) => serde_json::json!({"ok": true, "data": data}),
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "error": error.message(),
+            "code": error.code,
+            "retryable": error.is_retryable(),
+        }),
+    };
+    CString::new(text.to_string())
+        .map(|value| value.into_raw())
+        .unwrap_or(ptr::null_mut())
+}
+
+/// 开始登录。参数 `{"deviceName":"DV Player"}`，返回 `{"session":"…","authUrl":"…"}`。
+#[no_mangle]
+pub extern "C" fn dv_plex_login_start(config: *const c_char) -> *mut c_char {
+    guard("dv_plex_login_start", || {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Start {
+            #[serde(default = "default_device_name")]
+            device_name: String,
+        }
+        fn default_device_name() -> String { "DV Player".to_owned() }
+
+        let device = match read_cstr(config) {
+            Some(json) => match serde_json::from_str::<Start>(&json) {
+                Ok(parsed) => parsed.device_name,
+                Err(_) => "".to_owned(),
+            },
+            None => default_device_name(),
+        };
+        plex_reply(plex_login().start(&device).map(|(session, auth_url)| {
+            serde_json::json!({"session":session,"authUrl":auth_url,"pollAfterMs":2000})
+        }))
+    })
+}
+
+/// 轮询一次。返回 `{"phase":"awaiting_user|authorized|expired","servers":[…],"pollAfterMs":N}`。
+#[no_mangle]
+pub extern "C" fn dv_plex_login_poll(session: *const c_char) -> *mut c_char {
+    guard("dv_plex_login_poll", || {
+        let Some(session) = read_cstr(session) else {
+            return plex_reply(Err(crate::sources::plex::error::ApiError::invalid("session")));
+        };
+        plex_reply(plex_login().poll(&session))
+    })
+}
+
+/// 放弃一个登录会话（用户关掉登录窗口时调）。幂等。
+#[no_mangle]
+pub extern "C" fn dv_plex_login_cancel(session: *const c_char) -> *mut c_char {
+    guard("dv_plex_login_cancel", || {
+        if let Some(session) = read_cstr(session) {
+            plex_login().cancel(&session);
+        }
+        write_json(&Envelope::ok(true))
+    })
+}
+
+/// IPTV 单一入口：`op` 是操作名，`payload` 是 JSON。
+///
+/// 为什么不像其它接口那样一操作一个函数：直播有 13 个操作（订阅 CRUD、刷新、
+/// 频道、EPG、测速、播放计划），每个都加一套 C ABI + JNI + 三端绑定会重复四遍。
+/// 这里保持**同一份 `crate::iptv::call` 分发**，三端只包一层薄字符串调用，
+/// 字段与行为自然一致。返回仍是统一的 `{ok,data,error}`。
+#[no_mangle]
+pub extern "C" fn dv_iptv_call(op: *const c_char, payload: *const c_char) -> *mut c_char {
+    guard("dv_iptv_call", || {
+        let Some(op) = read_cstr(op) else {
+            return reply::<()>(Err(MediaError::Other("null op".into())));
+        };
+        let payload = read_cstr(payload).unwrap_or_else(|| "{}".to_owned());
+        reply(crate::iptv::call(&op, &payload).map_err(MediaError::Other))
+    })
+}
+
 // 让编译器检查反序列化辅助没被误删（各端 DTO 不需要，保留占位）。
 #[allow(dead_code)]
 fn _assert_deserialize<T: DeserializeOwned>() {}
@@ -991,5 +1228,44 @@ mod tests {
         });
 
         assert!(blocked, "超过上限的请求不该直接放进去");
+    }
+
+    /// Plex 登录 FFI 往返：这三条接口的错误码是字符串、外壳单独（见 plex_reply），
+    /// 验证三端解码依赖的结构真的能从 C ABI 出来。全部不碰真实网络：
+    /// start 只走参数校验分支（空设备名在发请求前就被拒），poll / cancel 无网络。
+    #[test]
+    fn plex_login_ffi_round_trip() {
+        let read = |text: *mut c_char| -> serde_json::Value {
+            assert!(!text.is_null(), "FFI 必须返回 JSON 而不是空指针");
+            let parsed = unsafe { CStr::from_ptr(text) }.to_str().expect("UTF-8").to_owned();
+            dv_string_free(text);
+            serde_json::from_str(&parsed).expect("返回值必须是合法 JSON")
+        };
+
+        // 空设备名：核心在发起任何请求之前就拒绝。
+        let empty = CString::new("").unwrap();
+        let value = read(dv_plex_login_start(empty.as_ptr()));
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["code"], "INVALID_ARGUMENT");
+        assert_eq!(value["retryable"], false);
+
+        // 轮询不存在的会话：具名错误码 SESSION_UNKNOWN（三端按它结束登录）。
+        let missing = CString::new("plex-missing").unwrap();
+        let value = read(dv_plex_login_poll(missing.as_ptr()));
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["code"], "SESSION_UNKNOWN");
+
+        // cancel 幂等：不存在的会话、连调两次，都是 ok。
+        for _ in 0..2 {
+            let value = read(dv_plex_login_cancel(missing.as_ptr()));
+            assert_eq!(value["ok"], true);
+            assert_eq!(value["data"], true);
+        }
+
+        // 空指针参数走统一外壳，不崩溃。
+        let value = read(dv_plex_login_poll(ptr::null()));
+        assert_eq!(value["ok"], false);
+        let value = read(dv_plex_login_cancel(ptr::null()));
+        assert_eq!(value["ok"], true);
     }
 }

@@ -27,13 +27,39 @@ public partial class SourcesPage : Page
     /// <summary>正在编辑的源；null 表示是新增。</summary>
     private string? _editingId;
 
+    /// <summary>表单的类型：由「添加」弹框选定，编辑时沿用原类型，界面不再提供切换。</summary>
+    private string _formKind = "fnos";
+
+    /// <summary>线路选择器当前对应的源；null 表示没打开。</summary>
+    private string? _linePopupSourceId;
+    /// <summary>最近一次测速结果（自动择优按钮复用）。</summary>
+    private LineProbeReportDto? _lineProbeReport;
+    /// <summary>正在测速的源 id；null 表示没有探测在跑。</summary>
+    private string? _lineProbingId;
+    /// <summary>探测代际：每次打开选择器 / 关闭弹窗都 +1，旧探测回来对不上号就丢弃。</summary>
+    private int _lineProbeGeneration;
+
+    /// <summary>每个源当前线路的显示名（来自核心 `LineInfo.name`）。</summary>
+    private Dictionary<string, string> _lineNames = new(StringComparer.Ordinal);
+    /// <summary>每个源的库统计；没有就整行不显示。</summary>
+    private Dictionary<string, SourceCountsDto> _stats = new(StringComparer.Ordinal);
+    /// <summary>卡片数据的代际：源列表变了之后，旧的后台结果直接丢掉。</summary>
+    private int _cardDataGeneration;
+
+    /// <summary>进行中的 Plex 登录会话；null 表示没在登录。</summary>
+    private string? _plexSession;
+    /// <summary>本轮登录拿到的服务器；选中后回填地址与令牌。</summary>
+    private List<PlexServerDto> _plexServers = new();
+    /// <summary>登录轮询的取消源；关窗口或重新登录时取消。</summary>
+    private CancellationTokenSource? _plexPolling;
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         AppServices.Instance.ConnectionChanged -= OnConnectionChanged;
         AppServices.Instance.ConnectionChanged += OnConnectionChanged;
 
-        FillKinds();
         RefreshSources();
+        _ = RefreshCardDataAsync();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -42,61 +68,24 @@ public partial class SourcesPage : Page
     }
 
     private void OnConnectionChanged(object? sender, EventArgs e) =>
-        Dispatcher.BeginInvoke(RefreshSources);
-
-    /// <summary>类型按钮按核心支持的种类启用；核心没加载时至少保留飞牛。</summary>
-    private void FillKinds()
-    {
-        var kinds = MediaCore.SupportedKinds();
-        if (kinds.Count == 0)
+        Dispatcher.BeginInvoke(() =>
         {
-            kinds = new List<string> { "fnos" };
-        }
+            RefreshSources();
+            _ = RefreshCardDataAsync();
+        });
 
-        KindFnos.IsEnabled = kinds.Contains("fnos");
-        KindEmby.IsEnabled = kinds.Contains("emby");
-        KindJellyfin.IsEnabled = kinds.Contains("jellyfin");
+    /// <summary>表单当前类型。新增由「添加」弹框选定；编辑沿用原类型。</summary>
+    private string SelectedKind() => _formKind;
 
-        // 本地文件夹和文件协议源都走核心的 local 扫描，核心支持 local 就能用。
-        var folder = kinds.Contains("local");
-        KindLocal.IsEnabled = folder;
-        KindSmb.IsEnabled = folder;
-        KindNfs.IsEnabled = folder;
-        KindWebdav.IsEnabled = folder;
-
-        if (KindFnos.IsEnabled)
-        {
-            KindFnos.IsChecked = true;
-        }
-        else if (KindEmby.IsEnabled)
-        {
-            KindEmby.IsChecked = true;
-        }
-        else if (KindJellyfin.IsEnabled)
-        {
-            KindJellyfin.IsChecked = true;
-        }
-    }
-
-    /// <summary>当前选中的类型。</summary>
-    private string SelectedKind() =>
-        KindEmby.IsChecked == true ? "emby"
-        : KindJellyfin.IsChecked == true ? "jellyfin"
-        : KindSmb.IsChecked == true ? "smb"
-        : KindNfs.IsChecked == true ? "nfs"
-        : KindWebdav.IsChecked == true ? "webdav"
-        : KindLocal.IsChecked == true ? "local"
-        : "fnos";
-
+    /// <summary>设置表单类型；保留旧配置里的别名（feiniu / cifs），未知值原样留给表单兜底。</summary>
     private void SelectKind(string kind)
     {
-        KindFnos.IsChecked = kind == "fnos";
-        KindEmby.IsChecked = kind == "emby";
-        KindJellyfin.IsChecked = kind == "jellyfin";
-        KindSmb.IsChecked = kind is "smb" or "cifs";
-        KindNfs.IsChecked = kind == "nfs";
-        KindWebdav.IsChecked = kind == "webdav";
-        KindLocal.IsChecked = kind == "local";
+        _formKind = kind switch
+        {
+            "feiniu" => "fnos",
+            "cifs" => "smb",
+            _ => kind,
+        };
         UpdateKindUi();
     }
 
@@ -107,14 +96,14 @@ public partial class SourcesPage : Page
         "smb" or "cifs" => "SMB",
         "nfs" => "NFS",
         "webdav" => "WebDAV",
+        "fnos" or "feiniu" => "飞牛影视",
         "emby" => "Emby",
         "jellyfin" => "Jellyfin",
+        "plex" => "Plex",
         _ => "服务器",
     };
 
     private const string DefaultBase = "http://192.168.1.10:8005";
-
-    private void OnKindChanged(object sender, RoutedEventArgs e) => UpdateKindUi();
 
     /// <summary>每个类型要的字段不一样：本地要路径，文件协议要地址（加账号），服务器要地址加账号。</summary>
     private void UpdateKindUi()
@@ -129,21 +118,40 @@ public partial class SourcesPage : Page
         var kind = SelectedKind();
         var local = kind == "local";
         // 飞牛影视也要账号密码（原来漏了，加文件协议源时把凭据面板一起藏掉了）。
+        // Plex 例外：它没有账号密码，走官方网页登录，凭据面板换成登录面板。
+        var plex = kind == "plex";
         var needsCredentials =
             kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "smb" or "cifs" or "webdav";
 
         CredentialPanel.Visibility = needsCredentials ? Visibility.Visible : Visibility.Collapsed;
+        if (plex && UserBox is not null && PassBox is not null)
+        {
+            // 凭据面板在 Plex 下是收起的：切过来先把账号密码清掉，
+            // 免得把上一种类型残留的密码当成 Plex 令牌存进源里。
+            UserBox.Text = string.Empty;
+            PassBox.Password = string.Empty;
+        }
+        if (PlexLoginPanel is not null)
+        {
+            PlexLoginPanel.Visibility = plex ? Visibility.Visible : Visibility.Collapsed;
+            if (!plex)
+            {
+                ResetPlexLogin();
+            }
+        }
         Services.Trace.Write($"source form kind={kind} credentials={CredentialPanel.Visibility}");
         // 只有走 HTTP 的服务器才有代理 / 多线路：本地目录、SMB / NFS / WebDAV 是系统挂载。
-        var http = kind is "fnos" or "feiniu" or "emby" or "jellyfin";
+        var http = kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "plex";
         ProxyPanel.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
-        LinePanel.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
-        AddressPanel.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
+        // Plex 的地址与线路由登录后自动带出，不再让用户手填。
+        LinePanel.Visibility = http && !plex ? Visibility.Visible : Visibility.Collapsed;
+        AddressPanel.Visibility = local || plex ? Visibility.Collapsed : Visibility.Visible;
         LocalPathsPanel.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
         if (local)
         {
             EnsureLocalPathRows();
         }
+        BaseLabel.Visibility = plex ? Visibility.Collapsed : Visibility.Visible;
         BaseLabel.Text = kind switch
         {
             "local" => "文件夹 / ISO（可以加多个）",
@@ -161,13 +169,20 @@ public partial class SourcesPage : Page
             "webdav" => "Windows 需要启用「WebClient」服务（默认关闭），服务器要支持 WebDAV。",
             "emby" => "Emby 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。",
             "jellyfin" => "Jellyfin 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。",
+            "plex" => "点「登录 Plex」在官方页面授权，登录后自动列出服务器、地址和线路。",
             _ => "飞牛影视用账号密码登录。",
         };
 
-        UserLabel.Text = kind is "emby" or "jellyfin"
-            ? "用户名（可留空，只用 API Key）"
-            : "用户名";
-        PassLabel.Text = kind is "emby" or "jellyfin" ? "密码 / API Key" : "密码";
+        UserLabel.Text = kind switch
+        {
+            "emby" or "jellyfin" => "用户名（可留空，只用 API Key）",
+            _ => "用户名",
+        };
+        PassLabel.Text = kind switch
+        {
+            "emby" or "jellyfin" => "密码 / API Key",
+            _ => "密码",
+        };
 
         AddTitle.Text = (_editingId is null ? "添加" : "编辑") + TypeNoun(kind);
         AddSubmitButton.Content = _editingId is null ? "添加并连接" : "保存并连接";
@@ -187,10 +202,17 @@ public partial class SourcesPage : Page
             BaseBox.Text = sample;
         }
 
-        // 名称还是默认值（或空）就跟着类型走。
-        if (string.IsNullOrWhiteSpace(NameBox.Text) || IsDefaultName(NameBox.Text))
+        // 名称不再按类型预填：留空 = 用服务器自己的名字（Emby / Jellyfin 从
+        // /System/Info/Public 读）。以前预填「飞牛影视」，切类型时又被 IsDefaultName
+        // 判定成默认值改写成「Emby」，存下来就变成真的叫「Emby」的源，
+        // 之后清空名称也拿不回服务器真名。
+        //
+        // 反向也一样：从飞牛（名字还是默认的「飞牛影视」）改成 Emby，得把这个
+        // 默认名清掉，否则「飞牛影视」会被当成用户取的名字存进 Emby 源里，
+        // 之后既不会重新获取，卡片也一直叫飞牛影视。
+        if (IsDefaultName(NameBox.Text))
         {
-            NameBox.Text = TypeNoun(kind);
+            NameBox.Text = string.Empty;
         }
     }
 
@@ -208,6 +230,7 @@ public partial class SourcesPage : Page
     private static readonly string[] DefaultNames =
     {
         "飞牛影视", "Emby", "Jellyfin", "SMB", "NFS", "WebDAV", "本地文件夹",
+        "本地文件", "服务器",
     };
 
     private static bool IsDefaultName(string text) => DefaultNames.Contains(text);
@@ -244,7 +267,7 @@ public partial class SourcesPage : Page
         }
 
         if (string.IsNullOrWhiteSpace(NameBox.Text) ||
-            NameBox.Text == "飞牛影视" || NameBox.Text == "本地文件")
+            NameBox.Text is "飞牛影视" or "本地文件" or "本地文件夹")
         {
             NameBox.Text = System.IO.Path.GetFileName(
                 picked[0].TrimEnd(System.IO.Path.DirectorySeparatorChar));
@@ -302,13 +325,21 @@ public partial class SourcesPage : Page
             .Where(text => text.Length > 0)
             .ToList();
 
-    /// <summary>加一行备用线路；HTTP 服务器源可以有多条。</summary>
-    private void AddLineRow(string text)
+    /// <summary>加一行备用线路（别名 + 地址）；HTTP 服务器源可以有多条。</summary>
+    private void AddLineRow(string text, string name = "")
     {
         var row = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        var alias = new TextBox
+        {
+            Text = name,
+            Style = (Style)FindResource("Input"),
+            Margin = new Thickness(0, 0, 8, 0),
+            ToolTip = "线路别名；留空用默认名",
+        };
         var box = new TextBox
         {
             Text = text,
@@ -324,8 +355,10 @@ public partial class SourcesPage : Page
         };
         remove.Click += (_, _) => LineList.Children.Remove(row);
 
-        Grid.SetColumn(box, 0);
-        Grid.SetColumn(remove, 1);
+        Grid.SetColumn(alias, 0);
+        Grid.SetColumn(box, 1);
+        Grid.SetColumn(remove, 2);
+        row.Children.Add(alias);
         row.Children.Add(box);
         row.Children.Add(remove);
         LineList.Children.Add(row);
@@ -334,20 +367,49 @@ public partial class SourcesPage : Page
     private void OnAddLineRow(object sender, RoutedEventArgs e) => AddLineRow(string.Empty);
 
     /// <summary>表单里的备用线路：去空、去重，也不重复当前地址。</summary>
-    private List<string> CollectLines()
+    private List<(string Name, string Url)> CollectLineRows()
     {
         var primary = BaseBox.Text.Trim();
-        var lines = new List<string>();
-        foreach (var text in LineList.Children
-                     .OfType<Grid>()
-                     .Select(row => row.Children.OfType<TextBox>().FirstOrDefault()?.Text.Trim() ?? ""))
+        var rows = new List<(string, string)>();
+        foreach (var row in LineList.Children.OfType<Grid>())
         {
-            if (text.Length > 0 && text != primary && !lines.Contains(text))
+            var boxes = row.Children.OfType<TextBox>()
+                .OrderBy(Grid.GetColumn)
+                .ToList();
+            if (boxes.Count < 2)
             {
-                lines.Add(text);
+                continue;
+            }
+            var name = boxes[0].Text.Trim();
+            var url = boxes[1].Text.Trim();
+            if (url.Length > 0 && url != primary && rows.All(item => item.Item2 != url))
+            {
+                rows.Add((name, url));
             }
         }
-        return lines;
+        return rows;
+    }
+
+    private List<string> CollectLines() => CollectLineRows().Select(row => row.Url).ToList();
+
+    /// <summary>线路别名以 URL 为键；空别名不存。</summary>
+    private Dictionary<string, string> CollectLineNames(List<string> lines)
+    {
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        var primary = BaseBox.Text.Trim();
+        var primaryName = MainLineNameBox.Text.Trim();
+        if (primary.Length > 0 && primaryName.Length > 0)
+        {
+            names[primary] = primaryName;
+        }
+        foreach (var (name, url) in CollectLineRows())
+        {
+            if (name.Length > 0 && lines.Contains(url))
+            {
+                names[url] = name;
+            }
+        }
+        return names;
     }
 
     /// <summary>卡片上的一行地址：多目录时显示数量 + 第一个路径；多线路时显示线路数。</summary>
@@ -379,7 +441,7 @@ public partial class SourcesPage : Page
     /// 拖动开始时各卡片槽位（按位置记录，不随重排动画变化）。
     /// 落点按槽位算，卡片滑动时命中的旧位置不会造成来回跳。
     /// </summary>
-    private List<Rect>? _cardSlots;
+    private List<(SourceCard Card, Rect Bounds)>? _cardSlots;
 
     private void OnSourceGridPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
@@ -433,24 +495,22 @@ public partial class SourcesPage : Page
         // 换过去后那一格正好是拖着的这张卡，不会再来回换。
         if (_cardSlots is { Count: > 0 } slots)
         {
-            var nearest = 0;
+            SourceCard? target = null;
             var best = double.MaxValue;
-            for (var i = 0; i < slots.Count; i++)
+            foreach (var (card, bounds) in slots)
             {
-                var bounds = slots[i];
                 var dx = position.X - (bounds.Left + bounds.Width / 2);
                 var dy = position.Y - (bounds.Top + bounds.Height / 2);
                 var distance = dx * dx + dy * dy;
                 if (distance < best)
                 {
                     best = distance;
-                    nearest = i;
+                    target = card;
                 }
             }
 
-            if (nearest >= 0 && nearest < SourceGrid.Items.Count &&
-                SourceGrid.Items[nearest] is SourceCard target &&
-                target.Id != _sourceDragCard.Id)
+            if (target is not null && target.Id != _sourceDragCard.Id &&
+                SameGroup(_sourceDragCard.Id, target.Id))
             {
                 MoveSource(_sourceDragCard.Id, target.Id);
             }
@@ -600,7 +660,7 @@ public partial class SourcesPage : Page
         }
 
         var target = NearestCardAt(e.GetPosition(SourceGrid));
-        if (target is null || target.Id == source.Id)
+        if (target is null || target.Id == source.Id || !SameGroup(source.Id, target.Id))
         {
             return;
         }
@@ -643,19 +703,20 @@ public partial class SourcesPage : Page
         HideDragGhost();
     }
 
-    /// <summary>记录拖动开始时每张卡片的位置，作为固定的落点槽位。</summary>
-    private List<Rect> CaptureCardSlots()
+    /// <summary>记录拖动开始时每张卡片的位置，作为固定的落点槽位（分组标题不算）。</summary>
+    private List<(SourceCard Card, Rect Bounds)> CaptureCardSlots()
     {
-        var slots = new List<Rect>();
+        var slots = new List<(SourceCard, Rect)>();
         for (var i = 0; i < SourceGrid.Items.Count; i++)
         {
-            if (SourceGrid.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement element)
+            if (SourceGrid.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement element ||
+                element.DataContext is not SourceCard card)
             {
                 continue;
             }
 
             var topLeft = element.TranslatePoint(new Point(0, 0), SourceGrid);
-            slots.Add(new Rect(topLeft, new Size(element.ActualWidth, element.ActualHeight)));
+            slots.Add((card, new Rect(topLeft, new Size(element.ActualWidth, element.ActualHeight))));
         }
 
         return slots;
@@ -669,24 +730,21 @@ public partial class SourcesPage : Page
             return null;
         }
 
-        var nearest = -1;
+        SourceCard? nearest = null;
         var best = double.MaxValue;
-        for (var i = 0; i < slots.Count; i++)
+        foreach (var (card, bounds) in slots)
         {
-            var bounds = slots[i];
             var dx = point.X - (bounds.Left + bounds.Width / 2);
             var dy = point.Y - (bounds.Top + bounds.Height / 2);
             var distance = dx * dx + dy * dy;
             if (distance < best)
             {
                 best = distance;
-                nearest = i;
+                nearest = card;
             }
         }
 
-        return nearest >= 0 && nearest < SourceGrid.Items.Count
-            ? SourceGrid.Items[nearest] as SourceCard
-            : null;
+        return nearest;
     }
 
     /// <summary>
@@ -695,22 +753,17 @@ public partial class SourcesPage : Page
     public void RunDragStabilityTest()
     {
         SourceGrid.UpdateLayout();
-        if (SourceGrid.Items.Count < 3 || SourceGrid.Items[0] is not SourceCard drag)
+        var attempt = CaptureCardSlots();
+        if (attempt.Count < 3)
         {
             Services.Trace.Write("drag test card skipped");
             return;
         }
 
         var before = string.Join(" | ", AppServices.Instance.Settings.Sources.Select(x => x.Name));
-        _cardSlots = CaptureCardSlots();
-        if (_cardSlots.Count < 3)
-        {
-            Services.Trace.Write("drag test card no slots");
-            _cardSlots = null;
-            return;
-        }
-
-        var bounds = _cardSlots[2];
+        _cardSlots = attempt;
+        var drag = _cardSlots[0].Card;
+        var bounds = _cardSlots[2].Bounds;
         var point = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
         var first = NearestCardAt(point);
         if (first is not null)
@@ -725,6 +778,16 @@ public partial class SourcesPage : Page
                              $"second={second?.Id} drag={drag.Id} order={after} " +
                              $"stable={second?.Id == drag.Id}");
         _cardSlots = null;
+    }
+
+    /// <summary>分组是按类型分的，跨组拖动没有意义；只允许同组换位。</summary>
+    private static bool SameGroup(string id, string targetId)
+    {
+        var sources = AppServices.Instance.Settings.Sources;
+        var first = sources.FirstOrDefault(s => s.Id == id);
+        var second = sources.FirstOrDefault(s => s.Id == targetId);
+        return first is not null && second is not null &&
+               HttpKinds.Contains(first.Kind) == HttpKinds.Contains(second.Kind);
     }
 
     /// <summary>把 id 挪到 targetId 的位置，顺序写回设置并刷新两侧列表。</summary>
@@ -772,34 +835,20 @@ public partial class SourcesPage : Page
         var sources = services.Settings.Sources;
         var connections = services.Connections;
 
-        SourceGrid.ItemsSource = sources
-            .Select(s =>
-            {
-                var connection = connections.FirstOrDefault(c => c.Id == s.Id);
-                var kind = MediaText.SourceKindLabel(s.Kind);
-
-                // 连接结果四分：没试过 / 正在连 / 连上 / 失败。
-                var (status, brush) = connection is null
-                    ? ("尚未连接", "FaintBrush")
-                    : connection.Connecting
-                        ? ("正在连接…", "FaintBrush")
-                        : connection.Ok
-                            ? (ConnectedStatus(connection), "SuccessBrush")
-                            : ("连接失败：" + (connection.Error ?? "未知错误"), "DangerBrush");
-
-                return new SourceCard
-                {
-                    Id = s.Id,
-                    Name = s.Name,
-                    KindLabel = kind,
-                    IconPath = SourceIcons.Pack(s.Kind),
-                    Base = AddressSummary(s),
-                    LineVisibility = s.AllLines.Count > 1 ? Visibility.Visible : Visibility.Collapsed,
-                    StatusText = status,
-                    StatusBrush = (Brush)Application.Current.Resources[brush]!,
-                };
-            })
-            .ToList();
+        var items = new List<object>();
+        var media = sources.Where(s => HttpKinds.Contains(s.Kind)).ToList();
+        var storage = sources.Where(s => !HttpKinds.Contains(s.Kind)).ToList();
+        if (media.Count > 0)
+        {
+            items.Add(new SourceSection("媒体服务器"));
+            items.AddRange(media.Select(s => MapCard(s, connections)));
+        }
+        if (storage.Count > 0)
+        {
+            items.Add(new SourceSection("本地与网络存储"));
+            items.AddRange(storage.Select(s => MapCard(s, connections)));
+        }
+        SourceGrid.ItemsSource = items;
 
         var ok = connections.Count(c => c.Ok);
         EmptyState.Visibility = sources.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -812,24 +861,165 @@ public partial class SourcesPage : Page
                 : $"{sources.Count} 个服务器 · {ok} 个已连接";
     }
 
-    /// <summary>「已连接 · 09:00 · 延迟 12 ms」。没有时刻 / 延迟就只显示有的那部分。</summary>
-    private static string ConnectedStatus(SourceConnection connection)
+    /// <summary>只有走 HTTP 的服务器有线路；挂载类源的 Base 是路径，不能切。</summary>
+    private static readonly HashSet<string> HttpKinds = new(StringComparer.Ordinal)
     {
-        var parts = new List<string> { "已连接" };
-        if (connection.ConnectedAt is { } at)
+        "fnos", "feiniu", "emby", "jellyfin", "plex",
+    };
+
+    /// <summary>源卡片的一行数据：别名 / 统计 / 在线点 / 失败原因。</summary>
+    private SourceCard MapCard(SourceConfig source, IReadOnlyList<SourceConnection> connections)
+    {
+        var connection = connections.FirstOrDefault(c => c.Id == source.Id);
+        var connected = connection is { Ok: true };
+        var http = HttpKinds.Contains(source.Kind);
+        var hasLines = http && source.AllLines.Count > 1;
+        var lineName = _lineNames.TryGetValue(source.Id, out var name) && name.Length > 0
+            ? name
+            : source.LineNames?.TryGetValue(source.Base, out var custom) == true &&
+              !string.IsNullOrWhiteSpace(custom)
+                ? custom
+                : ShortAddress(source.Base);
+        var subtitle = http ? lineName : AddressSummary(source);
+
+        var countsText = _stats.TryGetValue(source.Id, out var counts) ? counts.DisplayText : null;
+        string? hint = null;
+        if (connection is { Connecting: true })
         {
-            parts.Add(at.ToString("HH:mm"));
+            hint = "正在连接…";
+        }
+        else if (connection is { Ok: false })
+        {
+            hint = "连接失败：" + (connection.Error ?? "未知错误");
         }
 
-        if (connection.LatencyMs is { } latency)
+        return new SourceCard
         {
-            parts.Add(latency < 1 ? "延迟 <1 ms" : $"延迟 {latency} ms");
-        }
-
-        return string.Join(" · ", parts);
+            Id = source.Id,
+            Name = source.Name,
+            IconPath = SourceIcons.Pack(source.Kind),
+            Base = subtitle,
+            BaseTip = http ? source.Base : subtitle,
+            BaseVisibility = hasLines ? Visibility.Collapsed : Visibility.Visible,
+            LineChipVisibility = hasLines ? Visibility.Visible : Visibility.Collapsed,
+            LineChipText = lineName,
+            LineCountText = $"· {source.AllLines.Count} 条",
+            LineTip = "当前线路：" + source.Base,
+            CountsText = countsText ?? "",
+            CountsVisibility = countsText is null ? Visibility.Collapsed : Visibility.Visible,
+            HintText = hint ?? "",
+            HintVisibility = hint is null ? Visibility.Collapsed : Visibility.Visible,
+            DotBrush = (Brush)Application.Current.Resources[connected ? "SuccessBrush" : "FaintBrush"]!,
+            DotTip = connected ? "在线" : "未连接",
+        };
     }
 
-    private void OnAddToggleClick(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 卡片副标题（当前线路别名）和库统计：先读缓存立即显示，再在后台刷新。
+    /// 统计接口拿不到就保持空，不画 0 占位。
+    /// </summary>
+    private async Task RefreshCardDataAsync()
+    {
+        var generation = ++_cardDataGeneration;
+        var services = AppServices.Instance;
+        var sources = services.Settings.Sources.ToList();
+        var connections = services.Connections.ToList();
+        var cacheDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "dvplayer");
+
+        // 缓存和线路别名都是本地计算，先一次性读出来让卡片立刻完整。
+        var cached = await Task.Run(() => sources
+            .Select(source => (source.Id, Result: MediaCore.CachedSourceCounts(source, cacheDir)))
+            .Where(item => item.Result.Ok && item.Result.Data is { IsEmpty: false })
+            .ToDictionary(item => item.Id, item => item.Result.Data!));
+        if (generation != _cardDataGeneration)
+        {
+            return;
+        }
+
+        var names = await Task.Run(() => sources
+            .Where(source => HttpKinds.Contains(source.Kind))
+            .Select(source => (source.Id, Result: MediaCore.InspectLines(source)))
+            .Where(item => item.Result.Ok && item.Result.Data is not null)
+            .ToDictionary(
+                item => item.Id,
+                item => item.Result.Data!.Lines.FirstOrDefault(line => line.Current)?.Name ?? ""));
+        if (generation != _cardDataGeneration)
+        {
+            return;
+        }
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (generation != _cardDataGeneration)
+            {
+                return;
+            }
+            // 只剔除已删除的源；拉取失败（没有缓存）的源保留上次成功值，
+            // 和 macOS / Android 的「按存活 id 过滤 + 增量更新」对齐，
+            // 避免一次统计失败把整行数字抹掉、下次刷新又跳出来。
+            var live = sources.Select(source => source.Id).ToHashSet();
+            foreach (var id in _stats.Keys.Where(id => !live.Contains(id)).ToList())
+            {
+                _stats.Remove(id);
+            }
+            foreach (var (id, counts) in cached)
+            {
+                _stats[id] = counts;
+            }
+            _lineNames = names;
+            RefreshSources();
+        });
+
+        // 一轮建连还没结束就别统计：每连上一个源都会触发这里，等状态落定再拉。
+        if (connections.Any(connection => connection.Connecting))
+        {
+            return;
+        }
+
+        var targets = sources
+            .Where(source => HttpKinds.Contains(source.Kind) &&
+                             connections.FirstOrDefault(c => c.Id == source.Id) is { Ok: true })
+            .ToList();
+        if (targets.Count == 0)
+        {
+            return;
+        }
+
+        var tasks = targets
+            .Select(source => Task.Run(() =>
+                (source.Id, Result: MediaCore.SourceCounts(source, cacheDir))))
+            .ToArray();
+        var results = await Task.WhenAll(tasks);
+        if (generation != _cardDataGeneration)
+        {
+            return;
+        }
+
+        var fresh = results
+            .Where(item => item.Result.Ok && item.Result.Data is { IsEmpty: false })
+            .ToDictionary(item => item.Id, item => item.Result.Data!);
+        if (fresh.Count == 0)
+        {
+            return;
+        }
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (generation != _cardDataGeneration)
+            {
+                return;
+            }
+            foreach (var (id, counts) in fresh)
+            {
+                _stats[id] = counts;
+            }
+            RefreshSources();
+        });
+    }
+
+    /// <summary>工具条的「添加」：先选类型，再展开对应表单；已经展开时当作收起。</summary>
+    private void OnAddPickClick(object sender, RoutedEventArgs e)
     {
         if (AddPanel.Visibility == Visibility.Visible)
         {
@@ -837,9 +1027,57 @@ public partial class SourcesPage : Page
             return;
         }
 
+        if (Window.GetWindow(this) is not MainWindow window)
+        {
+            return;
+        }
+
+        var kind = AddSourceDialog.Pick(window);
+        if (kind is null)
+        {
+            return;
+        }
+
+        // 直播的订阅表单在 IptvPage：那边会先切页，再展开编辑器。
+        if (kind == "iptv")
+        {
+            window.OpenAddIptv();
+            return;
+        }
+
+        ShowAddForm(kind);
+    }
+
+    /// <summary>按弹框选定的类型展开添加表单（切页过来时也走这里）。</summary>
+    public void ShowAddForm(string kind)
+    {
         ResetAddPanel();
+        SelectKind(kind);
+        if (SelectedKind() == "local" && string.IsNullOrWhiteSpace(NameBox.Text))
+        {
+            NameBox.Text = "本地文件夹";
+        }
         AddPanel.Visibility = Visibility.Visible;
+        AnimateFormIn();
         NameBox.Focus();
+    }
+
+    private void OnCancelAddClick(object sender, RoutedEventArgs e) => CloseAddPanel();
+
+    /// <summary>点表单外的遮罩收起；和「取消」同一条路径。</summary>
+    private void OnFormScrimClick(object sender, MouseButtonEventArgs e) => CloseAddPanel();
+
+    /// <summary>表单从类型弹框的位置翻转进来：横向缩放到 1，读起来像翻到背面。</summary>
+    private void AnimateFormIn()
+    {
+        AddPanel.RenderTransformOrigin = new Point(0.5, 0.5);
+        var scale = new ScaleTransform(0.04, 1);
+        AddPanel.RenderTransform = scale;
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty,
+            new DoubleAnimation(0.04, 1, TimeSpan.FromMilliseconds(260))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            });
     }
 
     /// <summary>收起表单并回到「新增」状态。</summary>
@@ -853,19 +1091,300 @@ public partial class SourcesPage : Page
 
     private void ResetAddPanel()
     {
-        AddTitle.Text = "添加服务器";
+        AddTitle.Text = "添加";
         AddSubmitButton.Content = "添加并连接";
         AddStatus.Text = "";
-        NameBox.Text = "飞牛影视";
+        NameBox.Text = string.Empty;
         BaseBox.Text = DefaultBase;
         LocalPathList.Children.Clear();
         AddLocalPathRow(string.Empty);
         LineList.Children.Clear();
+        MainLineNameBox.Text = string.Empty;
         UserBox.Text = string.Empty;
         PassBox.Password = string.Empty;
         ProxyBox.Text = string.Empty;
+        ResetPlexLogin();
+        LoadCollageOptions(null);
         SelectKind("fnos");
     }
+
+    // —— Plex 网页登录 ——
+
+    /// <summary>
+    /// 登录 Plex：向核心要一个 PIN，打开官方页面，然后轮询到授权成功。
+    /// 地址与令牌由核心给出，界面不拼接。
+    /// </summary>
+    private async void OnPlexSignInClick(object sender, RoutedEventArgs e)
+    {
+        if (_plexSession is not null)
+        {
+            // 再点一次就是取消：先让核心丢掉会话，再清界面。
+            ResetPlexLogin();
+            PlexSignInButton.Content = "登录 Plex";
+            SetPlexStatus("已取消登录。");
+            return;
+        }
+
+        PlexSignInButton.IsEnabled = false;
+        // PlexLoginStart 是阻塞 P/Invoke（向 plex.tv 申请 PIN，最长 ~15s）：
+        // 挪到线程池，不能压着 UI 线程，否则整个窗口冻结。
+        var start = await Task.Run(() => MediaCore.PlexLoginStart("DV Player"));
+        PlexSignInButton.IsEnabled = true;
+        if (!start.Ok || start.Data is not { } begun)
+        {
+            SetPlexStatus("无法开始登录：" + (start.Error ?? "未知错误"), error: true);
+            return;
+        }
+
+        _plexSession = begun.Session;
+        PlexSignInButton.Content = "取消登录";
+        SetPlexStatus("已在浏览器打开 Plex 授权页，请在网页上确认后回到这里。");
+
+        // 只打开核心给出的官方地址，不做任何改写或拼接。
+        OpenBrowser(begun.AuthUrl);
+        await PollPlexLoginAsync(begun.Session, Math.Max(begun.PollAfterMs, 1000));
+    }
+
+    /// <summary>按核心给的间隔轮询，直到授权、过期或用户取消。</summary>
+    private async Task PollPlexLoginAsync(string session, int firstDelayMs)
+    {
+        _plexPolling?.Cancel();
+        _plexPolling?.Dispose();
+        _plexPolling = new CancellationTokenSource();
+        var token = _plexPolling.Token;
+
+        var delay = firstDelayMs;
+        while (!token.IsCancellationRequested && _plexSession == session)
+        {
+            try
+            {
+                await Task.Delay(delay, token).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (_plexSession != session)
+            {
+                return;
+            }
+
+            // PlexLoginPoll 是阻塞 P/Invoke（轮询 PIN + 资源发现，最长 ~30s）：
+            // 挪到线程池；续体仍回 UI 上下文（ConfigureAwait(true)），下面的界面更新都在 UI 线程。
+            var poll = await Task.Run(() => MediaCore.PlexLoginPoll(session));
+            if (!poll.Ok || poll.Data is not { } state)
+            {
+                // 一次网络抖动不该让整次登录作废：PIN 有 5 分钟，退避重试。
+                // 只有会话失效 / 需要重新授权才结束（和 mac 的 isFatalForLogin 同一条）。
+                var error = poll.Error ?? "未知错误";
+                if (!IsFatalPlexError(error))
+                {
+                    SetPlexStatus("网络暂时不可用，正在重试…", error: false);
+                    delay = Math.Clamp(delay * 2, 1500, 5000);
+                    continue;
+                }
+
+                SetPlexStatus("登录状态读取失败：" + error, error: true);
+                EndPlexSession();
+                return;
+            }
+
+            if (state.IsAuthorized)
+            {
+                // 授权是在浏览器里点的：把窗口拉回前台，等同于「验证后跳回程序」。
+                Window.GetWindow(this)?.Activate();
+                FillPlexServers(state.Servers);
+                EndPlexSession();
+                return;
+            }
+
+            if (state.IsExpired)
+            {
+                SetPlexStatus("登录已超时，请重新点「登录 Plex」。", error: true);
+                EndPlexSession();
+                return;
+            }
+
+            delay = Math.Clamp(state.PollAfterMs, 1000, 30000);
+        }
+    }
+
+    /// <summary>
+    /// 轮询错误里哪些是致命的：会话失效 / 需要重新授权 / 参数错误。
+    /// 其余（超时、网络、限流、上游 5xx）都继续等，和 mac `isFatalForLogin` 一致。
+    /// </summary>
+    private static bool IsFatalPlexError(string error) =>
+        error.StartsWith("SESSION_UNKNOWN", StringComparison.Ordinal)
+        || error.StartsWith("NEEDS_AUTH", StringComparison.Ordinal)
+        || error.StartsWith("INVALID_ARGUMENT", StringComparison.Ordinal);
+
+    /// <summary>登录成功：填下拉框并选第一台在线服务器。</summary>
+    private void FillPlexServers(List<PlexServerDto> servers)
+    {
+        _plexServers = servers ?? new List<PlexServerDto>();
+        PlexServerBox.Items.Clear();
+        foreach (var server in _plexServers)
+        {
+            var label = server.Name;
+            if (!server.Online)
+            {
+                label += "（离线）";
+            }
+            if (!server.Owned)
+            {
+                label += "（共享）";
+            }
+            // 「名称 · N 条线路」：选之前就能看出这台服务器给了几个可用地址。
+            label += $" · {PlexLines(server).Count} 条线路";
+            PlexServerBox.Items.Add(new ComboBoxItem { Content = label, Tag = server });
+        }
+
+        if (_plexServers.Count == 0)
+        {
+            PlexServerPanel.Visibility = Visibility.Collapsed;
+            SetPlexStatus("登录成功，但这个账号没有可见的 Plex 服务器。", error: true);
+            return;
+        }
+
+        PlexServerPanel.Visibility = Visibility.Visible;
+        var preferred = _plexServers.FindIndex(server => server.Online);
+        PlexServerBox.SelectedIndex = preferred >= 0 ? preferred : 0;
+        SetPlexStatus($"已登录，找到 {_plexServers.Count} 台服务器。");
+    }
+
+    /// <summary>选服务器就把地址、令牌和备用线路写进表单。</summary>
+    private void OnPlexServerChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (PlexServerBox?.SelectedItem is not ComboBoxItem { Tag: PlexServerDto server })
+        {
+            return;
+        }
+
+        BaseBox.Text = server.Base;
+        // 令牌走密码框：保存逻辑不用第二份，界面也不给它单独的输入框。
+        PassBox.Password = server.Token;
+        // 备用线路整排重建：LinePanel 在 Plex 下是收起的，但保存时 CollectLines
+        // 照样会把这里填的行写进源配置，所以一次登录就把全部线路落盘。
+        LineList.Children.Clear();
+        foreach (var line in PlexLines(server))
+        {
+            if (!string.Equals(line, server.Base, StringComparison.OrdinalIgnoreCase))
+            {
+                AddLineRow(line);
+            }
+        }
+    }
+
+    /// <summary>这台服务器的全部地址：主地址在前，备用线路去空去重。</summary>
+    private static List<string> PlexLines(PlexServerDto server)
+    {
+        var lines = new List<string>();
+        if (!string.IsNullOrWhiteSpace(server.Base))
+        {
+            lines.Add(server.Base);
+        }
+        foreach (var line in server.Lines ?? new List<string>())
+        {
+            if (!string.IsNullOrWhiteSpace(line) &&
+                !lines.Contains(line, StringComparer.OrdinalIgnoreCase))
+            {
+                lines.Add(line);
+            }
+        }
+        return lines;
+    }
+
+    private void SetPlexStatus(string message, bool error = false)
+    {
+        if (PlexStatus is null)
+        {
+            return;
+        }
+        PlexStatus.Text = message;
+        PlexStatus.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
+        PlexStatus.Foreground = error
+            ? (Brush)(TryFindResource("DangerBrush") ?? Brushes.OrangeRed)
+            : (Brush)(TryFindResource("MutedBrush") ?? Brushes.Gray);
+    }
+
+    /// <summary>结束当前登录（不动界面上的服务器选择，用户可能还要用）。</summary>
+    private void EndPlexSession()
+    {
+        if (_plexSession is { } session)
+        {
+            // cancel 同为 P/Invoke：核心修复后只是删一条会话表记录、通常瞬回，
+            // 但也不在 UI 线程上冒险——丢给线程池，火忘不管（进程退出时会话随之消失）。
+            _ = Task.Run(() => MediaCore.PlexLoginCancel(session));
+        }
+        _plexPolling?.Cancel();
+        _plexPolling?.Dispose();
+        _plexPolling = null;
+        _plexSession = null;
+        PlexSignInButton.Content = "登录 Plex";
+    }
+
+    /// <summary>彻底复位：取消登录、清服务器列表、清状态行。</summary>
+    private void ResetPlexLogin()
+    {
+        EndPlexSession();
+        _plexServers = new List<PlexServerDto>();
+        if (PlexServerBox is not null)
+        {
+            PlexServerBox.Items.Clear();
+        }
+        if (PlexServerPanel is not null)
+        {
+            PlexServerPanel.Visibility = Visibility.Collapsed;
+        }
+        SetPlexStatus(string.Empty);
+    }
+
+    /// <summary>用系统浏览器打开核心给出的登录页；失败时给提示而不是静默。</summary>
+    private static void OpenBrowser(string url)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url)
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception)
+        {
+            // 打不开浏览器不算致命：页面地址仍可从状态行提示，用户可以手动打开。
+        }
+    }
+
+    private void OnCollageEnabledChanged(object sender, RoutedEventArgs e)
+    {
+        if (LibraryCollageStylePanel is not null)
+            LibraryCollageStylePanel.Visibility = LibraryCollageSwitch.IsChecked == true
+                ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void LoadCollageOptions(string? sourceId)
+    {
+        var options = AppServices.Instance.Settings.CollageFor(sourceId);
+        LibraryCollageSwitch.IsChecked = options.Enabled;
+        var selected = LibraryCollageStyleBox.Items.OfType<ComboBoxItem>()
+            .FirstOrDefault(item => string.Equals(item.Tag as string, options.Style,
+                StringComparison.Ordinal));
+        LibraryCollageStyleBox.SelectedItem = selected ?? LibraryCollageStyleBox.Items[0];
+    }
+
+    private void SaveCollageOptions(AppSettings settings, string sourceId)
+    {
+        settings.LibraryCollages[sourceId] = new LibraryCollageOptions
+        {
+            Enabled = LibraryCollageSwitch.IsChecked == true,
+            Style = (LibraryCollageStyleBox.SelectedItem as ComboBoxItem)?.Tag as string
+                    ?? LibraryCollageOptions.Slice,
+        };
+    }
+
+    /// <summary>截图巡检用：打开「添加服务器」并选中 Plex（只有登录按钮的表单）。</summary>
+    public void ShowPlexAddFormForShot() => ShowAddForm("plex");
 
     /// <summary>截图巡检用：打开第一个源的编辑表单。</summary>
     public void EditFirstSourceForShot()
@@ -896,6 +1415,7 @@ public partial class SourcesPage : Page
 
         _editingId = id;
         AddPanel.Visibility = Visibility.Visible;
+        AnimateFormIn();
         AddTitle.Text = "编辑服务器";
         AddSubmitButton.Content = "保存并连接";
 
@@ -931,14 +1451,19 @@ public partial class SourcesPage : Page
         UserBox.Text = source.Username;
         PassBox.Password = string.Empty;
         ProxyBox.Text = source.Proxy;
+        LoadCollageOptions(id);
 
+        MainLineNameBox.Text = source.LineNames?.TryGetValue(source.Base, out var primaryName) == true
+            ? primaryName
+            : string.Empty;
         foreach (var line in source.Lines?.Where(item => !string.IsNullOrWhiteSpace(item))
                      ?? Enumerable.Empty<string>())
         {
-            AddLineRow(line);
+            var alias = source.LineNames?.TryGetValue(line, out var savedName) == true ? savedName : "";
+            AddLineRow(line, alias);
         }
-        // NFS 没有密码框，别留一句「密码留空」让人找。
-        AddStatus.Text = SelectedKind() == "nfs" ? string.Empty : "密码留空表示不修改。";
+        // NFS 与 Plex 没有密码框，别留一句「密码留空」让人找。
+        AddStatus.Text = SelectedKind() is "nfs" or "plex" ? string.Empty : "密码留空表示不修改。";
 
         NameBox.Focus();
         if (scrollIntoView)
@@ -952,8 +1477,11 @@ public partial class SourcesPage : Page
         await ReconnectAsync("已重新连接全部服务器。");
     }
 
-    /// <summary>卡片上的「线路」按钮：列出这个源的所有地址，点一条就切过去。</summary>
-    private void OnLineClick(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 卡片上的线路胶囊：打开线路选择器。类型 / 协议 / 端口 / 测速都在核心算，
+    /// 这里只把结果排成行；打开时自动测一轮。
+    /// </summary>
+    private async void OnLineClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: string id } button)
         {
@@ -966,18 +1494,316 @@ public partial class SourcesPage : Page
             return;
         }
 
-        var menu = new ContextMenu { PlacementTarget = button };
-        foreach (var line in source.AllLines)
+        _linePopupSourceId = id;
+        _lineProbeReport = null;
+        _lineProbingId = null;
+        _lineProbeGeneration++;
+        LinePopupName.Text = source.Name;
+        LinePopupStatus.Text = "";
+        LineMeasureButton.IsEnabled = true;
+        LineAutoButton.IsEnabled = true;
+        FillLineRows(source, null);
+        LinePopup.PlacementTarget = button;
+        LinePopup.IsOpen = true;
+
+        await ProbeLinesAsync(source);
+    }
+
+    private void OnLinePopupClosed(object? sender, EventArgs e)
+    {
+        _linePopupSourceId = null;
+        _lineProbeReport = null;
+        _lineProbingId = null;
+        // 关闭后在途的探测回来时 generation 对不上，结果直接丢弃。
+        _lineProbeGeneration++;
+    }
+
+    /// <summary>关掉选择器时别把测速结果写到已经换掉的源上。</summary>
+    private SourceConfig? CurrentLineSource()
+    {
+        if (_linePopupSourceId is null)
         {
-            var item = new MenuItem
-            {
-                Header = line == source.Base ? line + "（当前）" : line,
-            };
-            item.Click += (_, _) => _ = SwitchLineAsync(id, line);
-            menu.Items.Add(item);
+            return null;
         }
 
-        menu.IsOpen = true;
+        return AppServices.Instance.Settings.Sources.FirstOrDefault(s => s.Id == _linePopupSourceId);
+    }
+
+    private void FillLineRows(SourceConfig source, LineProbeReportDto? report)
+    {
+        var inspected = MediaCore.InspectLines(source);
+        List<LineInfoDto>? lines;
+        if (report is not null)
+        {
+            lines = report.Lines
+                .Select(line => new LineInfoDto(
+                    line.Url, line.Name, line.Kind, line.KindLabel, line.Scheme,
+                    line.Host, line.Port, line.Address, line.Current))
+                .ToList();
+        }
+        else
+        {
+            lines = inspected.Ok && inspected.Data is not null ? inspected.Data.Lines : null;
+        }
+
+        if (lines is null)
+        {
+            LineItems.ItemsSource = null;
+            LinePopupStatus.Text = inspected.Error ?? "无法读取线路";
+            return;
+        }
+
+        var probed = report is null
+            ? new Dictionary<string, ProbedLineDto>(StringComparer.Ordinal)
+            : report.Lines.ToDictionary(line => line.Url, StringComparer.Ordinal);
+
+        LineItems.ItemsSource = lines.Select(line =>
+        {
+            var latency = probed.TryGetValue(line.Url, out var item) ? item : null;
+            var latencyText = latency is null
+                ? (_lineProbingId is not null ? "检测中…" : "未测速")
+                : latency.LatencyMs is int ms
+                    ? ms < 1 ? "<1 ms" : $"{ms} ms"
+                    : "不可达";
+            var light = ThemeService.IsLight;
+            var latencyBrush = latency is null
+                ? ThemeBrush("FaintBrush")
+                : latency.LatencyTone switch
+                {
+                    "good" => LineGreen,
+                    "slow" => LineRemote(light),
+                    _ => LineDanger(light),
+                };
+            var kindBrush = line.Kind switch
+            {
+                "local" => LineGreen,
+                "relay" => LineAccent,
+                _ => LineRemote(light),
+            };
+
+            return new LineRowView
+            {
+                Url = line.Url,
+                Name = line.Name,
+                KindLabel = line.KindLabel,
+                Detail = string.IsNullOrEmpty(line.Scheme)
+                    ? "地址格式无法解析"
+                    : $"{line.Address} · {line.Scheme}",
+                GlyphGeometry = line.Kind switch
+                {
+                    "local" => HomeGlyph,
+                    "relay" => RelayGlyph,
+                    _ => GlobeGlyph,
+                },
+                KindBrush = kindBrush,
+                KindSoftBrush = SoftBrush(kindBrush),
+                RowBrush = line.Current ? LineSelected(light) : Brushes.Transparent,
+                CheckVisibility = line.Current ? Visibility.Visible : Visibility.Collapsed,
+                EmptyCircleVisibility = line.Current ? Visibility.Collapsed : Visibility.Visible,
+                CircleBrush = LineCircle(light),
+                LatencyText = latencyText,
+                LatencyBrush = latencyBrush,
+            };
+        }).ToList();
+        var overflow = lines.Count > 7 ? Visibility.Visible : Visibility.Collapsed;
+        LineFade.Visibility = overflow;
+        LineScrollHint.Visibility = overflow;
+    }
+
+    private static Brush ThemeBrush(string key) =>
+        Application.Current.Resources[key] as Brush ?? Brushes.Transparent;
+
+    // 线路选择器固定的一套琥珀色，和 mac / Android 相同；不跟 Windows 主题色走。
+    private static readonly Brush LineAccent = Frozen(0xFFB020);
+    private static readonly Brush LineGreen = Frozen(0x4ADE80);
+
+    private static Brush Frozen(uint hex) =>
+        new SolidColorBrush(Color.FromRgb((byte)(hex >> 16), (byte)(hex >> 8), (byte)hex));
+
+    private static Brush LineSelected(bool light) => Frozen(light ? 0xFDF5E7u : 0x392A0Eu);
+    private static Brush LineCircle(bool light) => Frozen(light ? 0xD7DBE2u : 0x3B3B49u);
+    private static Brush LineRemote(bool light) => Frozen(light ? 0x4B5361u : 0xBDBDCBu);
+    private static Brush LineDanger(bool light) => Frozen(light ? 0xC8261Bu : 0xFF6B6Bu);
+
+    /// 三端共用的 14×14 线性图标；坐标和 mac 的 Path、Android 的 Canvas 相同。
+    private static readonly Geometry HomeGlyph = FrozenGeometry(
+        "M2.2,6.4 L7,2 L11.8,6.4 M3.4,5.8 L3.4,11.8 L10.6,11.8 L10.6,5.8");
+    private static readonly Geometry GlobeGlyph = FrozenGeometry(
+        "M2.2,7 A4.8,4.8 0 1 0 11.8,7 A4.8,4.8 0 1 0 2.2,7 " +
+        "M2.2,7 L11.8,7 M7,2.2 C4.2,4.2 4.2,9.8 7,11.8 " +
+        "C9.8,9.8 9.8,4.2 7,2.2");
+    private static readonly Geometry RelayGlyph = FrozenGeometry(
+        "M10.8,3.2 C8.6,1.6 5.5,1.7 3.7,3.4 C1.7,5.3 1.7,8.7 3.7,10.6 " +
+        "C5.6,12.4 8.9,12.4 10.8,10.8 M8.5,1.2 L11.3,2.1 L10.4,4.8");
+
+    private static Geometry FrozenGeometry(string data)
+    {
+        var geometry = Geometry.Parse(data);
+        geometry.Freeze();
+        return geometry;
+    }
+
+    private static Brush SoftBrush(Brush brush)
+    {
+        if (brush is not SolidColorBrush solid)
+        {
+            return Brushes.Transparent;
+        }
+
+        var color = solid.Color;
+        var soft = new SolidColorBrush(Color.FromArgb(31, color.R, color.G, color.B));
+        soft.Freeze();
+        return soft;
+    }
+
+    /// <summary>测速：核心逐条发一次请求，最长约 4 秒。后台线程跑，不卡界面。</summary>
+    private async Task ProbeLinesAsync(SourceConfig source)
+    {
+        // 同一时间只跑一轮探测：重复点击「测速」不再起第二轮。
+        if (_lineProbingId is not null)
+        {
+            return;
+        }
+
+        _lineProbingId = source.Id;
+        var generation = ++_lineProbeGeneration;
+        LinePopupStatus.Text = "测速中…";
+        LineMeasureButton.IsEnabled = false;
+        LineAutoButton.IsEnabled = false;
+        FillLineRows(source, null);
+
+        var result = await Task.Run(() => MediaCore.ProbeLines(source));
+
+        // 回来时弹窗已关 / 已换源 / 又开过新一轮：这一轮结果作废，
+        // 绝不写进别的源的界面（旧实现按「源 id 相同」判断，重开同一源
+        // 时旧结果会盖掉新一轮）。
+        if (_lineProbeGeneration != generation || _linePopupSourceId != source.Id)
+        {
+            return;
+        }
+
+        _lineProbingId = null;
+        LineMeasureButton.IsEnabled = true;
+        LineAutoButton.IsEnabled = true;
+        LinePopupStatus.Text = "";
+        if (!result.Ok || result.Data is null)
+        {
+            LinePopupStatus.Text = "测速失败";
+            return;
+        }
+
+        _lineProbeReport = result.Data;
+        FillLineRows(source, result.Data);
+    }
+
+    /// <summary>截图用：打开第一个多线路源的线路选择器（与点卡片胶囊同一条路径）。</summary>
+    public void ShowLinePickerForShot(bool probe = true)
+    {
+        var source = AppServices.Instance.Settings.Sources
+            .FirstOrDefault(s => s.AllLines.Count > 1);
+        if (source is null)
+        {
+            return;
+        }
+
+        _linePopupSourceId = source.Id;
+        _lineProbeReport = null;
+        _lineProbingId = null;
+        _lineProbeGeneration++;
+        LinePopupName.Text = source.Name;
+        LinePopupStatus.Text = "";
+        LineMeasureButton.IsEnabled = true;
+        LineAutoButton.IsEnabled = true;
+        FillLineRows(source, null);
+        LinePopup.PlacementTarget = this;
+        LinePopup.Placement = System.Windows.Controls.Primitives.PlacementMode.Center;
+        LinePopup.IsOpen = true;
+        if (probe)
+        {
+            _ = ProbeLinesAsync(source);
+        }
+    }
+
+    /// <summary>截图用：把 Popup 的内容单独渲染成 PNG（Popup 是独立窗口）。</summary>
+    public void CaptureLinePickerForShot(string path)
+    {
+        if (LinePopup.Child is FrameworkElement child && child.ActualWidth > 0)
+        {
+            UiCapture.Save(child, path);
+        }
+    }
+
+    public void CloseLinePickerForShot() => LinePopup.IsOpen = false;
+
+    private async void OnLineMeasureClick(object sender, RoutedEventArgs e)
+    {
+        if (CurrentLineSource() is { } source)
+        {
+            await ProbeLinesAsync(source);
+        }
+    }
+
+    private async void OnLineAutoClick(object sender, RoutedEventArgs e)
+    {
+        if (CurrentLineSource() is not { } source)
+        {
+            return;
+        }
+
+        if (_lineProbeReport is null)
+        {
+            await ProbeLinesAsync(source);
+        }
+
+        if (CurrentLineSource() is not { } current)
+        {
+            return;
+        }
+
+        if (_lineProbeReport?.Best is not { } best)
+        {
+            LinePopupStatus.Text = "没有可达的线路";
+            return;
+        }
+
+        if (string.Equals(best, current.Base, StringComparison.Ordinal))
+        {
+            LinePopupStatus.Text = "已是最快线路";
+            return;
+        }
+
+        LinePopup.IsOpen = false;
+        await SwitchLineAsync(current.Id, best);
+    }
+
+    private async void OnLineRowClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string url } || CurrentLineSource() is not { } source)
+        {
+            return;
+        }
+
+        LinePopup.IsOpen = false;
+        if (!string.Equals(url, source.Base, StringComparison.Ordinal))
+        {
+            await SwitchLineAsync(source.Id, url);
+        }
+    }
+
+    /// <summary>卡片胶囊上的短地址：去掉协议，只留 host:port。</summary>
+    private static string ShortAddress(string raw)
+    {
+        var text = raw.Trim();
+        foreach (var prefix in new[] { "https://", "http://" })
+        {
+            if (text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                text = text[prefix.Length..];
+                break;
+            }
+        }
+
+        return text.TrimEnd('/');
     }
 
     /// <summary>手动切换线路：写回设置后重连，下次启动也优先用这条。</summary>
@@ -1018,6 +1844,8 @@ public partial class SourcesPage : Page
 
         NetMount.Release(id);
         settings.Sources.RemoveAll(s => s.Id == id);
+        settings.LibraryCollages.Remove(id);
+        settings.HomeLibraries.Remove(id);
         if (_editingId == id)
         {
             // 编辑的就是这条：不收表单的话，之后点保存会用同一个 id 把它写回来。
@@ -1045,12 +1873,20 @@ public partial class SourcesPage : Page
 
     private async void OnAddClick(object sender, RoutedEventArgs e)
     {
-        var name = string.IsNullOrWhiteSpace(NameBox.Text) ? "飞牛影视" : NameBox.Text.Trim();
+        // 留空 = 让核心用服务器自己的名字（Emby / Jellyfin 读 /System/Info/Public）。
+        // 以前回退成「飞牛影视」，对 Emby 就是错的名字，而且会被当成用户取名，
+        // 之后清空名称也不会再重新获取。
+        var name = NameBox.Text.Trim();
         var baseUri = BaseBox.Text.Trim();
         var proxy = ProxyBox.Text.Trim();
         var user = UserBox.Text.Trim();
         var pass = PassBox.Password;
-        var kind = SelectedKind();
+        // 编辑已有源时类型锁定：沿用原类型；只有新增才采用弹框里选的类型。
+        var settings = AppServices.Instance.Settings;
+        var editing = _editingId is null
+            ? null
+            : settings.Sources.FirstOrDefault(s => s.Id == _editingId);
+        var kind = SourceTypeLock.EffectiveKind(editing?.Kind, SelectedKind());
 
         // 本地文件夹：校验路径，不要账号密码，进度文件放本机配置目录。
         if (kind == "local")
@@ -1074,7 +1910,7 @@ public partial class SourcesPage : Page
             var localSettings = AppServices.Instance.Settings;
             var localConfig = new SourceConfig(
                 _editingId ?? "src-" + Guid.NewGuid().ToString("N")[..8],
-                string.IsNullOrWhiteSpace(NameBox.Text) ? "本地文件" : NameBox.Text.Trim(),
+                string.IsNullOrWhiteSpace(NameBox.Text) ? "本地文件夹" : NameBox.Text.Trim(),
                 "local",
                 paths[0],
                 string.Empty,
@@ -1083,8 +1919,10 @@ public partial class SourcesPage : Page
                 Paths: paths.Count > 1 ? paths : null);
 
             localSettings.Sources.RemoveAll(s => s.Id == localConfig.Id);
+            localSettings.HomeLibraries.Remove(localConfig.Id);
             localSettings.Sources.Add(localConfig);
             localSettings.LastSourceId = localConfig.Id;
+            SaveCollageOptions(localSettings, localConfig.Id);
             localSettings.Save();
 
             AddStatus.Text = "正在扫描…";
@@ -1128,23 +1966,22 @@ public partial class SourcesPage : Page
         }
 
         // Emby / Jellyfin 支持只填 API Key：用户名留空，密码框里放 Key。
-        // 编辑时允许两项都留空（表示沿用原凭据）；NFS 匿名挂载不需要账号。
-        var apiKeyOnly = kind is "emby" or "jellyfin";
+        // Plex 不再手填任何东西：登录后地址与令牌由核心回填，这里只校验登录是否完成。
+        // 编辑时允许留空（表示沿用原凭据）；NFS 匿名挂载不需要账号。
+        var apiKeyOnly = kind is "emby" or "jellyfin" or "plex";
         var anonymous = kind == "nfs";
         var editingExisting = _editingId is not null;
         if (!anonymous && !editingExisting &&
             string.IsNullOrEmpty(user) && (!apiKeyOnly || string.IsNullOrEmpty(pass)))
         {
-            AddStatus.Text = apiKeyOnly
-                ? "请填写用户名，或只填 API Key（密码框）。"
-                : "请填写用户名。";
+            AddStatus.Text = kind switch
+            {
+                "plex" => "请点「登录 Plex」在官方页面完成授权。",
+                "emby" or "jellyfin" => "请填写用户名，或只填 API Key（密码框）。",
+                _ => "请填写用户名。",
+            };
             return;
         }
-
-        var settings = AppServices.Instance.Settings;
-        var editing = _editingId is null
-            ? null
-            : settings.Sources.FirstOrDefault(s => s.Id == _editingId);
 
         // 编辑时密码留空 = 沿用原来的密码。
         var effectivePass = string.IsNullOrEmpty(pass) && editing is not null
@@ -1153,7 +1990,7 @@ public partial class SourcesPage : Page
 
         if (!anonymous && editing is null && string.IsNullOrEmpty(effectivePass))
         {
-            AddStatus.Text = "请填写密码或 API Key。";
+            AddStatus.Text = kind == "plex" ? "请先登录 Plex。" : "请填写密码或 API Key。";
             return;
         }
 
@@ -1163,6 +2000,14 @@ public partial class SourcesPage : Page
             : string.Empty;
         // 备用线路只对 HTTP 服务器源有意义；本地 / 挂载源把地址当路径用。
         var lines = mount || kind == "local" ? new List<string>() : CollectLines();
+        // 别名以 URL 为键：切线路 / 自动换线不会让名字错位。#26 也改这一带时
+        // 从这里往后 rebase，别改动上一行。
+        // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名，别在编辑时丢掉。
+        var lineNames = kind == "plex"
+            ? editing?.LineNames ?? new Dictionary<string, string>()
+            : mount || kind == "local"
+                ? new Dictionary<string, string>()
+                : CollectLineNames(lines);
         var config = new SourceConfig(
             editing?.Id ?? "src-" + Guid.NewGuid().ToString("N")[..8],
             name,
@@ -1172,7 +2017,8 @@ public partial class SourcesPage : Page
             effectivePass,
             dataDir,
             proxy,
-            Lines: lines.Count > 0 ? lines : null);
+            Lines: lines.Count > 0 ? lines : null,
+            LineNames: lineNames.Count > 0 ? lineNames : null);
 
         // 地址可能变了，先卸掉旧的挂载（重连时会按新地址重挂）。
         if (editing is not null)
@@ -1189,11 +2035,14 @@ public partial class SourcesPage : Page
         {
             NetMount.Release(old.Id);
             settings.Sources.Remove(old);
+            settings.LibraryCollages.Remove(old.Id);
+            settings.HomeLibraries.Remove(old.Id);
         }
 
         settings.Sources.RemoveAll(s => s.Id == config.Id);
         settings.Sources.Add(config);
         settings.LastSourceId = config.Id;
+        SaveCollageOptions(settings, config.Id);
         settings.Save();
 
         // 连接可能被慢源拖很久（甚至不返回）：设置已经落盘，先把表单收起来，
@@ -1203,6 +2052,7 @@ public partial class SourcesPage : Page
         PassBox.Password = string.Empty;
         CloseAddPanel();
         _ = ReconnectAsync(null);
+        _ = RefreshCardDataAsync();
         (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
     }
 
@@ -1223,15 +2073,64 @@ public partial class SourcesPage : Page
         return (ok, error);
     }
 
+    /// <summary>线路选择器的一行。</summary>
+    private sealed class LineRowView
+    {
+        public string Url { get; init; } = "";
+        /// <summary>显示名：自定义别名，或核心给的默认名（主线路 / 线路 N）。</summary>
+        public string Name { get; init; } = "";
+        public string KindLabel { get; init; } = "";
+        public string Detail { get; init; } = "";
+        public Geometry? GlyphGeometry { get; init; }
+        public Brush KindBrush { get; init; } = Brushes.Transparent;
+        public Brush KindSoftBrush { get; init; } = Brushes.Transparent;
+        public Brush RowBrush { get; init; } = Brushes.Transparent;
+        public Visibility CheckVisibility { get; init; } = Visibility.Collapsed;
+        public Visibility EmptyCircleVisibility { get; init; } = Visibility.Visible;
+        public Brush CircleBrush { get; init; } = Brushes.Transparent;
+        public string LatencyText { get; init; } = "";
+        public Brush LatencyBrush { get; init; } = Brushes.Transparent;
+    }
+
     private sealed class SourceCard
     {
         public string Id { get; init; } = "";
         public string Name { get; init; } = "";
-        public string KindLabel { get; init; } = "";
         public string IconPath { get; init; } = "";
+        /// <summary>单线路 / 本地源的副标题。</summary>
         public string Base { get; init; } = "";
-        public Visibility LineVisibility { get; init; } = Visibility.Collapsed;
-        public string StatusText { get; init; } = "";
-        public Brush? StatusBrush { get; init; }
+        public string BaseTip { get; init; } = "";
+        /// <summary>单线路时显示纯文本副标题，多线路时换成可点的线路胶囊。</summary>
+        public Visibility BaseVisibility { get; init; } = Visibility.Visible;
+        public Visibility LineChipVisibility { get; init; } = Visibility.Collapsed;
+        public string LineChipText { get; init; } = "";
+        public string LineCountText { get; init; } = "";
+        public string LineTip { get; init; } = "";
+        /// <summary>「电影:N  剧集:N」；没拿到时整行收起。</summary>
+        public string CountsText { get; init; } = "";
+        public Visibility CountsVisibility { get; init; } = Visibility.Collapsed;
+        /// <summary>只在不健康时显示：正在连接 / 失败原因。</summary>
+        public string HintText { get; init; } = "";
+        public Visibility HintVisibility { get; init; } = Visibility.Collapsed;
+        public Brush? DotBrush { get; init; }
+        public string DotTip { get; init; } = "";
+        /// <summary>ItemContainerStyle 用它判断分组标题（通栏）。</summary>
+        public bool IsSection => false;
     }
+}
+
+/// <summary>卡片列表里的分组标题：独占一整行。</summary>
+public sealed record SourceSection(string Title)
+{
+    public bool IsSection => true;
+}
+
+/// <summary>卡片与分组标题共用同一个 ItemsControl；按数据类型选模板。</summary>
+public sealed class SourceItemTemplateSelector : DataTemplateSelector
+{
+    public DataTemplate? CardTemplate { get; set; }
+    public DataTemplate? SectionTemplate { get; set; }
+
+    public override DataTemplate? SelectTemplate(object item, DependencyObject container) =>
+        item is SourceSection ? SectionTemplate : CardTemplate;
 }

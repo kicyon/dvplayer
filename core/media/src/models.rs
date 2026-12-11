@@ -64,6 +64,10 @@ pub struct MediaItem {
     pub progress: f64,
     #[serde(default)]
     pub is_favorite: bool,
+    /// 是否已看完。支持标记的源会给（Emby `UserData.Played` / 飞牛 `watched`），
+    /// 选集卡据此打「已看」标记；源不支持时是 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_watched: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overview: Option<String>,
     /// 服务器给的分辨率标签，如 2160p / 1080p。
@@ -166,6 +170,10 @@ pub struct PlayRecord {
     pub episode_number: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poster_path: Option<String>,
+    /// 同一条记录的横版剧照（继续观看卡用，三端同图源）。
+    /// 桌面端（mac / Windows）与 Android 都按这个字段取图，不再各猜一张。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backdrop_path: Option<String>,
     pub position_seconds: u64,
     pub duration_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]

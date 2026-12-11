@@ -102,8 +102,10 @@ struct DailyDetailPage: View {
         }
         .buttonStyle(.plain)
         .help("返回每日推荐")
-        .padding(.leading, state.immersiveLeading)
-        .padding(.top, 20)
+        // 与 DetailPage 返回钮同款：让到胶囊右边同一行（144 / 264），
+        // top 9 = 胶囊中线 26 − 按钮半径 17。
+        .padding(.leading, state.contentLeadingTop)
+        .padding(.top, 9)
     }
 
     // MARK: - 顶部

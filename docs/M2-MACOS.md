@@ -398,8 +398,9 @@ core.playSource() ──► PlaySource(url, headers, position, duration, 轨道)
 | `DVPLAYER_BUFFERING_HOLD=1` | 出画后强制显示「正在缓冲…」小胶囊 |
 
 日志前缀：`[Play] open / load / loaded / tracks / select / eof / report`、`[PlayTest]`。
-mpv 自己的日志**总是**写在 `NSTemporaryDirectory()/dvplayer-mpv.log`（`.app` 里
-没有终端，出问题先看这个），不需要额外开关。
+mpv 自己的日志**总是**写在 `NSTemporaryDirectory()/dvplayer-mpv-<时间戳>.log`（`.app` 里
+没有终端，出问题先看这个；mpv 启动会截断同名文件，所以按会话命名、只留最近几份），
+不需要额外开关。
 
 ### 4.5 画面比例 / 定时关闭 / 片头片尾 / 音频输出
 

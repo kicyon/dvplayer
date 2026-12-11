@@ -2,6 +2,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace DvPlayer.Services;
 
@@ -27,6 +28,12 @@ public sealed class AppSettings
     public List<SourceConfig> Sources { get; set; } = new();
 
     public string? LastSourceId { get; set; }
+
+    public Dictionary<string, LibraryCollageOptions> LibraryCollages { get; set; } = new();
+
+    public LibraryCollageOptions CollageFor(string? sourceId) =>
+        sourceId is not null && LibraryCollages.TryGetValue(sourceId, out var value) && value is not null
+            ? value : new LibraryCollageOptions();
 
     /// <summary>启动时自动连接所有源。</summary>
     public bool AutoConnect { get; set; } = true;
@@ -68,6 +75,15 @@ public sealed class AppSettings
     /// <summary>剧集快播完时预加载下一集（提前取地址 + 预热连接）。</summary>
     public bool PrefetchNextEpisode { get; set; } = true;
 
+    /// <summary>媒体库随机播放：开了首页库封面卡右下角出随机播放按钮，点一下从库里随机挑一条直接起播。</summary>
+    public bool LibraryShuffle { get; set; }
+
+    /// <summary>
+    /// 每个源首页媒体库的顺序 / 别名 / 隐藏；key = sourceId，数组顺序 = 显示顺序。
+    /// 只存本机偏好，不写回服务器。
+    /// </summary>
+    public Dictionary<string, List<HomeLibraryEntry>> HomeLibraries { get; set; } = new();
+
     /// <summary>播放窗置顶（播放页右上角图钉）：置顶后切到别的 App 也盖在上面。</summary>
     public bool AlwaysOnTop { get; set; }
 
@@ -79,6 +95,12 @@ public sealed class AppSettings
 
     /// <summary>画面比例：fit / fill / stretch / 16:9 / 4:3。</summary>
     public string? VideoAspect { get; set; }
+
+    /// <summary>
+    /// 字幕外观（字体 / 字号 / 粗体 / 透明度 / 描边 / 阴影 / 预设）。
+    /// 新配置写这里；下面四项散字段只用于老配置迁移和旧版本回读。
+    /// </summary>
+    public SubtitleStyle? SubtitleStyle { get; set; }
 
     /// <summary>
     /// 字幕外观：设置页「字幕」或播放页「字幕样式」里调，跨文件保留。
@@ -93,6 +115,25 @@ public sealed class AppSettings
     /// </summary>
     public double SecondarySubtitleRatio { get; set; } = 0.8;
     public double SecondarySubtitlePosition { get; set; } = 90;
+
+    /// <summary>真正生效的字幕样式：新配置用嵌套对象，老配置用散字段补齐。</summary>
+    [JsonIgnore]
+    public SubtitleStyle EffectiveSubtitleStyle
+    {
+        get
+        {
+            var style = SubtitleStyle?.Clone() ?? new DvPlayer.Services.SubtitleStyle();
+            if (SubtitleStyle is null)
+            {
+                style.Size = SubtitleScale;
+                style.Position = SubtitlePosition;
+                style.SecondaryRatio = SecondarySubtitleRatio;
+                style.SecondaryPosition = SecondarySubtitlePosition;
+            }
+
+            return style.Normalized();
+        }
+    }
 
     /// <summary>播放缓冲上限（MB）。默认 512，设置页可选 256 / 512 / 1024 / 2048 / 4096。</summary>
     public int BufferSizeMb { get; set; } = 512;
@@ -118,9 +159,50 @@ public sealed class AppSettings
     /// </summary>
     public string? VideoAdapter { get; set; }
 
+    /// <summary>弹幕设置（开关 / 显示 / 源 / 关键词）。新配置写这里；
+    /// 下面四个散字段只用于老配置迁移和旧版本回读。</summary>
+    public DanmakuSettings? Danmaku { get; set; }
+
     /// <summary>弹幕默认开关。凭据不在这里：打包时写进程序集元数据
     /// （见 Services/DanmakuCredential.cs），用户不用填。</summary>
     public bool? DanmakuEnabled { get; set; }
+
+    /// <summary>
+    /// 弹幕显示区域：占画面高度的百分比（10–100，默认 50 = 半屏）。
+    /// 预设为 100 / 75 / 50 / 25，其它值就是设置页的自定义百分比。
+    /// 旧配置没有这个字段，反序列化时走默认值 50。
+    /// </summary>
+    public int DanmakuAreaPercent { get; set; } = 50;
+
+    /// <summary>
+    /// 弹幕字号：相对基准字号（XML 25 → 50px）的百分比，70–150，默认 100。
+    /// 和显示区域无关：缩小区域只减少可用行数，不再把字缩小。
+    /// </summary>
+    public int DanmakuFontScalePercent { get; set; } = 100;
+
+    /// <summary>
+    /// 弹幕滚动速度：100 = 原来的 9 秒划过一屏；50 更慢（18 秒），200 更快（4.5 秒）。
+    /// 只影响滚动弹幕，顶部 / 底部固定弹幕仍然显示 4 秒。
+    /// </summary>
+    public int DanmakuSpeedPercent { get; set; } = 100;
+
+    /// <summary>真正生效的弹幕设置：新配置用嵌套对象；老配置用散字段补齐。</summary>
+    [JsonIgnore]
+    public DanmakuSettings EffectiveDanmaku
+    {
+        get
+        {
+            if (Danmaku is { } nested) return nested.Normalized();
+            var legacy = new DanmakuSettings
+            {
+                Enabled = DanmakuEnabled ?? false,
+                AreaPercent = DanmakuAreaPercent,
+                FontPercent = DanmakuFontScalePercent,
+                SpeedPercent = DanmakuSpeedPercent,
+            };
+            return legacy.Normalized();
+        }
+    }
 
     /// <summary>Trakt 观看记录同步：播放时自动 scrobble。</summary>
     public bool? TraktEnabled { get; set; }
@@ -192,6 +274,18 @@ public sealed class AppSettings
                 var settings =
                     JsonSerializer.Deserialize<AppSettings>(text, Json) ?? new AppSettings();
                 settings.Unseal();
+                settings.SubtitleStyle = settings.SubtitleStyle?.Normalized();
+                settings.Danmaku = settings.Danmaku?.Normalized();
+                settings.LibraryCollages ??= new();
+                var sourceIds = settings.Sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
+                settings.LibraryCollages = settings.LibraryCollages
+                    .Where(entry => sourceIds.Contains(entry.Key) && entry.Value is not null)
+                    .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
+                // 首页库配置同样兜底：旧版本写进来的 null / 已删除源的残留都清掉。
+                settings.HomeLibraries ??= new();
+                settings.HomeLibraries = settings.HomeLibraries
+                    .Where(entry => sourceIds.Contains(entry.Key) && entry.Value is not null)
+                    .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
                 return settings;
             }
         }
@@ -242,6 +336,22 @@ public sealed class AppSettings
     private AppSettings SealedForStorage()
     {
         var copy = (AppSettings)MemberwiseClone();
+        // 同步散字段：新版写嵌套 subtitleStyle，旧版本仍读这四项，降级时不丢字号位置。
+        var subtitleStyle = EffectiveSubtitleStyle;
+        copy.SubtitleStyle = subtitleStyle;
+        copy.SubtitleScale = subtitleStyle.Size;
+        copy.SubtitlePosition = subtitleStyle.Position;
+        copy.SecondarySubtitleRatio = subtitleStyle.SecondaryRatio;
+        copy.SecondarySubtitlePosition = subtitleStyle.SecondaryPosition;
+        // 弹幕同理：新版写嵌套 danmaku，旧版本仍读这四个散字段。
+        // 自定义源地址常带 token（自建 danmu_api），嵌套对象里的地址
+        // 与其余凭据同口径走 DPAPI，不明文落盘。
+        var danmaku = EffectiveDanmaku;
+        copy.Danmaku = danmaku.SealedUrls(Seal);
+        copy.DanmakuEnabled = danmaku.Enabled;
+        copy.DanmakuAreaPercent = danmaku.AreaPercent;
+        copy.DanmakuFontScalePercent = danmaku.FontPercent;
+        copy.DanmakuSpeedPercent = danmaku.SpeedPercent;
         copy.Sources = (Sources ?? new List<SourceConfig>())
             .Select(source => source with { Password = Seal(source.Password) })
             .ToList();
@@ -268,6 +378,8 @@ public sealed class AppSettings
         TraktRefreshToken = Unseal(TraktRefreshToken);
         TmdbApiKey = Unseal(TmdbApiKey);
         MoviePilotToken = Unseal(MoviePilotToken);
+        // 弹幕自定义源地址同口径：带密封前缀的解开，老配置明文原样保留。
+        Danmaku = Danmaku?.UnsealedUrls(Unseal);
     }
 
     private static string Seal(string? value)

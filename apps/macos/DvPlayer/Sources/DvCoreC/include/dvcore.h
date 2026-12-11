@@ -28,6 +28,7 @@ char *dv_hub_libraries(const DVHub handle);
 
 char *dv_hub_items(const DVHub handle, const char *library_id,
                    int32_t page, int32_t page_size, const char *query);
+char *dv_hub_shuffle_pick(const DVHub handle, const char *library_id);
 char *dv_hub_children(const DVHub handle, const char *parent_id,
                       int32_t page, int32_t page_size, const char *query);
 char *dv_hub_genres(const DVHub handle, const char *scope_id);
@@ -57,6 +58,39 @@ char *dv_hub_favorites(const DVHub handle, int32_t page, int32_t page_size);
 char *dv_hub_image_source(const DVHub handle, const char *path);
 char *dv_hub_image_source_w(const DVHub handle, const char *path, int32_t width);
 char *dv_version(void);
+
+/* 三端共享的界面规格（尺寸 + 五级字号），JSON：
+ * {"ok":true,"data":{"metrics":{...},"type_scale":{...}}}
+ * 各端启动时读一次；别把卡宽 / 字号抄进各自源码。调用方负责 dv_string_free。 */
+char *dv_ui_layout(void);
+
+/* Plex 网页登录：核心持有 PIN 流程，UI 打开 auth_url 后按 poll_after_ms 轮询。
+   start 的 config 是 {"deviceName":"…"}，返回 {"session":"…","authUrl":"…"}；
+   poll 返回 {"phase":"awaiting_user|authorized|expired","servers":[…]}。 */
+char *dv_plex_login_start(const char *config);
+char *dv_plex_login_poll(const char *session);
+char *dv_plex_login_cancel(const char *session);
+
+/* IPTV（直播）统一入口：op 是操作名（list / save / refresh / channels / epg /
+   probe / play / favorite / activate / remove / setGlobalEpg / setDir），
+   payload 是 JSON。返回统一 JSON 外壳，调用方负责 dv_string_free。 */
+char *dv_iptv_call(const char *op, const char *payload);
+
+/* 一个源的全部线路（类型 / 协议 / 主机 / 端口 / 当前线路），config 是
+   SourceConfig 的 JSON。不联网。 */
+char *dv_lines_inspect(const char *config);
+
+/* 逐条测速（TCP 建连），返回 reachable / latencyMs / best。阻塞调用。
+   timeout_ms <= 0 用默认 4000ms。 */
+char *dv_lines_probe(const char *config, int32_t timeout_ms);
+
+/* 库统计（服务器卡片上的「电影:N 剧集:N」）。config 是 SourceConfig 的 JSON，
+   cache_dir 是应用缓存目录（可空 = 不用缓存）。返回 {"movies":N,"series":N}，
+   拿不到的字段省略。`_cached` 只读上次缓存，不联网；`dv_source_counts` 联网
+   刷新并写缓存，max_age_ms > 0 且缓存新鲜时直接回缓存。阻塞调用，界面放后台
+   线程。调用方负责 dv_string_free。 */
+char *dv_source_counts_cached(const char *config, const char *cache_dir);
+char *dv_source_counts(const char *config, const char *cache_dir, int64_t max_age_ms);
 
 /// 注入客户端标识（设备名 / 应用版本），各端启动时调一次；空串用编译期兜底。
 void dv_set_client_info(const char *device, const char *version);

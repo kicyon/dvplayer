@@ -84,6 +84,9 @@ struct PosterCard: View {
 
     let item: MediaItem
     var width: CGFloat
+    /// 是否显示「已看」角标：只有首页每库行与库内 Grid 打开（技术方案 §4.4 / D6）；
+    /// 搜索页 / 观看记录页 / 详情页相关推荐等调用点不传。
+    var showsWatchedBadge: Bool = false
     var onTap: () -> Void
 
     // v3：分辨率角标撤了——海报墙的主角是画面，参数留给详情页。
@@ -114,13 +117,33 @@ struct PosterCard: View {
                             .padding(8)
                     }
                 }
+                .overlay(alignment: .topTrailing) {
+                    // 「已看」角标：样式照抄详情页选集卡（技术方案 §4.4 / §4.6），
+                    // 只在首页每库行与库内 Grid 打开；isWatched 为 nil 一律不显示。
+                    if showsWatchedBadge, item.isWatched == true {
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("已看")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.successOnImage)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Theme.onImageBadgeBg,
+                                    in: RoundedRectangle(cornerRadius: Theme.radiusBadge))
+                        .padding(6)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
+            // 卡片标题一律 14（core TypeScale.card），与 Windows FontSize=14、
+            // Android DvType.CardTitle 同一档，不随字数变化。
             Text(item.title)
-                .font(.system(size: 13.5))
+                .font(.system(size: 14))
                 .foregroundStyle(Theme.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -173,7 +196,9 @@ struct ContinueCard: View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .bottom) {
                 // 画面：点这里进详情。v3：海报居中 + 同源模糊铺底（消灭裁切和灰底）。
-                AmbientArtwork(url: record.posterPath,
+                // 横版剧照优先（继续观看是 16:9 卡，横图不用裁切和模糊垫底）；
+                // 源没给 backdrop 才退回海报。
+                AmbientArtwork(url: record.backdropPath ?? record.posterPath,
                                fallbackText: record.seriesTitle ?? record.title)
                     .frame(width: width, height: imageHeight)
                     .contentShape(Rectangle())
@@ -308,48 +333,157 @@ struct ContinueCard: View {
     }
 }
 
-/// 「我的媒体」卡片：420×220，横向拼 1–3 张海报。
+/// 「我的媒体」卡片：服务器可选择生成海报墙，其余保留原封面。
 struct LibraryCard: View {
+    @EnvironmentObject private var state: AppState
+    @State private var generated: NSImage?
+    @State private var generatedKey: LibraryCoverStore.Key?
+
     let library: MediaLibrary
     let arts: [String?]
+    /// 用户起的显示名；nil = 服务器原名。别名已经清洗过，这里不再过 clean。
+    var displayTitle: String? = nil
+    /// 卡片尺寸；默认是首页一行的 300×150（和「继续观看」卡一致），
+    /// 「我的媒体」整页清单传更小的 280×147。
+    var width: CGFloat = 300
+    var height: CGFloat = 150
+    /// 随机播放按钮（设置开关开了才传）；放在卡片主 Button 外面，不跟它抢点击。
+    var onShuffle: (() -> Void)? = nil
+    /// 正在挑选中：按钮换成转圈指示器，用户知道点上了、也不用再点。
+    var isShuffling: Bool = false
     var onTap: () -> Void
 
-    private var columns: Int { max(1, min(3, arts.count)) }
+    private var collage: LibraryCollageOptions {
+        state.settings.libraryCollages[library.sourceId] ?? LibraryCollageOptions()
+    }
+    /// 调用方传进来的显示名（别名或清洗过的原名）；没传就用服务器原名。
+    private var titleText: String { displayTitle ?? library.title }
+    private var collageKey: LibraryCoverStore.Key? {
+        guard collage.enabled,
+              !state.pendingConnections.contains(library.sourceId),
+              state.connections.contains(where: { $0.id == library.sourceId && $0.ok })
+        else { return nil }
+        // 别名必须进封面生成链路：拼图卡上烙的库名和卡片文字层必须是同一个。
+        let title: String
+        if let displayTitle, !displayTitle.isEmpty {
+            title = displayTitle
+        } else {
+            title = LibraryCoverStore.baseTitle(MediaText.clean(library.title),
+                servers: state.settings.sources.map(\.name))
+        }
+        return LibraryCoverStore.Key(sourceID: library.sourceId, libraryID: library.id,
+            title: title, style: collage.style, connection: state.connectionSerial,
+            refresh: state.homeRefreshSerial)
+    }
+    private var generatedCover: NSImage? {
+        guard collage.enabled, generatedKey == collageKey else { return nil }
+        return generated
+    }
+    /// Plex 关闭「生成海报墙」后的统一回退图（打包在 Contents/Resources）。
+    private static let plexFallback: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "plex-library-fallback",
+                                        withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }()
+    private var plexFallbackCover: NSImage? {
+        guard !collage.enabled,
+              state.settings.sources.first(where: { $0.id == library.sourceId })?.kind == "plex"
+        else { return nil }
+        return Self.plexFallback
+    }
+    private var cover: String? {
+        guard let poster = library.posterPath, !poster.isEmpty else { return nil }
+        return poster
+    }
 
     var body: some View {
-        Button(action: onTap) {
-            ZStack(alignment: .bottomLeading) {
-                HStack(spacing: 0) {
-                    if arts.isEmpty {
-                        Palette.gradient(for: library.id)
-                    } else {
-                        ForEach(Array(arts.enumerated()), id: \.offset) { _, art in
-                            PosterImage(path: art, title: library.title)
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack(alignment: .bottomTrailing) {
+                Button(action: onTap) {
+                    ZStack(alignment: .bottomLeading) {
+                        if let generatedCover {
+                            Image(nsImage: generatedCover).resizable().scaledToFill()
+                        } else if let plexFallbackCover {
+                            Image(nsImage: plexFallbackCover).resizable().scaledToFill()
+                        } else {
+                            HStack(spacing: 0) {
+                                if let cover {
+                                    PosterImage(path: cover, title: titleText)
+                                } else if arts.isEmpty {
+                                    Palette.gradient(for: library.id)
+                                } else {
+                                    ForEach(Array(arts.enumerated()), id: \.offset) { _, art in
+                                        PosterImage(path: art, title: titleText)
+                                    }
+                                }
+                            }
                         }
                     }
+                    // 2:1，首页一行和「继续观看」卡一致（300×150）；合集自己渲的
+                    // 封面也是这个比例，「我的媒体」清单传更小的尺寸。
+                    .frame(width: width, height: height)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(titleText)
+                .help(titleText)
 
-                LinearGradient(colors: [.clear, Color.black.opacity(0.85)],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 96)
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-                    .allowsHitTesting(false)
-
-                Text(library.title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.95))
-                    .lineLimit(1)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 13)
+                if let onShuffle {
+                    Button(action: onShuffle) {
+                        ZStack {
+                            if isShuffling {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(Color.white.opacity(0.95))
+                            }
+                        }
+                        .frame(width: 36, height: 36)
+                        .background(Color.black.opacity(0.55), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isShuffling)
+                    .help(isShuffling ? "正在随机挑选…" : "随机播放")
+                    .padding(12)
+                }
             }
-            .frame(width: 420, height: 220)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .contentShape(Rectangle())
+
+            // 图上不再写字；合集封面自身带标题，没生成合集时在下面补小标题。
+            // opacity 0 也保留高度，生成封面后卡片高度不跳。
+            Text(titleText)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Theme.text)
+                .lineLimit(1)
+                .frame(width: width, alignment: .leading)
+                .opacity(generatedCover == nil ? 1 : 0)
         }
-        .buttonStyle(.plain)
+        .task(id: collageKey) { await loadCollage() }
+    }
+
+    private func loadCollage() async {
+        generated = nil
+        generatedKey = nil
+        guard let key = collageKey, let core = state.core else { return }
+        // Failed requests are not cached. Retry once, then retain the original art.
+        for attempt in 0..<2 {
+            guard !Task.isCancelled, collageKey == key else { return }
+            let image = await LibraryCoverStore.shared.cover(key: key, core: core)
+            guard !Task.isCancelled, collageKey == key else { return }
+            if let image {
+                generatedKey = key
+                generated = image
+                return
+            }
+            if attempt == 0 {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
+            }
+        }
     }
 }
-
 // MARK: - 小零件
 
 struct ProgressBar: View {
@@ -426,6 +560,12 @@ struct HorizontalRow<Item: Identifiable, Content: View>: View {
                 .padding(.vertical, 2)
             }
             .background(RowWheelBridge())
+            .background(RowOffsetBridge { x, _ in
+                // move() 翻页仍以 index 为锚：从真实偏移同步，触控板滚之后
+                // 再点箭头就从当前位置接着翻，端点箭头也按真实位置显隐。
+                let step = max(itemWidth, 1)
+                index = min(max(0, Int((x + step / 2) / step)), max(0, items.count - 1))
+            })
             .overlay {
                 GeometryReader { geo in
                     let perPage = max(1, Int(geo.size.width / max(itemWidth, 1)))
@@ -490,6 +630,9 @@ struct HorizontalRow<Item: Identifiable, Content: View>: View {
 /// 不用系统的 `.switch`：它的开启色跟着系统强调色走。系统强调色设成石墨色时，
 /// 开着的开关也是灰的，看着像禁用；而且和整体的琥珀强调色不一致。
 struct DvSwitchStyle: ToggleStyle {
+    /// 火车开 / 关的轨道色。IPTV 页传固定琥珀，其它页面默认跟主题强调色。
+    var accent: Color = Theme.accent
+
     @Environment(\.controlSize) private var controlSize
     @Environment(\.isEnabled) private var isEnabled
 
@@ -503,7 +646,7 @@ struct DvSwitchStyle: ToggleStyle {
             Spacer(minLength: 12)
             ZStack(alignment: configuration.isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(configuration.isOn ? Theme.accent : Theme.switchTrack)
+                    .fill(configuration.isOn ? accent : Theme.switchTrack)
                     .frame(width: trackWidth, height: trackHeight)
                 // 旋钮一律白色：开关的「头」在彩色轨道上要用白点，
                 // 深色圆点压在琥珀上太硬，和系统的开关观感也对不上。

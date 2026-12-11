@@ -1,52 +1,68 @@
 package com.dvplayer.ui.phone.danmaku
 
 import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.dvplayer.core.DanmakuSettings
+import com.dvplayer.core.DanmakuSettingsCodec
 
 /**
- * 弹幕的本地开关、显示区域与字号。
+ * 弹幕设置的本地存储（设置页与播放页共用）。
  *
- * - [enabled]：进播放页时是否自动加载弹幕（默认关）。
- * - [areaPercent]：弹幕占画面高度的百分比（10–100，默认 50 = 半屏）。
- * - [fontSize]：ASS 脚本字号（18–54，默认 24）；面板按 720p 基准显示 12–36 像素。
- *
- * 和桌面端同一个口径：区域以画面高度百分比表示；改区域 / 字号都只重新排版、
- * 不联网。播放中改设置是即时生效的（[PlaybackSession] 重新生成排版）。
+ * 键名和 [DanmakuSettings] 字段一一对应；读的时候走 [DanmakuSettingsCodec]，
+ * 坏值只回退自己，不会让整份设置读不出来。旧版只有开关 / 区域 / 字号三个键，
+ * `font_size`（脚本字号 18–54）会按 24 = 100% 迁到 `font_percent`。
  */
 class DanmakuPrefs(context: Context) {
 
     private val prefs = context.applicationContext
         .getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    var enabled: Boolean
-        get() = prefs.getBoolean(KEY_ENABLED, DEFAULT_ENABLED)
-        set(value) {
-            prefs.edit().putBoolean(KEY_ENABLED, value).apply()
+    var settings by mutableStateOf(load())
+        private set
+
+    fun update(value: DanmakuSettings) {
+        val normalized = value.normalized()
+        settings = normalized
+        save(normalized)
+    }
+
+    fun update(transform: (DanmakuSettings) -> DanmakuSettings) = update(transform(settings))
+
+    fun reset() = update(DanmakuSettings())
+
+    /**
+     * 监听其它 [DanmakuPrefs] 实例（设置页）写入的改动，返回注销函数。
+     * 播放页会话持有自己的设置副本，总开关 / 换源要即时同步过去。
+     */
+    fun observeChanges(onChange: (DanmakuSettings) -> Unit): () -> Unit {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            onChange(load())
         }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
-    var areaPercent: Int
-        get() = clampArea(prefs.getInt(KEY_AREA, DEFAULT_AREA))
-        set(value) {
-            prefs.edit().putInt(KEY_AREA, clampArea(value)).apply()
+    private fun load(): DanmakuSettings {
+        val values = runCatching { prefs.all }.getOrDefault(emptyMap())
+        return DanmakuSettingsCodec.decode(values)
+    }
+
+    private fun save(value: DanmakuSettings) {
+        val editor = prefs.edit()
+        DanmakuSettingsCodec.encode(value).forEach { (key, item) ->
+            when (item) {
+                is Boolean -> editor.putBoolean(key, item)
+                is String -> editor.putString(key, item)
+                is Number -> editor.putString(key, item.toString())
+                else -> Unit
+            }
         }
+        editor.apply()
+    }
 
-    var fontSize: Int
-        get() = clampFontSize(prefs.getInt(KEY_FONT_SIZE, DEFAULT_FONT_SIZE))
-        set(value) {
-            prefs.edit().putInt(KEY_FONT_SIZE, clampFontSize(value)).apply()
-        }
-
-    companion object {
-        private const val FILE = "dv_danmaku"
-        private const val KEY_ENABLED = "enabled"
-        private const val KEY_AREA = "area_percent"
-        private const val KEY_FONT_SIZE = "font_size"
-
-        const val DEFAULT_ENABLED = false
-        const val DEFAULT_AREA = 50
-        const val DEFAULT_FONT_SIZE = DanmakuAss.DEFAULT_FONT_SIZE
-
-        fun clampArea(value: Int?): Int = (value ?: DEFAULT_AREA).coerceIn(10, 100)
-        fun clampFontSize(value: Int?): Int =
-            (value ?: DEFAULT_FONT_SIZE).coerceIn(DanmakuAss.MIN_FONT_SIZE, DanmakuAss.MAX_FONT_SIZE)
+    private companion object {
+        const val FILE = "dv_danmaku"
     }
 }

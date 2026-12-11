@@ -6,7 +6,8 @@ namespace DvPlayer.Views;
 
 /// <summary>
 /// 快捷选集区间计算。按季分别分段，每段大约 <see cref="PreferredSize"/> 集；
-/// 绝不把多季的集数合在一起算。不足 <see cref="MinEpisodesToSplit"/> 集的季不分段；
+/// 绝不把多季的集数合在一起算（季号 0 表示没分季，整部剧算一段季）。
+/// 不足 <see cref="MinEpisodesToSplit"/> 集的季不分段；
 /// 够长时每季至少切 <see cref="MinSegments"/> 段、最多 <see cref="MaxSegments"/> 段，
 /// 长季不会铺满一屏。
 ///
@@ -32,8 +33,10 @@ internal static class EpisodeRanges
     {
         var ranges = new List<EpisodeRange>();
 
+        // 季号 0（源没给季、没分季）也照样分段：整部剧算一季，
+        // 不然这类剧一行区间都铺不出来（详情页就看不到 1-30 / 31-60）。
         foreach (var group in episodes
-                     .Where(e => e.Season > 0 && e.Episode > 0)
+                     .Where(e => e.Episode > 0)
                      .GroupBy(e => e.Season)
                      .OrderBy(g => g.Key))
         {

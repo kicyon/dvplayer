@@ -28,7 +28,14 @@ public sealed class PlayerSurfaceWindow : Window
         Height = 180;
 
         Content = Host = new MpvHost();
+
+        // 点视频画面时前台可能是这一层（视频窗），浮层播放窗的 PreviewKeyDown
+        // 收不到按键。把原始按键转给播放窗，左右快进 / 空格等快捷键才不会失灵。
+        PreviewKeyDown += (_, e) => KeyEvent?.Invoke(this, e);
     }
 
     public MpvHost Host { get; }
+
+    /// <summary>视频窗收到了键盘按键，交给浮层播放窗按同一套快捷键处理。</summary>
+    public event EventHandler<System.Windows.Input.KeyEventArgs>? KeyEvent;
 }

@@ -2,6 +2,12 @@ import Foundation
 import SwiftUI
 import DvCore
 
+/// 一次「添加」：弹框选完类型后，由对应页面消费并展开表单。
+struct AddSourceRequest: Identifiable {
+    let id = UUID()
+    let kind: String
+}
+
 /// 进程级状态：配置、连接、当前页。正式项目会用依赖注入，这里先保持简单。
 @MainActor
 final class AppState: ObservableObject {
@@ -13,6 +19,7 @@ final class AppState: ObservableObject {
         case daily
         case records
         case search
+        case iptv
         case settings
     }
 
@@ -71,15 +78,23 @@ final class AppState: ObservableObject {
         railOpen ? contentLeading : Theme.pillReservedLeading
     }
 
-    /// 沉浸页（详情 / 推荐详情）正文与返回钮的左缘。
-    ///
-    /// 详情压在首页 / 每日推荐上面时，全局顶栏还在，左上角胶囊属于顶栏，
-    /// 正文从顶栏下面开始——和普通页面一样用 `contentLeading`（40）。
-    /// 从搜索 / 记录直接打开的详情会接管顶栏（`topBarVisible == false`），
-    /// ☰ 胶囊落到页面顶部、正好压在返回钮的位置，得让到 `contentLeadingTop`。
-    var immersiveLeading: CGFloat {
-        detailItemId == nil ? contentLeading : contentLeadingTop
+    /// 任一详情路由是否打开（全局 `detailItemId` / 首页本地 `homeDetailId` /
+    /// 每日推荐本地 `dailyDetailItem`）。外壳据此藏全局顶栏；顶栏显隐认
+    /// 这一个判据，单一事实源。
+    var detailOpen: Bool {
+        detailItemId != nil || homeDetailId != nil || dailyDetailItem != nil
     }
+
+    /// 沉浸页（详情 / 推荐详情）正文与标题的左缘：始终 `contentLeading`
+    /// （收起 40 / 展开 264），满幅不跟胶囊让位。
+    ///
+    /// 2026-12-11 Owner 定稿：详情打开时 ☰ 胶囊不挪位（留在左上），
+    /// 返回钮让到胶囊右边同一行（`contentLeadingTop`，收起 144）——和
+    /// 顶栏源胶囊 / 刷新、其它页首行同一套让位口径；正文不跟着让。
+    ///
+    /// 历史：1e7ba33（12-10）曾把正文和返回钮一起让到 144；方案 A
+    /// （胶囊挪右上 + 返回钮 40）同日看了效果被 Owner 否掉。
+    var immersiveLeading: CGFloat { contentLeading }
 
     /// 首页是不是「全部源」跨源模式。
     var isAllScope: Bool { scope == Self.scopeAll }
@@ -104,22 +119,44 @@ final class AppState: ObservableObject {
 
     @Published var page: Page = AppState.initialPage() {
         // 侧栏换页时收起详情，避免「搜索 → 详情 → 点记录」还停在详情上。
+        // 首页 / 每日推荐的本地详情（homeDetailId / dailyDetailItem）也一起收：
+        // 它们的存储不在页面里，页面销毁不会替它们清，留着会让新页面的
+        // 顶栏一直藏着。
         didSet {
             if page != oldValue {
                 detailItemId = nil
+                homeDetailId = nil
+                dailyDetailItem = nil
             }
         }
     }
 
+    /// 「添加」弹框是否打开。服务器页和直播页的添加入口都走它。
+    @Published var addPickerOpen = false
+
+    /// 弹框选完类型后的待办：对应页面出现时直接展开自己的表单。
+    @Published var addRequest: AddSourceRequest?
+
+    /// 在弹框里选了一个类型：先切到能承载它的页面，再让那个页面打开表单。
+    func requestAdd(kind: String) {
+        let normalized = SourceKindCatalog.normalize(kind)
+        addPickerOpen = false
+        addRequest = AddSourceRequest(kind: normalized)
+        page = normalized == "iptv" ? .iptv : .sources
+    }
+
     init() {
-        let loaded = AppSettings.load()
+        var loaded = AppSettings.load()
         settings = loaded
         var scope = loaded.lastSourceId ?? Self.scopeAll
         if scope != Self.scopeAll, !loaded.sources.contains(where: { $0.id == scope }) {
             scope = Self.scopeAll
         }
         self.scope = scope
-        searchText = loaded.searchKeyword ?? ""
+        // 顶栏搜索框不接上次的词：历史里已经有了，重启别带回来。
+        // 内存里清空；会话内切页续搜照旧（搜索页会现写这个字段）。
+        loaded.searchKeyword = nil
+        searchText = ""
         railOpen = loaded.railPinned
         // 截图巡检：`DVPLAYER_RAIL=0|1` 强制收起 / 展开，别动本机记住的状态。
         switch ProcessInfo.processInfo.environment["DVPLAYER_RAIL"] {
@@ -135,6 +172,7 @@ final class AppState: ObservableObject {
         case "daily": return .daily
         case "records": return .records
         case "search": return .search
+        case "iptv": return .iptv
         case "settings": return .settings
         default: return .sources
         }
@@ -142,6 +180,25 @@ final class AppState: ObservableObject {
 
     /// 从搜索结果 / 记录收藏这类页面打开的详情（nil = 不显示）。
     @Published var detailItemId: String?
+
+    /// 首页（LibrariesPage）里打开的详情（nil = 没开）。
+    ///
+    /// 首页详情叠在页面内部（保住库网格的滚动 / 筛选状态），不走全局
+    /// `detailItemId` 路由；外壳的顶栏显隐靠它判定，首页必须把打开状态
+    /// 记在这里——否则首页进详情时外壳不知情：顶栏该藏没藏，返回钮也不会
+    /// 让到胶囊右边同一行。换页时与 `detailItemId` 一起清空。
+    @Published var homeDetailId: String?
+
+    /// 每日推荐（DailyPage）里打开的资料页条目（nil = 没开）。
+    ///
+    /// 资料页叠在推荐列表上面（保住分栏 / 滚动状态），不走全局
+    /// `detailItemId` 路由；外壳的顶栏显隐靠它判定，页面必须把打开状态
+    /// 记在这里——否则进资料页时外壳不知情：顶栏该藏没藏，返回钮也不会
+    /// 让到胶囊右边同一行。存整个条目而不是 id：
+    /// 资料页要拿它铺首屏、做订阅对象，只存 id 还得回列表反查，
+    /// 列表一刷新就查无此项。换页时与 `detailItemId` / `homeDetailId`
+    /// 一起清空。
+    @Published var dailyDetailItem: DailyItem?
 
     func openDetail(_ itemId: String) {
         detailItemId = itemId
@@ -188,6 +245,29 @@ final class AppState: ObservableObject {
 
     func itemCount(of sourceId: String) -> Int {
         libraries(of: sourceId).count
+    }
+
+    /// 首页媒体库配置改了就 +1：首页据此重建顺序 / 重拉可见库。
+    @Published var homeLibraryRevision = 0
+
+    /// 按当前服务器的库列表归一化后再改：第一次拖动 / 改名时顺带把新库补进配置。
+    func updateHomeLibraries(
+        sourceId: String,
+        libs: [MediaLibrary],
+        _ body: (inout [HomeLibraryEntry]) -> Void
+    ) {
+        var entries = HomeLibraries.normalize(libs: libs,
+                                              entries: settings.homeLibraries[sourceId] ?? [])
+        body(&entries)
+        settings.homeLibraries[sourceId] = HomeLibraries.normalize(libs: libs, entries: entries)
+        homeLibraryRevision &+= 1
+        settings.save()
+    }
+
+    func resetHomeLibraries(sourceId: String) {
+        guard settings.homeLibraries.removeValue(forKey: sourceId) != nil else { return }
+        homeLibraryRevision &+= 1
+        settings.save()
     }
 
     /// 切到某个 scope 的首页：源胶囊、导航栏服务器列表、菜单都走这一条。
@@ -266,6 +346,7 @@ final class AppState: ObservableObject {
         case "daily": page = .daily
         case "records": page = .records
         case "search": page = .search
+        case "iptv": page = .iptv
         case "settings": page = .settings
         case "sources": page = .sources
         default: break
@@ -308,6 +389,11 @@ final class AppState: ObservableObject {
 
     /// 启动时查一次；失败 / 没发布就当作没有更新（不弹错）。
     private func refreshUpdateAvailability() async {
+        // 截图巡检：`DVPLAYER_NO_UPDATE=1` 跳过联网检查，避免更新卡片盖住要截的弹框。
+        if ProcessInfo.processInfo.environment["DVPLAYER_NO_UPDATE"] == "1" {
+            return
+        }
+
         // 截图巡检：`DVPLAYER_FAKE_UPDATE=9.9.9` 直接把侧栏提示点亮，不依赖线上
         // 是否真有新版本（查更新要连 GitHub，截图机经常连不上）。
         if let fake = ProcessInfo.processInfo.environment["DVPLAYER_FAKE_UPDATE"],
@@ -488,6 +574,8 @@ final class AppState: ObservableObject {
                         self.applyConnection(connection)
                         // 多线路源谁先连上就先写回，不用等最慢的那个源。
                         self.adoptActiveLines([connection], attemptedBase: attemptedBase)
+                        // Emby / Jellyfin 登录后会把占位名换成服务器自己的名字。
+                        self.adoptNames([connection])
                     }
                 }
                 for connect in streamed {
@@ -567,7 +655,7 @@ final class AppState: ObservableObject {
             let config = settings.sources[index]
             // 只有 HTTP 服务器源有线路：挂载类源的 `base` 在连接时已经被换成
             // 本地挂载点，绝不能把那个路径写回设置。
-            guard ["fnos", "feiniu", "emby", "jellyfin"].contains(config.kind) else { continue }
+            guard ["fnos", "feiniu", "emby", "jellyfin", "plex"].contains(config.kind) else { continue }
             guard attemptedBase[config.id] == config.base else { continue }
             guard config.allLines.contains(active) else { continue }
             guard config.base != active else { continue }
@@ -580,12 +668,75 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Emby / Jellyfin 没填名称时，核心登录后会从 `/System/Info/Public`
+    /// 读服务器自己的名字，并随连接结果回报。这里把它写回配置：卡片和下次
+    /// 启动都不用再显示「Emby」这个占位名。
+    ///
+    /// 判断口径要和核心的 `has_placeholder_name` 一致，否则「清空名称后拿回
+    /// 服务器真名」这条会失效：核心换成真名了，界面却认为用户取过名而丢弃。
+    private func adoptNames(_ connections: [SourceConnection]) {
+        var changed = false
+        for connection in connections where connection.ok {
+            let name = connection.name.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty,
+                  let index = settings.sources.firstIndex(where: { $0.id == connection.id })
+            else { continue }
+            let config = settings.sources[index]
+            guard config.name != name, Self.isPlaceholderName(config) else { continue }
+            settings.sources[index] = config.withName(name)
+            NSLog("[Source] %@ 名称取到 %@", config.id, name)
+            changed = true
+        }
+        if changed {
+            settings.save()
+        }
+    }
+
+    /// 名字为空、或是产品名 / 表单占位符时，说明用户没真的给它取过名字。
+    private static func isPlaceholderName(_ source: SourceConfig) -> Bool {
+        let name = source.name.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { return true }
+        // 「飞牛影视」是旧默认名：从飞牛类型改成 Emby / Jellyfin 时会被带过来。
+        if name == "服务器" || name == "飞牛影视" { return true }
+        switch source.kind {
+        case "emby": return name.lowercased() == "emby"
+        case "jellyfin": return name.lowercased() == "jellyfin"
+        case "plex": return name.lowercased() == "plex"
+        default: return false
+        }
+    }
+
+    /// 读一个源的线路信息（类型 / 地址 / 当前）；不联网。
+    func inspectLines(_ config: SourceConfig) async -> [LineInfo] {
+        guard let core else { return [] }
+        return (try? await core.inspectLines(config)) ?? []
+    }
+
+    /// 读缓存的库统计（纯本地）；没有缓存返回 nil。
+    func cachedSourceCounts(_ config: SourceConfig) async -> SourceCounts? {
+        guard let core else { return nil }
+        return try? await core.cachedSourceCounts(config, cacheDir: AppSettings.directory.path)
+    }
+
+    /// 刷新库统计（缓存新鲜时核心直接回缓存，不联网）；拿不到返回 nil。
+    func refreshSourceCounts(_ config: SourceConfig, maxAgeMs: Int64 = 600_000) async -> SourceCounts? {
+        guard let core else { return nil }
+        return try? await core.sourceCounts(config, cacheDir: AppSettings.directory.path,
+                                            maxAgeMs: maxAgeMs)
+    }
+
+    /// 逐条测速；失败返回 nil，界面显示「不可达」而不是弹错。
+    func probeLines(_ config: SourceConfig) async -> LineProbeReport? {
+        guard let core else { return nil }
+        return try? await core.probeLines(config)
+    }
+
     /// 手动切换某个源的线路：写回设置后整轮重连（当前播放不受影响）。
     func switchLine(_ id: String, to line: String) async {
         let target = line.trimmingCharacters(in: .whitespaces)
         guard let index = settings.sources.firstIndex(where: { $0.id == id }) else { return }
         let config = settings.sources[index]
-        guard ["fnos", "feiniu", "emby", "jellyfin"].contains(config.kind),
+        guard ["fnos", "feiniu", "emby", "jellyfin", "plex"].contains(config.kind),
               config.allLines.contains(target), config.base != target
         else { return }
         settings.sources[index] = config.withActiveLine(target)
@@ -684,13 +835,16 @@ final class AppState: ObservableObject {
 
     // MARK: - 源管理
 
-    func saveSource(_ incoming: SourceConfig) async {
+    func saveSource(_ incoming: SourceConfig, collage: LibraryCollageOptions? = nil) async {
         var config = incoming
         // 本地 / 文件协议源一定要有 data_dir，否则进度只活在内存里。
         if (config.kind == "local" || MountSources.isMount(config.kind)),
            (config.dataDir ?? "").isEmpty {
             config.dataDir = AppSettings.directory.path
         }
+        let previous = settings.sources.first(where: { $0.id == config.id })
+        let previousCollage = settings.libraryCollages[config.id] ?? LibraryCollageOptions()
+        let appearanceOnly = previous == config && collage.map { $0 != previousCollage } == true
 
         // 地址或协议改了：旧挂载点先卸，connectAll 会按新地址重挂。
         if let old = settings.sources.first(where: { $0.id == config.id }),
@@ -705,16 +859,21 @@ final class AppState: ObservableObject {
         }
 
         settings.lastSourceId = config.id
+        if let collage { settings.libraryCollages[config.id] = collage }
         settings.save()
+        await LibraryCoverStore.shared.invalidate(sourceID: config.id)
 
         // 重连放后台：某个源登录特别慢（或干脆不返回）时，不能让
         // 「保存」按钮一直卡在「保存中…」，也不能把表单关不上。
-        Task { await connectAll() }
+        if !appearanceOnly { Task { await connectAll() } }
     }
 
     func removeSource(_ id: String) async {
         await releaseMount(id)
         settings.sources.removeAll { $0.id == id }
+        settings.libraryCollages[id] = nil
+        settings.homeLibraries.removeValue(forKey: id)
+        await LibraryCoverStore.shared.invalidate(sourceID: id)
         if settings.lastSourceId == id {
             settings.lastSourceId = settings.sources.first?.id
         }

@@ -63,6 +63,9 @@ public partial class SeriesPage : Page
     /// <summary>当前视口 / 续播所在的季与集号，用来同步季选择器和区间高亮。</summary>
     private int _activeSeason;
     private int _activeEpisode;
+
+    /// <summary>点过快捷选集段：高亮跟着点的那段走（季号 0 也是有效季）；没点过跟续播点。</summary>
+    private bool _rangePicked;
     private readonly List<EpisodeRangeChip> _rangeChips = new();
 
     /// <summary>补页和「跳段」共用：同一时间只拉一页，别两边各拉一遍。</summary>
@@ -134,15 +137,50 @@ public partial class SeriesPage : Page
         EpisodeScroller.ScrollChanged += OnEpisodeScroll;
         Loaded += OnLoaded;
         ThemeService.Changed += OnThemeChanged;
-        PageScroll.SizeChanged += (_, _) => UpdateHeroBackdrop();
+        PageScroll.SizeChanged += (_, _) => UpdateBackdropHeight();
         Unloaded += (_, _) => ThemeService.Changed -= OnThemeChanged;
         KeyDown += OnKeyDown;
     }
 
     /// <summary>hero 上现在有没有图（有的话文字用白字，浅色再补黑纱）。</summary>
     private bool _heroOnImage;
+    /// <summary>当前详情图的主色，切主题时按深浅重算氛围 wash 用。</summary>
+    private Color? _ambientColor;
 
-    private void OnThemeChanged() => SetHeroInk(_heroOnImage);
+    private void OnThemeChanged()
+    {
+        SetHeroInk(_heroOnImage);
+        if (_ambientColor is not null)
+        {
+            DetailWash.Background = BuildAmbientWash(_ambientColor.Value);
+        }
+    }
+
+    /// <summary>
+    /// 详情图主色写进整页氛围玻璃：深色压一档、浅色衬暖白，底部不淡到透明
+    /// （和 AmbientTint 的整页 wash 同一原则，别在页底露大块中性黑）。
+    /// </summary>
+    private static Brush BuildAmbientWash(Color c)
+    {
+        // 氛围光是这张图映出的主色，得看得见：只给 0.16 的 wash 在浅色底上
+        // 几乎读不出色相，滚过去就是一片中性灰。顶部给足、底部也留一档，
+        // 整页都有色；正文文字叠在这层之上，浅底深字仍可读。
+        double high = ThemeService.IsLight ? 0.30 : 0.40;
+        double low = ThemeService.IsLight ? 0.22 : 0.30;
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1),
+        };
+        brush.GradientStops.Add(new GradientStop(WithAlpha(c, high), 0));
+        brush.GradientStops.Add(new GradientStop(WithAlpha(c, low), 0.5));
+        brush.GradientStops.Add(new GradientStop(WithAlpha(c, low * 0.85), 1));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Color WithAlpha(Color c, double alpha) =>
+        Color.FromArgb((byte)(Math.Clamp(alpha, 0, 1) * 255), c.R, c.G, c.B);
 
     /// <summary>
     /// 有横版图 / 海报兜底时，hero 上的文字一律白色，压在图上才读得清；
@@ -152,7 +190,7 @@ public partial class SeriesPage : Page
     {
         _heroOnImage = onImage;
         // 压暗层深浅两套都要：HeroScrimBrush 现在只负责把底边淡到页面底色。
-        HeroInkVeil.Visibility = onImage ? Visibility.Visible : Visibility.Collapsed;
+        DetailInkVeil.Visibility = onImage ? Visibility.Visible : Visibility.Collapsed;
 
         if (onImage)
         {
@@ -164,8 +202,12 @@ public partial class SeriesPage : Page
         }
         else
         {
-            BackdropBrush.SetResourceReference(Border.BackgroundProperty, "SurfaceBrush");
-            BackdropBlur.Visibility = Visibility.Collapsed;
+            DetailClear.SetResourceReference(Border.BackgroundProperty, "SurfaceBrush");
+            DetailBlur.Visibility = Visibility.Collapsed;
+            // 没有图就没有同源氛围：整页玻璃层一起收掉，回到纯色底。
+            DetailGlass.Visibility = Visibility.Collapsed;
+            DetailWash.Visibility = Visibility.Collapsed;
+            _ambientColor = null;
             TitleText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
             OriginalTitleText.SetResourceReference(TextBlock.ForegroundProperty, "FaintBrush");
             RatingText.SetResourceReference(TextBlock.ForegroundProperty, "AccentInkBrush");
@@ -259,26 +301,22 @@ public partial class SeriesPage : Page
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        UpdateHeroBackdrop();
+        UpdateBackdropHeight();
         await LoadDetailPageAsync().ConfigureAwait(true);
     }
 
     /// <summary>
-    /// 背景图铺满视口高度（和 macOS 一致）；底边由叠在上面的
-    /// `HeroScrimBrush` 淡到页面底色。窗口大小一变就重算。
+    /// 图片区高度取视口高，不写死像素——不同分辨率 / 缩放下观感一致。
+    /// 布局未完成（高 0）时退回页面高度，避免首帧只有 470。
     /// </summary>
-    private void UpdateHeroBackdrop()
+    private void UpdateBackdropHeight()
     {
-        // ScrollViewer 自己的高度就是视口高度；布局没完成时是 0，
-        // 再退回页面高度，免得到图只有 470。
         var viewport = PageScroll.ActualHeight;
         if (double.IsNaN(viewport) || viewport <= 0)
         {
             viewport = ActualHeight;
         }
-
-        var height = Math.Max(470, viewport);
-        HeroBackdrop.Height = height;
+        DetailBackdrop.Height = double.IsNaN(viewport) || viewport <= 0 ? 470 : viewport;
     }
 
     /// <summary>
@@ -351,13 +389,23 @@ public partial class SeriesPage : Page
         _ = LoadTraktProgressAsync();
 
         clock.Restart();
-        var children = await Task.Run(() => core.Children(_itemId, 1, EpisodePageSize))
-            .ConfigureAwait(true);
-        var kids = children.Ok
-            ? children.Data?.Items ?? new List<MediaItemDto>()
+        // 电影 / 单集 / 视频没有「子项」。Emby 对 Movie 的 ParentId 查询回 404
+        // （「找不到所请求的项目」），以前这个错误被当成「选集读取失败」，
+        // 顺手把播放目标清空，底部报错、播放按钮也跟着禁用了。
+        ApiResult<PagedDto<MediaItemDto>>? children = null;
+        if (!IsLeafKind(_detail?.Kind))
+        {
+            children = await Task.Run(() => core.Children(_itemId, 1, EpisodePageSize))
+                .ConfigureAwait(true);
+        }
+
+        var listed = children.GetValueOrDefault();
+        var hasChildren = children.HasValue;
+        var kids = hasChildren && listed.Ok
+            ? listed.Data?.Items ?? new List<MediaItemDto>()
             : new List<MediaItemDto>();
-        _episodesError = children.Ok ? null : children.Error ?? "未知错误";
-        var childTotal = children.Ok ? children.Data?.Total ?? kids.Count : kids.Count;
+        _episodesError = hasChildren && !listed.Ok ? listed.Error ?? "未知错误" : null;
+        var childTotal = hasChildren && listed.Ok ? listed.Data?.Total ?? kids.Count : kids.Count;
 
         Trace.Write($"detail id={_itemId} ok={detail.Ok} title={_detail?.Title} " +
                     $"backdrop={_detail?.BackdropPath is not null} poster={_detail?.PosterPath is not null} " +
@@ -590,6 +638,7 @@ public partial class SeriesPage : Page
         _episodesParentId = parentId;
         _activeSeason = 0;
         _activeEpisode = 0;
+        _rangePicked = false;
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var query = _crossSeason ? CrossSeasonQuery() : null;
@@ -786,6 +835,7 @@ public partial class SeriesPage : Page
             _resumeSeason = 0;
             _activeSeason = 0;
             _activeEpisode = 0;
+            _rangePicked = false;
             EpisodeSection.Visibility = Visibility.Collapsed;
 
             if (_episodesError is not null)
@@ -891,6 +941,9 @@ public partial class SeriesPage : Page
                 ProgressWidth = Math.Max(0, (TileWidth - 8) * Math.Clamp(item.Progress, 0, 1)),
                 // 看完的集不再画进度条：整条满格看着像一直没看完。
                 ProgressVisibility = item.Progress is > 0.01 and < 0.995
+                    ? Visibility.Visible
+                    : Visibility.Collapsed,
+                WatchedVisibility = item.IsWatched == true
                     ? Visibility.Visible
                     : Visibility.Collapsed,
             };
@@ -1010,8 +1063,20 @@ public partial class SeriesPage : Page
 
     private bool IsActiveRange(int seasonNumber, int from, int to)
     {
-        var season = _activeSeason > 0 ? _activeSeason : _resumeSeason;
-        var episode = _activeSeason > 0 ? _activeEpisode : _resumeEpisode;
+        // 点过段就用点的那段（季号 0 也有效）；没点过跟续播点所在的季。
+        int season;
+        int episode;
+        if (_rangePicked)
+        {
+            season = _activeSeason;
+            episode = _activeEpisode;
+        }
+        else
+        {
+            season = _activeSeason > 0 ? _activeSeason : _resumeSeason;
+            episode = _activeSeason > 0 ? _activeEpisode : _resumeEpisode;
+        }
+
         return season == seasonNumber && episode >= from && episode <= to;
     }
 
@@ -1031,6 +1096,7 @@ public partial class SeriesPage : Page
     {
         _activeSeason = chip.SeasonNumber;
         _activeEpisode = chip.From;
+        _rangePicked = true;
         BuildRangeChips();
 
         var parentId = _episodesParentId;
@@ -1235,16 +1301,27 @@ public partial class SeriesPage : Page
             return;
         }
 
-        BackdropBrush.Background = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
-
-        // 同源模糊层：只多放大一点，把模糊后发虚的边缘推出画面。
-        var blur = new ImageBrush(bitmap)
+        // 图片区按宽度铺满、顶部对齐（AlignmentY=Top）：最上面显示全，
+        // 多出来的高度从底部裁掉。清晰层和模糊层同几何，交叉淡化不错位。
+        DetailClear.Background = new ImageBrush(bitmap)
         {
             Stretch = Stretch.UniformToFill,
-            RelativeTransform = new ScaleTransform(1.08, 1.08, 0.5, 0.5),
+            AlignmentY = AlignmentY.Top,
         };
-        BackdropBlur.Background = blur;
-        BackdropBlur.Visibility = Visibility.Visible;
+
+        DetailBlur.Background = new ImageBrush(bitmap)
+        {
+            Stretch = Stretch.UniformToFill,
+            AlignmentY = AlignmentY.Top,
+        };
+        DetailBlur.Visibility = Visibility.Visible;
+        DetailGlass.Visibility = Visibility.Visible;
+
+        // 主色 wash：采样同一张图，写进页面级资源；不改全局页底。
+        _ambientColor = AmbientTint.Sample(bitmap);
+        DetailWash.Background = _ambientColor is { } c ? BuildAmbientWash(c) : null;
+        DetailWash.Visibility = _ambientColor is null ? Visibility.Collapsed : Visibility.Visible;
+
         SetHeroInk(true);
     }
 
@@ -1434,6 +1511,19 @@ public partial class SeriesPage : Page
             : "重头看";
     }
 
+    /// <summary>
+    /// 播放在顶栏拼「剧名 E01」用的剧名：只有剧集容器才给。
+    /// 电影 / 单集返回 null，否则顶栏会出现「文件夹名 E01」。
+    /// </summary>
+    private string? SeriesTitleForPlayer() =>
+        _detail?.Kind?.ToLowerInvariant() is "series" or "season" or "tv" or "folder"
+            ? MediaText.Clean(_detail?.Title)
+            : null;
+
+    /// <summary>没有「子项」的条目：电影、单集、视频。目录（folder）仍是容器。</summary>
+    private static bool IsLeafKind(string? kind) =>
+        kind?.ToLowerInvariant() is "movie" or "video" or "episode";
+
     /// <summary>已观看 / 收藏的图标状态：亮起 = 已标记。</summary>
     private void UpdateStateButtons()
     {
@@ -1470,8 +1560,39 @@ public partial class SeriesPage : Page
                 string.Join(" · ", new[] { t.Resolution, t.Duration }
                     .Where(part => !string.IsNullOrWhiteSpace(part))),
                 t.PosterPath,
-                MediaText.Clean(t.Title)))
+                MediaText.Clean(t.Title),
+                t.SeasonNumber,
+                t.EpisodeNumber,
+                AbsoluteEpisode(t)))
             .ToList();
+    }
+
+    /// <summary>
+    /// 这一集在整部剧里的第几集。弹弹play 里有些作品是一整部连续编号
+    /// （遮天 196 话），库里却按季拆开：这时不能拿季内集号去搜。
+    /// 各季集数不全（服务器没给）就返回 null，让匹配退回按季。
+    /// </summary>
+    private int? AbsoluteEpisode(EpisodeTile tile)
+    {
+        if (tile.SeasonNumber <= 0 || tile.EpisodeNumber <= 0)
+        {
+            return null;
+        }
+
+        var before = _seasonItems
+            .Where(s => (s.SeasonNumber ?? 0) > 0 && (s.SeasonNumber ?? 0) < tile.SeasonNumber)
+            .ToList();
+        if (before.Count == 0)
+        {
+            return tile.EpisodeNumber;
+        }
+
+        var counts = before
+            .Select(s => s.LocalEpisodeCount ?? s.EpisodeCount)
+            .ToList();
+        return counts.Any(count => count is not > 0)
+            ? null
+            : counts.Sum(count => count!.Value) + tile.EpisodeNumber;
     }
 
     /// <summary>详情页的按钮组：重头看 / 已观看 / 收藏 / 音轨 / 字幕。</summary>
@@ -1869,7 +1990,7 @@ public partial class SeriesPage : Page
 
         var player = await PlayWindow.OpenAsync(
             Window.GetWindow(this), itemId, startSeconds, BuildPlaylist(),
-            MediaText.Clean(_detail?.Title), seriesYear: DetailYear(),
+            SeriesTitleForPlayer(), seriesYear: DetailYear(),
             seriesTmdbId: _detail?.TmdbId,
             seriesImdbId: _detail?.ImdbId).ConfigureAwait(true);
 
@@ -2976,7 +3097,8 @@ public partial class SeriesPage : Page
 
         var card = new Border
         {
-            Background = (Brush)FindResource("SurfaceBrush"),
+            // 半透明压色：让背后的氛围光透上来，不是一块全黑 / 全白。
+            Background = (Brush)FindResource("InfoCardBrush"),
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(18, 16, 18, 16),
             Margin = new Thickness(0, 0, 18, 18),
@@ -2994,8 +3116,8 @@ public partial class SeriesPage : Page
                 onPick();
                 e.Handled = true;
             };
-            card.MouseEnter += (_, _) => card.Background = (Brush)FindResource("SurfaceHoverBrush");
-            card.MouseLeave += (_, _) => card.Background = (Brush)FindResource("SurfaceBrush");
+            card.MouseEnter += (_, _) => card.Background = (Brush)FindResource("InfoCardHoverBrush");
+            card.MouseLeave += (_, _) => card.Background = (Brush)FindResource("InfoCardBrush");
         }
 
         return card;
@@ -3157,5 +3279,7 @@ public partial class SeriesPage : Page
         public double Progress { get; init; }
         public double ProgressWidth { get; init; }
         public Visibility ProgressVisibility { get; init; } = Visibility.Collapsed;
+        /// <summary>已看完的集显示「已看」角标（Emby / 飞牛 透传）。</summary>
+        public Visibility WatchedVisibility { get; init; } = Visibility.Collapsed;
     }
 }

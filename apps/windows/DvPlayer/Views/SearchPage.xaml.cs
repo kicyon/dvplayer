@@ -36,7 +36,7 @@ public partial class SearchPage : Page
         Unloaded += OnUnloaded;
         _reconnectDebounce.Tick += OnReconnectDebounceTick;
 
-        // 上次的查询词：切页 / 重启后回来还在，OnLoaded 会接着搜一次。
+        // 上次的查询词：切页回来还在（重启不带，见 AppServices），OnLoaded 会接着搜一次。
         var saved = AppServices.Instance.Settings.SearchKeyword;
         if (!string.IsNullOrWhiteSpace(saved))
         {

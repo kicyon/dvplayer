@@ -127,7 +127,9 @@ enum Theme {
     // 结构与间距（v3：默认收起的导航 + ☰ 胶囊）。
     /// 展开面板宽度（v3：216 → 224，8pt 网格）。
     static let railExpandedWidth: CGFloat = 224
-    /// 顶栏 / 沉浸页第一行在收起态给导航胶囊让出的左边距。
+    /// 顶栏 / 详情返回钮在收起态给导航胶囊让出的左边距。
+    /// （2026-12-11 Owner 定稿：详情态胶囊不挪位，返回钮让到它右边
+    /// 同一行；正文 / 标题不让，见 `AppState.immersiveLeading`。）
     static let pillReservedLeading: CGFloat = 144
     /// 导航展开 / 收起的 spring（1.28 轻微过冲，推挤有弹性）。
     static let navSpring: Animation = .timingCurve(0.34, 1.28, 0.5, 1, duration: 0.42)

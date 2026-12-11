@@ -6,6 +6,7 @@ import com.dvplayer.core.PlaySource
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.MediaSessionController
 import com.dvplayer.player.PlaybackForegroundService
+import com.dvplayer.data.DvRepoHolder
 import com.dvplayer.data.PlaybackEvents
 import com.dvplayer.ui.phone.player.PlayerPlaybackState
 import kotlinx.coroutines.CoroutineScope
@@ -105,6 +106,10 @@ object PlaybackHolder {
         danmakuTitle: String? = null,
         /** 弹幕匹配：集号；null 表示电影。 */
         danmakuEpisode: Int? = null,
+        /** 弹幕匹配：年份（可选）。 */
+        danmakuYear: Int? = null,
+        /** 播放地址里已知的时长（毫秒）：短视频不自动加载弹幕。 */
+        mediaDurationMs: Long = 0,
     ): PlaybackSession {
         val appContext = context.applicationContext
         val proxyValue = proxy.trim()
@@ -141,15 +146,32 @@ object PlaybackHolder {
             allowSelfSigned = allowSelfSigned,
             danmakuTitle = danmakuTitle,
             danmakuEpisode = danmakuEpisode,
+            danmakuYear = danmakuYear,
+            mediaDurationMs = mediaDurationMs,
         )
         session = created
         closed = false
         currentUrl = source.url
         currentProxy = proxyValue
 
+        // 起播对账（T6-O1）：新会话意味着条目进入播放，按核心当前的已看状态
+        // 重置它的「播放完成」翻转计数。PlaySource 上的进度是核心 play_source
+        // 直读进度文件的新鲜值，本地源据此算出与核心 finished_entry 同口径的
+        // 判定；否则上一轮的计数状态会把「取消已看 / 外部改过进度 → 重看到
+        // ≥95%」的翻转吃掉，首页不重拉（T6 真机回归观察 O1）。复用会话
+        // （同一片回到播放页）不进这里：期间状态若有变化，setWatched / 进度
+        // 保存各自已对账。
+        DvRepoHolder.repo?.notePlaybackStarted(
+            source.itemId, source.positionSeconds, source.durationSeconds,
+        )
+
         // 通知栏 / 锁屏控制 + 前台服务。
         runCatching {
-            val controller = MediaSessionController(appContext, created.engine, source.title)
+            val controller = MediaSessionController(
+                appContext, created.engine, source.title,
+                positionMs = { created.state.value.positionMs },
+                onSeekTo = created::seekTo,
+            )
             mediaSession = controller
             PlaybackForegroundService.start(appContext, controller.notification())
             startTicker(appContext, created, controller)
@@ -243,6 +265,8 @@ object PlaybackHolder {
                 AppContextHolder.get(),
                 old.engine,
                 old.sourceTitle,
+                positionMs = { old.state.value.positionMs },
+                onSeekTo = old::seekTo,
             )
             mediaSession = controller
             PlaybackForegroundService.start(AppContextHolder.get(), controller.notification())

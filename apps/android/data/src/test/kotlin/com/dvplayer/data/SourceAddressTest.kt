@@ -78,6 +78,42 @@ class SourceAddressTest {
     }
 
     @Test
+    fun `非 http 与 https 的协议直接拒掉`() {
+        // 服务器源只走 HTTP(S)：协议胶囊只有这两档，核心线路层（lines.rs）也只认
+        // 这两个协议。ftp:// 之类放过去会原样存成 base、连接时才失败，入口就拦。
+        assertNull(SourceAddress.parse("ftp://192.168.1.10:21"))
+        assertNull(SourceAddress.parse("file:///storage/emulated/0/movies"))
+        // 大小写不区分：协议统一转小写后比对。
+        assertNull(SourceAddress.parse("FTP://192.168.1.10"))
+        assertNull(SourceAddress.parse("Ftp://192.168.1.10"))
+        // 首尾空白不影响判定（parse 先 trim）。
+        assertNull(SourceAddress.parse("  ftp://192.168.1.10  "))
+        // http / https 照常通过，大小写写法也认。
+        assertEquals("http", SourceAddress.parse("http://192.168.1.10")!!.scheme)
+        assertEquals("https", SourceAddress.parse("https://media.example.com:8443")!!.scheme)
+        assertEquals("https", SourceAddress.parse("HTTPS://media.example.com")!!.scheme)
+    }
+
+    @Test
+    fun `校验对非 http 协议给出专门提示`() {
+        assertEquals("只支持 http / https 地址", SourceAddress.validate("ftp://192.168.1.10", ""))
+        assertEquals("只支持 http / https 地址", SourceAddress.validate("FTP://192.168.1.10", "21"))
+        // http / https 整段粘贴不算错（端口另算）。
+        assertNull(SourceAddress.validate("http://192.168.1.10:8096", ""))
+        assertNull(SourceAddress.validate("https://media.example.com", ""))
+    }
+
+    @Test
+    fun `主机栏残留非 http 协议时不拼出怪 URL`() {
+        // parse 拒掉后 compose 不能把整段原文当主机拼成 `https://ftp://…`；
+        // 返回空串，提交侧另有 [SourceAddress.validate] 的报错拦着。
+        assertEquals("", SourceAddress.compose("https", "ftp://192.168.1.10", ""))
+        assertEquals("", SourceAddress.compose("http", "file:///storage/x", "80"))
+        // 正常残留协议（http/https）的收口行为不变。
+        assertEquals("http://192.168.1.10:8096", SourceAddress.compose("https", "http://192.168.1.10:8096", ""))
+    }
+
+    @Test
     fun `三栏拼装`() {
         assertEquals("http://192.168.1.10:8096", SourceAddress.compose("http", "192.168.1.10", "8096"))
         assertEquals("http://192.168.1.10", SourceAddress.compose("http", "192.168.1.10", ""))

@@ -13,8 +13,12 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.Toast
+import org.json.JSONArray
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -26,6 +30,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -34,10 +39,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.SubtitleView
+import com.dvplayer.core.HttpHeader
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaHub
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.MediaInfo
+import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.core.PlaySource
 import com.dvplayer.core.config.SourceStore
 import com.dvplayer.design.DvTheme
@@ -49,6 +58,7 @@ import com.dvplayer.player.TrackKind
 import com.dvplayer.data.AppearancePrefs
 import com.dvplayer.data.DvRepoHolder
 import com.dvplayer.data.PlaybackPrefs
+import com.dvplayer.ui.phone.data.SubtitleStylePrefs
 import com.dvplayer.ui.phone.cast.CastController
 import com.dvplayer.ui.phone.cast.CastSheet
 import com.dvplayer.ui.phone.cast.CastUiState
@@ -58,6 +68,7 @@ import com.dvplayer.ui.phone.player.PlayerErrorScreen
 import com.dvplayer.ui.phone.player.PlayerLoadingScreen
 import com.dvplayer.ui.phone.player.PlayerEpisode
 import com.dvplayer.ui.phone.player.PlayerPanel
+import com.dvplayer.ui.phone.player.PlayerUiModelFactory
 import com.dvplayer.ui.phone.player.PlayerScreen
 import com.dvplayer.ui.phone.player.SkipMarker
 import com.dvplayer.ui.phone.player.SkipMarkerStore
@@ -66,11 +77,12 @@ import com.dvplayer.ui.phone.player.skipMarkerKey
 import com.dvplayer.ui.phone.ui.LocalStillLoader
 import com.dvplayer.ui.phone.ui.runtimeLabel
 import com.dvplayer.ui.phone.player.PlayerUiModel
-import com.dvplayer.ui.phone.player.PlayerUiModelFactory
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -89,6 +101,7 @@ import kotlinx.coroutines.withContext
  * 布局验收参数：`--es mode landscape|portrait|info|menu|audio|subtitle|episodes`
  * 和 `--ez no_hide true`（关掉 3 秒自动淡出）。
  */
+@OptIn(UnstableApi::class)
 class PlaybackActivity : ComponentActivity() {
 
     private companion object {
@@ -156,6 +169,7 @@ class PlaybackActivity : ComponentActivity() {
             "info" -> PlayerPanel.Info
             "audio" -> PlayerPanel.Audio
             "subtitle" -> PlayerPanel.Subtitle
+            "substyle" -> PlayerPanel.SubtitleStyle
             "episodes" -> PlayerPanel.Episodes
             // 验收截图用：直接打开弹幕 / 片头片尾面板。
             "danmaku" -> PlayerPanel.Danmaku
@@ -167,6 +181,10 @@ class PlaybackActivity : ComponentActivity() {
         val noHide = intent.getBooleanExtra("no_hide", false)
         val menuOpen = mode == "menu" || intent.getBooleanExtra("menu", false)
         val itemId = intent.getStringExtra("item")?.takeIf { it.isNotBlank() }
+        // IPTV 直播：直链 + 订阅请求头，不经过媒体库 core。
+        val liveUrl = intent.getStringExtra("live_url")?.takeIf { it.isNotBlank() }
+        val liveTitle = intent.getStringExtra("live_title")?.takeIf { it.isNotBlank() } ?: "直播"
+        val liveProxy = intent.getStringExtra("live_proxy").orEmpty()
 
         setContent {
             // 播放页固定深色，但强调色跟着设置走（进度条、选中 chip 都由调色板取色）。
@@ -175,7 +193,24 @@ class PlaybackActivity : ComponentActivity() {
                 CompositionLocalProvider(
                     LocalStillLoader provides { path -> DvRepoHolder.repo?.bitmap(path) },
                 ) {
-                    if (itemId == null) {
+                    if (liveUrl != null) {
+                        LivePlayback(
+                            url = liveUrl,
+                            title = liveTitle,
+                            headers = liveHeaders(intent.getStringExtra("live_headers")),
+                            proxy = liveProxy,
+                            panel = panel,
+                            menuOpen = menuOpen,
+                            autoHide = !noHide,
+                            onBack = { finish() },
+                            onRotate = ::rotateScreen,
+                            onPip = ::enterPip,
+                        )
+                    } else if (itemId == null) {
+                        // 演示 / 截图：读本地弹幕设置，总开关的文案与面板状态跟真实入口一致。
+                        val demoDanmaku = remember {
+                            com.dvplayer.ui.phone.danmaku.DanmakuPrefs(this@PlaybackActivity)
+                        }
                         PlayerScreen(
                             model = when (demo) {
                                 "episode" -> PlayerDemo.episode
@@ -184,6 +219,7 @@ class PlaybackActivity : ComponentActivity() {
                             },
                             onBack = { finish() },
                             onRotate = ::rotateScreen,
+                            danmakuSettings = demoDanmaku.settings,
                             initialPanel = panel,
                             initialMenuOpen = menuOpen,
                             autoHide = !noHide,
@@ -268,6 +304,32 @@ class PlaybackActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
         if (inPip) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // API 31+ 由 auto-enter 接管：这里不能再调 enterPictureInPictureMode，
+            // 系统会以 "Skip client enterPictureInPictureMode request while pausing,
+            // auto-enter-pip is enabled" 拒绝并返回 false。
+            syncAutoEnterPip()
+            return
+        }
+        // API 26–30：没有 auto-enter，必须在 onUserLeaveHint 里手动进。
+        val ok = runCatching { enterPictureInPictureMode(pipParams(auto = false)) }.getOrDefault(false)
+        android.util.Log.i(TAG, "进入 PiP -> $ok（比例 ${"%.3f".format(videoAspect)}）")
+    }
+
+    /** API 31+ 的 auto-enter：媒体就绪才注册，加载中/出错时撤销，避免黑屏小窗。 */
+    private fun syncAutoEnterPip() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val ok = runCatching {
+            setPictureInPictureParams(pipParams(auto = playbackReady && !inPip))
+        }.isSuccess
+        android.util.Log.i(
+            TAG,
+            "PiP auto-enter=${playbackReady && !inPip} 已提交 -> $ok（比例 ${"%.3f".format(videoAspect)}）",
+        )
+    }
+
+    /** PiP 参数：按真实视频比例取常见宽高比。 */
+    private fun pipParams(auto: Boolean): PictureInPictureParams {
         val aspect = videoAspect.takeIf { it > 0.1f && it < 10f } ?: (16f / 9f)
         // 用 16:9 / 4:3 / 9:16 这类常见比例近似，避免 Rational 化简出 1:1。
         val (num, den) = when {
@@ -279,17 +341,11 @@ class PlaybackActivity : ComponentActivity() {
             aspect >= 0.7f -> 3 to 4
             else -> 9 to 16                 // 竖屏短剧
         }
-        val builder = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(num, den))
+        val builder = PictureInPictureParams.Builder().setAspectRatio(Rational(num, den))
         // setAutoEnterEnabled 是 API 31 才有的（Android 12）。minSdk 26 上直接调
         // 会 NoSuchMethodError，所以必须按版本判断。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // 播放页是主动作，切 PiP 时不用系统弹说明。
-            builder.setAutoEnterEnabled(true)
-        }
-        val params = builder.build()
-        val ok = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
-        android.util.Log.i(TAG, "进入 PiP -> $ok（比例 ${"%.3f".format(aspect)}）")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setAutoEnterEnabled(auto)
+        return builder.build()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -340,6 +396,77 @@ class PlaybackActivity : ComponentActivity() {
         if (hasFocus) applySystemBars(hide = true)
     }
 
+    /** IPTV 直播：把直链和请求头交给同一个播放页，不读媒体库。 */
+    @Composable
+    private fun LivePlayback(
+        url: String,
+        title: String,
+        headers: List<HttpHeader>,
+        proxy: String,
+        panel: PlayerPanel,
+        menuOpen: Boolean,
+        autoHide: Boolean,
+        onBack: () -> Unit,
+        onRotate: () -> Unit,
+        onPip: () -> Unit,
+    ) {
+        val play = remember(url, headers) {
+            PlaySource(
+                itemId = "live:$url",
+                title = title,
+                url = url,
+                headers = headers,
+                isDirect = true,
+            )
+        }
+        val model = remember(url, title) {
+            PlayerUiModelFactory.from(
+                detail = null,
+                play = play,
+                info = null,
+                sourceName = "直播",
+                sourceKind = "iptv",
+                engine = "mpv",
+            )
+        }
+        RealPlayerScreen(
+            model = model,
+            play = play,
+            engineId = EngineId.MPV,
+            dvProfile = null,
+            proxy = proxy,
+            allowSelfSigned = true,
+            mediaInfo = null,
+            markerKey = "live:$url",
+            danmakuTitle = null,
+            danmakuEpisode = null,
+            danmakuYear = null,
+            panel = panel,
+            menuOpen = menuOpen,
+            autoHide = autoHide,
+            onBack = onBack,
+            onRotate = onRotate,
+            onPip = onPip,
+            onPlayEpisode = {},
+        )
+    }
+
+    /** 直播请求头：`[{name,value}]`；解析失败就当没有。 */
+    private fun liveHeaders(raw: String?): List<HttpHeader> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { index ->
+                val item = array.optJSONObject(index) ?: return@mapNotNull null
+                val name = item.optString("name")
+                val value = item.optString("value")
+                if (name.isBlank()) null else HttpHeader(name, value)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     // —— 真实条目 ——
 
     private sealed interface Load {
@@ -367,6 +494,8 @@ class PlaybackActivity : ComponentActivity() {
             val danmakuTitle: String?,
             /** 弹幕匹配的集号；null 表示电影。 */
             val danmakuEpisode: Int?,
+            /** 年份（有就带上，匹配时优先同年）。 */
+            val danmakuYear: Int?,
         ) : Load
 
         data class Failed(val message: String) : Load
@@ -401,6 +530,7 @@ class PlaybackActivity : ComponentActivity() {
                 markerKey = current.markerKey,
                 danmakuTitle = current.danmakuTitle,
                 danmakuEpisode = current.danmakuEpisode,
+                danmakuYear = current.danmakuYear,
                 panel = panel,
                 menuOpen = menuOpen,
                 autoHide = autoHide,
@@ -435,6 +565,7 @@ class PlaybackActivity : ComponentActivity() {
         markerKey: String,
         danmakuTitle: String?,
         danmakuEpisode: Int?,
+        danmakuYear: Int?,
         panel: PlayerPanel,
         menuOpen: Boolean,
         autoHide: Boolean,
@@ -513,7 +644,19 @@ class PlaybackActivity : ComponentActivity() {
                 allowSelfSigned = allowSelfSigned,
                 danmakuTitle = danmakuTitle,
                 danmakuEpisode = danmakuEpisode,
+                danmakuYear = danmakuYear,
+                mediaDurationMs = model.durationMs,
             )
+        }
+
+        // 字幕外观：设置页和播放页「字幕 → 样式」共用这一份；改完立即推给内核。
+        val subtitleStylePrefs = remember { SubtitleStylePrefs(context) }
+        var subtitleStyle by remember { mutableStateOf(subtitleStylePrefs.style) }
+        fun updateSubtitleStyle(next: SubtitleStyle) {
+            val normalized = next.normalized()
+            subtitleStyle = normalized
+            subtitleStylePrefs.update(normalized)
+            session.applySubtitleStyle(normalized)
         }
 
         // Activity 销毁只断开画面，播放继续（音频不断）。
@@ -541,12 +684,53 @@ class PlaybackActivity : ComponentActivity() {
         val reportedAspect by session.videoAspect.collectAsState()
         // 内核打不开这个片时给一层提示，别让画面停在黑屏。
         val playbackError by session.error.collectAsState()
-        // 弹幕：开关 / 显示区域 / 状态都由会话持有，UI 只读最新的并回调改它。
-        val danmakuEnabled by session.danmakuEnabled.collectAsState()
-        val danmakuArea by session.danmakuArea.collectAsState()
-        val danmakuFontSize by session.danmakuFontSize.collectAsState()
+        // 弹幕：设置 / 排版 / 搜索状态都由会话持有，UI 只读最新的并回调改它。
+        val danmakuSettings by session.danmakuSettings.collectAsState()
+        val danmakuItemEnabled by session.danmakuItemEnabled.collectAsState()
         val danmakuPlan by session.danmakuPlan.collectAsState()
         val danmakuStatus by session.danmakuStatus.collectAsState()
+        val danmakuSearching by session.danmakuSearching.collectAsState()
+        val danmakuSearchResults by session.danmakuSearchResults.collectAsState()
+        val danmakuSearchError by session.danmakuSearchError.collectAsState()
+
+        // 导入：系统文件选择器；只读弹幕文件，不碰媒体。大小上限在解析层再兜一次。
+        val importScope = rememberCoroutineScope()
+        val importDanmaku = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            importScope.launch {
+                val loaded = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val name = uri.lastPathSegment.orEmpty()
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: return@runCatching null
+                        input.use { stream ->
+                            val out = ByteArrayOutputStream()
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = stream.read(buffer)
+                                if (read < 0) break
+                                out.write(buffer, 0, read)
+                                if (out.size() > com.dvplayer.ui.phone.danmaku.DanmakuImport.MAX_BYTES) {
+                                    return@runCatching null
+                                }
+                            }
+                            name to out.toByteArray()
+                        }
+                    }.getOrNull()
+                }
+                if (loaded == null) {
+                    android.widget.Toast.makeText(
+                        context,
+                        "读不到这个文件（超过 20 MB 或没有权限）",
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+                session.importDanmaku(loaded.first, loaded.second)
+            }
+        }
         // 播完自动下一集：设置里打开后，内核报结束后按选集顺序起下一集；
         // 最后一集 / 电影就停住（和之前一样停在最后一帧）。只读一次设置，
         // 播放中进不了设置页，不用热切换。
@@ -599,6 +783,9 @@ class PlaybackActivity : ComponentActivity() {
         LaunchedEffect(reportedAspect, playback.durationMs) {
             reportedAspect?.let { if (it > 0.1f) videoAspect = it }
             playbackReady = playback.durationMs > 0
+            // API 31+：注册 auto-enter 后系统自己接管 Home 键进 PiP；
+            // 媒体没就绪前要关掉，否则会把加载中的黑屏缩成小窗。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) syncAutoEnterPip()
         }
 
         // 按画面比例自动选方向：竖屏短剧保持竖屏，16:9 电影转横屏。
@@ -665,6 +852,30 @@ class PlaybackActivity : ComponentActivity() {
             }
         }
 
+        // Media3 的文本 / PGS 字幕由 SubtitleView 画；mpv 自己画进 Surface，
+        // 这里只在 Media3 内核时叠一层，避免两个内核各画一份。
+        val subtitleView = remember(session, currentEngine) {
+            if (currentEngine != EngineId.MEDIA3) {
+                null
+            } else {
+                SubtitleView(context).apply {
+                    isClickable = false
+                    isFocusable = false
+                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+            }
+        }
+        DisposableEffect(session, subtitleView) {
+            session.setOnCues { cues -> subtitleView?.setCues(cues.cues) }
+            onDispose {
+                session.setOnCues(null)
+                subtitleView?.setCues(emptyList())
+            }
+        }
+        LaunchedEffect(subtitleView, subtitleStyle) {
+            subtitleView?.applySubtitleStyle(subtitleStyle)
+        }
+
         // 投屏：发现设备 → 手机当媒体桥 → 电视直接拉流。控制器跟着播放页生死。
         DisposableEffect(cast) {
             onDispose { cast.release() }
@@ -726,15 +937,27 @@ class PlaybackActivity : ComponentActivity() {
                 onSetSpeed = session::setSpeed,
                 onSelectAudio = { session.selectTrack(TrackKind.AUDIO, it) },
                 onSelectSubtitle = { session.selectTrack(TrackKind.SUB, it) },
-                danmakuEnabled = danmakuEnabled,
-                danmakuArea = danmakuArea,
-                danmakuFontSize = danmakuFontSize,
+                subtitleStyle = subtitleStyle,
+                onSubtitleStyleChange = ::updateSubtitleStyle,
+                onResetSubtitleStyle = { updateSubtitleStyle(SubtitleStyle()) },
+                danmakuSettings = danmakuSettings,
+                danmakuItemEnabled = danmakuItemEnabled,
                 danmakuPlan = danmakuPlan,
                 danmakuAvailable = session.danmakuSupported,
                 danmakuStatus = danmakuStatus,
-                onSetDanmakuEnabled = { session.setDanmakuEnabled(it) },
-                onSetDanmakuArea = { session.setDanmakuArea(it) },
-                onSetDanmakuFontSize = { session.setDanmakuFontSize(it) },
+                danmakuSearching = danmakuSearching,
+                danmakuSearchResults = danmakuSearchResults,
+                danmakuSearchError = danmakuSearchError,
+                danmakuSearchTitle = danmakuTitle,
+                danmakuSearchEpisode = danmakuEpisode,
+                onDanmakuToggle = session::setDanmakuEnabled,
+                onDanmakuChange = session::updateDanmakuSettings,
+                onDanmakuSearch = session::searchDanmaku,
+                onDanmakuPickResult = session::loadDanmakuResult,
+                onDanmakuImport = {
+                    // 弹幕文件的 MIME 不统一（ass 常是 octet-stream），放开选。
+                    importDanmaku.launch(arrayOf("*/*"))
+                },
                 onSwitchEngine = { name ->
                     currentEngine = if (name.contains("Media3", ignoreCase = true)) {
                         EngineId.MEDIA3
@@ -777,10 +1000,18 @@ class PlaybackActivity : ComponentActivity() {
                     // 必须把 View 一起换掉，否则新的 mpv 拿不到 Surface（日志里是
                     // 「GL 未就绪，暂存」），画面停在上一集的最后一帧。
                     key(session) {
-                        AndroidView(
-                            factory = { surfaceView },
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        Box(Modifier.fillMaxSize()) {
+                            AndroidView(
+                                factory = { surfaceView },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (subtitleView != null) {
+                                AndroidView(
+                                    factory = { subtitleView },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
                     }
                 },
             )
@@ -928,6 +1159,7 @@ class PlaybackActivity : ComponentActivity() {
                             ?: play.title
                         ).takeIf { it.isNotBlank() },
                     danmakuEpisode = episodeList.currentEpisodeNumber,
+                    danmakuYear = detail?.releaseDate?.take(4)?.toIntOrNull(),
                 )
             }
         } catch (err: Exception) {

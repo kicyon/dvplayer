@@ -358,6 +358,22 @@
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel>
+                  <TextBlock Text="媒体库随机播放" FontSize="14"
+                             Foreground="{DynamicResource TextBrush}" />
+                  <TextBlock Text="开了首页库封面右下角出随机播放按钮，点一下从库里随机挑一条直接起播" FontSize="12.5"
+                             Foreground="{DynamicResource FaintBrush}" Margin="0,4,0,0" />
+                </StackPanel>
+                <ToggleButton x:Name="ShuffleSwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" VerticalAlignment="Center"
+                              Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
+              </Grid>
+
+              <Grid Margin="0,20,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
                   <TextBlock Text="预加载下一集" FontSize="14"
                              Foreground="{DynamicResource TextBrush}" />
                   <TextBlock Text="本集快播完时提前取好下一集的地址并预热连接，连播衔接更快"
@@ -480,7 +496,7 @@
           <Border Style="{StaticResource PanelCard}">
             <StackPanel>
               <TextBlock Text="字幕样式" Style="{StaticResource SectionTitle}" FontSize="16" />
-              <TextBlock Text="字号按原字幕缩放；位置 0 在最上、100 在底部（默认），主字幕默认 100，辅字幕默认 90（压在主字幕上方）。辅字幕字号是相对主字幕的比例，改主字号时辅字幕一起缩放。"
+              <TextBlock Text="预设只改描边 / 阴影；字体、字号、粗体和透明度会保留。位置 0 在最上、100 在底部（默认）。内嵌 ASS 默认尊重脚本样式，打开「覆盖 ASS 样式」后才套用下面设置。"
                          FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
                          TextWrapping="Wrap" Margin="0,8,0,0" LineHeight="18" />
 
@@ -489,7 +505,57 @@
                   <ColumnDefinition Width="*" />
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Text="主字幕字号" FontSize="14"
+                <TextBlock Text="预设" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <Border Grid.Column="1" Style="{StaticResource SegmentGroup}">
+                  <StackPanel Orientation="Horizontal">
+                    <RadioButton x:Name="SubtitlePresetDefault" Content="默认"
+                                 GroupName="SubtitlePreset" Style="{StaticResource SegmentItem}"
+                                 Checked="OnSubtitlePresetChanged" />
+                    <RadioButton x:Name="SubtitlePresetOutline" Content="描边"
+                                 GroupName="SubtitlePreset" Style="{StaticResource SegmentItem}"
+                                 Checked="OnSubtitlePresetChanged" />
+                    <RadioButton x:Name="SubtitlePresetShadow" Content="阴影"
+                                 GroupName="SubtitlePreset" Style="{StaticResource SegmentItem}"
+                                 Checked="OnSubtitlePresetChanged" />
+                  </StackPanel>
+                </Border>
+              </Grid>
+
+              <Grid Margin="0,14,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="字体" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <ComboBox x:Name="SubtitleFontBox" Grid.Column="1" Width="156" Height="34"
+                          Style="{StaticResource Select}"
+                          SelectionChanged="OnSubtitleFontChanged">
+                  <ComboBoxItem Content="系统默认" Tag="" />
+                  <ComboBoxItem Content="圆体" Tag="rounded" />
+                  <ComboBoxItem Content="衬线" Tag="serif" />
+                  <ComboBoxItem Content="等宽" Tag="mono" />
+                </ComboBox>
+              </Grid>
+
+              <Grid Margin="0,14,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="粗体" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <ToggleButton x:Name="SubtitleBoldSwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" Click="OnSubtitleSwitchChanged" />
+              </Grid>
+
+              <Grid Margin="0,18,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="字号" FontSize="14"
                            Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
                 <TextBlock x:Name="SubtitleScaleSettingText" Grid.Column="1" Width="46"
                            FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
@@ -497,6 +563,23 @@
               </Grid>
               <Slider x:Name="SubtitleScaleSettingSlider" Margin="0,2,0,16"
                       Minimum="0.6" Maximum="1.6" SmallChange="0.05" LargeChange="0.1"
+                      TickFrequency="0.05" IsSnapToTickEnabled="True"
+                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
+                      ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="不透明度" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="SubtitleOpacitySettingText" Grid.Column="1" Width="46"
+                           FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
+                           Foreground="{DynamicResource FaintBrush}" />
+              </Grid>
+              <Slider x:Name="SubtitleOpacitySettingSlider" Margin="0,2,0,16"
+                      Minimum="0.2" Maximum="1" SmallChange="0.05" LargeChange="0.1"
                       TickFrequency="0.05" IsSnapToTickEnabled="True"
                       IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
                       ValueChanged="OnSubtitleStyleSettingChanged" />
@@ -517,6 +600,111 @@
                       TickFrequency="1" IsSnapToTickEnabled="True"
                       IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
                       ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Border Height="1" Background="#1FFFFFFF" Margin="0,0,0,14" />
+
+              <TextBlock Text="描边" FontSize="13" FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="描边大小" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="SubtitleOutlineSizeSettingText" Grid.Column="1" Width="46"
+                           FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
+                           Foreground="{DynamicResource FaintBrush}" />
+              </Grid>
+              <Slider x:Name="SubtitleOutlineSizeSettingSlider" Margin="0,2,0,14"
+                      Minimum="0" Maximum="8" SmallChange="0.25" LargeChange="0.5"
+                      TickFrequency="0.25" IsSnapToTickEnabled="True"
+                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
+                      ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Grid Margin="0,0,0,14">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="描边颜色" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <StackPanel x:Name="SubtitleOutlineColorRow" Grid.Column="1"
+                            Orientation="Horizontal" VerticalAlignment="Center" />
+              </Grid>
+
+              <Border Height="1" Background="#1FFFFFFF" Margin="0,0,0,14" />
+
+              <TextBlock Text="阴影" FontSize="13" FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="阴影位置" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="SubtitleShadowOffsetSettingText" Grid.Column="1" Width="46"
+                           FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
+                           Foreground="{DynamicResource FaintBrush}" />
+              </Grid>
+              <Slider x:Name="SubtitleShadowOffsetSettingSlider" Margin="0,2,0,14"
+                      Minimum="0" Maximum="10" SmallChange="0.5" LargeChange="1"
+                      TickFrequency="0.5" IsSnapToTickEnabled="True"
+                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
+                      ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="阴影柔和度" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="SubtitleShadowSizeSettingText" Grid.Column="1" Width="46"
+                           FontSize="12.5" TextAlignment="Right" VerticalAlignment="Center"
+                           Foreground="{DynamicResource FaintBrush}" />
+              </Grid>
+              <Slider x:Name="SubtitleShadowSizeSettingSlider" Margin="0,2,0,14"
+                      Minimum="0" Maximum="10" SmallChange="0.5" LargeChange="1"
+                      TickFrequency="0.5" IsSnapToTickEnabled="True"
+                      IsMoveToPointEnabled="True" Style="{StaticResource AccentSlider}"
+                      ValueChanged="OnSubtitleStyleSettingChanged" />
+
+              <Grid Margin="0,0,0,14">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="阴影颜色" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <StackPanel x:Name="SubtitleShadowColorRow" Grid.Column="1"
+                            Orientation="Horizontal" VerticalAlignment="Center" />
+              </Grid>
+
+              <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                  <TextBlock Text="覆盖 ASS 样式" FontSize="14"
+                             Foreground="{DynamicResource TextBrush}" />
+                  <TextBlock Text="关闭时只缩放内嵌 ASS；打开后字体、粗体、颜色、描边和阴影也会强制套用。"
+                             FontSize="11.5" Foreground="{DynamicResource FaintBrush}"
+                             TextWrapping="Wrap" Margin="0,3,12,0" LineHeight="17" />
+                </StackPanel>
+                <ToggleButton x:Name="SubtitleAssOverrideSwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" Click="OnSubtitleSwitchChanged"
+                              VerticalAlignment="Center" />
+              </Grid>
+
+              <Border Height="1" Background="#1FFFFFFF" Margin="0,14,0,14" />
+
+              <TextBlock Text="辅字幕" FontSize="13" FontWeight="SemiBold"
+                         Foreground="{DynamicResource TextBrush}" Margin="0,0,0,10" />
 
               <Grid>
                 <Grid.ColumnDefinitions>
@@ -561,7 +749,7 @@
           <Border Style="{StaticResource PanelCard}">
             <StackPanel>
               <TextBlock Text="弹幕（弹弹play）" Style="{StaticResource SectionTitle}" FontSize="16" />
-              <TextBlock Text="弹幕凭据已经内置在应用里，不用填任何东西；播放页「更多」里的弹幕开关打开后会按「剧名 + 集号」自动匹配。"
+              <TextBlock Text="凭据已经内置；播放页打开弹幕后按「剧名 + 集号」自动匹配。显示设置播放中即时生效，三端默认值一致。"
                          FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
                          TextWrapping="Wrap" Margin="0,8,0,0" LineHeight="18" />
 
@@ -571,15 +759,169 @@
                   <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel>
-                  <TextBlock Text="打开播放页时默认开弹幕" FontSize="14"
+                  <TextBlock Text="启用弹幕" FontSize="14"
                              Foreground="{DynamicResource TextBrush}" />
-                  <TextBlock Text="关掉后每集都要手动点开" FontSize="12.5"
-                             Foreground="{DynamicResource FaintBrush}" Margin="0,4,0,0" />
+                  <TextBlock Text="总开关；关闭后播放器不显示弹幕按钮，也不会加载弹幕"
+                             FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
+                             Margin="0,4,0,0" TextWrapping="Wrap" />
                 </StackPanel>
                 <ToggleButton x:Name="DanmakuSwitch" Grid.Column="1"
                               Style="{StaticResource Switch}" VerticalAlignment="Center"
                               Checked="OnSettingChanged" Unchecked="OnSettingChanged" />
               </Grid>
+
+              <StackPanel x:Name="DanmakuSteppersPanel" Margin="0,12,0,0" />
+
+              <Grid Margin="0,10,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="字体" FontSize="14" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextBrush}" />
+                <ComboBox x:Name="DanmakuFontBox" Grid.Column="1" Width="140" Height="32"
+                          Style="{StaticResource Select}"
+                          SelectionChanged="OnDanmakuFontChanged">
+                  <ComboBoxItem Content="系统默认" Tag="system" />
+                  <ComboBoxItem Content="衬线" Tag="serif" />
+                </ComboBox>
+              </Grid>
+
+              <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                <TextBlock Text="类型" FontSize="14" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextBrush}" Margin="0,0,14,0" />
+                <CheckBox x:Name="DanmakuShowFloatingSwitch" Content="浮动"
+                          Foreground="{DynamicResource TextBrush}" FontSize="13"
+                          VerticalAlignment="Center" Click="OnDanmakuTypeChanged" />
+                <CheckBox x:Name="DanmakuShowTopSwitch" Content="顶部"
+                          Foreground="{DynamicResource TextBrush}" FontSize="13"
+                          Margin="14,0,0,0" VerticalAlignment="Center"
+                          Click="OnDanmakuTypeChanged" />
+                <CheckBox x:Name="DanmakuShowBottomSwitch" Content="底部"
+                          Foreground="{DynamicResource TextBrush}" FontSize="13"
+                          Margin="14,0,0,0" VerticalAlignment="Center"
+                          Click="OnDanmakuTypeChanged" />
+              </StackPanel>
+
+              <Grid Margin="0,12,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="简繁转换" FontSize="14" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextBrush}" />
+                <ComboBox x:Name="DanmakuConvertBox" Grid.Column="1" Width="140" Height="32"
+                          Style="{StaticResource Select}"
+                          SelectionChanged="OnDanmakuConvertChanged">
+                  <ComboBoxItem Content="不转换" Tag="none" />
+                  <ComboBoxItem Content="简体" Tag="simplified" />
+                  <ComboBoxItem Content="繁体" Tag="traditional" />
+                </ComboBox>
+              </Grid>
+
+              <Grid Margin="0,10,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="匹配时带年份" FontSize="14" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextBrush}" />
+                <ToggleButton x:Name="DanmakuMatchYearSwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" Click="OnDanmakuSwitchChanged" />
+              </Grid>
+              <Grid Margin="0,10,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="短视频（&lt; 10 分钟）不自动加载" FontSize="14"
+                           VerticalAlignment="Center" Foreground="{DynamicResource TextBrush}" />
+                <ToggleButton x:Name="DanmakuSkipShortSwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" Click="OnDanmakuSwitchChanged" />
+              </Grid>
+              <Grid Margin="0,10,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="固定弹幕转浮动" FontSize="14" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextBrush}" />
+                <ToggleButton x:Name="DanmakuFixedScrollSwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" Click="OnDanmakuSwitchChanged" />
+              </Grid>
+              <Grid Margin="0,10,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="保存搜索记录" FontSize="14" VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextBrush}" />
+                <ToggleButton x:Name="DanmakuSaveHistorySwitch" Grid.Column="1"
+                              Style="{StaticResource Switch}" Click="OnDanmakuSwitchChanged" />
+              </Grid>
+
+              <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,14,0,12" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="搜索记录" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <Button x:Name="DanmakuHistoryClearButton" Grid.Column="1" Content="清除"
+                        Click="OnDanmakuHistoryClearClick" Style="{StaticResource GhostButton}"
+                        Padding="10,5" FontSize="12" />
+              </Grid>
+              <StackPanel x:Name="DanmakuHistoryPanel" Margin="0,6,0,0" />
+
+              <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,12,0,12" />
+
+              <TextBlock Text="自定义弹幕 API" FontSize="14"
+                         Foreground="{DynamicResource TextBrush}" />
+              <TextBlock Text="填弹弹play 兼容地址；内置源始终保留。检测只发一个无凭据请求，6 秒超时。"
+                         FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
+                         TextWrapping="Wrap" Margin="0,4,0,0" LineHeight="18" />
+              <StackPanel x:Name="DanmakuSourcesPanel" Margin="0,6,0,0" />
+              <Grid Margin="0,8,0,0">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="130" />
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="DanmakuSourceNameBox" Style="{StaticResource Input}"
+                         FontSize="12" ToolTip="名称" />
+                <TextBox x:Name="DanmakuSourceUrlBox" Grid.Column="1"
+                         Style="{StaticResource Input}" FontSize="12" Margin="6,0,0,0"
+                         ToolTip="https://…" />
+                <Button Grid.Column="2" Content="添加" Click="OnDanmakuSourceAddClick"
+                        Style="{StaticResource GhostButton}" Padding="10,5" FontSize="12"
+                        Margin="6,0,0,0" />
+              </Grid>
+              <TextBlock x:Name="DanmakuSourceError" FontSize="12"
+                         Foreground="{DynamicResource FaintBrush}" TextWrapping="Wrap" />
+
+              <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,12,0,12" />
+
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="关键词屏蔽" FontSize="14"
+                           Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                  <TextBox x:Name="DanmakuKeywordBox" Width="150" Height="30"
+                           Style="{StaticResource Input}" FontSize="12" />
+                  <Button Content="添加" Click="OnDanmakuKeywordAddClick" Margin="6,0,0,0"
+                          Style="{StaticResource GhostButton}" Padding="10,5" FontSize="12" />
+                </StackPanel>
+              </Grid>
+              <WrapPanel x:Name="DanmakuKeywordPanel" Margin="0,6,0,0" />
+
+              <Button Content="恢复默认" Click="OnDanmakuResetClick"
+                      HorizontalAlignment="Right" Style="{StaticResource GhostButton}"
+                      Padding="14,7" FontSize="12.5" Margin="0,14,0,0" />
 
               <TextBlock x:Name="DanmakuHint" FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
                          Margin="0,10,0,0" TextWrapping="Wrap" />
@@ -778,9 +1120,14 @@
                 <!-- 更新：问 GitHub 最新 Release，和当前版本比 -->
                 <TextBlock Text="更新" Grid.Row="4" Margin="0,10,0,0" FontSize="13.5"
                            Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
-                <TextBlock x:Name="UpdateStatusText" Grid.Row="4" Grid.Column="1" Margin="0,10,0,0"
-                           Text="还没有检查过" FontSize="13.5" Foreground="{DynamicResource FaintBrush}"
-                           VerticalAlignment="Center" TextWrapping="Wrap" />
+                <StackPanel Grid.Row="4" Grid.Column="1" Margin="0,10,0,0"
+                            VerticalAlignment="Center">
+                  <TextBlock x:Name="UpdateStatusText"
+                             Text="还没有检查过" FontSize="13.5" Foreground="{DynamicResource FaintBrush}"
+                             TextWrapping="Wrap" />
+                  <ProgressBar x:Name="UpdateProgress" Style="{StaticResource AccentProgressBar}"
+                               Margin="0,6,0,0" Visibility="Collapsed" />
+                </StackPanel>
                 <Button x:Name="UpdateButton" Grid.Row="4" Grid.Column="2" Content="检查更新"
                         Style="{StaticResource GhostButton}" Padding="12,5"
                         Margin="12,10,0,0" VerticalAlignment="Center"

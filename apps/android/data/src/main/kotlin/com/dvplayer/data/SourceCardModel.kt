@@ -27,6 +27,7 @@ fun sourceKindLabel(kind: String): String = when (kind.lowercase()) {
     "fnos", "feiniu" -> "飞牛影视"
     "emby" -> "Emby"
     "jellyfin" -> "Jellyfin"
+    "plex" -> "Plex"
     "local", "directory" -> "本地文件夹"
     "smb", "cifs" -> "SMB"
     "nfs" -> "NFS"
@@ -42,6 +43,7 @@ fun sourceBrandColor(kind: String, fallback: Color): Color = when (kind.lowercas
     "fnos", "feiniu" -> Color(0xFF2E6BFF)
     "emby" -> Color(0xFF52B54B)
     "jellyfin" -> Color(0xFF9A63D2)
+    "plex" -> Color(0xFFE5A00D)
     "local", "directory" -> Color(0xFF46586E)
     "smb", "cifs" -> Color(0xFF2A6CB8)
     "nfs" -> Color(0xFFC05020)
@@ -108,6 +110,7 @@ fun relativeTime(at: Long, now: Long = System.currentTimeMillis()): String {
         else -> SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(at))
     }
 }
+
 
 /**
  * 把适配器抛上来的英文 HTTP 错误收成一句人话。

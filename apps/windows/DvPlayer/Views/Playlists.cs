@@ -21,11 +21,13 @@ internal static class Playlists
     /// <summary>从剧集 / 季 / 单集的 id 读出可播放的集列表。</summary>
     /// <param name="id">剧集 id（会再下一层挑一季）、季 id 或目录 id。</param>
     /// <param name="seasonNumber">剧集有多季时挑哪一季；0 / null = 第一季。</param>
+    /// <param name="seasonId">已知季 id 时直接用它挑，比按季号猜准（库页直接起播拿不到季号）。</param>
     public static async Task<(List<PlayEpisode> Items, string? Title, bool Complete)> LoadAsync(
         MediaCore core,
         string id,
         string? title = null,
-        int? seasonNumber = null)
+        int? seasonNumber = null,
+        string? seasonId = null)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
 
@@ -37,20 +39,31 @@ internal static class Playlists
         var (items, complete) = await FetchAllChildrenAsync(core, id).ConfigureAwait(true);
         var childrenMs = clock.ElapsedMilliseconds;
 
+        // 整部剧的绝对集号：只知道季内集号的话，单作品连续编号的剧
+        // （弹弹play 里「遮天」一整部 196 话）会取到第一季的那一话。
+        int? absoluteOffset = null;
+
         // 传进来的是剧集本身：直接子项是「季」，要再下一层才是集。
         if (items.Count > 0 && IsSeason(items[0]))
         {
-            var season = items.FirstOrDefault(item =>
+            var seasons = items;
+            var season = (seasonId is null
+                             ? null
+                             : seasons.FirstOrDefault(item => item.Id == seasonId))
+                         ?? seasons.FirstOrDefault(item =>
                              seasonNumber is > 0 && item.SeasonNumber == seasonNumber)
-                         ?? items.FirstOrDefault(item => item.SeasonNumber is > 0)
-                         ?? items[0];
+                         ?? seasons.FirstOrDefault(item => item.SeasonNumber is > 0)
+                         ?? seasons[0];
 
+            absoluteOffset = AbsoluteOffset(seasons, season);
             (items, complete) = await FetchAllChildrenAsync(core, season.Id).ConfigureAwait(true);
         }
 
+        // 跨季列表（Emby 递归）也按「先季再集」排，否则 S02E01 会排到 S01E05 前面。
         items = items
             .Where(item => !string.IsNullOrEmpty(item.Id))
-            .OrderBy(item => item.EpisodeNumber ?? 0)
+            .OrderBy(item => item.SeasonNumber ?? 0)
+            .ThenBy(item => item.EpisodeNumber ?? 0)
             .ToList();
 
         if (detailTask is not null)
@@ -65,7 +78,32 @@ internal static class Playlists
         Trace.Write($"playlist id={id} n={items.Count} childrenMs={childrenMs} " +
                     $"totalMs={clock.ElapsedMilliseconds}");
 
-        return (ToEpisodes(items), title, complete);
+        return (ToEpisodes(items, absoluteOffset), title, complete);
+    }
+
+    /// <summary>
+    /// 这一季前面各季一共多少集：算整部剧的绝对集号用。
+    /// 有一季没给集数就返回 null（不猜，免得整季错位）。
+    /// </summary>
+    private static int? AbsoluteOffset(IReadOnlyList<MediaItemDto> seasons, MediaItemDto chosen)
+    {
+        if (chosen.SeasonNumber is not > 0)
+        {
+            return null;
+        }
+
+        var before = seasons
+            .Where(item => item.SeasonNumber is > 0 && item.SeasonNumber < chosen.SeasonNumber)
+            .ToList();
+        if (before.Count == 0)
+        {
+            return 0;
+        }
+
+        var counts = before.Select(item => item.LocalEpisodeCount ?? item.EpisodeCount).ToList();
+        return counts.Any(count => count is not > 0)
+            ? null
+            : counts.Sum(count => count!.Value);
     }
 
     /// <summary>一页一百条地取全：一次要 500 条时服务端要扫更久，分页反而快。</summary>
@@ -391,15 +429,31 @@ internal static class Playlists
     private static bool IsSeason(MediaItemDto item) =>
         string.Equals(item.Kind, "season", StringComparison.OrdinalIgnoreCase);
 
-    private static List<PlayEpisode> ToEpisodes(List<MediaItemDto> items)
+    /// <summary>
+    /// 拼侧栏集列表。季集号原样带进 <see cref="PlayEpisode"/>：弹幕要按季匹配，
+    /// 只从角标里抠数字会把第二季的 E04 当成第一季的 E04。
+    /// </summary>
+    /// <param name="absoluteOffset">这一季前面各季一共多少集；不知道就是 null。</param>
+    private static List<PlayEpisode> ToEpisodes(List<MediaItemDto> items, int? absoluteOffset = null)
     {
+        // 跨季列表从 S01E01 开始：下标就是整部剧的集号（Emby 递归查询的形态）。
+        var wholeFromStart = items.Count > 0 &&
+                             items[0].SeasonNumber is not > 1 &&
+                             (items[0].EpisodeNumber ?? 1) <= 1;
+
         return items
             .Select((item, index) =>
             {
+                var season = item.SeasonNumber;
                 var number = item.EpisodeNumber ?? index + 1;
-                var badge = item.SeasonNumber is { } season
-                    ? $"S{season:00}E{number:00}"
+                var badge = season is { } value
+                    ? $"S{value:00}E{number:00}"
                     : $"E{number:00}";
+                var absolute = absoluteOffset is { } offset
+                    ? offset + number
+                    : wholeFromStart
+                        ? index + 1
+                        : (int?)null;
 
                 return new PlayEpisode(
                     item.Id,
@@ -413,7 +467,10 @@ internal static class Playlists
                         }
                         .Where(part => !string.IsNullOrWhiteSpace(part))),
                     item.PosterPath,
-                    MediaText.Clean(item.Title));
+                    MediaText.Clean(item.Title),
+                    season is > 0 ? season : null,
+                    number,
+                    absolute);
             })
             .ToList();
     }

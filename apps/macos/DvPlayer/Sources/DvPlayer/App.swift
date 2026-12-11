@@ -32,6 +32,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Emby / Jellyfin 认证头要带设备名和应用版本：建源之前注入。
         Core.setClientInfo()
+        LibraryCoverStore.registerFonts()
+
+        // 离线自检：渲一张库封面写盘就退出（构图回归用，不影响正常启动）。
+        if let out = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST"],
+           let paths = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST_IMAGES"]?
+               .split(separator: ",").map(String.init) {
+            let style = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST_STYLE"] ?? "slice"
+            let title = ProcessInfo.processInfo.environment["DVPLAYER_COVER_TEST_TITLE"] ?? "电影"
+            let backdropPaths = ProcessInfo.processInfo
+                .environment["DVPLAYER_COVER_TEST_BACKDROPS"]?
+                .split(separator: ",").map(String.init) ?? []
+            _ = LibraryCoverStore.renderTest(imagePaths: paths, backdropPaths: backdropPaths,
+                                             title: title, style: style, to: out)
+            NSApp.terminate(nil)
+            return
+        }
         // 外观：设置里的三选一；截图自检时 DVPLAYER_APPEARANCE 覆盖这一次运行。
         (Appearance.fromEnvironment ?? .current).apply()
         Appearance.scheduleSwitchFromEnvironment()
@@ -508,7 +524,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? await Task.sleep(nanoseconds: UInt64(extra * 1_000_000_000))
             }
 
-            Self.capture(to: shot)
+            if env["DVPLAYER_SHOT_PLAYER"] == "1",
+               let player = PlayerLauncher.shared.window {
+                Self.capture(to: shot, window: player)
+            } else {
+                Self.capture(to: shot)
+            }
+
+            // 截图巡检：`DVPLAYER_SHOT_POPOVER=1` 在真实点击打开浮层后，
+            // 单独把 popover 窗口截下来（诊断尺寸 / 内容是否被裁）。
+            // `DVPLAYER_SHOT_POPOVER_DELAY=<秒>` 控制点击后等多久再截。
+            if env["DVPLAYER_SHOT_POPOVER"] == "1" {
+                let delay = Double(env["DVPLAYER_SHOT_POPOVER_DELAY"] ?? "") ?? 0.8
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, delay) * 1_000_000_000))
+                let windows = NSApp.windows.filter { $0.isVisible && $0.contentView != nil }
+                for window in windows {
+                    NSLog("[Shot] window \"%@\" %.0fx%.0f", window.title,
+                          window.frame.width, window.frame.height)
+                }
+                let main = windows.max {
+                    $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+                }
+                if let popover = windows.filter({ $0 !== main }).min(by: {
+                    $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+                }) {
+                    let ext = (shot as NSString).pathExtension
+                    let base = (shot as NSString).deletingPathExtension
+                    let suffix = ext.isEmpty ? "-popover" : "-popover.\(ext)"
+                    Self.capture(to: base + suffix, window: popover)
+                }
+            }
+
+            // 截图巡检：`DVPLAYER_SHOT_LINES=1` 截完主窗口后打开线路选择器，
+            // 再把 popover 窗口单独截一张（浮层不在主窗口图层里）。
+            if env["DVPLAYER_SHOT_LINES"] == "1" {
+                NotificationCenter.default.post(name: .dvOpenLinePicker, object: nil)
+                try? await Task.sleep(nanoseconds: 5_500_000_000)
+                let main = NSApp.windows
+                    .filter { $0.isVisible && $0.contentView != nil }
+                    .max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+                if let popover = NSApp.windows.first(where: {
+                    $0 !== main && $0.isVisible && $0.contentView != nil
+                }) {
+                    let ext = (shot as NSString).pathExtension
+                    let base = (shot as NSString).deletingPathExtension
+                    let suffix = ext.isEmpty ? "-lines" : "-lines.\(ext)"
+                    Self.capture(to: base + suffix, window: popover)
+                }
+            }
 
             // 截图巡检：`DVPLAYER_SHOT_SHEET=1` 再截一张附着的 sheet
             // （选源框、确认框这类浮层不在主窗口的图层里）。
@@ -756,6 +819,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "subpanel":
                 session.togglePanel(.subtitleStyle)
                 NSLog("[PlayTest] subpanel=\(session.panel)")
+            case "dmpanel":
+                session.togglePanel(.danmakuArea)
+                NSLog("[PlayTest] dmpanel=\(session.panel)")
+            case "danmakucheck":
+                let failures = Self.runDanmakuSelfTest()
+                NSLog("[PlayTest] danmakucheck %@", "failures=\(failures.count)"
+                      + (failures.isEmpty ? "" : " : \(failures.joined(separator: ", "))"))
             case "subfile":
                 // 自检：直接挂一份本地字幕（不联网），用来验证字号 / 位置。
                 let path = parts.count > 1 ? parts[1] : ""
@@ -768,6 +838,136 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NSLog("[PlayTest] ui=\(spec) panel=\(session.panel) chrome=\(session.chromeVisible)")
+    }
+
+    /// 弹幕排版自检：断言与 Windows `TestDanmakuForShot` 对齐——同轨不重叠、
+    /// 密集段丢弃不硬叠、字号不随区域缩、恒速、缓存名带参数。
+    /// 经 `DVPLAYER_PLAY_UI=danmakucheck` 跑；逐条 NSLog，失败条目进返回值。
+    @MainActor
+    static func runDanmakuSelfTest() -> [String] {
+        var failures: [String] = []
+        func check(_ name: String, _ ok: Bool) {
+            // NSLog 第一个参数是格式串：名字里的 % 必须走 %@，否则被格式解析吃掉。
+            NSLog("[DanmakuCheck] %@  %@", ok ? "PASS" : "FAIL", name)
+            if !ok { failures.append(name) }
+        }
+
+        // 压力样例：同一秒滚动 + 顶部 + 底部混在一起，长短句都有。
+        var stress: [DanmakuComment] = []
+        for i in 0..<30 {
+            let text = i % 4 == 0
+                ? "长一点的滚动弹幕第\(i)条，用来验证同轨不会追尾"
+                : "短弹幕\(i)"
+            stress.append(DanmakuComment(time: 10 + Double(i) * 0.05, mode: 1, size: 25,
+                                         color: 16777215, text: text))
+        }
+        for i in 0..<6 {
+            stress.append(DanmakuComment(time: 10 + Double(i) * 0.1, mode: 5, size: 25,
+                                         color: 255, text: "顶部\(i)"))
+            stress.append(DanmakuComment(time: 10 + Double(i) * 0.1, mode: 4, size: 25,
+                                         color: 255, text: "底部\(i)"))
+        }
+
+        func settings(area: Int, font: Int = 100, speed: Int = 100) -> DanmakuSettings {
+            var value = DanmakuSettings()
+            value.areaPercent = area
+            value.fontPercent = font
+            value.speedPercent = speed
+            return value
+        }
+
+        for area in [25, 100] {
+            let stats = DanmakuAss.buildDetailed(stress, settings: settings(area: area)).stats
+            let overlaps = Self.countDanmakuLaneOverlaps(stats)
+            NSLog("[DanmakuCheck] area=\(area) lanes=\(stats.lanes) shown=\(stats.shown) "
+                  + "dropped=\(stats.dropped) overlap=\(overlaps)")
+            check("area=\(area) 同轨重叠 = 0", overlaps == 0)
+        }
+        check("25% 密集段有丢弃（不回落硬叠）",
+              DanmakuAss.buildDetailed(stress, settings: settings(area: 25)).stats.dropped > 0)
+
+        let sample = [DanmakuComment(time: 1.5, mode: 1, size: 25, color: 16777215,
+                                     text: "滚动弹幕")]
+        check("25% 区域字号仍是基准 \\fs50",
+              DanmakuAss.build(sample, settings: settings(area: 25)).contains("\\fs50"))
+        check("fontPercent=150 → \\fs75",
+              DanmakuAss.build(sample, settings: settings(area: 25, font: 150))
+                  .contains("\\fs75"))
+
+        let slow = DanmakuAss.buildDetailed(sample, settings: settings(area: 100, speed: 50)).stats.events
+        let fast = DanmakuAss.buildDetailed(sample, settings: settings(area: 100, speed: 200)).stats.events
+        if let s = slow.first(where: { !$0.fixed }), let f = fast.first(where: { !$0.fixed }) {
+            check("50% 明显慢于 200%（>3.5 倍）",
+                  s.end - s.start > (f.end - f.start) * 3.5)
+        } else {
+            check("恒速样例存在滚动事件", false)
+        }
+
+        var delayed = settings(area: 100)
+        delayed.delaySeconds = 3
+        if let event = DanmakuAss.buildDetailed([DanmakuComment(time: 2, mode: 1, size: 25,
+                                                               color: 16777215, text: "延迟")],
+                                                settings: delayed).stats.events.first {
+            check("延迟 3 秒 → 开始 5 秒", abs(event.start - 5) < 0.001)
+        } else {
+            check("延迟样例存在", false)
+        }
+
+        var filtered = settings(area: 100)
+        filtered.showTop = false
+        filtered.blockKeywords = ["屏蔽"]
+        let filterSample = [
+            DanmakuComment(time: 1, mode: 5, size: 25, color: 16777215, text: "顶部"),
+            DanmakuComment(time: 1, mode: 1, size: 25, color: 16777215, text: "屏蔽词"),
+            DanmakuComment(time: 1, mode: 1, size: 25, color: 16777215, text: "留下"),
+        ]
+        let filteredAss = DanmakuAss.build(filterSample, settings: filtered)
+        check("类型筛选 + 关键词生效",
+              !filteredAss.contains("顶部") && !filteredAss.contains("屏蔽词")
+                  && filteredAss.contains("留下"))
+
+        var styled = settings(area: 100)
+        styled.opacityPercent = 50
+        styled.strokeWidth = 4
+        styled.font = .serif
+        let styledAss = DanmakuAss.build(sample, settings: styled)
+        check("不透明度 / 描边 / 字体写进 ASS",
+              styledAss.contains("&H7FFFFFFF") && styledAss.contains("Songti SC")
+                  && styledAss.contains(",1,4,0,7,"))
+
+        if let url = DanmakuAss.write(comments: sample, episodeId: 999999,
+                                      settings: settings(area: 50)) {
+            check("缓存名带 -v3- 指纹", url.lastPathComponent.contains("-v3-"))
+            let other = DanmakuAss.write(comments: sample, episodeId: 999999,
+                                         settings: settings(area: 75))
+            check("设置变了缓存名也变",
+                  other != nil && other?.lastPathComponent != url.lastPathComponent)
+        } else {
+            check("ASS 写入成功", false)
+        }
+        return failures
+    }
+
+    /// 与 Windows CountDanmakuLaneOverlaps 一致：同一轨道上两条弹幕不能重叠；
+    /// 滚动弹幕恒速，后一条进场时前一条尾巴须已进屏。
+    private static func countDanmakuLaneOverlaps(_ stats: DanmakuLayoutStats) -> Int {
+        var overlaps = 0
+        let lanes = Dictionary(grouping: stats.events, by: { $0.lane })
+        for (_, laneEvents) in lanes {
+            let events = laneEvents.sorted { $0.start < $1.start }
+            for i in 0..<events.count {
+                for j in (i + 1)..<events.count {
+                    let first = events[i]
+                    let second = events[j]
+                    if second.start >= first.end { continue }
+                    if first.fixed || second.fixed { overlaps += 1; continue }
+                    if first.textWidth > first.velocity * (second.start - first.start) {
+                        overlaps += 1
+                    }
+                }
+            }
+        }
+        return overlaps
     }
 
     @MainActor
@@ -1238,7 +1438,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `DVPLAYER_SHOT_SCALE=2`。
     @MainActor
     static func capture(to path: String, window only: NSWindow? = nil) {
-        guard let window = only ?? NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }),
+        let visible = NSApp.windows.filter { $0.isVisible && $0.contentView != nil }
+        guard let window = only ?? visible.max(by: {
+                  $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+              }),
               let view = window.contentView else {
             NSLog("[DvPlayer] 截图失败：找不到窗口")
             return

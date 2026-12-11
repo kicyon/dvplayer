@@ -56,6 +56,11 @@ data class SourceConfig(
      * SMB / NFS / WebDAV 永远只用 [base]。
      */
     val lines: List<String> = emptyList(),
+    /**
+     * 线路的自定义显示名，键是配置里原样的 URL。缺省 = 用核心的默认名
+     * （单线路「主线路」，多线路「线路 N」）。
+     */
+    val lineNames: Map<String, String> = emptyMap(),
 ) {
     /** 所有线路：当前地址在前，其余按保存顺序，去空去重。 */
     val allLines: List<String>
@@ -76,6 +81,75 @@ data class SourceConfig(
         val rest = allLines.filter { it != active }
         return copy(base = active, lines = rest)
     }
+}
+
+/** 一条线路。字段与核心 `lines::LineInfo` 一致。 */
+@Serializable
+data class LineInfo(
+    val url: String,
+    /** 显示名：自定义别名，或核心给的默认名（主线路 / 线路 N）。 */
+    val name: String = "",
+    /** `local` / `remote` / `relay`。 */
+    val kind: String,
+    /** 本地 / 远程 / 中继。 */
+    val kindLabel: String,
+    val scheme: String,
+    val host: String,
+    val port: Int,
+    /** `host:port`，IPv6 带方括号。 */
+    val address: String,
+    val current: Boolean,
+)
+
+@Serializable
+data class LineInfoList(val lines: List<LineInfo>)
+
+/** 测速后的线路。 */
+@Serializable
+data class ProbedLine(
+    val url: String,
+    /** 与 [LineInfo.name] 相同。 */
+    val name: String = "",
+    val kind: String,
+    val kindLabel: String,
+    val scheme: String,
+    val host: String,
+    val port: Int,
+    val address: String,
+    val current: Boolean,
+    val reachable: Boolean,
+    val latencyMs: Long? = null,
+    /** `good` / `slow` / `unreachable`，阈值由核心统一给出。 */
+    val latencyTone: String = "",
+)
+
+@Serializable
+data class LineProbeReport(
+    val lines: List<ProbedLine>,
+    /** 延迟最低且可达的线路；全不可达时没有。 */
+    val best: String? = null,
+)
+
+/** 库统计（服务器卡片上的「电影:N 剧集:N」）。拿不到的字段缺省。 */
+@Serializable
+data class SourceCounts(
+    val movies: Long? = null,
+    val series: Long? = null,
+) {
+    val isEmpty: Boolean get() = movies == null && series == null
+
+    /**
+     * 卡片文案：「电影:5234  剧集:859」。直接十进制整数，不加千分位，
+     * 也不跟系统区域走；两项都没有返回 null。
+     */
+    val displayText: String?
+        get() {
+            val parts = buildList {
+                movies?.let { add("电影:$it") }
+                series?.let { add("剧集:$it") }
+            }
+            return if (parts.isEmpty()) null else parts.joinToString("  ")
+        }
 }
 
 /** 已连接的源。 */
@@ -131,6 +205,11 @@ data class MediaItem(
     /** 已看进度 0..1。 */
     val progress: Double = 0.0,
     val isFavorite: Boolean = false,
+    /**
+     * 已看：服务端源透传列表的 `is_watched`，本地库由进度推导（core T1）。
+     * 没看过 / 源不支持时核心省略该键，默认 null——UI 只认 `true`。
+     */
+    val isWatched: Boolean? = null,
     val overview: String? = null,
     val resolution: String? = null,
     /** 上次观看（unix 秒）。 */
@@ -203,9 +282,13 @@ data class PlayRecord(
     val sourceId: String,
     val seriesTitle: String? = null,
     val parentId: String? = null,
+    /** 所属剧集 id：续播时按整部剧跨季拼选集。 */
+    val seriesId: String? = null,
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val posterPath: String? = null,
+    /** 横版剧照：继续观看卡铺满用（与桌面同图源）。 */
+    val backdropPath: String? = null,
     val positionSeconds: Long = 0,
     val durationSeconds: Long = 0,
     val lastPlayed: Long? = null,

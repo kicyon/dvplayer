@@ -7,7 +7,9 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceView
+import androidx.media3.common.text.CueGroup
 import com.dvplayer.core.PlaySource
+import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.PlayerEngine
@@ -19,9 +21,14 @@ import com.dvplayer.player.mpv.MpvPlayer
 import com.dvplayer.data.DvRepoHolder
 import com.dvplayer.data.TrackLabels
 import com.dvplayer.data.TrackPrefs
+import com.dvplayer.ui.phone.data.SubtitleStylePrefs
+import com.dvplayer.ui.phone.danmaku.DanmakuAccess
+import com.dvplayer.ui.phone.danmaku.DanmakuAccessPolicy
 import com.dvplayer.ui.phone.danmaku.DanmakuAss
 import com.dvplayer.ui.phone.danmaku.DanmakuComment
+import com.dvplayer.ui.phone.danmaku.DanmakuImport
 import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
+import com.dvplayer.ui.phone.danmaku.DanmakuSearchResult
 import com.dvplayer.ui.phone.danmaku.DanmakuService
 import com.dvplayer.ui.phone.player.PlayerAspect
 import com.dvplayer.ui.phone.player.PlayerPlaybackState
@@ -71,6 +78,10 @@ class PlaybackSession(
     private val danmakuTitle: String? = null,
     /** 当前集号；null 表示电影（按片名找剧场版）。 */
     private val danmakuEpisode: Int? = null,
+    /** 年份：开着「匹配时带年份」时优先同年（±1）的候选。 */
+    private val danmakuYear: Int? = null,
+    /** 播放地址里已知的时长（毫秒）：判断「短视频不自动加载」。 */
+    private val mediaDurationMs: Long = 0,
 ) : AutoCloseable {
 
     private companion object {
@@ -82,6 +93,7 @@ class PlaybackSession(
 
     private val appContext = context.applicationContext
     private val memory = PlaybackMemory(appContext)
+    private val subtitleStylePrefs = SubtitleStylePrefs(appContext)
 
     /** 进度上报的后台 scope；[close] 时取消。 */
     private val reportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -90,21 +102,36 @@ class PlaybackSession(
 
     private val danmakuPrefs = DanmakuPrefs(appContext)
 
-    /** 弹幕开关；UI 收集它切换按钮显示。默认取本地设置。 */
-    private val _danmakuEnabled = MutableStateFlow(danmakuPrefs.enabled)
-    val danmakuEnabled: StateFlow<Boolean> = _danmakuEnabled
+    /** 弹幕设置（总开关 / 显示 / 源 / 关键词）；设置页和播放页共用。 */
+    private val _danmakuSettings = MutableStateFlow(danmakuPrefs.settings)
+    val danmakuSettings: StateFlow<com.dvplayer.core.DanmakuSettings> = _danmakuSettings
 
-    /** 弹幕显示区域（画面高度百分比 10–100）。 */
-    private val _danmakuArea = MutableStateFlow(danmakuPrefs.areaPercent)
-    val danmakuArea: StateFlow<Int> = _danmakuArea
+    /**
+     * 本集运行时开关：只影响这一次播放，不写设置。
+     * 实际是否显示 = 设置页总开关 && 本集开关（[com.dvplayer.core.DanmakuSettings.isVisible]）。
+     */
+    private val _danmakuItemEnabled = MutableStateFlow(true)
+    val danmakuItemEnabled: StateFlow<Boolean> = _danmakuItemEnabled
 
-    /** 弹幕 ASS 脚本字号（18–54，默认 24 = 面板 16px）；面板显示 12–36px。 */
-    private val _danmakuFontSize = MutableStateFlow(danmakuPrefs.fontSize)
-    val danmakuFontSize: StateFlow<Int> = _danmakuFontSize
+    private val isDanmakuVisible: Boolean
+        get() = _danmakuSettings.value.isVisible(_danmakuItemEnabled.value)
+
+    /** 设置页是另一个 [DanmakuPrefs] 实例：监听总开关 / 换源并同步到本会话。 */
+    private val danmakuPrefsObserver = danmakuPrefs.observeChanges { value ->
+        applyDanmakuPrefs(value)
+    }
 
     /** 加载状态 / 失败原因（"弹幕 123" / "没匹配到这一集"）。 */
     private val _danmakuStatus = MutableStateFlow<String?>(null)
     val danmakuStatus: StateFlow<String?> = _danmakuStatus
+
+    /** 手动搜索：进行中 / 结果 / 失败原因。 */
+    private val _danmakuSearching = MutableStateFlow(false)
+    val danmakuSearching: StateFlow<Boolean> = _danmakuSearching
+    private val _danmakuSearchResults = MutableStateFlow<List<DanmakuSearchResult>>(emptyList())
+    val danmakuSearchResults: StateFlow<List<DanmakuSearchResult>> = _danmakuSearchResults
+    private val _danmakuSearchError = MutableStateFlow<String?>(null)
+    val danmakuSearchError: StateFlow<String?> = _danmakuSearchError
 
     /**
      * 排版结果：由 App 按播放时间在 Compose 里画，mpv / Media3 都走这一份，
@@ -118,17 +145,22 @@ class PlaybackSession(
 
     private val danmakuScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var danmakuJob: Job? = null
+    private var danmakuSearchJob: Job? = null
     /** 关弹幕 / 换集时自增；联网 job 回来时凭它丢弃过期结果。 */
     @Volatile private var danmakuGeneration = 0
     @Volatile private var danmakuEpisodeId: Int? = null
     @Volatile private var danmakuComments: List<DanmakuComment> = emptyList()
+    /** 这份弹幕是不是本地导入的（导入后改设置只重排，不重新联网覆盖）。 */
+    @Volatile private var danmakuImported = false
+    /** 时长：优先用播放地址里已知的，内核报出后再兜底。 */
+    @Volatile private var knownDurationMs = mediaDurationMs
 
     /** 上次上报的时间和位置：暂停时位置不动，不重复上报同一个点。 */
     @Volatile private var lastReportAtMs = 0L
     @Volatile private var lastReportedMs = -1L
 
-    /** 防止 close 被重复调用（切换内核 / 退栈都可能走到）。 */
-    private var closed = false
+    private val progress = PlaybackProgress(startPositionMs)
+    private val closed: Boolean get() = progress.isClosed
 
     /**
      * 退出播放时那次「上报停止」的 Job。`PlaybackHolder` 等它落地后再通知
@@ -159,6 +191,23 @@ class PlaybackSession(
     val engine: PlayerEngine = when (engineId) {
         EngineId.MEDIA3 -> Media3Player(context.applicationContext, bufferSizeMb)
         EngineId.MPV -> MpvPlayer()
+    }
+
+    init {
+        // 起播前先摆好字幕样式；mpv 的 sub-* 属性随时可改，Media3 的
+        // SubtitleView 在 Activity 里按同一份样式初始化。
+        applySubtitleStyle(subtitleStylePrefs.style)
+    }
+
+    /** 播放中改样式：mpv 立即生效；Media3 由壳层的 SubtitleView 负责。 */
+    fun applySubtitleStyle(style: SubtitleStyle) {
+        val normalized = style.normalized()
+        (engine as? MpvPlayer)?.applySubtitleStyle(normalized)
+    }
+
+    /** Media3 的 cue 回调；mpv 自己把字画进画面，不需要壳层。 */
+    fun setOnCues(listener: ((CueGroup) -> Unit)?) {
+        (engine as? Media3Player)?.onCues = listener
     }
 
     private val _state = MutableStateFlow(
@@ -199,7 +248,7 @@ class PlaybackSession(
     /**
      * 起播位置。mpv 在文件打开前 seek 会被丢掉，所以等第一次拿到时长再 seek。
      */
-    private var pendingSeekMs = startPositionMs
+    @Volatile private var pendingSeekMs = startPositionMs
 
     /** 详情页的音轨 / 字幕偏好只在第一次拿到轨道列表时应用。 */
     private var appliedPreferredTracks = false
@@ -217,10 +266,6 @@ class PlaybackSession(
         if (index < 0 || tracks.isEmpty()) return null
         return tracks.getOrNull(index) ?: if (fallbackFirst) tracks.first() else null
     }
-
-    /** mpv 在 seek / EOF 时 `duration` 会短暂变 0，用最后一次有效值兜住。 */
-    private var lastDurationMs = 0L
-    private var lastPositionMs = startPositionMs
 
     init {
         if (engine is MpvPlayer) {
@@ -279,8 +324,8 @@ class PlaybackSession(
         engine.load(source.url)
         audioControl.start()
         engine.play()
-        // 上次开着弹幕就自动加载（有剧名时有意义）。
-        if (_danmakuEnabled.value && danmakuSupported) loadDanmaku()
+        // 上次开着弹幕就自动加载（有剧名时有意义；短视频规则只在自动加载时生效）。
+        if (isDanmakuVisible && danmakuSupported) loadDanmaku(manual = false)
     }
 
     fun attach(surface: Surface, width: Int, height: Int) {
@@ -313,10 +358,14 @@ class PlaybackSession(
     }
 
     fun seekTo(positionMs: Long) {
+        if (closed) return
         // keep-open 播完后再 seek 回来，mpv 会重新进入播放；但要显式取消暂停，
         // 否则停在第一帧不动（eof 时 pause 可能已被内核置位）。
         val wasEnded = _state.value.ended
-        engine.seekTo(positionMs)
+        pendingSeekMs = 0
+        val target = progress.seekTo(positionMs)
+        _state.value = _state.value.copy(positionMs = target.positionMs, ended = false)
+        engine.seekTo(target.positionMs)
         if (wasEnded) engine.play()
     }
 
@@ -344,15 +393,15 @@ class PlaybackSession(
      * 选的音轨 / 字幕重新套一遍。
      */
     fun retry() {
-        if (_error.value == null) return
+        if (closed || _error.value == null) return
         _error.value = null
         appliedPreferredTracks = false
-        pendingSeekMs = lastPositionMs
+        pendingSeekMs = progress.snapshot().positionMs
         _state.value = _state.value.copy(paused = false, ended = false)
         engine.load(source.url)
         engine.play()
         // 重开后内核的轨道被清空，弹幕要重挂（用内存里的弹幕，不重新联网）。
-        if (_danmakuEnabled.value && danmakuSupported) loadDanmaku()
+        if (isDanmakuVisible && danmakuSupported) loadDanmaku(manual = true)
     }
 
     fun setSpeed(speed: Float) = engine.setSpeed(speed)
@@ -361,62 +410,122 @@ class PlaybackSession(
 
     // —— 弹幕 ——
 
-    /** 开 / 关弹幕。开启时按「剧名 + 集号」拉一次弹幕；关闭时清掉排版。 */
+    /**
+     * 开关本集弹幕：只影响这一次播放，不写设置。关闭时清掉画面上的弹幕
+     * （内存里的弹幕保留，重新打开本集开关直接重排，不再联网）。
+     */
     fun setDanmakuEnabled(enabled: Boolean) {
-        _danmakuEnabled.value = enabled
-        danmakuPrefs.enabled = enabled
+        if (_danmakuItemEnabled.value == enabled) return
+        _danmakuItemEnabled.value = enabled
         if (!enabled) {
+            danmakuJob?.cancel()
+            _danmakuPlan.value = null
+        } else if (_danmakuSettings.value.enabled) {
+            loadDanmaku(manual = true)
+        }
+    }
+
+    /**
+     * 写回弹幕设置：改显示项只重排；换源 / 换简繁会清掉旧弹幕重新联网。
+     * 持久化由 [DanmakuPrefs] 负责；设置页改了总开关会经 [danmakuPrefsObserver] 进来。
+     */
+    fun updateDanmakuSettings(value: com.dvplayer.core.DanmakuSettings) {
+        val old = _danmakuSettings.value
+        val next = value.normalized()
+        if (next == old) return
+        _danmakuSettings.value = next
+        danmakuPrefs.update(next)
+        applyDanmakuSettingsChange(old, next)
+    }
+
+    /** 设置页写入了新设置（总开关 / 源 / 显示项）：同步到正在播放的会话。 */
+    private fun applyDanmakuPrefs(value: com.dvplayer.core.DanmakuSettings) {
+        val old = _danmakuSettings.value
+        val next = value.normalized()
+        if (next == old) return
+        _danmakuSettings.value = next
+        applyDanmakuSettingsChange(old, next)
+    }
+
+    private fun applyDanmakuSettingsChange(
+        old: com.dvplayer.core.DanmakuSettings,
+        next: com.dvplayer.core.DanmakuSettings,
+    ) {
+        if (next.enabled != old.enabled) {
+            if (next.enabled) {
+                if (_danmakuItemEnabled.value) loadDanmaku(manual = true)
+            } else {
+                danmakuJob?.cancel()
+                danmakuSearchJob?.cancel()
+                _danmakuSearching.value = false
+                _danmakuSearchResults.value = emptyList()
+                _danmakuPlan.value = null
+                _danmakuStatus.value = null
+            }
+            return
+        }
+        // 换源 / 换简繁：已经拿到的弹幕是按旧参数取的，作废重取。
+        // 本集开关关着时也要清缓存，否则重新打开会拿旧源的弹幕重排。
+        if (next.activeSourceUrl != old.activeSourceUrl || next.convert != old.convert) {
             clearDanmaku()
-            _danmakuStatus.value = null
+            if (isDanmakuVisible) loadDanmaku(manual = true)
             return
         }
-        loadDanmaku()
-    }
-
-    /** 改显示区域：只重排，不联网，也不碰内核。 */
-    fun setDanmakuArea(percent: Int) {
-        val area = DanmakuPrefs.clampArea(percent)
-        _danmakuArea.value = area
-        danmakuPrefs.areaPercent = area
+        if (!isDanmakuVisible) {
+            _danmakuPlan.value = null
+            return
+        }
         regeneratePlan()
     }
 
-    /** 改字号：只重排，不联网，也不碰内核。 */
-    fun setDanmakuFontSize(size: Int) {
-        val fontSize = DanmakuPrefs.clampFontSize(size)
-        _danmakuFontSize.value = fontSize
-        danmakuPrefs.fontSize = fontSize
-        regeneratePlan()
-    }
-
-    /** 拉弹幕：已有内存里的弹幕（改区域 / 字号 / 换集）就直接重排，不再联网。 */
-    private fun loadDanmaku() {
-        if (!_danmakuEnabled.value) return
+    /**
+     * 拉弹幕：已有内存里的弹幕（改设置 / 换集）就直接重排，不再联网。
+     *
+     * [manual] 为 false 时是「打开播放页自动加载」，受「短视频不自动加载」限制；
+     * 用户手动开开关 / 搜索 / 导入不受影响。
+     */
+    private fun loadDanmaku(manual: Boolean) {
+        val settings = _danmakuSettings.value
+        if (!isDanmakuVisible) return
+        val seconds = maxOf(knownDurationMs, _state.value.durationMs) / 1000.0
+        if (!manual && settings.skipsShortVideo(seconds)) {
+            _danmakuStatus.value = "视频不足 10 分钟，未自动加载弹幕"
+            return
+        }
         val title = danmakuTitle ?: return
-        if (!DanmakuCredential.isConfigured) {
-            _danmakuStatus.value = "此版本未内置弹幕凭据"
-            return
-        }
-        if (danmakuComments.isNotEmpty() && danmakuEpisodeId != null) {
+        if (danmakuComments.isNotEmpty() && (danmakuImported || danmakuEpisodeId != null)) {
             regeneratePlan()
             return
         }
+        val access = DanmakuAccessPolicy.resolve(
+            settings,
+            DanmakuCredential.appId,
+            DanmakuCredential.appSecret,
+        )
+        if (access is DanmakuAccess.SkipMissingBuiltInCredential) {
+            _danmakuStatus.value = "此版本未内置弹幕凭据"
+            return
+        }
+        access as DanmakuAccess.Send
         danmakuJob?.cancel()
         val generation = danmakuGeneration
         _danmakuStatus.value = "加载弹幕…"
         Log.i(TAG, "弹幕加载：$title 第 ${danmakuEpisode ?: "电影"} 集")
         danmakuJob = danmakuScope.launch {
             try {
-                val result = DanmakuService().fetch(
+                val result = DanmakuService(settings.activeSourceUrl).fetch(
                     title = title,
                     episode = danmakuEpisode,
-                    appId = DanmakuCredential.appId,
-                    appSecret = DanmakuCredential.appSecret,
+                    year = danmakuYear,
+                    settings = settings,
+                    appId = access.appId,
+                    appSecret = access.appSecret,
                 )
                 // cancel() 拦不住阻塞中的 OkHttp；用 generation 兜住过期回包。
-                if (generation != danmakuGeneration || !_danmakuEnabled.value) return@launch
+                if (generation != danmakuGeneration || !isDanmakuVisible) return@launch
                 danmakuEpisodeId = result.episodeId
                 danmakuComments = result.comments
+                danmakuImported = false
                 Log.i(TAG, "弹幕已获取 ${result.comments.size} 条 episodeId=${result.episodeId}")
                 regeneratePlan()
                 _danmakuStatus.value = "弹幕 ${result.comments.size}"
@@ -431,14 +540,140 @@ class PlaybackSession(
         }
     }
 
-    /** 按当前区域 / 字号重排；纯计算，不联网、不碰内核。 */
-    private fun regeneratePlan() {
-        if (!_danmakuEnabled.value || danmakuComments.isEmpty()) return
-        _danmakuPlan.value = DanmakuAss.plan(
-            danmakuComments,
-            _danmakuArea.value,
-            _danmakuFontSize.value,
+    /** 手动搜索：结果列在播放页面板里，选中后走 [loadDanmakuResult]。 */
+    fun searchDanmaku(title: String, episode: Int?, year: Int?) {
+        val settings = _danmakuSettings.value
+        if (!settings.enabled) return
+        val access = DanmakuAccessPolicy.resolve(
+            settings,
+            DanmakuCredential.appId,
+            DanmakuCredential.appSecret,
         )
+        if (access is DanmakuAccess.SkipMissingBuiltInCredential) {
+            _danmakuSearchError.value = "此版本未内置弹幕凭据"
+            return
+        }
+        access as DanmakuAccess.Send
+        danmakuSearchJob?.cancel()
+        _danmakuSearching.value = true
+        _danmakuSearchError.value = null
+        _danmakuSearchResults.value = emptyList()
+        danmakuSearchJob = danmakuScope.launch {
+            try {
+                val results = DanmakuService(settings.activeSourceUrl).search(
+                    title = title,
+                    episode = episode,
+                    year = year,
+                    settings = settings,
+                    appId = access.appId,
+                    appSecret = access.appSecret,
+                )
+                _danmakuSearchResults.value = results
+                if (results.isEmpty()) _danmakuSearchError.value = "没有搜到结果"
+                recordHistory(title, episode, year)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "弹幕搜索失败：${e.message}")
+                _danmakuSearchError.value = e.message ?: "搜索失败"
+            } finally {
+                _danmakuSearching.value = false
+            }
+        }
+    }
+
+    /** 选中一条搜索结果：取这一集的弹幕，替换当前弹幕。 */
+    fun loadDanmakuResult(result: DanmakuSearchResult) {
+        val settings = _danmakuSettings.value
+        if (!settings.enabled) return
+        val access = DanmakuAccessPolicy.resolve(
+            settings,
+            DanmakuCredential.appId,
+            DanmakuCredential.appSecret,
+        )
+        if (access is DanmakuAccess.SkipMissingBuiltInCredential) {
+            _danmakuStatus.value = "此版本未内置弹幕凭据"
+            return
+        }
+        access as DanmakuAccess.Send
+        _danmakuItemEnabled.value = true
+        danmakuJob?.cancel()
+        danmakuGeneration += 1
+        val generation = danmakuGeneration
+        danmakuJob = danmakuScope.launch {
+            try {
+                _danmakuStatus.value = "加载弹幕…"
+                val comments = DanmakuService(settings.activeSourceUrl).comments(
+                    episodeId = result.episodeId,
+                    settings = settings,
+                    appId = access.appId,
+                    appSecret = access.appSecret,
+                )
+                if (generation != danmakuGeneration) return@launch
+                danmakuEpisodeId = result.episodeId
+                danmakuComments = comments
+                danmakuImported = false
+                regeneratePlan()
+                _danmakuStatus.value = "弹幕 ${comments.size}"
+                recordHistory(result.animeTitle, null, result.year, result.episodeId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "弹幕加载失败：${e.message}")
+                if (generation == danmakuGeneration) {
+                    _danmakuStatus.value = e.message ?: "弹幕加载失败"
+                }
+            }
+        }
+    }
+
+    /** 导入本地 xml / json / ass：只影响本次播放，不写设置、不联网。 */
+    fun importDanmaku(fileName: String, bytes: ByteArray) {
+        // 总开关关闭时播放器没有弹幕入口；兜底不让导入把总开关打开。
+        if (!_danmakuSettings.value.enabled) return
+        _danmakuItemEnabled.value = true
+        danmakuJob?.cancel()
+        danmakuGeneration += 1
+        val generation = danmakuGeneration
+        danmakuJob = danmakuScope.launch {
+            try {
+                val comments = DanmakuImport.parse(fileName, bytes)
+                if (generation != danmakuGeneration) return@launch
+                danmakuComments = comments
+                danmakuEpisodeId = null
+                danmakuImported = true
+                regeneratePlan()
+                _danmakuStatus.value = "导入 ${comments.size} 条"
+                Log.i(TAG, "弹幕导入 ${fileName.substringAfterLast('.')} ${comments.size} 条")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "弹幕导入失败：${e.message}")
+                if (generation == danmakuGeneration) {
+                    _danmakuStatus.value = e.message ?: "导入失败"
+                }
+            }
+        }
+    }
+
+    private fun recordHistory(title: String, episode: Int?, year: Int?, episodeId: Int? = null) {
+        val settings = _danmakuSettings.value
+        if (!settings.saveHistory) return
+        updateDanmakuSettings(
+            settings.addingHistory(
+                com.dvplayer.core.DanmakuHistoryEntry(title, episode, year, episodeId),
+            ),
+        )
+    }
+
+    /** 按当前设置重排；纯计算，不联网、不碰内核。 */
+    private fun regeneratePlan() {
+        val settings = _danmakuSettings.value
+        if (!isDanmakuVisible || danmakuComments.isEmpty()) {
+            _danmakuPlan.value = null
+            return
+        }
+        _danmakuPlan.value = DanmakuAss.plan(danmakuComments, settings)
     }
 
     private fun clearDanmaku() {
@@ -446,42 +681,24 @@ class PlaybackSession(
         danmakuJob?.cancel()
         danmakuComments = emptyList()
         danmakuEpisodeId = null
+        danmakuImported = false
         _danmakuPlan.value = null
-    }
-
-    /**
-     * 退出 / 进后台时读一次位置和时长。
-     *
-     * 不能直接用 `engine.state()`：mpv 在 seek / EOF 的瞬间 duration 会短暂
-     * 变 0（[onEvent] 用 [lastDurationMs] 给 UI 兜过），这里不兜的话最后一次
-     * 保存 / 上报会被跳过，详情页就停在旧时间。
-     */
-    private fun snapshot(): Pair<Long, Long> {
-        val now = engine.state()
-        val duration = if (now.durationMs > 0) now.durationMs else _state.value.durationMs
-        // 位置只在「内核什么都没报」（时长和位置同时为 0，mpv 在 seek / EOF 的
-        // 那一瞬）时回退；否则信任内核，用户拖回开头（位置正好 0）也照实保存，
-        // 别写回旧位置。判断口径和 [onEvent] 里的 `unknown` 一致。
-        val position =
-            if (now.durationMs > 0 || now.positionMs > 0) now.positionMs else _state.value.positionMs
-        return position to duration
     }
 
     /** 写回本地续播位置（退出、进后台时调用）。 */
     fun save() {
-        // 已经 close 过就别再写：内核释放后 `state()` 是关闭前的缓存，
-        // 「拖回开头后立刻退出」会在 close 里存 0、再被 ON_STOP 这次存回旧位置。
         if (closed) return
-        val (position, duration) = snapshot()
+        val (position, duration) = progress.snapshot()
         if (duration > 0) memory.save(source.url, position, duration)
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
-        val (position, duration) = snapshot()
+        // No engine property reads: a stalled mpv poll cannot block progress capture.
+        val (position, duration) = progress.closeSnapshot() ?: return
+        engine.setListener(null)
         if (duration > 0) memory.save(source.url, position, duration)
         reportStopped(position, duration)
+        danmakuPrefsObserver()
         reportScope.cancel()
         danmakuScope.cancel()
         audioControl.release()
@@ -522,7 +739,7 @@ class PlaybackSession(
      * 只是回到列表，进程还在，异步发完即可（不像桌面退出 App 要同步等）。
      */
     private fun reportStopped(positionMs: Long, durationMs: Long) {
-        if (positionMs <= 0 || durationMs <= 0) return
+        if (positionMs < 0 || durationMs <= 0) return
         val itemId = source.itemId
         val position = positionMs / 1000
         val duration = durationMs / 1000
@@ -533,13 +750,17 @@ class PlaybackSession(
     }
 
     private fun onEvent(event: PlayerEvent) {
+        if (closed) return
         when (event) {
             is PlayerEvent.State -> {
                 val s = event.state
+                val revision = progress.seekRevision()
+                var observed = progress.observe(s.positionMs, s.durationMs, revision)
                 if (pendingSeekMs > 0 && s.durationMs > 0) {
                     // 片尾 5 秒内当已看完：从头播。服务端 ts 可能停在片尾
                     // （上一轮播到结尾），不这么兜会直接落在最后一帧。
                     val target = if (pendingSeekMs >= s.durationMs - 5_000) 0L else pendingSeekMs
+                    observed = progress.seekTo(target)
                     engine.seekTo(target)
                     // 上报的起点跟着实际 seek 走：否则「起播即 0」会把服务端
                     // 刚读出来的续播点覆盖掉。这一次事件里的位置还是 seek 前的
@@ -549,15 +770,7 @@ class PlaybackSession(
                     lastReportAtMs = SystemClock.elapsedRealtime()
                     pendingSeekMs = 0
                 }
-                val duration = if (s.durationMs > 0) s.durationMs else lastDurationMs
-                lastDurationMs = duration
-                // 只有「时长和位置同时为 0」才当成未知（mpv 在 seek / EOF 的那一瞬间），
-                // 保留上一次的值避免进度条闪回片头。
-                // 不能只看 duration：Media3 起播时 duration 还是 TIME_UNSET，但位置
-                // 已经在推进，一律兜底会把真实位置丢掉，UI 就永远停在 00:00。
-                val unknown = s.durationMs <= 0 && s.positionMs <= 0
-                val position = if (unknown) lastPositionMs else s.positionMs
-                lastPositionMs = position
+                val (position, duration) = observed
                 _state.value = _state.value.copy(
                     positionMs = position,
                     durationMs = duration,
@@ -627,6 +840,7 @@ class PlaybackSession(
                     if (audio != null || subtitle != null || subtitlesOff) {
                         // 引擎的选轨要落在主线程（Media3 的 TrackSelectionOverride 就是）。
                         Handler(Looper.getMainLooper()).post {
+                            if (closed) return@post
                             audio?.let {
                                 Log.i(TAG, "应用音轨偏好：${it.title} (${it.id})")
                                 engine.selectTrack(TrackKind.AUDIO, it.id)

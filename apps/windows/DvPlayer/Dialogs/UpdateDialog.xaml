@@ -54,6 +54,10 @@
                      TextWrapping="Wrap" />
         </StackPanel>
 
+        <!-- 下载中换成确定进度条：连接 / 校验 / 安装阶段仍用上面的转圈 -->
+        <ProgressBar x:Name="DownloadProgress" Style="{StaticResource AccentProgressBar}"
+                     Margin="0,8,0,0" Visibility="Collapsed" />
+
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,24,0,0">
           <Button x:Name="LaterButton" Content="稍后"
                   Style="{StaticResource GhostButton}" Padding="18,8"

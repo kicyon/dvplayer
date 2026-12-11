@@ -11,18 +11,56 @@ namespace DvPlayer.Services;
 /// 字幕 <c>Subtitles</c>），和文件里的轨序一致，播放器再用 mpv 的
 /// <c>aid</c> / <c>sid</c> 选对应的轨。
 ///
-/// 只在内存里记：一次运行内切集、退出播放器再进来还认这份选择。
+/// 选择会写进 <see cref="TrackPrefsStore"/>，重启 / 重进播放器还认这份选择；
+/// 内存里的 Map 只是热缓存，详情页和播放器读同一份。
 /// </summary>
 public static class TrackPrefs
 {
     /// <summary>没选过（按服务器的默认轨）。</summary>
-    private const int Unset = -2;
+    private const int Unset = TrackPrefsStore.Unset;
 
     /// <summary>字幕「关闭」。</summary>
-    public const int SubtitleOff = -1;
+    public const int SubtitleOff = TrackPrefsStore.Off;
 
-    private static readonly Dictionary<string, (int Audio, int Subtitle)> Map = new();
+    /// <summary>一条轨的偏好：下标 + 稳定身份（语言 / 标题）+ 状态。</summary>
+    public sealed record TrackIdentity(
+        int Index, string? Language, string? Title, string State)
+    {
+        public bool IsOn => string.Equals(State, TrackPrefsStore.StateOn,
+            StringComparison.OrdinalIgnoreCase);
+        public bool IsOff => string.Equals(State, TrackPrefsStore.StateOff,
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>播放页字幕样式覆盖；四项都是「按影片」，null = 用全局设置。</summary>
+    public sealed record TrackSubtitleStyle(
+        double? Scale, double? Position, double? SecondaryRatio, double? SecondaryPosition);
+
+    private static readonly Dictionary<string, (int Audio, int Subtitle)> Map = LoadMap();
     private static readonly object Gate = new();
+
+    /// <summary>启动时把落盘的偏好填回内存表；文件坏了当没有，不让起播失败。</summary>
+    private static Dictionary<string, (int Audio, int Subtitle)> LoadMap()
+    {
+        var map = new Dictionary<string, (int Audio, int Subtitle)>();
+        try
+        {
+            foreach (var (itemId, entry) in TrackPrefsStore.All())
+            {
+                var primary = entry.PrimarySubtitle;
+                var subtitle = primary.IsOff ? SubtitleOff
+                    : primary.IsOn && primary.Index != Unset ? primary.Index
+                    : Unset;
+                map[itemId] = (entry.Audio.Index, subtitle);
+            }
+        }
+        catch (Exception)
+        {
+            // 读写都有各自的容错，这里兜底一次就够。
+        }
+
+        return map;
+    }
 
     /// <summary>选中的音频下标；null = 用默认轨。</summary>
     public static int? Audio(string itemId)
@@ -46,7 +84,49 @@ public static class TrackPrefs
         }
     }
 
-    public static void SetAudio(string itemId, int? index)
+    /// <summary>音轨的完整偏好（下标 + 语言），给播放器按稳定身份重新认轨。</summary>
+    public static TrackIdentity AudioPref(string itemId)
+    {
+        var entry = TrackPrefsStore.Get(itemId);
+        var state = entry.Audio.Index == Unset ? TrackPrefsStore.StateUnset
+            : TrackPrefsStore.StateOn;
+        return new TrackIdentity(entry.Audio.Index, entry.Audio.Language, null, state);
+    }
+
+    /// <summary>主字幕的完整偏好；播放器按语言 / 标题重新匹配，下标只做兜底。</summary>
+    public static TrackIdentity PrimarySubtitlePref(string itemId)
+    {
+        var pref = TrackPrefsStore.Get(itemId).PrimarySubtitle;
+        return new TrackIdentity(pref.Index, pref.Language, pref.Title,
+            NormalizeState(pref.State));
+    }
+
+    /// <summary>辅字幕偏好：IsOff = 用户明确关过（不要自动恢复），IsUnset = 从没选过。</summary>
+    public static TrackIdentity SecondarySubtitlePref(string itemId)
+    {
+        var pref = TrackPrefsStore.Get(itemId).SecondarySubtitle;
+        return new TrackIdentity(pref.Index, pref.Language, pref.Title,
+            NormalizeState(pref.State));
+    }
+
+    /// <summary>按影片覆盖的字幕样式；null = 用全局设置。</summary>
+    public static TrackSubtitleStyle? SubtitleStyle(string itemId)
+    {
+        var entry = TrackPrefsStore.Get(itemId);
+        if (entry.SubtitleScale is null && entry.SubtitlePosition is null &&
+            entry.SecondarySubtitleRatio is null && entry.SecondarySubtitlePosition is null)
+        {
+            return null;
+        }
+
+        return new TrackSubtitleStyle(entry.SubtitleScale, entry.SubtitlePosition,
+            entry.SecondarySubtitleRatio, entry.SecondarySubtitlePosition);
+    }
+
+    public static void SetAudio(string itemId, int? index) => SetAudio(itemId, index, null);
+
+    /// <summary>选中音轨：写内存表 + 落盘。语言可以为空（详情页只给下标）。</summary>
+    public static void SetAudio(string itemId, int? index, string? language)
     {
         lock (Gate)
         {
@@ -54,6 +134,18 @@ public static class TrackPrefs
                 ? value
                 : (Unset, Unset);
             Map[itemId] = (index ?? Unset, current.Subtitle);
+
+            var entry = TrackPrefsStore.Get(itemId);
+            var next = index ?? Unset;
+            // 详情页只传下标时，别抹掉播放页记下的语言；轨真的换了才清。
+            if (language is null && entry.Audio.Index == next)
+            {
+                language = entry.Audio.Language;
+            }
+
+            entry.Audio.Index = next;
+            entry.Audio.Language = language;
+            TrackPrefsStore.Save(itemId, entry);
         }
     }
 
@@ -431,7 +523,14 @@ public static class TrackPrefs
     private static bool HasCjk(string text) =>
         text.Any(ch => ch >= '\u4E00' && ch <= '\u9FFF');
 
-    public static void SetSubtitle(string itemId, int? index)
+    public static void SetSubtitle(string itemId, int? index) =>
+        SetSubtitle(itemId, index, null, null);
+
+    /// <summary>
+    /// 选中主字幕：写内存表 + 落盘。<paramref name="index"/> 是 <see cref="SubtitleOff"/>
+    /// 时记成「明确关闭」，null 记成「没表态」。语言 / 标题是轨序变了以后重新认轨用的。
+    /// </summary>
+    public static void SetSubtitle(string itemId, int? index, string? language, string? title)
     {
         lock (Gate)
         {
@@ -439,6 +538,108 @@ public static class TrackPrefs
                 ? value
                 : (Unset, Unset);
             Map[itemId] = (current.Audio, index ?? Unset);
+
+            var entry = TrackPrefsStore.Get(itemId);
+            var pref = entry.PrimarySubtitle;
+            var next = index ?? Unset;
+            if (index == SubtitleOff)
+            {
+                pref.State = TrackPrefsStore.StateOff;
+                pref.Index = SubtitleOff;
+                pref.Language = null;
+                pref.Title = null;
+            }
+            else if (index is null)
+            {
+                pref.State = TrackPrefsStore.StateUnset;
+                pref.Index = Unset;
+                pref.Language = null;
+                pref.Title = null;
+            }
+            else
+            {
+                // 详情页只传下标时保留播放页记下的身份。
+                if (language is null && pref.Index == next)
+                {
+                    language = pref.Language;
+                }
+
+                if (title is null && pref.Index == next)
+                {
+                    title = pref.Title;
+                }
+
+                pref.State = TrackPrefsStore.StateOn;
+                pref.Index = next;
+                pref.Language = language;
+                pref.Title = title;
+            }
+
+            TrackPrefsStore.Save(itemId, entry);
         }
     }
+
+    /// <summary>
+    /// 辅字幕：<paramref name="index"/> 为 <see cref="SubtitleOff"/> 是用户明确关过；
+    /// null = 没表态。只有明确 on 的才会在下次起播时恢复。
+    /// </summary>
+    public static void SetSecondarySubtitle(
+        string itemId, int? index, string? language, string? title)
+    {
+        lock (Gate)
+        {
+            var entry = TrackPrefsStore.Get(itemId);
+            var pref = entry.SecondarySubtitle;
+            if (index == SubtitleOff)
+            {
+                pref.State = TrackPrefsStore.StateOff;
+                pref.Index = SubtitleOff;
+                pref.Language = null;
+                pref.Title = null;
+            }
+            else if (index is null)
+            {
+                pref.State = TrackPrefsStore.StateUnset;
+                pref.Index = Unset;
+                pref.Language = null;
+                pref.Title = null;
+            }
+            else
+            {
+                pref.State = TrackPrefsStore.StateOn;
+                pref.Index = index.Value;
+                pref.Language = language;
+                pref.Title = title;
+            }
+
+            entry.SecondarySubtitle = pref;
+            TrackPrefsStore.Save(itemId, entry);
+        }
+    }
+
+    /// <summary>写播放页四项样式覆盖；全 null（<paramref name="style"/> 为 null）即清除覆盖。</summary>
+    public static void SetSubtitleStyle(string itemId, TrackSubtitleStyle? style)
+    {
+        lock (Gate)
+        {
+            var entry = TrackPrefsStore.Get(itemId);
+            entry.SubtitleScale = Clamp(style?.Scale, 0.6, 1.6);
+            entry.SubtitlePosition = Clamp(style?.Position, 0, 100);
+            entry.SecondarySubtitleRatio = Clamp(style?.SecondaryRatio, 0.4, 1.2);
+            entry.SecondarySubtitlePosition = Clamp(style?.SecondaryPosition, 0, 100);
+            TrackPrefsStore.Save(itemId, entry);
+        }
+    }
+
+    public static void ClearSubtitleStyle(string itemId) => SetSubtitleStyle(itemId, null);
+
+    private static double? Clamp(double? value, double min, double max) =>
+        value is { } number ? Math.Clamp(number, min, max) : null;
+
+    private static string NormalizeState(string? state) =>
+        string.Equals(state, TrackPrefsStore.StateOn, StringComparison.OrdinalIgnoreCase)
+            ? TrackPrefsStore.StateOn
+            : string.Equals(state, TrackPrefsStore.StateOff, StringComparison.OrdinalIgnoreCase)
+                ? TrackPrefsStore.StateOff
+                : TrackPrefsStore.StateUnset;
 }

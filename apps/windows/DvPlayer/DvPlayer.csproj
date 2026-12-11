@@ -33,7 +33,7 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <!-- 发布版本：打包脚本还会用 -p:Version 覆盖它（build-release.ps1 -Version）。
          界面上「关于」和侧栏显示的就是这个值。 -->
-    <Version>0.1.14</Version>
+    <Version>0.1.16</Version>
     <!-- 只保留中文和英文的卫星资源。不设这项时 dotnet publish 会把 .NET 自带的
          156 个语言资源 dll 全拷进来（约 8 MB，全是用不上的语言）。
          编译期就不生成，比发布后再删更干净。 -->
@@ -77,6 +77,28 @@
     <Resource Include="Assets\DvPlayer-256.png" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="Assets\Fonts\DouyinSansBold.ttf" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Assets\Fonts\SmileySans-Oblique.otf" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Assets\Fonts\SmileySans-OFL.txt" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\..\assets\fonts\OFL.txt" Link="Assets\Fonts\OFL.txt"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- MIT 署名（CoverMaker 布局算法转写实现）：link 仓库根同一份文件，不另存副本；
+         随输出目录与发布目录走，Inno 安装版整包 payload，自动带上。 -->
+    <None Include="..\..\..\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- Plex 关闭海报墙后的统一回退图：随输出/发布目录一起走。
+         与 macOS 打包用同一份（assets/branding），link 进来，不重复存 1.17MB 图片。 -->
+    <Content Include="..\..\..\assets\branding\plex-library-fallback.png"
+             Link="Assets\plex-library-fallback.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
   <!-- 服务器图标：飞牛 / Emby / Jellyfin / 本地 / SMB / NFS / WebDAV，
        由 scripts/make-source-icons.py 生成（macOS 打包用仓库里同一份）。 -->
   <ItemGroup>
@@ -91,6 +113,17 @@
   <Target Name="CopyMediaCore" AfterTargets="Build">
     <Copy SourceFiles="$(MediaCoreDir)dvplayer_media.dll"
           DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true"
+          Condition="Exists('$(MediaCoreDir)dvplayer_media.dll')" />
+    <Warning Condition="!Exists('$(MediaCoreDir)dvplayer_media.dll')"
+             Text="dvplayer_media.dll 不存在，先运行 scripts/windows/build-core.ps1" />
+  </Target>
+
+  <!-- dotnet publish -o 的输出目录不是 $(OutDir)，Build 的拷贝不会跟过去。
+       安装版必须带共享核心，否则启动时才报 DLL 缺失。 -->
+  <Target Name="CopyMediaCoreToPublish" AfterTargets="Publish" Condition="'$(PublishDir)' != ''">
+    <Copy SourceFiles="$(MediaCoreDir)dvplayer_media.dll"
+          DestinationFolder="$(PublishDir)"
           SkipUnchangedFiles="true"
           Condition="Exists('$(MediaCoreDir)dvplayer_media.dll')" />
     <Warning Condition="!Exists('$(MediaCoreDir)dvplayer_media.dll')"

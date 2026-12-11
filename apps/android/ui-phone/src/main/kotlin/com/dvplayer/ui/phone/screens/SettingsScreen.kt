@@ -65,6 +65,9 @@ import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.UpdateChecker
 import com.dvplayer.data.sourceSubtitle
 import com.dvplayer.design.SourceIcon
+import com.dvplayer.ui.phone.data.SubtitleStylePrefs
+import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
+import com.dvplayer.ui.phone.player.SubtitleStyleEditor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -77,6 +80,8 @@ fun SettingsScreen(
     repo: DvRepository,
     appearance: AppearancePrefs,
     playback: PlaybackPrefs,
+    subtitleStyle: SubtitleStylePrefs,
+    danmaku: DanmakuPrefs,
     discover: DiscoverPrefs,
     onAddSource: () -> Unit,
     onReconnect: (String) -> Unit,
@@ -200,7 +205,7 @@ fun SettingsScreen(
                 ) {
                     IconBox(DvGlyph.Plus)
                     Spacer(Modifier.width(9.dp))
-                    Text("添加媒体源", style = DvType.Caption, color = p.accentInk)
+                    Text("添加", style = DvType.Caption, color = p.accentInk)
                 }
             }
         }
@@ -216,6 +221,30 @@ fun SettingsScreen(
                 }
                 SettingRow(DvGlyph.Play, "播完自动下一集", null, showDivider = false) {
                     DvToggle(playback.autoNext) { playback.chooseAutoNext(it) }
+                }
+            }
+        }
+
+        // 字幕
+        item { GroupLabel("字幕") }
+        item {
+            CardBox {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 12.dp)) {
+                    SubtitleStyleEditor(
+                        style = subtitleStyle.style,
+                        onStyleChange = { subtitleStyle.update(it) },
+                        onReset = { subtitleStyle.reset() },
+                    )
+                }
+            }
+        }
+
+        // 弹幕
+        item { GroupLabel("弹幕") }
+        item {
+            CardBox {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 12.dp)) {
+                    DanmakuSettingsSection(danmaku)
                 }
             }
         }

@@ -95,16 +95,26 @@
       </StackPanel>
     </Grid>
 
-    <!-- 电影 / 剧集切换：两类都有时才出现，默认落在电影 -->
+    <!-- 分栏切换：和 mac / 手机端「发现」页同一套；空的栏隐藏，
+         两栏以上有内容时才出现，默认落在热门电影 -->
     <Border x:Name="CategoryTabs" Grid.Row="1" Style="{StaticResource SegmentGroup}"
             HorizontalAlignment="Left" Margin="0,14,0,0" Visibility="Collapsed">
       <StackPanel Orientation="Horizontal">
-        <RadioButton x:Name="MovieTab" GroupName="DailyTab" Content="电影"
+        <RadioButton x:Name="HotMovieTab" GroupName="DailyTab" Content="热门电影"
                      Style="{StaticResource SegmentItem}" IsChecked="True"
                      Checked="OnTabChanged" />
-        <RadioButton x:Name="SeriesTab" GroupName="DailyTab" Content="剧集"
+        <RadioButton x:Name="HotTvTab" GroupName="DailyTab" Content="热门剧集"
                      Style="{StaticResource SegmentItem}" Margin="2,0,0,0"
-                     Checked="OnTabChanged" />
+                     Visibility="Collapsed" Checked="OnTabChanged" />
+        <RadioButton x:Name="AnimeTab" GroupName="DailyTab" Content="动漫"
+                     Style="{StaticResource SegmentItem}" Margin="2,0,0,0"
+                     Visibility="Collapsed" Checked="OnTabChanged" />
+        <RadioButton x:Name="BangumiTab" GroupName="DailyTab" Content="番剧"
+                     Style="{StaticResource SegmentItem}" Margin="2,0,0,0"
+                     Visibility="Collapsed" Checked="OnTabChanged" />
+        <RadioButton x:Name="UpcomingTab" GroupName="DailyTab" Content="即将上映"
+                     Style="{StaticResource SegmentItem}" Margin="2,0,0,0"
+                     Visibility="Collapsed" Checked="OnTabChanged" />
       </StackPanel>
     </Border>
 
@@ -129,10 +139,8 @@
     <ScrollViewer x:Name="FeedScroll" Grid.Row="3" VerticalScrollBarVisibility="Hidden"
                   Margin="0,18,0,0" Visibility="Collapsed">
       <StackPanel Margin="0,0,0,28">
-        <!-- 竖版海报卡（2:3），和媒体库网格同款 -->
-        <controls:PosterGrid x:Name="MovieGrid" MinCardWidth="175"
-                            ItemTemplate="{StaticResource DailyCardTemplate}" />
-        <controls:PosterGrid x:Name="SeriesGrid" Visibility="Collapsed" MinCardWidth="175"
+        <!-- 竖版海报卡（2:3），和媒体库网格同款；一个网格切栏复用 -->
+        <controls:PosterGrid x:Name="FeedGrid" MinCardWidth="175"
                             ItemTemplate="{StaticResource DailyCardTemplate}" />
 
         <TextBlock Text="推荐来自 TMDB / 豆瓣，每天打开应用时更新一次；媒体源里有的点开直接进详情页，没有的会打开豆瓣 / TMDB 的资料页，可以在里面「添加订阅」推到 MoviePilot。"

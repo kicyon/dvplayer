@@ -5,27 +5,29 @@ import DvCore
 ///
 /// 下标对应 `MediaInfo` 里的顺序（音频 `audios`、字幕 `subtitles`），
 /// 和文件里的轨序一致，播放器再用 mpv 的 `aid` / `sid` 选轨。
-/// 只在内存里记：一次运行内切集、退出播放器再进来还认这份选择。
+/// 选择写进 `TrackPrefsStore`（落盘），重启播放器后仍认这份选择；
+/// 内存 map 只是热缓存。
 @MainActor
 enum TrackPrefs {
     /// 没选过（按服务器的默认轨）。
-    private static let unset = -2
+    private static let unset = TrackPrefsStore.unset
 
     /// 字幕「关闭」。
-    static let subtitleOff = -1
+    static let subtitleOff = TrackPrefsStore.off
 
-    private static var map: [String: (audio: Int, subtitle: Int)] = [:]
+    /// 启动时把磁盘上的偏好载入内存；之后每次写都同步写穿 store。
+    private static var map: [String: TrackPrefsStore.Entry] = TrackPrefsStore.all()
 
     /// 选中的音频下标；nil = 用默认轨。
     static func audio(_ itemId: String) -> Int? {
-        guard let value = map[itemId], value.audio != unset else { return nil }
-        return value.audio
+        guard let entry = map[itemId], entry.audio.index != unset else { return nil }
+        return entry.audio.index
     }
 
     /// 选中的字幕下标；nil = 默认，`subtitleOff` = 关闭。
     static func subtitle(_ itemId: String) -> Int? {
-        guard let value = map[itemId], value.subtitle != unset else { return nil }
-        return value.subtitle
+        guard let entry = map[itemId], entry.primarySubtitle.index != unset else { return nil }
+        return entry.primarySubtitle.index
     }
 
     /// 语言 / 标题看起来是中文轨（`zh`、`chi`、`简中`、`中英` 这些都算）。
@@ -312,12 +314,113 @@ enum TrackPrefs {
     }
 
     static func setAudio(_ itemId: String, _ index: Int?) {
-        let current = map[itemId] ?? (unset, unset)
-        map[itemId] = (index ?? unset, current.subtitle)
+        var entry = map[itemId] ?? TrackPrefsStore.Entry()
+        let next = index ?? unset
+        // 详情页只给下标：换了轨就别留上一条的身份，否则下次按旧语言认错轨。
+        if next != entry.audio.index {
+            entry.audio.language = nil
+            entry.audio.title = nil
+        }
+        entry.audio.index = next
+        map[itemId] = entry
+        TrackPrefsStore.save(entry, for: itemId)
     }
 
     static func setSubtitle(_ itemId: String, _ index: Int?) {
-        let current = map[itemId] ?? (unset, unset)
-        map[itemId] = (current.audio, index ?? unset)
+        var entry = map[itemId] ?? TrackPrefsStore.Entry()
+        let next = index ?? unset
+        if next != entry.primarySubtitle.index {
+            entry.primarySubtitle.language = nil
+            entry.primarySubtitle.title = nil
+        }
+        entry.primarySubtitle.index = next
+        map[itemId] = entry
+        TrackPrefsStore.save(entry, for: itemId)
+    }
+
+    // MARK: - 稳定身份（轨序变了还能按语言 / 标题认回来）
+
+    /// 音轨身份；`nil` = 这一集没表过态。下标只在同一次会话里有效。
+    static func audioIdentity(_ itemId: String) -> (index: Int, language: String?, title: String?)? {
+        guard let entry = map[itemId], entry.audio.index != unset else { return nil }
+        return (entry.audio.index, entry.audio.language, entry.audio.title)
+    }
+
+    /// 主字幕身份；`index == subtitleOff` 是显式关闭。
+    static func subtitleIdentity(_ itemId: String) -> (index: Int, language: String?, title: String?)? {
+        guard let entry = map[itemId], entry.primarySubtitle.index != unset else { return nil }
+        let pref = entry.primarySubtitle
+        return (pref.index, pref.language, pref.title)
+    }
+
+    /// 辅字幕身份；`nil` = 没表过态，`index == subtitleOff` 是显式关闭。
+    static func secondarySubtitleIdentity(_ itemId: String) -> (index: Int, language: String?, title: String?)? {
+        guard let entry = map[itemId], entry.secondarySubtitle.index != unset else { return nil }
+        let pref = entry.secondarySubtitle
+        return (pref.index, pref.language, pref.title)
+    }
+
+    /// 带身份的写入（播放器选轨时调用）；旧的两参数版本继续给详情页用。
+    static func setAudio(_ itemId: String, index: Int?, language: String?, title: String?) {
+        var entry = map[itemId] ?? TrackPrefsStore.Entry()
+        entry.audio.index = index ?? unset
+        entry.audio.language = language
+        entry.audio.title = title
+        map[itemId] = entry
+        TrackPrefsStore.save(entry, for: itemId)
+    }
+
+    static func setSubtitle(_ itemId: String, index: Int?, language: String?, title: String?) {
+        var entry = map[itemId] ?? TrackPrefsStore.Entry()
+        entry.primarySubtitle.index = index ?? unset
+        entry.primarySubtitle.language = language
+        entry.primarySubtitle.title = title
+        map[itemId] = entry
+        TrackPrefsStore.save(entry, for: itemId)
+    }
+
+    static func setSecondarySubtitle(_ itemId: String, index: Int?, language: String?, title: String?) {
+        var entry = map[itemId] ?? TrackPrefsStore.Entry()
+        entry.secondarySubtitle.index = index ?? unset
+        entry.secondarySubtitle.language = language
+        entry.secondarySubtitle.title = title
+        map[itemId] = entry
+        TrackPrefsStore.save(entry, for: itemId)
+    }
+
+    // MARK: - 播放页「字幕样式」按影片覆盖
+
+    /// 四项全空 = 没有覆盖，继续跟随全局 AppSettings。
+    static func styleOverrides(_ itemId: String)
+        -> (scale: Double?, position: Double?, ratio: Double?, secondaryPosition: Double?)? {
+        guard let entry = map[itemId] else { return nil }
+        let scale = entry.subtitleScale
+        let position = entry.subtitlePosition
+        let ratio = entry.secondarySubtitleRatio
+        let secondaryPosition = entry.secondarySubtitlePosition
+        guard scale != nil || position != nil || ratio != nil || secondaryPosition != nil else { return nil }
+        return (scale, position, ratio, secondaryPosition)
+    }
+
+    static func setStyleOverride(_ itemId: String, scale: Double?, position: Double?,
+                                 ratio: Double?, secondaryPosition: Double?) {
+        var entry = map[itemId] ?? TrackPrefsStore.Entry()
+        entry.subtitleScale = scale
+        entry.subtitlePosition = position
+        entry.secondarySubtitleRatio = ratio
+        entry.secondarySubtitlePosition = secondaryPosition
+        map[itemId] = entry
+        TrackPrefsStore.save(entry, for: itemId)
+    }
+
+    /// 播放页「恢复默认」：清掉按影片覆盖，回到全局样式。
+    static func clearStyleOverrides(_ itemId: String) {
+        guard var entry = map[itemId] else { return }
+        entry.subtitleScale = nil
+        entry.subtitlePosition = nil
+        entry.secondarySubtitleRatio = nil
+        entry.secondarySubtitlePosition = nil
+        map[itemId] = entry
+        TrackPrefsStore.save(entry, for: itemId)
     }
 }

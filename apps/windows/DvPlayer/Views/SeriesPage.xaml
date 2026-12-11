@@ -3,51 +3,66 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:controls="clr-namespace:DvPlayer.Controls"
       Background="Transparent">
+  <Page.Resources>
+    <!--
+      图片区（首屏高）：顶部清晰、往下渐隐，露出同几何的模糊图；
+      图片区底部再淡到透明，露出下面整页的氛围色。用相对比例，不写死像素。
+    -->
+    <!-- 清晰图：顶部约 20% 全清晰，到 46% 渐退透明露出同几何的模糊图。 -->
+    <LinearGradientBrush x:Key="ClearMask" StartPoint="0,0" EndPoint="0,1">
+      <GradientStop Color="#FF000000" Offset="0" />
+      <GradientStop Color="#FF000000" Offset="0.20" />
+      <GradientStop Color="#CC000000" Offset="0.30" />
+      <GradientStop Color="#4D000000" Offset="0.38" />
+      <GradientStop Color="#00000000" Offset="0.46" />
+    </LinearGradientBrush>
+    <!-- 图片区 42% 起淡出、62% 全透明，露出下面的氛围色。 -->
+    <LinearGradientBrush x:Key="ImageFadeMask" StartPoint="0,0" EndPoint="0,1">
+      <GradientStop Color="#FF000000" Offset="0" />
+      <GradientStop Color="#FF000000" Offset="0.42" />
+      <GradientStop Color="#00000000" Offset="0.62" />
+    </LinearGradientBrush>
+    <!-- 黑纱：顶部给返回键、中下给白字，往下淡出，让正文用主题字色。 -->
+    <LinearGradientBrush x:Key="InkVeilMask" StartPoint="0,0" EndPoint="0,1">
+      <GradientStop Color="#FF000000" Offset="0" />
+      <GradientStop Color="#FF000000" Offset="0.42" />
+      <GradientStop Color="#00000000" Offset="0.60" />
+    </LinearGradientBrush>
+  </Page.Resources>
 
-  <ScrollViewer x:Name="PageScroll" VerticalScrollBarVisibility="Hidden">
+  <ScrollViewer x:Name="PageScroll" Background="Transparent"
+                VerticalScrollBarVisibility="Hidden">
     <Grid>
+      <!--
+        氛围色铺满整页：玻璃压色 + 主色 wash，正文在其上滚动。
+        下面所有区域只显示这层氛围色，不再铺图。
+      -->
+      <Border x:Name="DetailGlass" Background="{DynamicResource AmbientGlassBrush}"
+              Visibility="Collapsed" IsHitTestVisible="False" />
+      <Border x:Name="DetailWash" Visibility="Collapsed" IsHitTestVisible="False" />
 
       <!--
-        整页背景，和 macOS 详情页同一套：一张图铺满视口高度，
-        顶部清晰、往下逐渐模糊，底边淡到页面底色。
-        它和正文放在同一个滚动内容里，滚动时跟着一起上移，
-        滚过去之后露出页面底色——不是一条固定高度的横幅。
+        图片区：高度 = 视口高（代码里按 PageScroll.ActualHeight 设，Top 对齐，
+        不写死像素），和正文在同一张滚动内容里，滚动时一起上移。
+        内部清晰层 + 同源模糊层都按宽度铺满、顶部对齐（ImageBrush.AlignmentY=Top），
+        保证最上面显示全；底部淡出到透明，露出下面的氛围色。
       -->
-      <Grid x:Name="HeroBackdrop" VerticalAlignment="Top" Height="470"
-            ClipToBounds="True" IsHitTestVisible="False">
-        <!-- 清晰图：有横版图用横版图，没有就用海报裁满 -->
-        <Border x:Name="BackdropBrush" Background="{DynamicResource SurfaceBrush}" />
-
-        <!--
-          同源模糊层：和清晰图同一份几何，只从 26% 处开始渐显，
-          越往下越糊（对齐 macOS 的 backdrop mask）。
-        -->
-        <Border x:Name="BackdropBlur" Visibility="Collapsed">
+      <Grid x:Name="DetailBackdrop" VerticalAlignment="Top" Height="470"
+            ClipToBounds="True" IsHitTestVisible="False"
+            OpacityMask="{StaticResource ImageFadeMask}">
+        <!-- 同源模糊图：和清晰图同几何，按宽度铺满、顶部对齐。 -->
+        <Border x:Name="DetailBlur" Visibility="Collapsed">
           <Border.Effect>
-            <BlurEffect Radius="36" KernelType="Gaussian" />
+            <BlurEffect Radius="48" KernelType="Gaussian" />
           </Border.Effect>
-          <Border.OpacityMask>
-            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-              <GradientStop Color="#00000000" Offset="0.26" />
-              <GradientStop Color="#59000000" Offset="0.42" />
-              <GradientStop Color="#CC000000" Offset="0.55" />
-              <GradientStop Color="#FF000000" Offset="0.68" />
-            </LinearGradientBrush>
-          </Border.OpacityMask>
         </Border>
-
-        <!--
-          白字压在图上的那层黑：顶部给返回按钮，中下部给标题 / 简介。
-          有背景图时才打开（没有图就是纯色底，用主题字色）。
-        -->
-        <Border x:Name="HeroInkVeil" Visibility="Collapsed"
-                Background="{DynamicResource HeroInkVeilBrush}" />
-
-        <!--
-          底边淡到页面底色。不用 OpacityMask：Grid 里有 BlurEffect 时
-          WPF 会把 mask 丢掉，图底变成一条硬边；叠一层同色渐变最稳。
-        -->
-        <Border Background="{DynamicResource HeroScrimBrush}" />
+        <!-- 清晰图：顶部可见，往下渐隐露出同几何的模糊图。 -->
+        <Border x:Name="DetailClear" Background="{DynamicResource SurfaceBrush}"
+                OpacityMask="{StaticResource ClearMask}" />
+        <!-- 白字压暗层：顶部给返回键、中下给标题，往下淡出。 -->
+        <Border x:Name="DetailInkVeil" Visibility="Collapsed"
+                Background="{DynamicResource HeroInkVeilBrush}"
+                OpacityMask="{StaticResource InkVeilMask}" />
       </Grid>
 
       <StackPanel>
@@ -284,6 +299,18 @@
                           <Border x:Name="ProgressFill" CornerRadius="1.5"
                                   Background="{DynamicResource AccentBrush}" HorizontalAlignment="Left"
                                   Width="{Binding ProgressWidth}" />
+                        </Border>
+
+                        <!-- 已看完的集：右上「已看」角标（Emby / 飞牛 透传 watched） -->
+                        <Border HorizontalAlignment="Right" VerticalAlignment="Top" Margin="6"
+                                Padding="6,3" CornerRadius="6" Background="#A8000000"
+                                Visibility="{Binding WatchedVisibility}">
+                          <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE73E;" FontFamily="{StaticResource IconFont}"
+                                       FontSize="11" Foreground="#4ADE80" VerticalAlignment="Center" />
+                            <TextBlock Text="已看" FontSize="10.5" FontWeight="SemiBold"
+                                       Foreground="#4ADE80" Margin="3,0,0,0" VerticalAlignment="Center" />
+                          </StackPanel>
                         </Border>
                       </Grid>
                     </Border>

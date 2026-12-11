@@ -44,9 +44,15 @@ grab() { # <输出 png> <日志名> [额外 env...]
       DVPLAYER_PLAY_FRAME="$png" DVPLAYER_EXIT=1 \
       "$@" "$APP" >/dev/null 2>&1 || true
   [ -f "$png" ] || { echo "抓帧失败（没有产出 ${png}）" >&2; return 1; }
-  for cand in "${TMPDIR:-/tmp}/dvplayer-mpv.log" "${TMPDIR:-/tmp}dvplayer-mpv.log"; do
-    [ -f "$cand" ] && cp "$cand" "$out/$log.log" && break
-  done
+  # 日志名带时间戳（dvplayer-mpv-<时间>.log，只留最近几份），取最新的；旧版回退固定名。
+  cand=$(ls -t "${TMPDIR:-/tmp}"/dvplayer-mpv-*.log 2>/dev/null | head -1)
+  if [ -z "$cand" ]; then
+    cand=""
+    for c in "${TMPDIR:-/tmp}/dvplayer-mpv.log" "${TMPDIR:-/tmp}dvplayer-mpv.log"; do
+      [ -f "$c" ] && cand="$c" && break
+    done
+  fi
+  [ -n "$cand" ] && cp "$cand" "$out/$log.log"
   return 0
 }
 

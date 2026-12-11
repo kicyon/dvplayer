@@ -23,7 +23,9 @@ struct ShellView: View {
                     .allowsHitTesting(false)
                 VStack(spacing: 0) {
                     // 顶栏是浮层：正文先让出它的高度（详情页没有顶栏，满高）。
-                    if topBarVisible {
+                    // 首页例外：hero 要一直铺到窗口顶（参考图的沉浸感），
+                    // 顶栏自带 scrim，压在大图上照样读得清。
+                    if topBarVisible && state.page != .home {
                         Spacer(minLength: Theme.topBarHeight)
                             .frame(height: Theme.topBarHeight)
                     }
@@ -61,6 +63,20 @@ struct ShellView: View {
                                   })
             }
         }
+        // 统一「添加」弹框：服务器页 / 直播页的入口都只负责把它打开。
+        .overlay {
+            if state.addPickerOpen {
+                AddSourcePicker(onPick: { state.requestAdd(kind: $0) },
+                                onCancel: { state.addPickerOpen = false })
+            }
+        }
+        .animation(.easeOut(duration: 0.16), value: state.addPickerOpen)
+        // 截图巡检：`DVPLAYER_ADD_PICKER=1` 启动就打开添加弹框。
+        .task {
+            if ProcessInfo.processInfo.environment["DVPLAYER_ADD_PICKER"] == "1" {
+                state.addPickerOpen = true
+            }
+        }
         // 启动检测到新版本：盖在整窗上的更新卡片，可直接更新或自己去下载。
         .overlay {
             if let update = state.updatePrompt {
@@ -87,7 +103,15 @@ struct ShellView: View {
     }
 
     /// 详情页自带全套浮层控制（返回 / 片名），不再压一条全局顶栏。
-    private var topBarVisible: Bool { state.detailItemId == nil }
+    /// 首页本地详情（`homeDetailId`）与每日推荐资料页（`dailyDetailItem`）
+    /// 叠在页面内部，外壳不知情时顶栏该藏没藏：首页还会被源胶囊
+    /// （与返回钮同一条 leading）盖住返回钮。
+    /// 2026-12-11 Owner 定稿：胶囊不挪位（窗口圆点留在左上才是 macOS
+    /// 的样子），详情返回钮让到胶囊右边同一行（`contentLeadingTop`），
+    /// 正文 / 标题保持满幅 40。
+    private var topBarVisible: Bool {
+        !state.detailOpen
+    }
 
     @ViewBuilder
     private var content: some View {
@@ -121,6 +145,8 @@ struct ShellView: View {
             RecordsPage()
         case .search:
             SearchPage()
+        case .iptv:
+            IptvPage()
         case .settings:
             SettingsPage()
         }
@@ -257,6 +283,7 @@ private struct RailView: View {
 
     /// 收起态左上角：一颗玻璃胶囊 = 三个窗口按钮 + ☰。收起不是留一条
     /// 突兀的细边，而是收成一簇完整的按钮；点 ☰ = 常驻展开。
+    /// 胶囊不挪位：详情打开时返回钮让到它右边同一行（见 DetailPage）。
     private var pill: some View {
         HStack(spacing: 10) {
             WindowControls()
@@ -303,7 +330,8 @@ private struct RailView: View {
         }
         .clipShape(Capsule())
         .padding(.leading, 14)
-        // 中心 y = 8 + 36/2 = 26 = 顶栏 52 的中线，和源胶囊 / 搜索框同线。
+        // 中心 y = 8 + 36/2 = 26 = 顶栏 52 的中线，和源胶囊 / 搜索框同线；
+        // 详情返回钮也让到胶囊右边同一行、压这条中线（top=9）。
         .padding(.top, 8)
         // 展开后胶囊的活干完了：别让一颗隐形的按钮挡在面板头部前面。
         .allowsHitTesting(!open)
@@ -324,6 +352,8 @@ private struct RailView: View {
                      selected: state.page == .records) { state.page = .records }
             railItem(icon: "magnifyingglass", title: "搜索",
                      selected: state.page == .search) { state.page = .search }
+            railItem(icon: "dot.radiowaves.left.and.right", title: "直播",
+                     selected: state.page == .iptv) { state.page = .iptv }
             railItem(icon: "server.rack", title: "服务器",
                      selected: state.page == .sources) { state.page = .sources }
             railItem(icon: "gearshape", title: "设置",
@@ -370,6 +400,35 @@ private struct RailView: View {
                         move: { id, target in state.moveSource(id, to: target) }
                     )
                 )
+                .contextMenu {
+                    let ids = state.settings.sources.map(\.id)
+                    let index = ids.firstIndex(of: connection.id)
+                    Button("上移") {
+                        if let index, index > 0 {
+                            state.moveSource(connection.id, to: ids[index - 1])
+                        }
+                    }
+                    .disabled(index == nil || index == 0)
+                    Button("下移") {
+                        if let index, index < ids.count - 1 {
+                            state.moveSource(connection.id, to: ids[index + 1])
+                        }
+                    }
+                    .disabled(index == nil || index == ids.count - 1)
+                    Divider()
+                    Button("移到最前") {
+                        if let first = ids.first, first != connection.id {
+                            state.moveSource(connection.id, to: first)
+                        }
+                    }
+                    .disabled(ids.first == connection.id)
+                    Button("移到最后") {
+                        if let last = ids.last, last != connection.id {
+                            state.moveSource(connection.id, to: last)
+                        }
+                    }
+                    .disabled(ids.last == connection.id)
+                }
             }
         }
     }

@@ -9,6 +9,7 @@
 //! 解码交给 mpv，服务端只当文件服务器（和飞牛一致）。
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use reqwest::blocking::Client;
 use reqwest::Method;
@@ -96,7 +97,7 @@ impl EmbySource {
             password,
             token: None,
             user_id: None,
-            http: super::http_client(&proxy),
+            http: super::authenticated_http_client(&proxy),
             proxy,
             play: Mutex::new(None),
         }
@@ -114,6 +115,7 @@ impl EmbySource {
             }
             self.token = Some(key);
             self.user_id = Some(self.current_user_id()?);
+            self.adopt_public_name();
             return Ok(());
         }
 
@@ -140,7 +142,8 @@ impl EmbySource {
             .header("Authorization", client)
             .header("Content-Type", "application/json")
             .body(body.to_string())
-            .send()?;
+            .send()
+            .map_err(super::http_error)?;
 
         // 401 时把请求地址、状态码和最终地址一起写进错误：反代把 http 301 到
         // https 时，POST 会被改写成 GET，服务端回的就是「账号不对」。
@@ -183,8 +186,39 @@ impl EmbySource {
             Some(user) if !user.id.is_empty() => Some(user.id),
             _ => Some(self.current_user_id()?),
         };
+        self.adopt_public_name();
 
         Ok(())
+    }
+
+    /// Emby / Jellyfin 的 `/System/Info/Public` 不需要登录就能读到服务器名。
+    /// 用户没填名称（或只留了类型名）时用它，别把「Emby」当成服务器名。
+    fn adopt_public_name(&mut self) {
+        if !self.has_placeholder_name() {
+            return;
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct PublicInfo {
+            #[serde(default)]
+            server_name: String,
+        }
+
+        let Ok(info) = self.get::<PublicInfo>("/System/Info/Public", &[]) else {
+            return;
+        };
+        let name = info.server_name.trim();
+        if !name.is_empty() {
+            self.name = name.to_string();
+        }
+    }
+
+    /// 名字是空的、或者只是产品名（`Emby` / `Jellyfin`）或表单占位符时，
+    /// 说明用户没真的选过名字，可以用服务器自己的名字覆盖。
+    fn has_placeholder_name(&self) -> bool {
+        // 口径集中在 sources::is_placeholder_name，各端判断必须与它一致。
+        super::is_placeholder_name(&self.name, &self.label)
     }
 
     /// 当前用户 id：API Key 模式与登录后补查都走这里。
@@ -211,7 +245,15 @@ impl EmbySource {
         }
 
         let user = self.user_id()?;
-        let views: ViewsDto = self.get(&format!("/Users/{user}/Views"), &[])?;
+        // `/Views` 默认不带 `ImageTags`：合集库（BoxSet）的封面就在 Primary 上，
+        // 不显式要图的话库卡片只剩一块渐变占位。
+        let query = vec![
+            ("Fields", "ImageTags,PrimaryImageAspectRatio".to_string()),
+            ("EnableImages", "true".to_string()),
+            ("ImageTypeLimit", "1".to_string()),
+            ("EnableImageTypes", "Primary".to_string()),
+        ];
+        let views: ViewsDto = self.get(&format!("/Users/{user}/Views"), &query)?;
 
         Ok(views
             .items
@@ -450,8 +492,9 @@ impl EmbySource {
             ("Limit", "30".into()),
             ("Fields", LIST_FIELDS.into()),
             ("EnableImages", "true".into()),
-            ("ImageTypeLimit", "1".into()),
-            ("EnableImageTypes", "Primary".into()),
+            ("ImageTypeLimit", "2".into()),
+            // 继续观看卡在桌面和手机上都用横版剧照铺满，所以两种图都要。
+            ("EnableImageTypes", "Primary,Backdrop".into()),
         ];
 
         let dto: ItemQueryDto = self.get(&format!("/Users/{user}/Items/Resume"), &query)?;
@@ -482,6 +525,9 @@ impl EmbySource {
                     season_number: d.parent_index_number.filter(|v| *v > 0),
                     episode_number: d.index_number.filter(|v| *v > 0),
                     poster_path: item.poster_path,
+                    // 这一条自己的横版剧照（Emby 的单集会带 BackdropImageTags）。
+                    // 没给就是 None，界面退回海报，不去猜剧集的图。
+                    backdrop_path: item.backdrop_path.clone(),
                     position_seconds: position.min(duration),
                     duration_seconds: duration,
                     last_played: d
@@ -969,7 +1015,7 @@ impl EmbySource {
             title,
             kind,
             source_id: self.id.clone(),
-            poster_path: has_image(d, "Primary").then(|| format!("{}/Primary", d.id)),
+            poster_path: item_poster(d, kind),
             parent_id: d.parent_id.clone().filter(|s| !s.is_empty()),
             parent_title: d
                 .series_name
@@ -980,6 +1026,7 @@ impl EmbySource {
             runtime_seconds: (duration > 0).then_some(duration as u64),
             progress,
             is_favorite: user.map(|u| u.is_favorite).unwrap_or(false),
+            is_watched: user.map(|u| u.played),
             overview: d.overview.clone().filter(|s| !s.is_empty()),
             resolution: None,
             last_played: user
@@ -1053,7 +1100,21 @@ impl EmbySource {
         query: &[(&str, String)],
         body: Option<&serde_json::Value>,
     ) -> Result<String> {
+        self.send_with_timeout(method, path, query, body, None)
+    }
+
+    fn send_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
         let mut request = self.http.request(method, self.url(path, query));
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         let client = self.client_header();
 
         request = request
@@ -1070,7 +1131,7 @@ impl EmbySource {
                 .body(body.to_string());
         }
 
-        let response = request.send()?;
+        let response = request.send().map_err(super::http_error)?;
         super::ensure_same_host(&response, &self.base)?;
         self.read_body(response)
     }
@@ -1099,6 +1160,19 @@ impl EmbySource {
         }
 
         Ok(text)
+    }
+
+    /// 库统计：`/Items/Counts` 一次拿到电影 / 剧集数量。
+    pub fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        let user = self.user_id()?.to_string();
+        let text = self.send_with_timeout(
+            Method::GET,
+            "/Items/Counts",
+            &[("UserId", user)],
+            None,
+            Some(crate::stats::FETCH_TIMEOUT),
+        )?;
+        parse_counts(&text, &self.label)
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
@@ -1208,6 +1282,10 @@ impl MediaSource for EmbySource {
 
     fn libraries(&self) -> Result<Vec<MediaLibrary>> {
         EmbySource::libraries(self)
+    }
+
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        EmbySource::counts(self)
     }
 
     fn items(
@@ -1522,6 +1600,18 @@ fn has_image(item: &ItemDto, kind: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 合集（BoxSet）常常只有 backdrop、没有 Primary 海报。用 backdrop 当封面，
+/// 别让卡片只剩一块渐变占位。
+fn item_poster(item: &ItemDto, kind: MediaKind) -> Option<String> {
+    if has_image(item, "Primary") {
+        return Some(format!("{}/Primary", item.id));
+    }
+    if kind == MediaKind::Folder && has_backdrop(item) {
+        return Some(format!("{}/Backdrop/0", item.id));
+    }
+    None
+}
+
 fn has_backdrop(item: &ItemDto) -> bool {
     item.backdrop_image_tags
         .as_ref()
@@ -1616,6 +1706,28 @@ fn truncate(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect::<String>() + "…"
 }
 
+/// `/Items/Counts` 的解析。字段缺省表示服务器不提供该项，两个都没有算失败。
+fn parse_counts(text: &str, label: &str) -> Result<crate::stats::SourceCounts> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct CountsDto {
+        #[serde(default)]
+        movie_count: Option<u64>,
+        #[serde(default)]
+        series_count: Option<u64>,
+    }
+
+    let dto: CountsDto = serde_json::from_str(text).map_err(|error| MediaError::Api {
+        code: 0,
+        msg: format!("{label} 统计接口返回无法解析：{error}"),
+    })?;
+    let counts = crate::stats::SourceCounts::new(dto.movie_count, dto.series_count);
+    if counts.is_empty() {
+        return Err(MediaError::Other(format!("{label} 没有返回库统计")));
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1648,6 +1760,7 @@ mod tests {
             "UserData": {
                 "PlaybackPositionTicks": 300000000,
                 "IsFavorite": true,
+                "Played": true,
                 "LastPlayedDate": "2026-11-19T12:00:00.0000000Z"
             }
         }"#;
@@ -1662,6 +1775,7 @@ mod tests {
         assert_eq!(item.runtime_seconds, Some(150));
         assert!((item.progress - 0.2).abs() < 0.0001);
         assert!(item.is_favorite);
+        assert_eq!(item.is_watched, Some(true));
         assert_eq!(item.poster_path.as_deref(), Some("abc123/Primary"));
         assert_eq!(item.backdrop_path.as_deref(), Some("abc123/Backdrop/0"));
         assert_eq!(item.last_played, parse_iso8601_seconds("2026-11-19T12:00:00Z"));
@@ -1906,5 +2020,123 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].id, "series-in-folder");
         assert_eq!(page.items[0].kind, MediaKind::Series);
+    }
+
+    #[test]
+    fn placeholder_name_uses_the_public_server_name() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+
+            let body = r#"{"ServerName":"StevenEmby","Id":"server-1"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+
+            String::from_utf8(request).unwrap()
+        });
+
+        let mut emby = source();
+        emby.base = format!("http://{address}");
+        emby.adopt_public_name();
+        let request = server.join().unwrap();
+
+        assert!(request.starts_with("GET /System/Info/Public "));
+        assert_eq!(emby.name, "StevenEmby");
+    }
+
+    #[test]
+    fn a_name_the_user_chose_is_never_overwritten() {
+        let mut emby = source();
+        emby.name = "我的媒体库".into();
+        emby.base = "http://127.0.0.1:1".into();
+
+        emby.adopt_public_name();
+
+        assert_eq!(emby.name, "我的媒体库");
+    }
+
+    #[test]
+    fn a_collection_without_a_primary_poster_falls_back_to_its_backdrop() {
+        let json = r#"{
+            "Id": "boxset-1",
+            "Name": "合集",
+            "Type": "BoxSet",
+            "BackdropImageTags": ["b1"]
+        }"#;
+
+        let dto: ItemDto = serde_json::from_str(json).unwrap();
+        let item = source().map_item(&dto);
+
+        assert_eq!(item.kind, MediaKind::Folder);
+        assert_eq!(item.poster_path.as_deref(), Some("boxset-1/Backdrop/0"));
+    }
+
+    #[test]
+    fn a_collection_keeps_its_primary_poster_when_it_has_one() {
+        let json = r#"{
+            "Id": "boxset-2",
+            "Name": "合集",
+            "Type": "BoxSet",
+            "ImageTags": { "Primary": "p1" },
+            "BackdropImageTags": ["b1"]
+        }"#;
+
+        let dto: ItemDto = serde_json::from_str(json).unwrap();
+        let item = source().map_item(&dto);
+
+        assert_eq!(item.poster_path.as_deref(), Some("boxset-2/Primary"));
+    }
+
+    #[test]
+    fn a_movie_without_a_poster_stays_empty() {
+        let json = r#"{
+            "Id": "movie-1",
+            "Name": "某片",
+            "Type": "Movie",
+            "BackdropImageTags": ["b1"]
+        }"#;
+
+        let dto: ItemDto = serde_json::from_str(json).unwrap();
+        let item = source().map_item(&dto);
+
+        // 电影没有 Primary 时界面用 backdrop 单独一格，不能把背景图当竖版海报。
+        assert_eq!(item.poster_path, None);
+    }
+
+    #[test]
+    fn counts_map_movie_and_series_numbers() {
+        let counts = parse_counts(r#"{"MovieCount": 8963, "SeriesCount": 6132}"#, "Emby").unwrap();
+        assert_eq!(counts.movies, Some(8963));
+        assert_eq!(counts.series, Some(6132));
+
+        // 服务器只给其中一项时保留另一项，不要凭空补 0。
+        let partial = parse_counts(r#"{"MovieCount": 12}"#, "Emby").unwrap();
+        assert_eq!(partial.movies, Some(12));
+        assert_eq!(partial.series, None);
+
+        assert!(parse_counts(r#"{"EpisodeCount": 9}"#, "Emby").is_err());
+        assert!(parse_counts("not json", "Emby").is_err());
     }
 }

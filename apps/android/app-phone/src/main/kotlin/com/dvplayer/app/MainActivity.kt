@@ -40,6 +40,15 @@ class MainActivity : ComponentActivity() {
                             .putExtra("series", seriesId),
                     )
                 },
+                onPlayLive = { url, title, headersJson, proxy ->
+                    startActivity(
+                        Intent(this, PlaybackActivity::class.java)
+                            .putExtra("live_url", url)
+                            .putExtra("live_title", title)
+                            .putExtra("live_headers", headersJson)
+                            .putExtra("live_proxy", proxy),
+                    )
+                },
             )
         }
     }

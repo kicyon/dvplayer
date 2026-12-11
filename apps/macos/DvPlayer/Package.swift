@@ -46,6 +46,16 @@ let package = Package(
                 .unsafeFlags(["-L\(repo)/prefix/lib", "-lmpv"]),
             ]
         ),
+        .testTarget(
+            name: "DvCoreTests",
+            dependencies: ["DvCore"],
+            path: "Tests/DvCoreTests"
+        ),
+        .testTarget(
+            name: "DvPlayerTests",
+            dependencies: ["DvPlayer"],
+            path: "Tests/DvPlayerTests"
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

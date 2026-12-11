@@ -1,5 +1,8 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:local="clr-namespace:DvPlayer.Services">
+
+  <local:SliderFillConverter x:Key="SliderFillConverter" />
 
   <!-- 色板在 Themes/Palette.Dark.xaml / Palette.Light.xaml，这里只放字体和控件样式。
        样式里引用色板一律用 DynamicResource，切主题时已经画出来的控件才会跟着变。 -->
@@ -168,6 +171,12 @@
           <ControlTemplate.Triggers>
             <Trigger Property="IsMouseOver" Value="True">
               <Setter TargetName="Bd" Property="Background" Value="{DynamicResource SurfaceHoverBrush}" />
+            </Trigger>
+            <!-- 自定义模板不会自动变灰：禁用态（如全部源视图下的「恢复默认」）
+                 手动压暗，避免看起来还能点。 -->
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="Bd" Property="Opacity" Value="0.45" />
+              <Setter Property="Cursor" Value="Arrow" />
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
@@ -1055,15 +1064,27 @@
       <Setter.Value>
         <ControlTemplate TargetType="Slider">
           <Grid Background="Transparent" VerticalAlignment="Stretch">
-            <Border Height="4" CornerRadius="2" VerticalAlignment="Center"
+            <Border x:Name="SliderTrack" Height="4" CornerRadius="2" VerticalAlignment="Center"
                     Background="{DynamicResource SurfaceHoverBrush}" />
+            <!-- 显式画左侧已选段：绑轨道宽度和当前占比，不依赖 RepeatButton 模板是否画出来。 -->
+            <Border Height="4" CornerRadius="2" VerticalAlignment="Center"
+                    HorizontalAlignment="Left" Background="{DynamicResource AccentBrush}">
+              <Border.Width>
+                <MultiBinding Converter="{StaticResource SliderFillConverter}">
+                  <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="Value" />
+                  <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="Minimum" />
+                  <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="Maximum" />
+                  <Binding ElementName="SliderTrack" Path="ActualWidth" />
+                </MultiBinding>
+              </Border.Width>
+            </Border>
             <Track x:Name="PART_Track">
               <Track.DecreaseRepeatButton>
                 <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
                   <RepeatButton.Template>
                     <ControlTemplate TargetType="RepeatButton">
-                      <Border Height="4" CornerRadius="2"
-                              Background="{DynamicResource AccentBrush}" />
+                      <!-- 已选段由上面那条显式 Accent 高亮 Border 负责，这里留透明，避免两处重复绘制。 -->
+                      <Border Height="4" VerticalAlignment="Center" Background="Transparent" />
                     </ControlTemplate>
                   </RepeatButton.Template>
                 </RepeatButton>
@@ -1072,7 +1093,8 @@
                 <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
                   <RepeatButton.Template>
                     <ControlTemplate TargetType="RepeatButton">
-                      <Border Height="4" Background="Transparent" />
+                      <!-- 透明露出背景条的中性轨道色，和已选的强调色形成对比 -->
+                      <Border Height="4" VerticalAlignment="Center" Background="Transparent" />
                     </ControlTemplate>
                   </RepeatButton.Template>
                 </RepeatButton>
@@ -1088,6 +1110,29 @@
                 </Thumb>
               </Track.Thumb>
             </Track>
+          </Grid>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- 确定进度条：细轨道 + 强调色填充，和取色滑块同一套视觉 -->
+  <Style x:Key="AccentProgressBar" TargetType="ProgressBar">
+    <Setter Property="Height" Value="6" />
+    <Setter Property="Minimum" Value="0" />
+    <Setter Property="Maximum" Value="100" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="Background" Value="{DynamicResource SurfaceHoverBrush}" />
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ProgressBar">
+          <Grid>
+            <Border CornerRadius="3" Background="{TemplateBinding Background}" />
+            <Border x:Name="PART_Track" CornerRadius="3" ClipToBounds="True">
+              <Border x:Name="PART_Indicator" CornerRadius="3"
+                      HorizontalAlignment="Left"
+                      Background="{TemplateBinding Foreground}" />
+            </Border>
           </Grid>
         </ControlTemplate>
       </Setter.Value>

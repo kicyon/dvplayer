@@ -316,8 +316,12 @@ struct DetailPage: View {
                     .background(Color.black.opacity(0.4), in: Circle())
             }
             .buttonStyle(.plain)
-            .padding(.leading, state.immersiveLeading)
-            .padding(.top, 20)
+            // 2026-12-11 Owner 定稿：胶囊留在左上不挪位，返回钮让到它
+            // 右边同一行（收起 144 / 展开 264），和顶栏控件同一套让位口径。
+            .padding(.leading, state.contentLeadingTop)
+            // top 9 = 胶囊中线 26 − 按钮半径 17：与胶囊同一条中线
+            //（旧 top 20 中心 37，差 11px）。
+            .padding(.top, 9)
         }
         .task(id: itemId) { await load() }
         // 续播集可能在后面的分页里：集数变多就再试一次定位。
@@ -1799,6 +1803,24 @@ private struct EpisodeCard: View {
                             .clipShape(Capsule())
                             .padding(.horizontal, 4)
                             .padding(.bottom, 4)
+                    }
+                }
+
+                .overlay(alignment: .topTrailing) {
+                    // 已看完的集打「已看」角标（Emby / 飞牛 的 watched 透传过来）。
+                    if episode.item.isWatched == true {
+                        HStack(spacing: 3) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("已看")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.successOnImage)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Theme.onImageBadgeBg,
+                                    in: RoundedRectangle(cornerRadius: Theme.radiusBadge))
+                        .padding(6)
                     }
                 }
 

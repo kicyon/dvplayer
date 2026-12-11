@@ -83,12 +83,39 @@ public partial class UpdateDialog : Window
         _cancel = new CancellationTokenSource();
         ShowStatus($"正在下载 v{_version}…", error: false);
 
+        // 在 UI 线程创建 Progress<T>，回调会自动回到 UI 线程。
+        var progress = new Progress<Services.UpdateDownloadProgress>(p =>
+        {
+            StatusText.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            if (p.Verifying)
+            {
+                // 下载完、正在校验：切回不确定转圈。
+                StatusProgress.Visibility = Visibility.Visible;
+                DownloadProgress.Visibility = Visibility.Collapsed;
+                StatusText.Text = "正在校验安装包…";
+                return;
+            }
+            StatusText.Text = Services.UpdateInstaller.FormatProgressText(_version!, p);
+            if (p.TotalBytes <= 0)
+            {
+                // 拿不到总量时别画死的 0%：退回转圈，文字里仍报已下载和速度。
+                StatusProgress.Visibility = Visibility.Visible;
+                DownloadProgress.Value = 0;
+                DownloadProgress.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            StatusProgress.Visibility = Visibility.Collapsed;
+            DownloadProgress.Visibility = Visibility.Visible;
+            DownloadProgress.Value = Services.UpdateInstaller.ProgressPercent(p);
+        });
+
         string setup;
         try
         {
             var proxy = Services.AppServices.Instance.Settings.GithubProxy;
             setup = await Services.UpdateInstaller.DownloadAsync(
-                _assetUrl, proxy, _version, _assetSha256, _assetSize, _cancel.Token);
+                _assetUrl, proxy, _version, _assetSha256, _assetSize, _cancel.Token, progress);
         }
         catch (OperationCanceledException)
         {
@@ -144,7 +171,17 @@ public partial class UpdateDialog : Window
         LaterButton.Content = busy ? "取消" : "稍后";
         UpdateButton.IsEnabled = !busy;
         DownloadButton.IsEnabled = !busy;
-        StatusProgress.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        if (busy)
+        {
+            StatusProgress.Visibility = Visibility.Visible;
+            DownloadProgress.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            StatusProgress.Visibility = Visibility.Collapsed;
+            DownloadProgress.Value = 0;
+            DownloadProgress.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void ShowStatus(string text, bool error)
@@ -155,7 +192,16 @@ public partial class UpdateDialog : Window
             error ? "DangerBrush" : "MutedBrush");
         if (!_busy || error)
         {
+            // 结束 / 出错：归零隐藏，别留下半截进度。
             StatusProgress.Visibility = Visibility.Collapsed;
+            DownloadProgress.Value = 0;
+            DownloadProgress.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            // 连接中 / 校验中 / 启动安装中：不确定转圈；下载中由 progress 回调切走。
+            StatusProgress.Visibility = Visibility.Visible;
+            DownloadProgress.Visibility = Visibility.Collapsed;
         }
     }
 

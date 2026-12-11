@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import DvCore
@@ -81,6 +82,9 @@ struct LocalPlayback {
     var startSeconds: Double?
     /// 盘内菜单：`url` 是 `bd://`，要带 `bluray-device` + `disc-menu`。
     var discMenuIso: String?
+    /// 直播 / 直链的请求头与代理（IPTV 订阅头、UA、Referer）。
+    var headers: [String: String] = [:]
+    var proxy: String?
 }
 
 /// 一张挂载中的原盘：播放器右侧「标题」面板靠它切标题。
@@ -213,6 +217,7 @@ final class PlayerSession: ObservableObject {
         case info
         case subtitles
         case subtitleStyle
+        case danmakuArea
     }
 
     // —— mpv（子进程 + IPC，视频在 mpv 自己的窗口里） ——
@@ -327,10 +332,32 @@ final class PlayerSession: ObservableObject {
     @Published var showSkipOutro = false
 
     // —— 弹幕 ——
-    @Published private(set) var danmakuEnabled: Bool
+    /// 弹幕设置（总开关 / 显示 / 源 / 关键词）：设置页与播放页面板共用一份。
+    @Published private(set) var danmakuSettings: DanmakuSettings
+    /// 本集运行时开关：只影响这一次播放，不写设置。
+    @Published private(set) var danmakuItemEnabled = true
+    /// 实际是否显示 = 设置页总开关 && 本集开关。
+    var danmakuEnabled: Bool { danmakuSettings.isVisible(itemEnabled: danmakuItemEnabled) }
+    /// 设置页改了总开关：同步到已经开着的播放窗。
+    private var danmakuSettingsObserver: AnyCancellable?
     @Published private(set) var danmakuStatus: String?
+    /// 手动搜索：进行中 / 结果 / 失败原因。
+    @Published private(set) var danmakuSearching = false
+    @Published private(set) var danmakuSearchResults: [DanmakuSearchResult] = []
+    @Published private(set) var danmakuSearchError: String?
     private var danmakuTask: Task<Void, Never>?
+    private var danmakuSearchTask: Task<Void, Never>?
     private var danmakuNoticeShown = false
+    /// 这份弹幕是不是本地导入的（导入后改设置只重排，不重新联网覆盖）。
+    private var danmakuImported = false
+    /// 本会话内按 episodeId 缓存最近解析的弹幕：改区域只重生成 ASS，不再联网。
+    /// 和 Windows 一样最多留 8 集，长剧连续切集不会一直堆内存。
+    private static let danmakuCacheLimit = 8
+    private var danmakuCommentsCache: [Int: [DanmakuComment]] = [:]
+    /// 当前弹幕对应的 episodeId，区域重载时复用上面的缓存。
+    private var danmakuEpisodeId: Int?
+    /// 区域调整的防抖任务。
+    private var danmakuAreaTask: Task<Void, Never>?
 
     // —— Trakt 观看记录 ——
     /// 剧名对应的首播年份（详情页带下来），同名重拍版靠它区分。
@@ -357,9 +384,17 @@ final class PlayerSession: ObservableObject {
     private let discSource: DiscPlayback?
     private var initialStart: Double?
     private var loadToken = 0
+
+    /// loadURL 之后到新文件的 `file-loaded` 之前为 true：切集复用同一个 mpv，
+    /// 旧文件的 time-pos 回调这时还在路上。放过去会把刚重置的播放位置盖成
+    /// 上一集的片尾，周期上报 / 关窗上报还会把旧集片尾记到新集头上
+    /// （飞牛 ≥90% 标已看、续播点写错都出在这一段）。
+    private var ignoringStalePositions = false
     /// 音轨 / 字幕各自套用一次：字幕轨常比音轨晚到，不能共用标记。
     private var audioPrefsApplied = false
     private var subtitlePrefsApplied = false
+    /// 辅字幕也只恢复一次：主字幕套完之后按语言 / 标题找，别被多次轨道回调反复覆盖。
+    private var secondaryPrefsApplied = false
     /// 同目录外挂字幕是否都进 `track-list` 了：没到齐先不套用字幕
     /// 偏好，否则会把「第 2 张外挂」套到内嵌轨上。
     private var sidecarSubsReady = true
@@ -434,17 +469,27 @@ final class PlayerSession: ObservableObject {
         self.prefetchEnabled = settings.prefetchNextEpisode
         self.volume = Double(min(100, max(0, settings.playerVolume ?? 60)))
         self.aspect = PlayerAspect(rawValue: settings.videoAspect ?? "") ?? .fit
-        self.danmakuEnabled = settings.danmakuEnabled ?? false
+        self.danmakuSettings = settings.effectiveDanmaku
         self.traktEnabled = settings.traktEnabled ?? true
         self.audioPassthrough = settings.audioPassthrough ?? false
         self.hdrPassthrough = settings.hdrPassthrough ?? false
         self.hdrPeakNits = max(0, settings.hdrPeakNits ?? 0)
         self.audioDevice = settings.audioDevice ?? ""
         // 字幕外观跨文件 / 跨会话保留；和 MpvEngine 读的是同一份配置。
-        self.subtitleScale = Self.clamp(settings.subtitleScale ?? 1, 0.6, 1.6)
-        self.subtitlePosition = Self.clamp(settings.subtitlePosition ?? 100, 0, 100)
-        self.secondarySubtitleRatio = Self.clamp(settings.secondarySubtitleRatio ?? 0.8, 0.4, 1.2)
-        self.secondarySubtitlePosition = Self.clamp(settings.secondarySubtitlePosition ?? 90, 0, 100)
+        let subtitleStyle = settings.effectiveSubtitleStyle
+        self.subtitleScale = subtitleStyle.size
+        self.subtitlePosition = subtitleStyle.position
+        self.secondarySubtitleRatio = subtitleStyle.secondaryRatio
+        self.secondarySubtitlePosition = subtitleStyle.secondaryPosition
+        // 播放页调过的四项盖在全局值上；设置页的全局值不动。
+        if let style = TrackPrefs.styleOverrides(effectiveId) {
+            if let value = style.scale { self.subtitleScale = Self.clamp(value, 0.6, 1.6) }
+            if let value = style.position { self.subtitlePosition = Self.clamp(value, 0, 100) }
+            if let value = style.ratio { self.secondarySubtitleRatio = Self.clamp(value, 0.4, 1.2) }
+            if let value = style.secondaryPosition {
+                self.secondarySubtitlePosition = Self.clamp(value, 0, 100)
+            }
+        }
         // 置顶状态跨会话保留：上次开着，下次开播放窗还是置顶。
         self.isAlwaysOnTop = settings.alwaysOnTop ?? false
         self.markers = SkipMarkerStore.marker(for: Self.cleanSeries(seriesTitle) ?? effectiveId)
@@ -456,6 +501,16 @@ final class PlayerSession: ObservableObject {
         engineFrame = frame
         mpv = engine
         wire(engine)
+        // MpvEngine 用全局值起播；这里把按影片覆盖补推过去（不写回全局）。
+        applySubtitleStyle()
+        // 设置页是另一个窗口：总开关变化要即时反映到正在播放的播放器。
+        danmakuSettingsObserver = AppState.shared.$settings
+            .map { $0.effectiveDanmaku.enabled }
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self, self.danmakuSettings.enabled != enabled else { return }
+                self.applyDanmakuMasterEnabled(enabled)
+            }
     }
 
     /// 把回调和 mpv 实例接上。进程退出后重试会换一个新实例，所以单独拿出来。
@@ -500,6 +555,8 @@ final class PlayerSession: ObservableObject {
         }
         engine.onLoaded = { [weak self] duration in
             guard let self else { return }
+            // 新文件的回调开始进来了，旧文件的尾巴到此为止。
+            self.ignoringStalePositions = false
             // 这里只代表文件头拿到了，不代表已经出了第一帧（慢网络下还会继续缓冲）。
             // 黑底等 `video-frame-info` 或 handlePosition 确认真的出画再收。
             if duration > 1 {
@@ -516,6 +573,8 @@ final class PlayerSession: ObservableObject {
             // 换集时旧进程可能还有一帧在路上：只认当前这个 mpv。
             guard let self, let engine, self.mpv === engine,
                   !Self.openingHold else { return }
+            // 兜底：个别流不发 file-loaded 时，首帧也当作新文件回调的开始。
+            self.ignoringStalePositions = false
             self.finishLoading("first-frame")
             // 真正出画了才算在播：这时按当前 paused / eof 决定是否阻止熄屏。
             // 不在这里补一次的话，起播时 paused 可能还是上一集的值。
@@ -634,8 +693,13 @@ final class PlayerSession: ObservableObject {
         eof = false
         position = 0
         seekPosition = 0
+        // 同 begin()：守卫和 position = 0 一起置，别等 loadURL 前。
+        ignoringStalePositions = true
+        // 切集前把上一集挂起的按影片样式落盘（此时 itemId / 样式值还是旧的）。
+        flushSubtitleStyle()
         audioPrefsApplied = false
         subtitlePrefsApplied = false
+        secondaryPrefsApplied = false
         pendingServerSubtitles = 0
         mediaInfoLoaded = false
         audioTracks = []
@@ -663,11 +727,21 @@ final class PlayerSession: ObservableObject {
         bufferedPosition = 0
         markers = SkipMarkerStore.marker(for: markerKey)
         danmakuTask?.cancel()
+        danmakuAreaTask?.cancel()
+        danmakuSearchTask?.cancel()
+        danmakuSearching = false
+        danmakuSearchResults = []
+        danmakuSearchError = nil
+        danmakuImported = false
+        danmakuEpisodeId = nil
         danmakuStatus = nil
+        // 切到下一集 / 新开播放：本集开关恢复为开，实际显示仍看设置页总开关。
+        danmakuItemEnabled = true
 
         source = nil
         localSource = local
         itemId = local.itemId
+        applyPerItemSubtitleStyle()
         title = local.title
         duration = local.duration
 
@@ -690,7 +764,8 @@ final class PlayerSession: ObservableObject {
             discMenuActive = false
         }
 
-        mpv.loadURL(local.url, headers: [:], start: start)
+        ignoringStalePositions = true
+        mpv.loadURL(local.url, headers: local.headers, start: start, proxy: local.proxy)
         startReporting()
         startLoadTimeout(token: token)
     }
@@ -716,8 +791,16 @@ final class PlayerSession: ObservableObject {
         eof = false
         position = 0
         seekPosition = 0
+        // 守卫必须在这里（和 position = 0 同一同步块）就置上：接着要 await 取
+        // 播放地址，这一秒里旧文件的 time-pos / duration 尾巴还在路上（EOF 时
+        // 必发），放进来会把上一集片尾写进这一集的 position——Emby 按 ≥90%
+        // 标已看就出在这一段。等 loadURL 前再置就晚了。
+        ignoringStalePositions = true
+        // 切集前把上一集挂起的按影片样式落盘（此时 itemId / 样式值还是旧的）。
+        flushSubtitleStyle()
         audioPrefsApplied = false
         subtitlePrefsApplied = false
+        secondaryPrefsApplied = false
         pendingServerSubtitles = 0
         mediaInfoLoaded = false
         audioTracks = []
@@ -745,7 +828,16 @@ final class PlayerSession: ObservableObject {
         bufferedPosition = 0
         markers = SkipMarkerStore.marker(for: markerKey)
         danmakuTask?.cancel()
+        danmakuAreaTask?.cancel()
+        danmakuSearchTask?.cancel()
+        danmakuSearching = false
+        danmakuSearchResults = []
+        danmakuSearchError = nil
+        danmakuImported = false
+        danmakuEpisodeId = nil
         danmakuStatus = nil
+        // 切到下一集 / 新开播放：本集开关恢复为开，实际显示仍看设置页总开关。
+        danmakuItemEnabled = true
 
         NSLog("[Play] open \(itemId) playlist=\(playlist.count) start=\(startSeconds.map { String($0) } ?? "resume")")
 
@@ -761,6 +853,7 @@ final class PlayerSession: ObservableObject {
             guard token == loadToken, !isStopped else { return }
 
             self.itemId = itemId
+            applyPerItemSubtitleStyle()
             self.source = source
             duration = Double(source.durationSeconds)
             title = displayTitle(source, itemId: itemId)
@@ -785,6 +878,7 @@ final class PlayerSession: ObservableObject {
             NSLog("[Play] load \(itemId) from=\(String(format: "%.1f", start)) dur=\(source.durationSeconds)")
             // 拿到地址、真正要 loadfile 了才盖上黑底。
             loading = true
+            ignoringStalePositions = true
             mpv.loadURL(source.url, headers: headers, start: start, proxy: source.proxy)
             prepareServerSubtitles(source, token: token)
             startReporting()
@@ -939,6 +1033,9 @@ final class PlayerSession: ObservableObject {
     // MARK: - mpv 回调
 
     private func handlePosition(_ position: Double, _ duration: Double) {
+        // 旧文件在路上的回调：见 ignoringStalePositions。
+        if ignoringStalePositions { return }
+
         if duration > 1 {
             self.duration = duration
         }
@@ -1032,12 +1129,19 @@ final class PlayerSession: ObservableObject {
                 position = 0
                 launchStart = 0
                 launchAt = Date()
+                // 旧文件的尾巴回调还在路上，见 begin() 的守卫说明。
+                ignoringStalePositions = true
                 mpv.loadURL(url, headers: headers, start: 0)
                 return
             }
         }
 
-        report(duration > 0 ? duration : Double(source?.durationSeconds ?? 0))
+        // 播完也要给服务端一次 Stopped，位置写片尾：Emby 会顺手标已看完，
+        // 飞牛靠 report_stopped 补这一步。自动连播不走 stop()（那是关窗才跑），
+        // 不在这里发，看完的那一集就永远收不到 Stopped。和 Windows 的
+        // HandleEof 对齐。
+        report(duration > 0 ? duration : Double(source?.durationSeconds ?? 0),
+               stopped: true)
         // 播完：progress 按 100 报，Trakt 才会把这一集记为已看。
         traktStop(progressOverride: 100)
 
@@ -1118,6 +1222,8 @@ final class PlayerSession: ObservableObject {
         }
         updateSidecarReadiness(subtitles)
         applyTrackPrefsIfNeeded()
+        // 主字幕显式关闭时会先标记「已套用」；轨道晚到后仍要给辅字幕一次恢复机会。
+        applySecondaryTrackPrefIfNeeded()
     }
 
     // MARK: - 音轨 / 字幕
@@ -1275,8 +1381,11 @@ final class PlayerSession: ObservableObject {
     private func applyTrackPrefsIfNeeded() {
         if !audioPrefsApplied, !audioTracks.isEmpty {
             audioPrefsApplied = true
-            if let index = TrackPrefs.audio(itemId), audioTracks.indices.contains(index) {
-                selectAudio(audioTracks[index].id, remember: false)
+            if let identity = TrackPrefs.audioIdentity(itemId),
+               let track = matchedAudioTrack(index: identity.index,
+                                             language: identity.language,
+                                             title: identity.title) {
+                selectAudio(track.id, remember: false)
             }
         }
 
@@ -1289,6 +1398,7 @@ final class PlayerSession: ObservableObject {
         if saved == TrackPrefs.subtitleOff {
             subtitlePrefsApplied = true
             selectSubtitle(0, remember: false)
+            applySecondaryTrackPrefIfNeeded()
             return
         }
 
@@ -1308,9 +1418,13 @@ final class PlayerSession: ObservableObject {
         subtitlePrefsApplied = true
 
         if let pref = saved {
-            if subtitleTracks.indices.contains(pref) {
-                selectSubtitle(subtitleTracks[pref].id, remember: false)
+            let identity = TrackPrefs.subtitleIdentity(itemId)
+            if let track = matchedSubtitleTrack(index: pref,
+                                                language: identity?.language,
+                                                title: identity?.title) {
+                selectSubtitle(track.id, remember: false)
             }
+            applySecondaryTrackPrefIfNeeded()
             return
         }
 
@@ -1342,6 +1456,7 @@ final class PlayerSession: ObservableObject {
                       + "lang=\(chosen.language ?? "-") title=\(chosen.title ?? "-")")
                 selectSubtitle(chosen.id, remember: false)
             }
+            applySecondaryTrackPrefIfNeeded()
             return
         }
 
@@ -1356,6 +1471,7 @@ final class PlayerSession: ObservableObject {
             } else if subtitleTracks.indices.contains(index) {
                 selectSubtitle(subtitleTracks[index].id, remember: false)
             }
+            applySecondaryTrackPrefIfNeeded()
             return
         }
 
@@ -1365,6 +1481,90 @@ final class PlayerSession: ObservableObject {
             NSLog("[Play] subtitle auto zh id=\(chinese.id) lang=\(chinese.language ?? "-")")
             selectSubtitle(chinese.id, remember: false)
         }
+        applySecondaryTrackPrefIfNeeded()
+    }
+
+    // MARK: - 轨道身份 / 偏好恢复
+
+    /// 播放器给的轨名优先，缺的从服务器媒体信息补（详情页选过、播放器读不到名字时）。
+    private func audioIdentity(for index: Int?) -> (language: String?, title: String?) {
+        if let index, audioTracks.indices.contains(index) {
+            let track = audioTracks[index]
+            let language = (track.language ?? "").isEmpty ? nil : track.language
+            let title = (track.title ?? "").isEmpty ? nil : track.title
+            if language != nil || title != nil { return (language, title) }
+        }
+        if let index, let audios = mediaInfo?.audios, audios.indices.contains(index) {
+            let info = audios[index]
+            return ((info.language ?? "").isEmpty ? nil : info.language,
+                    (info.title ?? "").isEmpty ? nil : info.title)
+        }
+        return (nil, nil)
+    }
+
+    private func subtitleIdentity(for index: Int?, track: PlayerTrack?) -> (language: String?, title: String?) {
+        if let track {
+            let language = (track.language ?? "").isEmpty ? nil : track.language
+            let title = (track.title ?? "").isEmpty ? nil : track.title
+            if language != nil || title != nil { return (language, title) }
+        }
+        if let index, let subtitles = mediaInfo?.subtitles, subtitles.indices.contains(index) {
+            let info = subtitles[index]
+            return ((info.language ?? "").isEmpty ? nil : info.language,
+                    (info.title ?? "").isEmpty ? nil : info.title)
+        }
+        return (nil, nil)
+    }
+
+    /// 下标还在就用下标；轨序变了（外挂插入到前面）按语言 + 标题回退。
+    private func matchedAudioTrack(index: Int, language: String?, title: String?) -> PlayerTrack? {
+        if audioTracks.indices.contains(index) {
+            let byIndex = audioTracks[index]
+            if let language, !language.isEmpty {
+                return audioTracks.first {
+                    $0.language == language && ($0.title ?? "") == (title ?? "")
+                } ?? audioTracks.first { $0.language == language } ?? byIndex
+            }
+            return byIndex
+        }
+        guard let language, !language.isEmpty else { return nil }
+        return audioTracks.first { $0.language == language && ($0.title ?? "") == (title ?? "") }
+            ?? audioTracks.first { $0.language == language }
+    }
+
+    private func matchedSubtitleTrack(index: Int, language: String?, title: String?) -> PlayerTrack? {
+        if subtitleTracks.indices.contains(index) {
+            let byIndex = subtitleTracks[index]
+            if let language, !language.isEmpty {
+                return subtitleTracks.first {
+                    $0.language == language && ($0.title ?? "") == (title ?? "")
+                } ?? subtitleTracks.first { $0.language == language } ?? byIndex
+            }
+            return byIndex
+        }
+        guard let language, !language.isEmpty else { return nil }
+        return subtitleTracks.first { $0.language == language && ($0.title ?? "") == (title ?? "") }
+            ?? subtitleTracks.first { $0.language == language }
+    }
+
+    /// 主字幕套完之后恢复辅字幕。复用 `selectSecondarySubtitle` 的弹幕让位 /
+    /// mpv 下发逻辑，但不写回偏好（恢复不是用户手动选）。
+    private func applySecondaryTrackPrefIfNeeded() {
+        guard !secondaryPrefsApplied, !subtitleTracks.isEmpty, sidecarSubsReady else { return }
+        guard let identity = TrackPrefs.secondarySubtitleIdentity(itemId) else { return }
+
+        // 用户显式关过辅字幕：别自作主张恢复。
+        if identity.index == TrackPrefs.subtitleOff {
+            secondaryPrefsApplied = true
+            return
+        }
+        // 匹配不到就留着标记不动，下一次 track-list 再试；和 Windows 保持一致。
+        guard let track = matchedSubtitleTrack(index: identity.index,
+                                               language: identity.language,
+                                               title: identity.title) else { return }
+        secondaryPrefsApplied = true
+        guard track.id != selectedSubtitleId else { return }
+        selectSecondarySubtitle(track.id, remember: false)
     }
 
     /// 自检用：当前选的音轨 / 字幕（`subs` 是 mpv 轨的清单）。
@@ -1449,7 +1649,9 @@ final class PlayerSession: ObservableObject {
         mpv.selectAudio(trackId)
         if remember {
             let index = audioTracks.firstIndex { $0.id == trackId }
-            TrackPrefs.setAudio(itemId, index)
+            let identity = audioIdentity(for: index)
+            TrackPrefs.setAudio(itemId, index: index,
+                                language: identity.language, title: identity.title)
         }
         NSLog("[Play] select audio \(trackId) -> \(trackSummary)")
         showChrome()
@@ -1464,16 +1666,21 @@ final class PlayerSession: ObservableObject {
         // 再设成 `sid`（"Track N is already selected"），命令静默无效，
         // 结果就是主字幕没切过去、辅字幕还消失了。
         if trackId != 0 && trackId == selectedSecondarySubtitleId {
-            selectSecondarySubtitle(0)
+            // 让位是被动的，别把「用户显式关了辅字幕」写进偏好。
+            selectSecondarySubtitle(0, remember: false)
         }
 
         selectedSubtitleId = trackId
         mpv.selectSubtitle(trackId)
         if remember {
             if trackId == 0 {
-                TrackPrefs.setSubtitle(itemId, TrackPrefs.subtitleOff)
+                TrackPrefs.setSubtitle(itemId, index: TrackPrefs.subtitleOff,
+                                       language: nil, title: nil)
             } else {
-                TrackPrefs.setSubtitle(itemId, subtitleTracks.firstIndex { $0.id == trackId })
+                let index = subtitleTracks.firstIndex { $0.id == trackId }
+                let identity = subtitleIdentity(for: index, track: index.map { subtitleTracks[$0] })
+                TrackPrefs.setSubtitle(itemId, index: index,
+                                       language: identity.language, title: identity.title)
             }
         }
 
@@ -1484,13 +1691,14 @@ final class PlayerSession: ObservableObject {
     /// 选辅字幕（双语）：0 = 关闭。
     /// 弹幕和辅字幕共用 mpv 的 `secondary-sid` 槽，所以后开的赢——
     /// 开辅字幕会关掉弹幕，开弹幕会关掉辅字幕，都在各自入口里提示。
-    func selectSecondarySubtitle(_ trackId: Int64) {
+    func selectSecondarySubtitle(_ trackId: Int64, remember: Bool = true) {
         // 和主字幕同一条轨没意义，同一句话会叠两层。
         if trackId != 0 && trackId == selectedSubtitleId {
             return
         }
 
         // 后开的赢：辅字幕要占 `secondary-sid`，弹幕先让位。
+        // 自动恢复只是借用槽位，不算用户关弹幕，只改本集开关。
         if trackId != 0 && danmakuEnabled {
             setDanmaku(enabled: false)
             toast("弹幕已关闭：辅字幕要占用同一条字幕槽")
@@ -1498,52 +1706,100 @@ final class PlayerSession: ObservableObject {
 
         selectedSecondarySubtitleId = trackId
         mpv.selectSecondarySubtitle(trackId)
+        if remember {
+            if trackId == 0 {
+                TrackPrefs.setSecondarySubtitle(itemId, index: TrackPrefs.subtitleOff,
+                                                language: nil, title: nil)
+            } else {
+                let index = subtitleTracks.firstIndex { $0.id == trackId }
+                let identity = subtitleIdentity(for: index, track: index.map { subtitleTracks[$0] })
+                TrackPrefs.setSecondarySubtitle(itemId, index: index,
+                                                language: identity.language, title: identity.title)
+            }
+        }
         NSLog("[Play] select secondary subtitle \(trackId)")
         showChrome()
     }
 
     // MARK: - 字幕外观
 
-    func setSubtitleScale(_ value: Double) {
+    /// `persistOverride` 只由播放页「字幕样式」传 true：写「按影片覆盖」。
+    /// 设置页改全局时也调这里推 mpv，但全局由设置页自己写，不产生覆盖。
+    func setSubtitleScale(_ value: Double, persistOverride: Bool = false) {
         subtitleScale = Self.clamp(value, 0.6, 1.6)
         applySubtitleStyle()
+        if persistOverride { persistSubtitleStyleOverride() }
     }
 
-    func setSubtitlePosition(_ value: Double) {
+    func setSubtitlePosition(_ value: Double, persistOverride: Bool = false) {
         subtitlePosition = Self.clamp(value, 0, 100)
         applySubtitleStyle()
+        if persistOverride { persistSubtitleStyleOverride() }
     }
 
-    func setSecondarySubtitleRatio(_ value: Double) {
+    func setSecondarySubtitleRatio(_ value: Double, persistOverride: Bool = false) {
         secondarySubtitleRatio = Self.clamp(value, 0.4, 1.2)
         applySubtitleStyle()
+        if persistOverride { persistSubtitleStyleOverride() }
     }
 
-    func setSecondarySubtitlePosition(_ value: Double) {
+    func setSecondarySubtitlePosition(_ value: Double, persistOverride: Bool = false) {
         secondarySubtitlePosition = Self.clamp(value, 0, 100)
         applySubtitleStyle()
+        if persistOverride { persistSubtitleStyleOverride() }
     }
 
-    /// 恢复默认：主字幕原样（100% / 100）、辅字幕 80% / 90。
+    /// 恢复默认：清掉按影片覆盖，回到全局样式。设置页「恢复默认」也走这里。
     func resetSubtitleStyle() {
-        subtitleScale = 1
-        subtitlePosition = 100
-        secondarySubtitleRatio = 0.8
-        secondarySubtitlePosition = 90
+        TrackPrefs.clearStyleOverrides(itemId)
+        let style = AppState.shared.settings.effectiveSubtitleStyle
+        subtitleScale = style.size
+        subtitlePosition = style.position
+        secondarySubtitleRatio = style.secondaryRatio
+        secondarySubtitlePosition = style.secondaryPosition
+        subtitleStyleSaveTask?.cancel()
+        subtitleStyleSaveTask = nil
         applySubtitleStyle()
         toast("字幕样式已恢复默认")
     }
 
-    /// 把当前值推给 mpv，并把落盘去抖一下（拖滑块会连续触发）。
+    /// 只把当前值推给 mpv，不写盘：全局由设置页写，按影片覆盖由播放页显式提交。
     private func applySubtitleStyle() {
-        mpv.setSubtitleStyle(scale: subtitleScale, position: subtitlePosition,
-                             secondaryRatio: secondarySubtitleRatio,
-                             secondaryPosition: secondarySubtitlePosition)
-        persistSubtitleStyle()
+        var style = AppState.shared.settings.effectiveSubtitleStyle
+        style.size = subtitleScale
+        style.position = subtitlePosition
+        style.secondaryRatio = secondarySubtitleRatio
+        style.secondaryPosition = secondarySubtitlePosition
+        mpv.setSubtitleStyle(style)
     }
 
-    private func persistSubtitleStyle() {
+    /// 设置页改了全局、或切集 / 换源后重读全局，再叠上这一集的按影片覆盖。
+    /// 有覆盖时本片保持覆盖值，设置页的全局改动不会盖掉它。
+    func applyPerItemSubtitleStyle() {
+        let style = AppState.shared.settings.effectiveSubtitleStyle
+        var scale = style.size
+        var position = style.position
+        var ratio = style.secondaryRatio
+        var secondaryPosition = style.secondaryPosition
+        if let override = TrackPrefs.styleOverrides(itemId) {
+            if let value = override.scale { scale = Self.clamp(value, 0.6, 1.6) }
+            if let value = override.position { position = Self.clamp(value, 0, 100) }
+            if let value = override.ratio { ratio = Self.clamp(value, 0.4, 1.2) }
+            if let value = override.secondaryPosition {
+                secondaryPosition = Self.clamp(value, 0, 100)
+            }
+        }
+        subtitleScale = scale
+        subtitlePosition = position
+        secondarySubtitleRatio = ratio
+        secondarySubtitlePosition = secondaryPosition
+        applySubtitleStyle()
+    }
+
+    /// 播放页拖滑杆：400ms 去抖写「按影片覆盖」，不碰全局 AppSettings。
+    private func persistSubtitleStyleOverride() {
         subtitleStyleSaveTask?.cancel()
+        let item = itemId
         let scale = subtitleScale
         let position = subtitlePosition
         let ratio = secondarySubtitleRatio
@@ -1551,33 +1807,19 @@ final class PlayerSession: ObservableObject {
         subtitleStyleSaveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            Self.saveSubtitleStyle(scale: scale, position: position,
-                                   ratio: ratio, secondaryPosition: secondaryPosition)
+            TrackPrefs.setStyleOverride(item, scale: scale, position: position,
+                                        ratio: ratio, secondaryPosition: secondaryPosition)
         }
     }
 
-    /// 写回共享配置。和音量一样必须改 `AppState.shared.settings`：
-    /// 另 load 一份再整份 save 会把主界面内存里的设置覆盖回旧值。
-    private static func saveSubtitleStyle(scale: Double, position: Double,
-                                          ratio: Double, secondaryPosition: Double) {
-        let s = AppState.shared.settings
-        guard s.subtitleScale != scale || s.subtitlePosition != position
-                || s.secondarySubtitleRatio != ratio
-                || s.secondarySubtitlePosition != secondaryPosition else { return }
-        AppState.shared.settings.subtitleScale = scale
-        AppState.shared.settings.subtitlePosition = position
-        AppState.shared.settings.secondarySubtitleRatio = ratio
-        AppState.shared.settings.secondarySubtitlePosition = secondaryPosition
-        AppState.shared.settings.save()
-    }
-
-    /// 关窗 / 停止：挂起的去抖任务立刻落盘。
+    /// 关窗 / 停止：挂起的按影片覆盖立刻落盘。
     private func flushSubtitleStyle() {
-        subtitleStyleSaveTask?.cancel()
+        guard let task = subtitleStyleSaveTask else { return }
+        task.cancel()
         subtitleStyleSaveTask = nil
-        Self.saveSubtitleStyle(scale: subtitleScale, position: subtitlePosition,
-                               ratio: secondarySubtitleRatio,
-                               secondaryPosition: secondarySubtitlePosition)
+        TrackPrefs.setStyleOverride(itemId, scale: subtitleScale, position: subtitlePosition,
+                                    ratio: secondarySubtitleRatio,
+                                    secondaryPosition: secondarySubtitlePosition)
     }
 
     private static func clamp(_ value: Double, _ lower: Double, _ upper: Double) -> Double {
@@ -1761,6 +2003,10 @@ final class PlayerSession: ObservableObject {
             guard !Task.isCancelled else { return }
             guard let self, self.panel == .none, !self.isScrubbing else { return }
             self.chromeVisible = false
+            // 控制条是盖在视频上的透明浮层：刚点过的按钮（弹幕等）还是
+            // NSButton 的 first responder，AppKit 会把橙色 focus ring 画在
+            // 浮层上，控制条淡出后环就留在画面里。收条时把焦点交回去。
+            PlayerLauncher.shared.window?.makeFirstResponder(nil)
             // 控制条收掉后光标也一起藏：鼠标再动时系统会自动恢复，
             // 静止满 3 秒又走到这里重新藏。全屏 / 非全屏是同一套逻辑。
             NSCursor.setHiddenUntilMouseMoves(true)
@@ -2050,18 +2296,18 @@ final class PlayerSession: ObservableObject {
         return Int(digits)
     }
 
+    /// 开关本集弹幕：只影响这一次播放，不写设置页总开关。
+    /// 播放页「弹」按钮 / 自检都走这里。
     func setDanmaku(enabled: Bool) {
-        danmakuEnabled = enabled
-        var settings = AppSettings.load()
-        settings.danmakuEnabled = enabled
-        settings.save()
+        guard danmakuItemEnabled != enabled else { return }
+        danmakuItemEnabled = enabled
+        // 还没触发的区域重载别在开关后冒出来覆盖新状态。
+        danmakuAreaTask?.cancel()
 
-        // 让位时弹的是「辅字幕已关闭…」，别再被常规开关提示盖掉。
         var yielded = false
-
-        if enabled {
+        if enabled && danmakuSettings.enabled {
             NSLog("[Danmaku] enabled")
-            if !DanmakuCredential.isConfigured {
+            if case .skipMissingBuiltInCredential = danmakuAccess() {
                 toast("这个构建没有内置弹幕凭据")
             }
             // 后开的赢：弹幕要占 `secondary-sid`，辅字幕先让位。
@@ -2071,25 +2317,101 @@ final class PlayerSession: ObservableObject {
                 toast("辅字幕已关闭：弹幕要占用同一条字幕槽")
                 yielded = true
             }
-            loadDanmakuIfNeeded()
+            loadDanmakuIfNeeded(manual: true)
         } else {
             NSLog("[Danmaku] disabled")
             danmakuTask?.cancel()
             danmakuStatus = nil
-            // 开弹幕时辅字幕已经被关掉了（后开的赢），这里只需要清空槽位。
-            mpv.clearSecondarySubtitle()
+            // 关弹幕要把弹幕轨本身删掉；只清槽会让轨留在 mpv 里累积。
+            mpv.removeDanmakuTrack()
         }
         if !yielded {
-            toast(enabled ? "弹幕：开" : "弹幕：关")
+            toast(danmakuEnabled ? "弹幕：开" : "弹幕：关")
         }
         showChrome()
     }
 
-    /// 按「剧名 + 集号」去弹弹play 找弹幕，写成 ASS 交给 mpv 当第二字幕。
-    /// 打包时没注入凭据（开发版）就安静跳过，日志里留一行，不打扰观看。
-    private func loadDanmakuIfNeeded() {
-        danmakuTask?.cancel()
+    /// 按当前生效的源决定请求鉴权；内置源缺凭据时返回 nil。
+    private func danmakuAccess() -> DanmakuAccess {
+        DanmakuAccessPolicy.resolve(settings: danmakuSettings,
+                                    appId: DanmakuCredential.appId,
+                                    appSecret: DanmakuCredential.appSecret)
+    }
+
+    /// 设置页总开关变化：停止 / 恢复加载，不改本集开关。
+    /// 调用方保证 `danmakuSettings.enabled` 和目标值不同。
+    private func applyDanmakuMasterEnabled(_ enabled: Bool) {
+        danmakuSettings.enabled = enabled
+        danmakuAreaTask?.cancel()
+        if !enabled {
+            danmakuTask?.cancel()
+            danmakuSearchTask?.cancel()
+            danmakuSearching = false
+            danmakuSearchResults = []
+            danmakuSearchError = nil
+            danmakuStatus = nil
+            mpv.removeDanmakuTrack()
+            if panel == .danmakuArea {
+                panel = .none
+            }
+        } else if danmakuItemEnabled {
+            loadDanmakuIfNeeded(manual: true)
+        }
+        showChrome()
+    }
+
+    /// 写回弹幕设置：改显示项只重排；换源 / 换简繁会清掉旧弹幕重新联网。
+    /// 设置页与播放页面板都走这里。
+    func updateDanmakuSettings(_ value: DanmakuSettings, persist: Bool = true) {
+        let old = danmakuSettings
+        let next = value.normalized()
+        guard next != old else { return }
+        danmakuSettings = next
+        if persist {
+            persistDanmaku(next)
+        }
+        danmakuAreaTask?.cancel()
+
+        if next.enabled != old.enabled {
+            applyDanmakuMasterEnabled(next.enabled)
+            return
+        }
+        // 换源 / 换简繁：已经拿到的弹幕是按旧参数取的，作废重取。
+        // 本集开关关着时也要清缓存，否则重新打开会拿旧源的弹幕重排。
+        if next.activeSourceUrl != old.activeSourceUrl || next.convert != old.convert {
+            danmakuCommentsCache.removeAll()
+            danmakuEpisodeId = nil
+            danmakuImported = false
+            if danmakuEnabled { loadDanmakuIfNeeded(manual: true) }
+            return
+        }
         guard danmakuEnabled else { return }
+        scheduleDanmakuReload()
+    }
+
+    /// 只写设置、不碰弹幕轨（搜索记录这类不影响画面的改动）。
+    private func persistDanmaku(_ settings: DanmakuSettings) {
+        AppState.shared.settings.danmaku = settings
+        AppState.shared.settings.save()
+    }
+
+    /// 按「剧名 + 集号」去弹弹play 找弹幕，写成 ASS 交给 mpv 当第二字幕。
+    /// 内置源没注入凭据（开发版）就安静跳过；自定义源照常请求。
+    ///
+    /// [manual] 为 false 时是「打开播放页自动加载」，受「短视频不自动加载」限制。
+    private func loadDanmakuIfNeeded(manual: Bool = false) {
+        danmakuTask?.cancel()
+        let settings = danmakuSettings
+        guard danmakuEnabled else { return }
+        if !manual && settings.skipsShortVideo(durationSeconds: duration) {
+            danmakuStatus = "视频不足 10 分钟，未自动加载弹幕"
+            return
+        }
+        if danmakuImported, let episodeId = danmakuEpisodeId,
+           danmakuCommentsCache[episodeId] != nil {
+            Task { [weak self] in await self?.reloadDanmaku() }
+            return
+        }
         guard let series = seriesTitle else {
             NSLog("[Danmaku] 没有剧名，跳过")
             return
@@ -2100,39 +2422,41 @@ final class PlayerSession: ObservableObject {
             NSLog("[Danmaku] 没有集号，按剧场版查找 series=\(series)")
         }
 
-        let appId = DanmakuCredential.appId
-        let secret = DanmakuCredential.appSecret
-        guard !appId.isEmpty, !secret.isEmpty else {
+        let access = danmakuAccess()
+        guard case let .send(appId, secret) = access else {
             NSLog("[Danmaku] 这个构建没有内置弹幕凭据")
             return
         }
 
         let item = itemId
+        let year = seriesYear
         danmakuTask = Task { [weak self] in
             do {
-                let episodeId: Int
-                if let episode {
-                    episodeId = try await DanmakuService.shared.episodeId(
-                        anime: series, episode: episode, appId: appId, appSecret: secret)
-                } else {
-                    // 电影：按片名找剧场版；库里没有就报「没有这部片」。
-                    guard let movie = try await DanmakuService.shared.movieEpisodeId(
-                        title: series, appId: appId, appSecret: secret) else {
-                        throw DanmakuError.noMovie
-                    }
-                    episodeId = movie
-                }
-                try Task.checkCancellation()
-                let comments = try await DanmakuService.shared.comments(
-                    episodeId: episodeId, appId: appId, appSecret: secret)
+                let result = try await DanmakuService.shared.fetch(
+                    title: series, episode: episode, year: year, settings: settings,
+                    appId: appId, appSecret: secret)
                 try Task.checkCancellation()
 
-                guard let self, self.itemId == item else { return }
-                if let url = DanmakuAss.write(comments: comments, episodeId: episodeId) {
-                    self.mpv.addSecondarySubtitle(url.path)
-                    self.danmakuStatus = "弹幕 \(comments.count)"
-                    NSLog("[Danmaku] loaded \(comments.count) item=\(item) episodeId=\(episodeId)")
+                let episodeId = result.episodeId
+                let comments = result.comments
+                // 排序 + 取样 + 拼接 + 同步写盘都在后台，别卡首帧。
+                let url = await Task.detached(priority: .userInitiated) {
+                    DanmakuAss.write(comments: comments, episodeId: episodeId, settings: settings)
+                }.value
+                try Task.checkCancellation()
+
+                guard let self, self.itemId == item, let url else { return }
+                self.danmakuCommentsCache[episodeId] = comments
+                if self.danmakuCommentsCache.count > Self.danmakuCacheLimit,
+                   let oldest = self.danmakuCommentsCache.keys.min() {
+                    self.danmakuCommentsCache.removeValue(forKey: oldest)
                 }
+                self.danmakuEpisodeId = episodeId
+                self.danmakuImported = false
+                self.mpv.addSecondarySubtitle(url.path)
+                self.danmakuStatus = "弹幕 \(comments.count)"
+                NSLog("[Danmaku] loaded \(comments.count) item=\(item) episodeId=\(episodeId) "
+                    + "area=\(settings.areaPercent) source=\(settings.activeSourceName)")
             } catch is CancellationError {
                 return
             } catch {
@@ -2142,6 +2466,159 @@ final class PlayerSession: ObservableObject {
                 self.toast(error.localizedDescription)
             }
         }
+    }
+
+    /// 手动搜索：结果列在播放页面板里，选中后走 [loadDanmakuResult]。
+    func searchDanmaku(title: String, episode: Int?, year: Int?) {
+        let settings = danmakuSettings
+        guard settings.enabled else { return }
+        let access = danmakuAccess()
+        guard case let .send(appId, secret) = access else {
+            danmakuSearchError = "这个构建没有内置弹幕凭据"
+            return
+        }
+        danmakuSearchTask?.cancel()
+        danmakuSearching = true
+        danmakuSearchError = nil
+        danmakuSearchResults = []
+        danmakuSearchTask = Task { [weak self] in
+            do {
+                let results = try await DanmakuService.shared.search(
+                    title: title, episode: episode, year: year, settings: settings,
+                    appId: appId, appSecret: secret)
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.danmakuSearchResults = results
+                if results.isEmpty { self.danmakuSearchError = "没有搜到结果" }
+                self.danmakuSearching = false
+                self.recordDanmakuHistory(title, episode: episode, year: year)
+            } catch is CancellationError {
+                return
+            } catch {
+                NSLog("[Danmaku] 搜索失败：\(error.localizedDescription)")
+                guard let self else { return }
+                self.danmakuSearchFailed(error)
+            }
+        }
+    }
+
+    private func danmakuSearchFailed(_ error: Error) {
+        danmakuSearchError = error.localizedDescription
+        danmakuSearching = false
+    }
+
+    /// 选中一条搜索结果：取这一集的弹幕，替换当前弹幕。
+    func loadDanmakuResult(_ result: DanmakuSearchResult) {
+        let settings = danmakuSettings
+        guard settings.enabled else { return }
+        let access = danmakuAccess()
+        guard case let .send(appId, secret) = access else {
+            danmakuStatus = "这个版本没有内置弹幕凭据"
+            return
+        }
+        danmakuItemEnabled = true
+        danmakuTask?.cancel()
+        danmakuStatus = "加载弹幕…"
+        danmakuTask = Task { [weak self] in
+            do {
+                let comments = try await DanmakuService.shared.comments(
+                    episodeId: result.episodeId, settings: settings,
+                    appId: appId, appSecret: secret)
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.danmakuCommentsCache[result.episodeId] = comments
+                self.danmakuEpisodeId = result.episodeId
+                self.danmakuImported = false
+                await self.applyDanmaku(comments, episodeId: result.episodeId, settings: settings)
+                self.danmakuStatus = "弹幕 \(comments.count)"
+                self.recordDanmakuHistory(result.animeTitle, episode: nil, year: result.year,
+                                          episodeId: result.episodeId)
+            } catch is CancellationError {
+                return
+            } catch {
+                NSLog("[Danmaku] 加载失败：\(error.localizedDescription)")
+                guard let self else { return }
+                self.danmakuStatus = error.localizedDescription
+            }
+        }
+    }
+
+    /// 导入本地 xml / json / ass：只影响本次播放，不写设置、不联网。
+    func importDanmaku(fileName: String, data: Data) {
+        guard danmakuSettings.enabled else { return }
+        danmakuItemEnabled = true
+        danmakuTask?.cancel()
+        let settings = danmakuSettings
+        danmakuTask = Task { [weak self] in
+            do {
+                let comments = try await Task.detached(priority: .userInitiated) {
+                    try DanmakuImport.parse(fileName: fileName, data: data)
+                }.value
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.danmakuCommentsCache[0] = comments
+                self.danmakuEpisodeId = 0
+                self.danmakuImported = true
+                await self.applyDanmaku(comments, episodeId: 0, settings: settings)
+                self.danmakuStatus = "导入 \(comments.count) 条"
+                NSLog("[Danmaku] imported \(comments.count)")
+            } catch is CancellationError {
+                return
+            } catch {
+                NSLog("[Danmaku] 导入失败：\(error.localizedDescription)")
+                guard let self else { return }
+                self.danmakuStatus = error.localizedDescription
+            }
+        }
+    }
+
+    /// 把一份弹幕按当前设置写成 ASS 挂到第二字幕轨。
+    private func applyDanmaku(_ comments: [DanmakuComment], episodeId: Int,
+                              settings: DanmakuSettings) async {
+        let item = itemId
+        let url = await Task.detached(priority: .userInitiated) {
+            DanmakuAss.write(comments: comments, episodeId: episodeId, settings: settings)
+        }.value
+        guard !Task.isCancelled, itemId == item, let url else { return }
+        mpv.addSecondarySubtitle(url.path)
+    }
+
+    /// 搜索记录：开了「保存搜索记录」才写，只更新设置，不动弹幕轨。
+    private func recordDanmakuHistory(_ title: String, episode: Int?, year: Int?,
+                                      episodeId: Int? = nil) {
+        guard danmakuSettings.saveHistory else { return }
+        let next = danmakuSettings.addingHistory(
+            DanmakuHistoryEntry(title: title, episode: episode, year: year, episodeId: episodeId))
+        guard next != danmakuSettings else { return }
+        danmakuSettings = next.normalized()
+        persistDanmaku(danmakuSettings)
+    }
+
+    /// 显示设置任一变化都走这里：防抖 350ms，只重生成一次 ASS。
+    private func scheduleDanmakuReload() {
+        guard danmakuEnabled else { return }
+        danmakuAreaTask?.cancel()
+        danmakuAreaTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.reloadDanmaku()
+        }
+    }
+
+    /// 用内存里的弹幕按当前设置重新生成 ASS 再挂上；
+    /// `addSecondarySubtitle` 会先移除旧轨。
+    private func reloadDanmaku() async {
+        let settings = danmakuSettings
+        guard danmakuEnabled,
+              let episodeId = danmakuEpisodeId,
+              let comments = danmakuCommentsCache[episodeId] else {
+            // 弹幕还在解析中：走正常加载，生成的 ASS 用的是最新设置。
+            loadDanmakuIfNeeded(manual: true)
+            return
+        }
+        await applyDanmaku(comments, episodeId: episodeId, settings: settings)
+        NSLog("[Danmaku] 重载 area=\(settings.areaPercent) font=\(settings.fontPercent) "
+            + "speed=\(settings.speedPercent) episodeId=\(episodeId)")
     }
 
     private func clock(_ seconds: Double) -> String {
@@ -2318,6 +2795,8 @@ final class PlayerSession: ObservableObject {
         NextEpisodePrefetch.shared.clear()
         danmakuTask?.cancel()
         danmakuTask = nil
+        danmakuAreaTask?.cancel()
+        danmakuAreaTask = nil
         hideTask?.cancel()
         toastTask?.cancel()
 

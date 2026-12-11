@@ -12,6 +12,9 @@ struct DailyItem: Codable, Identifiable, Hashable, Sendable {
     var year: Int?
     /// movie / tv
     var kind: String
+    /// 所属栏目（`DailySection.rawValue`），一条片可能同时进两栏，
+    /// 比如热门剧里也有动画风格的剧。
+    var sections: [String] = []
     var rating: Double?
     var poster: String?
     /// TMDB 横版图（w1280）。列表接口顺手带回来的，卡片优先用它做氛围卡；豆瓣源没有。
@@ -53,6 +56,25 @@ struct DailyItem: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// 每日推荐的栏目，和手机端「发现」页同一套分栏。
+enum DailySection: String, CaseIterable {
+    case hotMovie
+    case hotTv
+    case anime
+    case bangumi
+    case upcoming
+
+    var label: String {
+        switch self {
+        case .hotMovie: return "热门电影"
+        case .hotTv: return "热门剧集"
+        case .anime: return "动漫"
+        case .bangumi: return "番剧"
+        case .upcoming: return "即将上映"
+        }
+    }
+}
+
 /// 一天一份，缓存到 `daily.json`。
 struct DailyFeed: Codable, Sendable {
     var date: String
@@ -60,6 +82,8 @@ struct DailyFeed: Codable, Sendable {
     var items: [DailyItem]
     var tmdbError: String?
     var doubanError: String?
+    /// 缓存格式版本：0 是没有分栏的旧缓存，启动时见到就重抓。
+    var version: Int = 0
 }
 
 enum DailyError: LocalizedError {
@@ -106,12 +130,32 @@ enum DailyAPI {
     // MARK: TMDB
 
     static func tmdb(apiKey: String, proxy: String?) async throws -> [DailyItem] {
-        var components = URLComponents(string: "https://api.themoviedb.org/3/trending/all/day")!
+        try await tmdbList(path: "trending/all/day", extra: [], apiKey: apiKey,
+                           proxy: proxy, kindOverride: nil)
+    }
+
+    /// 即将上映：同手机端「即将上映」栏。
+    static func tmdbUpcoming(apiKey: String, proxy: String?) async throws -> [DailyItem] {
+        try await tmdbList(path: "movie/upcoming", extra: [], apiKey: apiKey,
+                           proxy: proxy, kindOverride: "movie")
+    }
+
+    /// 按风格（16 = 动画）发现：动漫 / 番剧按风格拆，同手机端。
+    static func tmdbGenre(_ type: String, apiKey: String, proxy: String?) async throws -> [DailyItem] {
+        try await tmdbList(path: "discover/\(type)", extra: [
+            URLQueryItem(name: "with_genres", value: "16"),
+            URLQueryItem(name: "sort_by", value: "popularity.desc"),
+        ], apiKey: apiKey, proxy: proxy, kindOverride: type)
+    }
+
+    private static func tmdbList(path: String, extra: [URLQueryItem], apiKey: String,
+                                 proxy: String?, kindOverride: String?) async throws -> [DailyItem] {
+        var components = URLComponents(string: "https://api.themoviedb.org/3/\(path)")!
         components.queryItems = [
             URLQueryItem(name: "api_key", value: apiKey),
             URLQueryItem(name: "language", value: "zh-CN"),
-        ]
-        // TMDB 走外网，超时给短一点：不通时别让豆瓣的数据跟着等 25 秒。
+        ] + extra
+        // TMDB 走外网，超时给短一点：不通时别让别路的数据跟着等 25 秒。
         let root = try await json(components.url!, timeout: 10, proxy: proxy)
         guard let object = root as? [String: Any],
               let results = object["results"] as? [[String: Any]] else {
@@ -119,7 +163,7 @@ enum DailyAPI {
         }
 
         return results.compactMap { result in
-            let mediaType = result["media_type"] as? String ?? ""
+            let mediaType = kindOverride ?? (result["media_type"] as? String ?? "")
             guard mediaType == "movie" || mediaType == "tv" else { return nil }
 
             let title = firstString(result, ["title", "name", "original_title", "original_name"])
@@ -152,11 +196,12 @@ enum DailyAPI {
 
     /// 豆瓣没有公开 API，但移动端的 `/j/search_subjects` 一直能返回热门列表。
     /// 必须带桌面 UA + Referer，否则会被判成爬虫（418）。
-    static func douban(type: String) async throws -> [DailyItem] {
+    /// `tag`：热门 / 动画（同手机端「发现」页的分栏）。
+    static func douban(type: String, tag: String = "热门") async throws -> [DailyItem] {
         var components = URLComponents(string: "https://movie.douban.com/j/search_subjects")!
         components.queryItems = [
             URLQueryItem(name: "type", value: type),
-            URLQueryItem(name: "tag", value: "热门"),
+            URLQueryItem(name: "tag", value: tag),
             URLQueryItem(name: "page_limit", value: "30"),
             URLQueryItem(name: "page_start", value: "0"),
         ]
@@ -590,10 +635,18 @@ final class DailyStore: ObservableObject {
         return formatter
     }()
 
+    /// 缓存格式版本：分栏（sections）从 1 开始；旧缓存没有 version 字段，
+    /// 解出来是 0，一律重抓。
+    static let cacheVersion = 1
+
     var today: String { Self.dayFormatter.string(from: Date()) }
     var items: [DailyItem] { feed?.items ?? [] }
-    var movies: [DailyItem] { items.filter { !$0.isSeries } }
-    var series: [DailyItem] { items.filter { $0.isSeries } }
+
+    /// 某一栏的条目：一条片可以同属多栏。
+    func sectionItems(_ section: DailySection) -> [DailyItem] {
+        items.filter { $0.sections.contains(section.rawValue) }
+    }
+
     var fetchedAt: Date? { feed?.fetchedAt }
     var tmdbError: String? { feed?.tmdbError }
 
@@ -602,7 +655,9 @@ final class DailyStore: ObservableObject {
     }
 
     init() {
-        feed = Self.loadCache()
+        let cached = Self.loadCache()
+        // 旧版缓存没有栏目字段，直接丢掉重抓。
+        feed = (cached?.version ?? 0) >= DailyStore.cacheVersion ? cached : nil
     }
 
     // MARK: 刷新
@@ -638,10 +693,44 @@ final class DailyStore: ObservableObject {
         fetchTask = Task { [weak self] in
             guard let self else { return }
 
-            async let tmdbResult = Self.loadTMDB(apiKey, proxy: settings.tmdbProxy)
-            async let doubanResult = Self.loadDouban()
-            let tmdb = await tmdbResult
-            let douban = await doubanResult
+            // 八路并发，同手机端「发现」页：TMDB 趋势 / 即将上映 / 动漫 / 番剧，
+            // 豆瓣 电影 / 剧集 / 动漫 / 番剧。每路自己吞异常，一路失败不拖累别的。
+            async let jobTrend = Self.tmdbRoute(apiKey, proxy: settings.tmdbProxy, label: "趋势") {
+                try await DailyAPI.tmdb(apiKey: apiKey, proxy: settings.tmdbProxy)
+            }
+            async let jobUpcoming = Self.tmdbRoute(apiKey, proxy: settings.tmdbProxy, label: "即将上映") {
+                try await DailyAPI.tmdbUpcoming(apiKey: apiKey, proxy: settings.tmdbProxy)
+            }
+            async let jobAnime = Self.tmdbRoute(apiKey, proxy: settings.tmdbProxy, label: "动漫") {
+                try await DailyAPI.tmdbGenre("movie", apiKey: apiKey, proxy: settings.tmdbProxy)
+            }
+            async let jobBangumi = Self.tmdbRoute(apiKey, proxy: settings.tmdbProxy, label: "番剧") {
+                try await DailyAPI.tmdbGenre("tv", apiKey: apiKey, proxy: settings.tmdbProxy)
+            }
+            async let jobDbMovie = Self.doubanRoute("电影") { try await DailyAPI.douban(type: "movie") }
+            async let jobDbTv = Self.doubanRoute("剧集") { try await DailyAPI.douban(type: "tv") }
+            async let jobDbAnime = Self.doubanRoute("动漫") {
+                try await DailyAPI.douban(type: "movie", tag: "动画")
+            }
+            async let jobDbBgm = Self.doubanRoute("番剧") {
+                try await DailyAPI.douban(type: "tv", tag: "动画")
+            }
+            let (rTrend, rUpcoming, rAnime, rBangumi,
+                 rDbMovie, rDbTv, rDbAnime, rDbBgm) = await (
+                jobTrend, jobUpcoming, jobAnime, jobBangumi,
+                jobDbMovie, jobDbTv, jobDbAnime, jobDbBgm)
+
+            // 每路打上栏目标签，再合并成一份列表：按归一化标题全局去重（TMDB 在前），
+            // 栏目标签累加——同一部片可以同时出现在「热门剧集」和「番剧」里。
+            var tagged: [(item: DailyItem, section: DailySection)] = []
+            tagged += rTrend.items.map { ($0, $0.isSeries ? .hotTv : .hotMovie) }
+            tagged += rUpcoming.items.map { ($0, .upcoming) }
+            tagged += rAnime.items.map { ($0, .anime) }
+            tagged += rBangumi.items.map { ($0, .bangumi) }
+            tagged += rDbMovie.items.map { ($0, .hotMovie) }
+            tagged += rDbTv.items.map { ($0, .hotTv) }
+            tagged += rDbAnime.items.map { ($0, .anime) }
+            tagged += rDbBgm.items.map { ($0, .bangumi) }
 
             // 重新抓取时保留上次的匹配 / 订阅状态：同一条片不用再匹配一遍，
             // 已订阅的也不会因为刷新变成「可订阅」。
@@ -651,33 +740,58 @@ final class DailyStore: ObservableObject {
             }
 
             var merged: [DailyItem] = []
-            var seen = Set<String>()
-            for var item in tmdb.items + douban.items {
-                guard seen.insert(item.matchKey).inserted else { continue }
+            var byKey: [String: Int] = [:]
+            for entry in tagged {
+                if let idx = byKey[entry.item.matchKey] {
+                    if !merged[idx].sections.contains(entry.section.rawValue) {
+                        merged[idx].sections.append(entry.section.rawValue)
+                    }
+                    continue
+                }
+                var item = entry.item
+                item.sections = [entry.section.rawValue]
                 if let old = previous[item.matchKey] {
                     item.matchedItemId = old.matchedItemId
                     item.matchedTitle = old.matchedTitle
                     item.subscribed = old.subscribed
                 }
+                byKey[item.matchKey] = merged.count
                 merged.append(item)
             }
 
             guard version == self.fetchVersion else { return }
 
+            let tmdbErrors = [rTrend.error, rUpcoming.error, rAnime.error, rBangumi.error]
+                .compactMap { $0 }
+            // 四路 TMDB 失败通常是同一件事（连不上），别在页头铺四行 IP / 端口。
+            let tmdbErrorText: String?
+            if tmdbErrors.count == 4 {
+                tmdbErrorText = "TMDB：连不上（4 路），检查网络 / 代理 / Key"
+            } else {
+                tmdbErrorText = tmdbErrors.isEmpty ? nil : tmdbErrors.joined(separator: "；")
+            }
+            let doubanErrors = [rDbMovie.error, rDbTv.error, rDbAnime.error, rDbBgm.error]
+                .compactMap { $0 }
+            let doubanErrorText =
+                doubanErrors.isEmpty ? nil : doubanErrors.joined(separator: "；")
+
             let feed = DailyFeed(
                 date: self.today,
                 fetchedAt: Date(),
                 items: merged,
-                tmdbError: tmdb.error,
-                doubanError: douban.error)
+                tmdbError: tmdbErrorText,
+                doubanError: doubanErrorText,
+                version: Self.cacheVersion)
             self.feed = feed
             self.loading = false
 
             if merged.isEmpty {
-                self.error = tmdb.error ?? douban.error ?? "没有取到热门资源"
+                self.error = tmdbErrorText ?? doubanErrorText ?? "没有取到热门资源"
             } else if apiKey.isEmpty {
                 self.error = nil
-            } else if let error = tmdb.error, douban.items.isEmpty {
+            } else if let error = tmdbErrorText,
+                      rTrend.items.isEmpty, rUpcoming.items.isEmpty,
+                      rAnime.items.isEmpty, rBangumi.items.isEmpty {
                 self.error = error
             }
 
@@ -690,34 +804,21 @@ final class DailyStore: ObservableObject {
         }
     }
 
-    private static func loadTMDB(_ apiKey: String, proxy: String?)
+    /// TMDB 一路抓取：Key 没填时静默跳过，失败只记文案不抛异常。
+    private static func tmdbRoute(_ apiKey: String, proxy: String?, label: String,
+                                  _ fetch: @escaping @Sendable () async throws -> [DailyItem])
         async -> (items: [DailyItem], error: String?) {
         guard !apiKey.isEmpty else { return ([], nil) }
-        do {
-            return (try await DailyAPI.tmdb(apiKey: apiKey, proxy: proxy), nil)
-        } catch {
-            return ([], "TMDB：\(error.localizedDescription)")
-        }
+        do { return (try await fetch(), nil) }
+        catch { return ([], "TMDB \(label)：\(error.localizedDescription)") }
     }
 
-    private static func loadDouban() async -> (items: [DailyItem], error: String?) {
-        // 电影和剧集分开抓：一页失败不应该把另一页也丢掉。
-        async let movies = DailyAPI.douban(type: "movie")
-        async let series = DailyAPI.douban(type: "tv")
-
-        var items: [DailyItem] = []
-        var errors: [String] = []
-        do {
-            items += try await movies
-        } catch {
-            errors.append("电影 \(error.localizedDescription)")
-        }
-        do {
-            items += try await series
-        } catch {
-            errors.append("剧集 \(error.localizedDescription)")
-        }
-        return (items, errors.isEmpty ? nil : "豆瓣：" + errors.joined(separator: "；"))
+    /// 豆瓣一路抓取：失败只记文案不抛异常。
+    private static func doubanRoute(_ label: String,
+                                    _ fetch: @escaping @Sendable () async throws -> [DailyItem])
+        async -> (items: [DailyItem], error: String?) {
+        do { return (try await fetch(), nil) }
+        catch { return ([], "豆瓣\(label)：\(error.localizedDescription)") }
     }
 
     // MARK: 匹配媒体源

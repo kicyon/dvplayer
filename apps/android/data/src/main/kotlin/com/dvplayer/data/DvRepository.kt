@@ -23,6 +23,9 @@ import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.SourceConnection
 import com.dvplayer.core.config.SourceStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -33,6 +36,7 @@ import java.net.Proxy
 import java.net.URI
 import java.net.URL
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -50,6 +54,8 @@ class DvRepository(context: Context) {
 
     private val appContext = context.applicationContext
     private val store = SourceStore(appContext)
+    internal val androidContext: Context get() = appContext
+    val libraryCollagePrefs = LibraryCollagePrefs(appContext)
 
     /** 配置里有哪些源（含连不上的）。 */
     var configs by mutableStateOf<List<SourceConfig>>(emptyList())
@@ -73,6 +79,20 @@ class DvRepository(context: Context) {
     var reconnecting by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    /**
+     * 「已看状态变化」事件次数（每成功一次 +1）：[setWatched] 标记成功，
+     * 以及本地库播放完成——进度保存首次跨过 95% 阈值（见 [notePlaybackFinished]）。
+     *
+     * 源首页记录首屏加载时的值，从详情 / 播放返回发现变了就重拉首屏，
+     * 让「已看」角标跟着更新（方案 D7 / §4.5-4；播放完成这一路是 T5 回归补的）。
+     * 失败不计数：详情页按钮会回滚、核心没落盘，首页也不该刷。
+     */
+    var watchedRevision by mutableIntStateOf(0)
+        private set
+
+    /** 本地源「播放完成」的翻转去重计数，见 [notePlaybackFinished]。 */
+    private val finishCounter = PlaybackFinishCounter()
+
     /** 第一次连接流程走完（无论成功失败）。 */
     var ready by mutableStateOf(false)
         private set
@@ -95,12 +115,76 @@ class DvRepository(context: Context) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val imageLock = Mutex()
+    private val coverRevisions = mutableStateMapOf<String, Int>()
+    private val covers = object : LruCache<LibraryCoverKey, Bitmap>(12 * 1024 * 1024) {
+        override fun sizeOf(key: LibraryCoverKey, value: Bitmap): Int = value.byteCount
+    }
+    private val coverLock = Mutex()
+
+    fun sourceContentRevision(sourceId: String): Int = coverRevisions[sourceId] ?: 0
+
+    private fun invalidateLibraryCovers(sourceId: String) {
+        coverRevisions[sourceId] = sourceContentRevision(sourceId) + 1
+        covers.snapshot().keys.filter { it.sourceId == sourceId }.forEach(covers::remove)
+    }
+
+    fun libraryCoverKey(
+        library: MediaLibrary,
+        posters: List<String>,
+        backdrops: List<String>,
+        refreshGeneration: Int,
+        /** 本机显示名（别名）；非空时烙进封面图，替代服务器原名。 */
+        displayTitle: String? = null,
+    ): LibraryCoverKey? {
+        val options = libraryCollagePrefs[library.sourceId]
+        if (!options.enabled || connecting || library.sourceId in reconnecting) return null
+        if (connections[library.sourceId]?.ok != true) return null
+        if (configs.none { it.id == library.sourceId }) return null
+        val style = options.style
+        return LibraryCoverKey(
+            sourceId = library.sourceId,
+            libraryId = library.id,
+            // 别名是用户起好的名字，原样烙进封面；原名才需要剥「 · 服务器名」后缀。
+            title = displayTitle?.takeIf { it.isNotBlank() }
+                ?: libraryCoverTitle(library.title, connections.values.map { it.name }),
+            style = style,
+            posters = collageArtPaths(posters, maxOf(1, style.posterCount)),
+            backdrops = collageArtPaths(backdrops, maxOf(1, style.backdropCount)),
+            revision = sourceContentRevision(library.sourceId),
+            refreshGeneration = refreshGeneration,
+        )
+    }
+
+    suspend fun libraryCover(key: LibraryCoverKey): Bitmap? = coverLock.withLock {
+        fun current(): Boolean = sourceContentRevision(key.sourceId) == key.revision &&
+            !connecting && key.sourceId !in reconnecting &&
+            libraryCollagePrefs[key.sourceId] == LibraryCollageOptions(true, key.style) &&
+            configs.any { it.id == key.sourceId }
+
+        if (!current()) return@withLock null
+        covers.get(key)?.let { return@withLock it }
+        try {
+            val cover = LibraryCollage.compose(
+                this, key.posters, key.backdrops, key.title, key.style,
+                "${key.sourceId}:${key.revision}:${key.refreshGeneration}",
+            ) ?: return@withLock null
+            currentCoroutineContext().ensureActive()
+            if (!current()) return@withLock null
+            covers.put(key, cover)
+            cover
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A failed image request must not poison the cache; the next visit/refresh retries.
+            null
+        }
+    }
 
     // ---------------------------------------------------------------- 连接
 
     suspend fun connect() {
         val loaded = withContext(Dispatchers.IO) { store.load() }
-        configs = loaded.sortedBy { it.name }
+        configs = loaded
         if (loaded.isEmpty()) {
             ready = true
             return
@@ -142,9 +226,12 @@ class DvRepository(context: Context) {
             }
             // 多线路源自动换过线路：把真正连上的那条记下来，下次启动先试它。
             adoptActiveLines(results, attemptedBase)
+            // Emby / Jellyfin 登录后会把占位名换成服务器自己的名字，写回设置。
+            adoptNames(results)
         } finally {
             connecting = false
             ready = true
+            loaded.forEach { invalidateLibraryCovers(it.id) }
         }
     }
 
@@ -176,6 +263,7 @@ class DvRepository(context: Context) {
                     },
                 )
                 connections[sourceId] = conn
+                adoptNames(listOf(conn))
                 libraries = runCatching { h.libraries() }.getOrDefault(emptyList())
                 counts = loadCounts(h, libraries, connections)
             }
@@ -183,6 +271,7 @@ class DvRepository(context: Context) {
             connections[sourceId]?.let { adoptActiveLines(listOf(it), attemptedBase) }
         } finally {
             reconnecting = reconnecting - sourceId
+            invalidateLibraryCovers(sourceId)
         }
     }
 
@@ -214,7 +303,33 @@ class DvRepository(context: Context) {
             store.upsert(current.withActiveLine(active))
             changed = true
         }
-        if (changed) configs = store.load().sortedBy { it.name }
+        if (changed) configs = store.load()
+    }
+
+    /**
+     * Emby / Jellyfin 没填名称时，核心登录后会从 `/System/Info/Public` 读服务器
+     * 自己的名字，并随连接结果回报。这里把它写回配置，卡片和下次启动都不用再
+     * 显示占位名。
+     *
+     * 口径要和核心的 `is_placeholder_name` 一致，否则「清空名称后拿回服务器真名」
+     * 会失效：核心换成真名了，界面却认为用户取过名而丢弃。
+     */
+    private fun adoptNames(results: List<SourceConnection>) {
+        if (results.isEmpty()) return
+        val latest = store.load()
+        var changed = false
+        for (conn in results) {
+            if (!conn.ok) continue
+            val name = conn.name.trim()
+            if (name.isEmpty()) continue
+            val current = latest.firstOrNull { it.id == conn.id } ?: continue
+            if (current.name == name) continue
+            val placeholder = SourceNames.isPlaceholder(current.name, current.kind)
+            if (!placeholder) continue
+            store.upsert(current.copy(name = name))
+            changed = true
+        }
+        if (changed) configs = store.load()
     }
 
     /**
@@ -257,9 +372,18 @@ class DvRepository(context: Context) {
 
     // ---------------------------------------------------------------- 配置
 
-    fun addSource(config: SourceConfig) {
-        store.upsert(config)
-        configs = store.load().sortedBy { it.name }
+    fun addSource(config: SourceConfig, coverOptions: LibraryCollageOptions? = null) {
+        // 编辑已有源时类型锁定：类型决定适配器与地址含义，界面之外的调用也不能改。
+        val existing = configs.firstOrNull { it.id == config.id }
+        val saved = if (existing != null && existing.kind != config.kind) {
+            config.copy(kind = lockedSourceKind(existing, config.kind))
+        } else {
+            config
+        }
+        store.upsert(saved)
+        if (coverOptions != null) libraryCollagePrefs.save(saved.id, coverOptions)
+        invalidateLibraryCovers(saved.id)
+        configs = store.load()
     }
 
     /**
@@ -273,13 +397,29 @@ class DvRepository(context: Context) {
         if (!SourceAddress.supportsLines(config.kind)) return false
         if (line.trim() == config.base || line.trim() !in config.allLines) return false
         store.upsert(config.withActiveLine(line))
-        configs = store.load().sortedBy { it.name }
+        invalidateLibraryCovers(id)
+        configs = store.load()
         return true
+    }
+
+    /** 拖动排序：把一条源挪到另一条的位置，顺序按当前列表写回。只在同组内调用。 */
+    fun moveSource(fromId: String, toId: String) {
+        if (fromId == toId) return
+        val list = configs.toMutableList()
+        val from = list.indexOfFirst { it.id == fromId }
+        val to = list.indexOfFirst { it.id == toId }
+        if (from < 0 || to < 0) return
+        val item = list.removeAt(from)
+        list.add(to, item)
+        store.save(list)
+        configs = list
     }
 
     fun removeSource(id: String) {
         store.remove(id)
-        configs = store.load().sortedBy { it.name }
+        libraryCollagePrefs.remove(id)
+        invalidateLibraryCovers(id)
+        configs = store.load()
         connections.remove(id)
         libraries = libraries.filterNot { it.sourceId == id }
         counts = counts.filterKeys { key -> libraries.any { it.id == key } }
@@ -370,6 +510,14 @@ class DvRepository(context: Context) {
     suspend fun setWatched(itemId: String, watched: Boolean) = withContext(Dispatchers.IO) {
         val h = ensureHub() ?: throw CoreException("核心未加载")
         h.setWatched(itemId, watched)
+        // 只有核心没抛错才算成功：首页据此决定要不要重拉（D7）。
+        watchedRevision++
+        // 对账（T6-O1）：核心写成功后以核心状态为准，重置该条目的翻转计数状态。
+        // 本地源的 setWatched 就是改进度（标看=pos 顶满、取消=pos 归 0），与
+        // 核心 finished_entry 的推导同向；不对账的话上一轮的「已看完」会把
+        // 「取消已看 → 重看到 ≥95%」的翻转吃掉，首页不重拉、角标陈旧。
+        // 非本地源的已看由服务器定，计数器本就不计它们，不必对账。
+        if (isLocalItem(itemId)) finishCounter.reconcile(itemId, watched)
     }
 
     /**
@@ -378,11 +526,15 @@ class DvRepository(context: Context) {
      * 桌面端每 10 秒上报一次、关窗时再报 stopped。服务端 `records()` /
      * `play_source()` 的 `ts` 就是靠这个更新的——换线路后本地记录按 URL
      * 对不上，续播点只能从服务端拿。
+     *
+     * 本地源写完进度若首次跨过 95%（看完口径），计一次 [watchedRevision]，
+     * 见 [notePlaybackFinished]。
      */
     suspend fun reportProgress(itemId: String, positionSeconds: Long, durationSeconds: Long) =
         withContext(Dispatchers.IO) {
             val h = ensureHub() ?: return@withContext
             runCatching { h.reportProgress(itemId, positionSeconds, durationSeconds) }
+                .onSuccess { notePlaybackFinished(itemId, positionSeconds, durationSeconds) }
                 .onFailure { Log.w("DvRepo", "上报播放进度失败：${it.message}") }
         }
 
@@ -390,8 +542,65 @@ class DvRepository(context: Context) {
         withContext(Dispatchers.IO) {
             val h = ensureHub() ?: return@withContext
             runCatching { h.reportStopped(itemId, positionSeconds, durationSeconds) }
+                .onSuccess { notePlaybackFinished(itemId, positionSeconds, durationSeconds) }
                 .onFailure { Log.w("DvRepo", "上报播放停止失败：${it.message}") }
         }
+
+    /**
+     * 本地库「播放完成」事件：进度保存达到 ≥95% 看完口径（与核心
+     * `finished_entry` 同口径）时计一次 [watchedRevision]，返回首页时
+     * SourceHomeScreen 据此重拉首屏，让「已看」角标自动出现。
+     *
+     * - 只认本地源：服务端源「已看」由服务器自己定（各有阈值），客户端的
+     *   95% 不代表它看完，不替它扩首页重拉的范围；
+     * - 只计翻转：[PlaybackFinishCounter] 按条目去重，≥95% 的重复保存
+     *   （每 10 秒一次）不会反复 bump；
+     * - 只在核心写成功后计：保存失败核心状态没变，首页也不该刷
+     *   （与 [setWatched] 失败不计数同一语义）。
+     *
+     * 剧集无需特殊处理：每集的 itemId 各自计数，最后一集未看集翻过 95%
+     * 时重拉，核心的剧卡 is_watched 按「至少一集且全看完」现推，角标自然跟上。
+     */
+    private fun notePlaybackFinished(itemId: String, positionSeconds: Long, durationSeconds: Long) {
+        if (!isLocalItem(itemId)) return
+        if (finishCounter.note(itemId, positionSeconds, durationSeconds)) watchedRevision++
+    }
+
+    /**
+     * 起播对账（T6-O1）：条目进入播放时，按核心当前的已看状态重置它的翻转
+     * 计数状态，见 [PlaybackFinishCounter.reconcile]。
+     *
+     * [positionSeconds] / [durationSeconds] 用起播拿到的 [com.dvplayer.core.PlaySource]
+     * 上携带的值：核心 play_source 对本地源是直接读进度文件（无缓存），这两个
+     * 就是核心 `finished_entry` 判定的输入，[PlaybackFinishCounter.isFinishedRatio]
+     * 按同一口径算出核心此刻的已看判定，不需要额外调核心接口。
+     *
+     * 为什么起播要对账：计数状态是进程内记忆，核心的已看状态可能在计数器不知情
+     * 时已经变了——详情页「取消已看」一路在 [setWatched] 里对账，回归测试外部
+     * 种子进度文件（或任何进程外改动）只有这里兜得住。不对账时，若重入播后首次
+     * 保存就已 ≥95%（续播点落在近尾段），上一轮的「已看完」会吃掉翻转，首页
+     * 角标陈旧到下次无关重拉为止。
+     *
+     * 只认本地源：服务端源「已看」由服务器自己定，计数器本就不计它们
+     * （与 [notePlaybackFinished] 同一门槛）。
+     */
+    fun notePlaybackStarted(itemId: String, positionSeconds: Long, durationSeconds: Long) {
+        if (!isLocalItem(itemId)) return
+        finishCounter.reconcile(
+            itemId,
+            PlaybackFinishCounter.isFinishedRatio(positionSeconds, durationSeconds),
+        )
+    }
+
+    /**
+     * 条目是不是本地源。条目 id 形如 `<sourceId>:<原始 id>`（核心 hub 统一加
+     * 的前缀）；「已看」计数 / 对账只认本地源，口径见 [notePlaybackFinished]。
+     */
+    private fun isLocalItem(itemId: String): Boolean {
+        val sourceId = itemId.substringBefore(':')
+        val kind = configs.firstOrNull { it.id == sourceId }?.kind
+        return isLocalSourceKind(kind)
+    }
 
     // ---------------------------------------------------------------- 图片
 
@@ -407,9 +616,11 @@ class DvRepository(context: Context) {
      * 缓存键带上目标宽度：同一张图在 hero（大）和卡片（小）各留一份，
      * 避免小图被大图挤掉。
      */
-    suspend fun bitmap(path: String?, targetWidth: Int = 0): Bitmap? {
+    suspend fun bitmap(path: String?, targetWidth: Int = 0, cacheNamespace: String = ""): Bitmap? {
         val trimmed = path?.takeIf { it.isNotBlank() } ?: return null
-        val key = imageCacheKey(trimmed, targetWidth)
+        val key = imageCacheKey(trimmed, targetWidth).let {
+            if (cacheNamespace.isEmpty()) it else "$cacheNamespace|$it"
+        }
         images.get(key)?.let { return it }
         return imageLock.withLock {
             images.get(key)?.let { return@withLock it }
@@ -467,7 +678,10 @@ class DvRepository(context: Context) {
         }
     }
 
-    fun clearImages() = images.evictAll()
+    fun clearImages() {
+        images.evictAll()
+        configs.forEach { invalidateLibraryCovers(it.id) }
+    }
 
     /**
      * 源的代理地址 → [Proxy]。
@@ -523,3 +737,37 @@ internal fun imageSampleSize(sourceWidth: Int, targetWidth: Int): Int {
 internal fun imageCacheKey(path: String, targetWidth: Int): String =
     if (targetWidth > 0) "$path@$targetWidth" else path
 
+/**
+ * 是否本地目录源。口径与核心 `sources::create` 一致：kind 为 `local` / `folder`。
+ *
+ * 只有本地源的「已看」是核心按进度（≥95%）现推的，播放完成事件才需要在
+ * 客户端计数触发首页重拉；服务端源的已看状态由服务器说了算。
+ */
+internal fun isLocalSourceKind(kind: String?): Boolean {
+    val normalized = kind?.trim()?.lowercase()
+    return normalized == "local" || normalized == "folder"
+}
+
+/**
+ * 源显示名的占位判断。
+ *
+ * 口径必须和核心的 `is_placeholder_name` 一致，否则「核心已经换上服务器真名，
+ * 界面却认为用户取过名而丢弃」——表现为清空名称后拿不回真名。
+ */
+internal object SourceNames {
+
+    /** 旧表单预填过的默认名：不是用户取的名字。 */
+    private val defaultNames = setOf("服务器", "飞牛影视", "本地文件", "本地文件夹")
+
+    fun isPlaceholder(name: String, kind: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return true
+        if (trimmed in defaultNames) return true
+        return when (kind.lowercase()) {
+            "emby" -> trimmed.equals("Emby", ignoreCase = true)
+            "jellyfin" -> trimmed.equals("Jellyfin", ignoreCase = true)
+            "plex" -> trimmed.equals("Plex", ignoreCase = true)
+            else -> false
+        }
+    }
+}

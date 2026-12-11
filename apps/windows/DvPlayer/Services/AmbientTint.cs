@@ -74,7 +74,8 @@ public static class AmbientTint
     /// <summary>
     /// 32×32 重绘 + 像素均值 + 8×8 代表色。成本极低，直接在 UI 线程算。
     /// </summary>
-    private static Color? Sample(BitmapSource source)
+    /// <summary>详情页氛围玻璃复用同一套采样：从图里取整形后的主色，不改全局 wash。</summary>
+    public static Color? Sample(BitmapSource source)
     {
         const int side = 32;
         if (source.PixelWidth < 2 || source.PixelHeight < 2) return null;

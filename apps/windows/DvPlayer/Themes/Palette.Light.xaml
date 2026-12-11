@@ -34,6 +34,9 @@
   <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource SurfaceColor}" />
   <!-- 详情页「资源」卡：半透明，让背后的模糊横版图透一点上来。 -->
   <SolidColorBrush x:Key="SurfaceTranslucentBrush" Color="#B3FCFBF7" />
+  <!-- 详情页媒体信息卡：半透明压色，让背后的氛围光透上来，不是全白块。 -->
+  <SolidColorBrush x:Key="InfoCardBrush" Color="#99FCFBF7" />
+  <SolidColorBrush x:Key="InfoCardHoverBrush" Color="#B3FFFFFF" />
   <SolidColorBrush x:Key="SurfaceHoverBrush" Color="{StaticResource SurfaceHoverColor}" />
   <SolidColorBrush x:Key="LineBrush" Color="{StaticResource LineColor}" />
   <SolidColorBrush x:Key="TextBrush" Color="{StaticResource TextColor}" />
@@ -55,6 +58,8 @@
 
   <SolidColorBrush x:Key="ChipBrush" Color="#14000000" />
   <SolidColorBrush x:Key="HairlineBrush" Color="#14000000" />
+  <!-- 线路选择器标题分隔线：和 mac 的 hairline（8% / 9%）同档。 -->
+  <SolidColorBrush x:Key="PickerDividerBrush" Color="#1C000000" />
   <!-- hover 提亮描边（顶栏胶囊 / 圆钮）：比 Hairline 更亮一档 -->
   <SolidColorBrush x:Key="HairlineStrongBrush" Color="#26000000" />
 
@@ -65,6 +70,9 @@
   -->
   <SolidColorBrush x:Key="WindowGlassBrush" Color="#B3FBFBFD" />
   <SolidColorBrush x:Key="CardGlassBrush" Color="#E6FFFFFF" />
+  <!-- 详情页整页氛围玻璃的压色：浅色下衬到接近页面底，模糊图只透出一点，
+       否则深色正文压在深模糊图上读不清。 -->
+  <SolidColorBrush x:Key="AmbientGlassBrush" Color="#A6F4F5F7" />
   <SolidColorBrush x:Key="CardGlassHoverBrush" Color="#F2ECEFF4" />
 
   <LinearGradientBrush x:Key="CardRimBrush" StartPoint="0,0" EndPoint="0,1">

@@ -13,7 +13,9 @@ cd "$(dirname "$0")"
 
 ROOT="$(cd ../../.. && pwd)"
 CORE_LIB="$ROOT/core/target/release/libdvplayer_media.dylib"
-PREFIX_LIB="$ROOT/prefix/lib"
+# prefix 可能是软链（worktree 里常软链到主仓库的 prefix 复用依赖）：解析成物理路径，
+# 才能和 dylib 内嵌的依赖路径（主仓库绝对路径）匹配上；目录不存在时退回逻辑路径，让后面的检查报友好错误
+PREFIX_LIB="$(cd "$ROOT/prefix/lib" 2>/dev/null && pwd -P || printf '%s' "$ROOT/prefix/lib")"
 APP="$PWD/build/DV Player.app"
 EXE="$APP/Contents/MacOS/DV Player"
 FRAMEWORKS="$APP/Contents/Frameworks"
@@ -113,6 +115,15 @@ fi
 cp "$ROOT/assets/branding/AppIcon.icns" "$APP/Contents/Resources/"
 # 品牌图：侧栏左上角和 Windows 的 exe 图标用同一份位图。
 cp "$ROOT/assets/branding/DvPlayer-256.png" "$APP/Contents/Resources/"
+cp "$ROOT/assets/branding/plex-library-fallback.png" "$APP/Contents/Resources/"
+cp "$ROOT/assets/fonts/DouyinSansBold.ttf" "$APP/Contents/Resources/"
+cp "$ROOT/assets/fonts/OFL.txt" "$APP/Contents/Resources/DouyinSans-OFL.txt"
+# 封面标题：得意黑（OFL 1.1）。普通 UI 仍用系统字体。
+cp "$ROOT/assets/fonts/SmileySans-Oblique.otf" "$APP/Contents/Resources/"
+cp "$ROOT/assets/fonts/SmileySans-OFL.txt" "$APP/Contents/Resources/SmileySans-OFL.txt"
+# 第三方声明（CoverMaker 布局算法转写实现的 MIT 署名）：MIT 条款要求署名
+# 随分发包携带，和两份 OFL 许可证同处 Resources，拷仓库根同一份文件。
+cp "$ROOT/THIRD-PARTY-NOTICES.txt" "$APP/Contents/Resources/"
 
 # 服务器图标（飞牛 / Emby / Jellyfin / 本地 / SMB / NFS / WebDAV）：
 # 和 Windows 工程里同一份图，scripts/make-source-icons.py 生成。
@@ -223,7 +234,7 @@ for round in 1 2 3 4 5 6; do
             realbase="$(basename "$real")"
             if [[ ! -f "$FRAMEWORKS/$realbase" ]]; then
                 cp "$real" "$FRAMEWORKS/"
-                echo "  补齐依赖 $realbase（prefix）"
+                echo "  补齐依赖 ${realbase}（prefix）"
                 added=1
             fi
         done < <(otool -L "$file" | tail -n +2 | awk '{print $1}')

@@ -27,3 +27,45 @@ serde_json = "1"
 md-5 = "0.10"
 thiserror = "2"
 dolby_vision = "3.4"
+# IPTV 节目单常见 .xml.gz：miniz_oxide 纯 Rust，Android 交叉编译不需要 C 工具链。
+flate2 = "1"
+
+# —— Plex 适配器需要 ——
+# Plex 2025 起的登录走设备 JWT：客户端用自己的 Ed25519 密钥签名，
+# 再拿去 app.plex.tv 换 PIN，最后回服务器换 X-Plex-Token。
+# ed25519-dalek 是 Rust 生态的标准实现（curve25519-dalek 派生，广泛审计）；
+# 自己实现曲线运算不现实，且一旦写错就是认证绕过级别的漏洞。
+ed25519-dalek = "2.2"
+# JWT 是 base64url 编码、Plex 客户端标识要 SHA-1/SHA-256 摘要。
+base64 = "0.22"
+sha2 = "0.10"
+# 生成设备密钥的随机源；不引入整包 rand。
+getrandom = "0.4"
+# 拼 Plex 的 API 地址（reqwest 内部也用它，这里显式依赖以免依赖间接导出）。
+url = "2.5"
+# JWT 的 exp / iat 用 RFC 3339 时间戳，手写格式化容易出错。
+time = { version = "0.3", features = ["parsing"] }
+# 设备私钥和令牌用完后在内存里清零：泄漏一次就等于账号被接管。
+# serde 特性：同步入参里的口令类字段用 zeroize 包装类型承接 JSON
+# 反序列化，Drop 时自动清零（见 sync/mod.rs 输入侧脱敏）。
+zeroize = { version = "1", features = ["serde"] }
+# 115 网盘取链的 m115 封包是 1024-bit RSA 公钥模幂；纯 Rust，不引 OpenSSL。
+num-bigint = "0.4"
+
+# —— WebDAV 配置同步（core/media/src/sync） ——
+# 口令派生：Argon2id（MIT OR Apache-2.0）。
+argon2 = "0.6.0"
+# 整包 AEAD：XChaCha20-Poly1305，24 字节随机 nonce（Apache-2.0 OR MIT）。
+chacha20poly1305 = "0.11.0"
+# 子密钥派生：HKDF-SHA256（MIT OR Apache-2.0）。
+hkdf = "0.12"
+# PROPFIND 207 解析；只按 local name 匹配，不解析 DTD/外部实体（MIT）。
+quick-xml = "0.42.0"
+# 口令 NFC 归一化，避免 macOS 组合字符与其它端不一致
+# （(MIT OR Apache-2.0) AND Unicode-3.0）。
+unicode-normalization = "0.1.26"
+# 连接测试的临时目录。
+[dev-dependencies]
+tempfile = "3"
+# Phase 0 二维码 SVG（MIT，零依赖）；只用于 ignored 实测辅助，不进入产品代码。
+qrcodegen = "1.8"

@@ -17,8 +17,10 @@ enum class AppearanceMode(val id: String, val label: String) {
     ;
 
     companion object {
+        /// 默认深色：桌面端首启也是深色界面，三端观感要一致。
+        /// 用户在设置里选「跟随系统 / 浅色」照样生效，只是不再默认落在浅色上。
         fun byId(id: String?): AppearanceMode =
-            entries.firstOrNull { it.id == id?.trim() } ?: System
+            entries.firstOrNull { it.id == id?.trim() } ?: Dark
     }
 }
 

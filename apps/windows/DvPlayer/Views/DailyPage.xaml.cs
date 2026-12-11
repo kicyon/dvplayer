@@ -9,19 +9,36 @@ namespace DvPlayer.Views;
 
 /// <summary>
 /// 「每日推荐」页：TMDB / 豆瓣热门。媒体源里有的点开进详情，
-/// 没有的推到 MoviePilot 订阅。
+/// 没有的推到 MoviePilot 订阅。分栏和 mac / 手机端「发现」页同一套。
 /// </summary>
 public partial class DailyPage : Page
 {
     private bool _subscribed;
     private bool _renderQueued;
     private string? _notice;
-    private List<DailyItem> _movies = new();
-    private List<DailyItem> _series = new();
+
+    /// <summary>栏目 Key → tab 按钮；渲染时按内容显隐、写计数。</summary>
+    private readonly Dictionary<string, RadioButton> _tabs = new();
+
+    /// <summary>栏目 Key → 该栏条目。</summary>
+    private readonly Dictionary<string, List<DailyItem>> _sectionItems = new();
+
+    /// <summary>当前栏；为空时自动落到第一个有内容的栏。</summary>
+    private string _active = "hotMovie";
+
+    private List<DailyItem> _gridItems = new();
+
+    /// <summary>ApplyTab 同步勾选状态时别反过来触发滚动。</summary>
+    private bool _suppressTabEvents;
 
     public DailyPage()
     {
         InitializeComponent();
+        _tabs["hotMovie"] = HotMovieTab;
+        _tabs["hotTv"] = HotTvTab;
+        _tabs["anime"] = AnimeTab;
+        _tabs["bangumi"] = BangumiTab;
+        _tabs["upcoming"] = UpcomingTab;
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
     }
@@ -76,34 +93,53 @@ public partial class DailyPage : Page
         }), DispatcherPriority.Background);
     }
 
-    /// <summary>只显示当前 tab 的网格；某一类为空时自动落到另一类。</summary>
+    /// <summary>只显示当前栏的网格；当前栏为空时自动落到第一个有内容的栏。</summary>
     private void ApplyTab()
     {
-        var showSeries = SeriesTab.IsChecked == true;
-        if (showSeries && _series.Count == 0)
+        if (_sectionItems.TryGetValue(_active, out var current) && current.Count == 0)
         {
-            showSeries = false;
-        }
-        else if (!showSeries && _movies.Count == 0 && _series.Count > 0)
-        {
-            showSeries = true;
+            foreach (var section in DailySections.All)
+            {
+                if (_sectionItems[section.Key].Count > 0)
+                {
+                    _active = section.Key;
+                    break;
+                }
+            }
         }
 
-        MovieGrid.Visibility = showSeries ? Visibility.Collapsed : Visibility.Visible;
-        SeriesGrid.Visibility = showSeries ? Visibility.Visible : Visibility.Collapsed;
+        var items = _sectionItems.TryGetValue(_active, out var list)
+            ? list
+            : new List<DailyItem>();
+        if (!SameItems(_gridItems, items))
+        {
+            _gridItems = items;
+            FeedGrid.ItemsSource = items;
+        }
+
+        // tab 勾选状态跟着当前栏走；空栏的按钮隐藏但保留勾选同步逻辑。
+        _suppressTabEvents = true;
+        foreach (var (key, button) in _tabs)
+        {
+            button.IsChecked = key == _active;
+        }
+
+        _suppressTabEvents = false;
     }
 
-    /// <summary>截图巡检用：切到电影 / 剧集。</summary>
+    /// <summary>截图巡检用：切到某一栏；旧值 movie / series 兼容映射。</summary>
     public void ShowTabForShot(string tab)
     {
-        if (tab.StartsWith("series", StringComparison.OrdinalIgnoreCase)
-            && SeriesTab.Visibility == Visibility.Visible)
+        var key = tab.ToLowerInvariant() switch
         {
-            SeriesTab.IsChecked = true;
-        }
-        else
+            "movie" => "hotMovie",
+            "series" => "hotTv",
+            _ => tab,
+        };
+
+        if (_tabs.TryGetValue(key, out var button))
         {
-            MovieTab.IsChecked = true;
+            button.IsChecked = true;
         }
 
         ApplyTab();
@@ -111,9 +147,18 @@ public partial class DailyPage : Page
 
     private void OnTabChanged(object sender, RoutedEventArgs e)
     {
-        if (!IsLoaded)
+        if (_suppressTabEvents || !IsLoaded || sender is not RadioButton tab)
         {
             return;
+        }
+
+        foreach (var (key, button) in _tabs)
+        {
+            if (ReferenceEquals(button, tab))
+            {
+                _active = key;
+                break;
+            }
         }
 
         ApplyTab();
@@ -125,38 +170,20 @@ public partial class DailyPage : Page
     private void Render()
     {
         var items = DailyService.Items;
-        var movies = items.Where(item => !item.IsSeries).ToList();
-        var series = items.Where(item => item.IsSeries).ToList();
 
-        if (!SameItems(_movies, movies))
+        foreach (var section in DailySections.All)
         {
-            _movies = movies;
-            MovieGrid.ItemsSource = _movies;
+            var list = items.Where(item => item.Sections.Contains(section.Key)).ToList();
+            _sectionItems[section.Key] = list;
+
+            var tab = _tabs[section.Key];
+            tab.Content = list.Count > 0 ? $"{section.Label} {list.Count}" : section.Label;
+            tab.Visibility = list.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        if (!SameItems(_series, series))
-        {
-            _series = series;
-            SeriesGrid.ItemsSource = _series;
-        }
-
-        // 电影 / 剧集分两个 tab：原来上下叠着，用户根本不知道下面还有剧集。
-        var hasMovies = movies.Count > 0;
-        var hasSeries = series.Count > 0;
-        MovieTab.Content = $"电影 {movies.Count}";
-        SeriesTab.Content = $"剧集 {series.Count}";
-        MovieTab.Visibility = hasMovies ? Visibility.Visible : Visibility.Collapsed;
-        SeriesTab.Visibility = hasSeries ? Visibility.Visible : Visibility.Collapsed;
-        CategoryTabs.Visibility = hasMovies && hasSeries ? Visibility.Visible : Visibility.Collapsed;
-
-        if (hasMovies && !hasSeries)
-        {
-            MovieTab.IsChecked = true;
-        }
-        else if (!hasMovies && hasSeries)
-        {
-            SeriesTab.IsChecked = true;
-        }
+        // 电影 / 剧集分 tab 的教训：一类有内容就直接铺，两栏以上才出切换条。
+        var nonEmpty = DailySections.All.Count(section => _sectionItems[section.Key].Count > 0);
+        CategoryTabs.Visibility = nonEmpty > 1 ? Visibility.Visible : Visibility.Collapsed;
 
         ApplyTab();
 

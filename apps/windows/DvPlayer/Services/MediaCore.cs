@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 namespace DvPlayer.Services;
@@ -27,7 +28,21 @@ public sealed class MediaCore : IDisposable
     /// </summary>
     private readonly HubHandle _handle;
 
-    private MediaCore(HubHandle handle) => _handle = handle;
+    /// <summary>进程内单调递增的实例编号：每次 <see cref="Create"/> 一个号。</summary>
+    private static int _instanceCounter;
+
+    /// <summary>
+    /// 实例标识：图片 / 拼贴缓存作用域拿它区分新旧核心的图——重连 / 换源
+    /// 会新建实例，旧核心的图不能再复用。跨进程也稳定（都从 1 起），
+    /// 磁盘缓存键含作用域，重启后同一配置仍命中同一份文件。
+    /// </summary>
+    public int InstanceId { get; }
+
+    private MediaCore(HubHandle handle)
+    {
+        _handle = handle;
+        InstanceId = Interlocked.Increment(ref _instanceCounter);
+    }
 
     public bool IsValid => !_handle.IsInvalid && !_handle.IsClosed;
 
@@ -44,19 +59,6 @@ public sealed class MediaCore : IDisposable
         }
     }
 
-    /// <summary>核心支持的适配器类型（"fnos" / 以后的 "emby"）。</summary>
-    public static List<string> SupportedKinds()
-    {
-        try
-        {
-            return ReadEnvelope<List<string>>(dv_source_kinds()) ?? new List<string>();
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
-        {
-            return new List<string>();
-        }
-    }
-
     /// <summary>
     /// 注入客户端标识（设备名 / 应用版本）：启动时调一次，见 Rust <c>dv_set_client_info</c>。
     /// 空串表示该项用编译期兜底；核心没加载时不拦着启动。
@@ -69,6 +71,165 @@ public sealed class MediaCore : IDisposable
         }
         catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
         {
+        }
+    }
+
+    // —— Plex 网页登录 ——
+    //
+    // Plex 没有「用户名 + 密码」接口：授权只能在 Plex 官方页面完成。核心持有
+    // PIN 流程，这里只把「浏览器地址 → 轮询 → 服务器列表」转成强类型对象。
+
+    /// <summary>开始一次 Plex 网页登录，返回会话 id 与浏览器地址。</summary>
+    public static ApiResult<PlexLoginStartDto> PlexLoginStart(string deviceName)
+    {
+        try
+        {
+            var config = JsonSerializer.Serialize(new { deviceName }, Json);
+            return ReadPlex<PlexLoginStartDto>(dv_plex_login_start(config));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<PlexLoginStartDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>轮询一次登录状态；<c>Phase == "authorized"</c> 时 <c>Servers</c> 可写进源配置。</summary>
+    public static ApiResult<PlexLoginPollDto> PlexLoginPoll(string session)
+    {
+        try
+        {
+            return ReadPlex<PlexLoginPollDto>(dv_plex_login_poll(session));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<PlexLoginPollDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>放弃登录会话（关掉窗口时调）。幂等，失败也不影响界面。</summary>
+    public static void PlexLoginCancel(string session)
+    {
+        try
+        {
+            var ptr = dv_plex_login_cancel(session);
+            if (ptr != IntPtr.Zero)
+            {
+                dv_string_free(ptr);
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+        }
+    }
+
+    // —— 线路（多地址） ——
+    //
+    // 线路类型 / 协议 / 主机 / 端口 / 测速都在共享核心（core/media/src/lines.rs）
+    // 里算，这里只转发。Inspect 不联网；Probe 发一次请求，最长 ~4s。
+
+    /// <summary>一个源的全部线路（类型 / 地址 / 当前），不联网。</summary>
+    public static ApiResult<LineInfoListDto> InspectLines(SourceConfig source)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<LineInfoListDto>(dv_lines_inspect(json));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<LineInfoListDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>逐条测速：可达性、延迟、最快线路。阻塞调用，调用方放后台线程。</summary>
+    public static ApiResult<LineProbeReportDto> ProbeLines(SourceConfig source, int timeoutMs = 4000)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<LineProbeReportDto>(dv_lines_probe(json, timeoutMs));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<LineProbeReportDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>读上次缓存的库统计（电影 / 剧集数量），不联网。</summary>
+    public static ApiResult<SourceCountsDto> CachedSourceCounts(SourceConfig source, string cacheDir)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<SourceCountsDto>(dv_source_counts_cached(json, cacheDir));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<SourceCountsDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 刷新库统计并写缓存。缓存还新鲜（maxAgeMs &gt; 0）时核心直接回缓存，
+    /// 不联网。阻塞调用，调用方放后台线程。
+    /// </summary>
+    public static ApiResult<SourceCountsDto> SourceCounts(
+        SourceConfig source, string cacheDir, long maxAgeMs = 600_000)
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<SourceCountsDto>(dv_source_counts(json, cacheDir, maxAgeMs));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return ApiResult<SourceCountsDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 读 Plex 登录返回的 JSON 外壳。这三条接口的错误里带机器可读的 code，
+    /// 界面要按 code 区分「等授权」和「失败」，所以不走忽略错误的 ReadEnvelope。
+    /// </summary>
+    private static ApiResult<T> ReadPlex<T>(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero)
+        {
+            return ApiResult<T>.Fail("native call returned null");
+        }
+
+        try
+        {
+            var text = Marshal.PtrToStringUTF8(ptr);
+            if (string.IsNullOrEmpty(text))
+            {
+                return ApiResult<T>.Fail("empty native response");
+            }
+
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            var ok = root.TryGetProperty("ok", out var okProp) && okProp.ValueKind == JsonValueKind.True;
+            if (!ok)
+            {
+                var error = root.TryGetProperty("error", out var e) ? e.GetString() : "unknown error";
+                var code = root.TryGetProperty("code", out var c) ? c.GetString() : null;
+                return ApiResult<T>.Fail(string.IsNullOrEmpty(code) ? error ?? "unknown error" : $"{code}: {error}");
+            }
+
+            if (!root.TryGetProperty("data", out var data) || data.ValueKind == JsonValueKind.Null)
+            {
+                return ApiResult<T>.Fail("missing data");
+            }
+
+            return ApiResult<T>.Success(data.Deserialize<T>(Json)!);
+        }
+        catch (JsonException ex)
+        {
+            return ApiResult<T>.Fail("bad json: " + ex.Message);
+        }
+        finally
+        {
+            dv_string_free(ptr);
         }
     }
 
@@ -172,6 +333,13 @@ public sealed class MediaCore : IDisposable
     {
         var ptr = dv_hub_items(_handle, libraryId, page, pageSize, QueryJson(query));
         return Read(ptr, root => root.Deserialize<PagedDto<MediaItemDto>>(Json)!);
+    }
+
+    /// <summary>随机播放：库顶层条目里均匀随机挑一条可播的（目录不算）。</summary>
+    public ApiResult<MediaItemDto> ShufflePick(string libraryId)
+    {
+        var ptr = dv_hub_shuffle_pick(_handle, libraryId);
+        return Read(ptr, root => root.Deserialize<MediaItemDto>(Json)!);
     }
 
     public ApiResult<PagedDto<MediaItemDto>> Children(
@@ -482,9 +650,6 @@ public sealed class MediaCore : IDisposable
     [DllImport(Lib, EntryPoint = "dv_hub_sources", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_hub_sources(HubHandle handle);
 
-    [DllImport(Lib, EntryPoint = "dv_source_kinds", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr dv_source_kinds();
-
     [DllImport(Lib, EntryPoint = "dv_set_client_info", CallingConvention = CallingConvention.Cdecl)]
     private static extern void dv_set_client_info(
         [MarshalAs(UnmanagedType.LPStr)] string device,
@@ -503,6 +668,11 @@ public sealed class MediaCore : IDisposable
         int page,
         int pageSize,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string query);
+
+    [DllImport(Lib, EntryPoint = "dv_hub_shuffle_pick", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_hub_shuffle_pick(
+        HubHandle handle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string libraryId);
 
     [DllImport(Lib, EntryPoint = "dv_hub_children", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_hub_children(
@@ -565,6 +735,38 @@ public sealed class MediaCore : IDisposable
 
     [DllImport(Lib, EntryPoint = "dv_version", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_version();
+
+    [DllImport(Lib, EntryPoint = "dv_lines_inspect", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_lines_inspect(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config);
+
+    [DllImport(Lib, EntryPoint = "dv_lines_probe", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_lines_probe(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
+        int timeoutMs);
+
+    [DllImport(Lib, EntryPoint = "dv_source_counts_cached", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_source_counts_cached(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? cacheDir);
+
+    [DllImport(Lib, EntryPoint = "dv_source_counts", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_source_counts(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? cacheDir,
+        long maxAgeMs);
+
+    [DllImport(Lib, EntryPoint = "dv_plex_login_start", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_plex_login_start(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config);
+
+    [DllImport(Lib, EntryPoint = "dv_plex_login_poll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_plex_login_poll(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string session);
+
+    [DllImport(Lib, EntryPoint = "dv_plex_login_cancel", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_plex_login_cancel(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string session);
 
     [DllImport(Lib, EntryPoint = "dv_hub_search", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_hub_search(
@@ -634,7 +836,10 @@ public sealed record SourceConfig(
     List<string>? Paths = null,
     /// <summary>网络服务器的备用线路；Base 是当前使用的那条。</summary>
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    List<string>? Lines = null)
+    List<string>? Lines = null,
+    /// <summary>线路的自定义显示名，键是配置里原样的 URL；缺省 = 核心默认名。</summary>
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    Dictionary<string, string>? LineNames = null)
 {
     /// <summary>所有线路：当前地址在前，其余按保存顺序，去空去重。</summary>
     [JsonIgnore]
@@ -726,6 +931,8 @@ public sealed record MediaItemDto(
     long? RuntimeSeconds,
     double Progress,
     bool IsFavorite,
+    /// <summary>是否已看完（Emby / 飞牛 透传）；源不支持时是 null。选集卡据此打「已看」标记。</summary>
+    bool? IsWatched,
     string? Overview,
     string? Resolution,
     long? LastPlayed,
@@ -846,20 +1053,8 @@ public sealed record AudioInfoDto(
     bool IsDefault,
     bool IsExternal);
 
-public sealed record PlayRecordDto(
-    string ItemId,
-    string Title,
-    string SourceId,
-    string? SeriesTitle,
-    string? ParentId,
-    /// <summary>单集所属剧集 id：续播时用它打开剧集页并跨季拼选集。</summary>
-    string? SeriesId,
-    int? SeasonNumber,
-    int? EpisodeNumber,
-    string? PosterPath,
-    long PositionSeconds,
-    long DurationSeconds,
-    long? LastPlayed);
+// PlayRecordDto 拆到 Services/PlayRecordDto.cs：hero 续播匹配（HeroResumeMatch）
+// 要在测试工程里引用它，那个工程不能拖上整个 P/Invoke 的 MediaCore。
 
 public sealed record HttpHeaderDto(string Name, string Value);
 
@@ -914,6 +1109,86 @@ public sealed record PlaySourceDto(
     List<SubtitleTrackDto> SubtitleStreams,
     /// <summary>服务器设的 HTTP 代理；空 = 直连。播放请求也走它。</summary>
     string? Proxy = null);
+
+/// <summary>Plex 网页登录开始：会话 id + 要打开的官方登录页。</summary>
+public sealed record PlexLoginStartDto(string Session, string AuthUrl, int PollAfterMs = 2000);
+
+/// <summary>该 Plex 账号可见的一台服务器。Base 与 Token 可直接拼成源配置。</summary>
+/// <summary>一条线路。字段与核心 `lines::LineInfo` 一致（camelCase）。</summary>
+public sealed record LineInfoDto(
+    string Url,
+    string Name,
+    string Kind,
+    string KindLabel,
+    string Scheme,
+    string Host,
+    int Port,
+    string Address,
+    bool Current);
+
+public sealed record LineInfoListDto(List<LineInfoDto> Lines);
+
+/// <summary>测速后的线路。</summary>
+public sealed record ProbedLineDto(
+    string Url,
+    string Name,
+    string Kind,
+    string KindLabel,
+    string Scheme,
+    string Host,
+    int Port,
+    string Address,
+    bool Current,
+    bool Reachable,
+    int? LatencyMs,
+    string LatencyTone);
+
+public sealed record LineProbeReportDto(List<ProbedLineDto> Lines, string? Best);
+
+/// <summary>库统计（卡片上的「电影:N 剧集:N」）。拿不到的字段为 null。</summary>
+public sealed record SourceCountsDto(long? Movies, long? Series)
+{
+    public bool IsEmpty => Movies is null && Series is null;
+
+    /// <summary>
+    /// 「电影:5234  剧集:859」；直接十进制整数，不加千分位，也不跟系统区域走。
+    /// 两项都没有返回 null。
+    /// </summary>
+    public string? DisplayText
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (Movies is { } movies)
+            {
+                parts.Add("电影:" + movies.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            if (Series is { } series)
+            {
+                parts.Add("剧集:" + series.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            return parts.Count == 0 ? null : string.Join("  ", parts);
+        }
+    }
+}
+
+public sealed record PlexServerDto(
+    string MachineId,
+    string Name,
+    string Base,
+    string Token,
+    bool Owned,
+    bool Online,
+    bool HttpsRequired,
+    string? ProductVersion,
+    List<string> Lines);
+
+/// <summary>一次登录轮询的结果。Phase: awaiting_user / authorized / expired。</summary>
+public sealed record PlexLoginPollDto(string Phase, List<PlexServerDto> Servers, int PollAfterMs)
+{
+    public bool IsAuthorized => string.Equals(Phase, "authorized", StringComparison.Ordinal);
+    public bool IsExpired => string.Equals(Phase, "expired", StringComparison.Ordinal);
+}
 
 public readonly record struct ApiResult<T>(bool Ok, T? Data, string? Error)
 {

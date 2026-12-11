@@ -40,6 +40,8 @@ core/target/
 apps/android/**/.gradle/
 apps/android/**/.cxx/
 apps/android/**/build/
+# build-logic 会被 IDE / 工具链往 bin/ 里拷源文件副本，和 windows 端同样忽略
+apps/android/**/bin/
 apps/android/.kotlin/
 apps/android/local.properties
 apps/android/core/src/main/jniLibs/

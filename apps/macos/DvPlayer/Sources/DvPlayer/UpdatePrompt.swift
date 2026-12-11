@@ -109,11 +109,18 @@ struct UpdatePromptView: View {
         case .idle:
             EmptyView()
         case .downloading:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("正在下载 v\(update.version)…")
+            VStack(alignment: .leading, spacing: 7) {
+                if let fraction = installer.fraction {
+                    ProgressView(value: fraction)
+                        .tint(Theme.accent)
+                } else {
+                    // 服务端没给 Content-Length：退回不定量，只报已下载字节。
+                    ProgressView().controlSize(.small)
+                }
+                Text("正在下载 v\(update.version) · \(installer.downloadDetail)")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         case .installing:
             HStack(spacing: 8) {

@@ -1,7 +1,8 @@
 ﻿# 构建共享媒体库核心 dvplayer_media.dll（Windows）。
 #
 # 要点：
-#  - 用 rustup 的 stable-x86_64-pc-windows-gnu 工具链，装到 D:\dvplayer\tools；
+#  - 用 rustup 的 stable-x86_64-pc-windows-gnu 工具链，默认装到 D:\dvplayer\tools
+#    （可用环境变量 DVPLAYER_TOOLS 指到别的盘，例如 C:\dvplayer\tools）；
 #  - PATH 里不要放任何 gcc，否则 rustc 会选 gcc 当 linker 并且找不到 mingw 的库；
 #    Rust 1.82+ 的 windows-gnu 自带 rust-lld + self-contained 的 mingw 库。
 #  - 但 rustc 生成 raw-dylib 的 import library 时要 dlltool；Rust 自带的
@@ -15,20 +16,23 @@
 # 用法： powershell -ExecutionPolicy Bypass -File scripts\windows\build-core.ps1
 $ErrorActionPreference = 'Stop'
 
-$cargoHome = 'D:\dvplayer\tools\cargo'
+# 工具根目录默认 D:\dvplayer\tools；换机器时用 DVPLAYER_TOOLS 覆盖
+# （例如 C:\dvplayer\tools），不需要改脚本。
+$tools = if ($env:DVPLAYER_TOOLS) { $env:DVPLAYER_TOOLS } else { 'D:\dvplayer\tools' }
+$cargoHome = Join-Path $tools 'cargo'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $core = Join-Path $repo 'core'
 
 $env:CARGO_HOME = $cargoHome
-$env:RUSTUP_HOME = 'D:\dvplayer\tools\rust'
+$env:RUSTUP_HOME = Join-Path $tools 'rust'
 
 # dlltool：新增依赖（如 native-tls → schannel → windows-sys）触发重编时，
 # rustc 要调用它生成 raw-dylib 的 import library。
 #
-# 用独立目录 D:\dvplayer	ools\dlltool：里面是 llvm-dlltool.exe（改名 dlltool.exe）
+# 用独立目录 <tools>\dlltool：里面是 llvm-dlltool.exe（改名 dlltool.exe）
 # 和它的运行时 dll。**不能**把 llvm-mingw\bin 整个放进 PATH——那里有 gcc.exe，
 # rustc 会改用它当 linker，然后找不到 -lgcc。见 docs/BUILD-WINDOWS.md §2。
-$dlltool = 'D:\dvplayer\tools\dlltool'
+$dlltool = Join-Path $tools 'dlltool'
 $env:PATH = "$cargoHome\bin;$dlltool;$env:SystemRoot\System32;$env:SystemRoot"
 
 & "$cargoHome\bin\cargo.exe" build --manifest-path (Join-Path $core 'Cargo.toml') `

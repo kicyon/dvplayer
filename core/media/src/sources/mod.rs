@@ -8,11 +8,14 @@ pub mod emby;
 pub mod fnos;
 pub mod jellyfin;
 pub mod local;
+pub mod plex;
 
 pub use emby::EmbySource;
 pub use fnos::FnOsSource;
 pub use jellyfin::JellyfinSource;
 pub use local::LocalSource;
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +67,13 @@ pub struct SourceConfig {
     /// 连不上时自动往下试，老配置为空就只用 `base`。
     #[serde(default)]
     pub lines: Vec<String>,
+    /// 线路的自定义显示名，键是配置里原样的 URL。
+    ///
+    /// 以 URL 为键而不是与 `lines` 并列的数组：切线路会把选中的 URL 从 `lines`
+    /// 挪到 `base`、自动换线也会重排顺序，数组下标会错位；URL 不会。老配置
+    /// 没有这个字段时按空表处理，旧核心读到新字段也会忽略（serde 默认）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub line_names: BTreeMap<String, String>,
 }
 
 impl SourceConfig {
@@ -72,7 +82,7 @@ impl SourceConfig {
     /// 只有走 HTTP 的服务器支持多线路；本地目录和 SMB / NFS / WebDAV 挂载
     /// 永远只用 `base`，路径不能被当成线路去连。
     pub fn line_candidates(&self) -> Vec<String> {
-        if !matches!(self.kind.as_str(), "fnos" | "feiniu" | "emby" | "jellyfin") {
+        if !matches!(self.kind.as_str(), "fnos" | "feiniu" | "emby" | "jellyfin" | "plex") {
             return vec![self.base.clone()];
         }
 
@@ -96,7 +106,7 @@ impl SourceConfig {
 }
 
 /// 当前实现的适配器类型。界面的「添加源」下拉框直接用它。
-pub const SUPPORTED_KINDS: &[&str] = &["fnos", "emby", "jellyfin", "local"];
+pub const SUPPORTED_KINDS: &[&str] = &["fnos", "emby", "jellyfin", "local", "plex"];
 
 /// 媒体源的最小接口。
 ///
@@ -189,6 +199,14 @@ pub trait MediaSource: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// 库统计：电影 / 剧集数量。拿不到就返回错误，卡片整行不显示。
+    ///
+    /// 这是轻量接口，实现方应只发一两个请求并设置比普通列表更短的超时；
+    /// 默认实现表示「这个源没有统计」。
+    fn counts(&self) -> Result<crate::stats::SourceCounts> {
+        Err(MediaError::Other("这个服务器没有库统计".into()))
+    }
+
     /// 详情页「媒体信息」：编码、分辨率、比特率、音轨明细。
     ///
     /// 拿不到就返回错误，界面把这一块整段藏起来——宁可没有，也不要一排空行。
@@ -252,6 +270,7 @@ pub fn create(config: &SourceConfig) -> Option<Box<dyn MediaSource>> {
             config.password.clone(),
             config.proxy.clone(),
         ))),
+        "plex" => Some(Box::new(plex::mapping::create(config))),
         "local" | "folder" => {
             let roots = if config.paths.is_empty() {
                 vec![config.base.clone()]
@@ -327,12 +346,65 @@ pub(crate) fn client_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// 显示名是否只是占位：空、产品名（Emby / Jellyfin）、旧版表单默认值。
+///
+/// 各端都有一份对应的判断，口径必须一致；否则会出现「核心已经换上服务器真名，
+/// 界面却认为用户取过名而丢弃」，表现为清空名称后拿不回真名。
+pub fn is_placeholder_name(name: &str, label: &str) -> bool {
+    let name = name.trim();
+    // 「飞牛影视」是 Windows / macOS 旧表单的默认名：从飞牛类型改成 Emby / Jellyfin
+    // 时会被带过来，那不是用户取的名字。
+    name.is_empty()
+        || name == "服务器"
+        || name == "飞牛影视"
+        || name.eq_ignore_ascii_case(label)
+}
+
 /// 统一构造 HTTP 客户端：设了代理的服务器，接口请求全走代理。
 pub(crate) fn http_client(proxy: &str) -> reqwest::blocking::Client {
+    http_client_builder(proxy)
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+}
+
+/// 登录和鉴权 API 只跟随同源重定向。
+///
+/// reqwest 不会清理 X-Emby-Token 等自定义头，307/308 还会重发登录密码。
+/// 因此必须在发送下一跳之前拦截，而不能等收到响应再检查 host。
+/// 码流探测仍用 http_client，保留它已有的 CDN 跳转行为。
+pub(crate) fn authenticated_http_client(proxy: &str) -> reqwest::blocking::Client {
+    http_client_builder(proxy)
+        .redirect(same_origin_redirect_policy())
+        .build()
+        // 和 Client::new 一样，TLS 初始化失败不能创建客户端；这里尤其不能
+        // 回退到默认的、不限制跨源重定向的客户端。
+        .expect("无法初始化媒体服务器 HTTP 客户端")
+}
+
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same_origin = attempt.previous().first().is_some_and(|initial| {
+            initial.scheme() == attempt.url().scheme()
+                && initial.host_str() == attempt.url().host_str()
+                && initial.port_or_known_default() == attempt.url().port_or_known_default()
+        });
+        if !same_origin {
+            return attempt.error("已阻止跨源 API 重定向，请填写服务器最终地址");
+        }
+        // custom 策略不会自动限制重定向次数，继续沿用 reqwest 的 10 跳上限。
+        reqwest::redirect::Policy::limited(10).redirect(attempt)
+    })
+}
+
+fn http_client_builder(proxy: &str) -> reqwest::blocking::ClientBuilder {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         // 多线路自动切换时，对端不回包不能让每条线路各等满 30 秒。
-        .connect_timeout(std::time::Duration::from_secs(8));
+        .connect_timeout(std::time::Duration::from_secs(8))
+        // reqwest 默认**不发** User-Agent 头，而 Emby（及其前的反代 / 防护）
+        // 把空 UA 的请求直接挡在登录校验之前：403 EMPTY_OR_AMBIGUOUS_USER_AGENT。
+        // 统一带一个带版本的身份头，服务端面板里也认得出是哪一端。
+        .user_agent(format!("DVPlayer/{}", client_version()));
     if let Some(proxy) = normalize_proxy(proxy) {
         match reqwest::Proxy::all(&proxy) {
             Ok(configured) => builder = builder.proxy(configured),
@@ -344,8 +416,6 @@ pub(crate) fn http_client(proxy: &str) -> reqwest::blocking::Client {
     }
 
     builder
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new())
 }
 
 /// 把 `reqwest::Error` 的 source 链展开。
@@ -653,6 +723,7 @@ mod line_tests {
             paths: Vec::new(),
             proxy: String::new(),
             lines: lines.iter().map(|line| line.to_string()).collect(),
+            line_names: Default::default(),
         }
     }
 
@@ -717,7 +788,142 @@ mod line_tests {
 mod proxy_tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+
+    fn read_http_request(socket: &mut TcpStream) -> String {
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            assert_ne!(n, 0, "请求没有发送完整");
+            request.extend_from_slice(&buf[..n]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..end]);
+                let content_length = headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                }).unwrap_or(0);
+                if request.len() >= end + 4 + content_length {
+                    return String::from_utf8(request).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_client_rejects_cross_port_redirects_before_sending_credentials() {
+        for status in [302, 307, 308] {
+            let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+            destination.set_nonblocking(true).unwrap();
+            let location = format!("http://{}/capture", destination.local_addr().unwrap());
+            let (stop, stopped) = std::sync::mpsc::channel();
+            let capture = std::thread::spawn(move || loop {
+                match destination.accept() {
+                    Ok((mut socket, _)) => {
+                        let request = read_http_request(&mut socket);
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        return Some(request);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        match stopped.recv_timeout(std::time::Duration::from_millis(10)) {
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            _ => return None,
+                        }
+                    }
+                    Err(err) => panic!("读取重定向请求失败：{err}"),
+                }
+            });
+            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/login", origin.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = origin.accept().unwrap();
+                let request = read_http_request(&mut socket);
+                write!(socket,
+                    "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ).unwrap();
+                request
+            });
+
+            let result = authenticated_http_client("")
+                .post(url)
+                .header("X-Emby-Token", "test-token")
+                .header("X-Emby-Authorization", "test-auth")
+                .body(r#"{"Pw":"test-password"}"#)
+                .timeout(std::time::Duration::from_secs(2))
+                .send();
+
+            let request = server.join().unwrap();
+            assert!(request.contains("test-password"));
+            let _ = stop.send(());
+            let captured = capture.join().unwrap();
+            assert!(captured.is_none(),
+                "跨端口目标已收到凭据，HTTP {status}: {captured:?}");
+            let error = result.unwrap_err();
+            assert!(error.is_redirect(), "HTTP {status}");
+            assert!(http_error(error).to_string().contains("请填写服务器最终地址"));
+        }
+    }
+
+    #[test]
+    fn authenticated_client_rejects_host_and_scheme_changes() {
+        for destination_host in ["http://localhost", "https://127.0.0.1"] {
+            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = origin.local_addr().unwrap().port();
+            let destination = origin.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = origin.accept().unwrap();
+                read_http_request(&mut socket);
+                write!(socket,
+                    "HTTP/1.1 307 Redirect\r\nLocation: {destination_host}:{port}/capture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ).unwrap();
+            });
+
+            let result = authenticated_http_client("")
+                .post(format!("http://127.0.0.1:{port}/login"))
+                .body("test-password")
+                .timeout(std::time::Duration::from_secs(2))
+                .send();
+
+            server.join().unwrap();
+            assert!(result.unwrap_err().is_redirect(), "{destination_host}");
+            destination.set_nonblocking(true).unwrap();
+            assert!(matches!(destination.accept(), Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock));
+        }
+    }
+
+    #[test]
+    fn authenticated_client_preserves_same_origin_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/login", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            read_http_request(&mut first);
+            first.write_all(b"HTTP/1.1 307 Redirect\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut second);
+            second.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            request
+        });
+
+        let response = authenticated_http_client("")
+            .post(url)
+            .header("X-Emby-Token", "test-token")
+            .body("test-password")
+            .timeout(std::time::Duration::from_secs(2))
+            .send().unwrap();
+
+        let request = server.join().unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(request.starts_with("POST /final "));
+        assert!(request.to_ascii_lowercase().contains("x-emby-token: test-token"));
+        assert!(request.ends_with("test-password"));
+    }
 
     #[test]
     fn normalizes_proxy_address() {
@@ -767,6 +973,38 @@ mod proxy_tests {
         assert!(
             request.starts_with("GET http://media.invalid/probe "),
             "代理没有收到绝对地址请求：{request}"
+        );
+    }
+
+    /// Emby（及其前的反代 / 防护）把空 User-Agent 的请求挡在登录校验之前：
+    /// 403 EMPTY_OR_AMBIGUOUS_USER_AGENT，而 reqwest 默认不发 UA 头。
+    /// 锁住共享客户端一定带身份 UA，别再让整源 403。
+    #[test]
+    fn http_client_sends_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).unwrap();
+            let _ = socket.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            String::from_utf8_lossy(&buf[..n]).to_lowercase()
+        });
+
+        let client = http_client("");
+        let _ = client
+            .get(format!("http://127.0.0.1:{port}/probe"))
+            .send();
+
+        let request = handle.join().unwrap();
+        assert!(
+            request.contains("user-agent: dvplayer/"),
+            "请求没带 User-Agent：{request}"
         );
     }
 }

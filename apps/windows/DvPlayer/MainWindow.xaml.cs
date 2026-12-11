@@ -43,6 +43,13 @@ public partial class MainWindow : FluentWindow
     private static bool SelfCheckRun =>
         Environment.GetCommandLineArgs().Skip(1).Any(arg => arg.StartsWith("--", StringComparison.Ordinal));
 
+    /// <summary>
+    /// 自检用：模拟「上次退出时是最大化」，在窗口显示前就把状态设成最大化。
+    /// 真实启动只有这一条路径能复现「按钮图标没同步」。
+    /// </summary>
+    private static bool StartMaximizedForTest =>
+        Environment.GetCommandLineArgs().Contains("--window-start-maximized");
+
     public MainWindow()
     {
         InitializeComponent();
@@ -176,12 +183,16 @@ public partial class MainWindow : FluentWindow
         // 先还原 Normal 尺寸 / 位置，再进入最大化：最大化状态下关闭时
         // RestoreBounds 取的是这里设好的 Normal 矩形，顺序反了就会把设计稿
         // 尺寸（1440×900）当成「还原尺寸」存下来。
-        if (settings.WindowMaximized)
+        if (settings.WindowMaximized || StartMaximizedForTest)
         {
             WindowState = WindowState.Maximized;
             // 窗口还没显示时 StateChanged 不一定发：显式记下，
             // 「最大化启动 → 最小化 → 关闭」才不会丢最大化偏好。
             _lastVisibleState = WindowState.Maximized;
+            // Show 之前设置最大化时，WPF 会把内部记录的上一状态一起改成
+            // Maximized，创建窗口时的 WM_SIZE 因此不再触发 StateChanged。
+            // 图标必须在这里主动同步，否则启动后按钮还画着「最大化」。
+            UpdateMaximizeVisual();
         }
     }
 
@@ -230,6 +241,9 @@ public partial class MainWindow : FluentWindow
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        // 启动时就是最大化不会走 StateChanged：这里按当前状态再校一次内容边距。
+        UpdateMaximizedPadding();
+
         // 海报按物理像素请求：125% / 150% 缩放下载 / 解码得更大，显示不虚。
         PosterLoader.DpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
 
@@ -895,6 +909,24 @@ public partial class MainWindow : FluentWindow
             player.Activate();
             await Task.Delay(600);
             await player.RunKeyboardTestAsync();
+            player.Close();
+            return;
+        }
+
+        // --play-surface-keys：视频窗在前台时按键是否转发到浮层快捷键。
+        if (Environment.GetCommandLineArgs().Contains("--play-surface-keys"))
+        {
+            await Task.Delay(9000);
+            await player.RunSurfaceKeyTestAsync();
+            player.Close();
+            return;
+        }
+
+        // --play-key-hide：控制条自动隐藏（焦点被清）后按键是否还生效。
+        if (Environment.GetCommandLineArgs().Contains("--play-key-hide"))
+        {
+            await Task.Delay(3000);
+            await player.RunKeyHideTestAsync();
             player.Close();
             return;
         }
@@ -1680,6 +1712,47 @@ public partial class MainWindow : FluentWindow
                     Trace.Write("substyle panel " + player.DescribeFeatureState());
                     break;
 
+                case "danmakupanel":
+                    // danmakupanel:<区域>[,<字号>,<速度>]：区域与字号/速度一起设定，便于回归截图。
+                    if (parts.Length > 1)
+                    {
+                        var danmakuValues = parts[1].Split(',');
+                        if (danmakuValues.Length > 0 &&
+                            int.TryParse(danmakuValues[0], out var danmakuArea))
+                        {
+                            player.SetDanmakuAreaForShot(danmakuArea);
+                        }
+
+                        if (danmakuValues.Length > 1 &&
+                            int.TryParse(danmakuValues[1], out var danmakuFont))
+                        {
+                            player.SetDanmakuFontForShot(danmakuFont);
+                        }
+
+                        if (danmakuValues.Length > 2 &&
+                            int.TryParse(danmakuValues[2], out var danmakuSpeed))
+                        {
+                            player.SetDanmakuSpeedForShot(danmakuSpeed);
+                        }
+                    }
+                    player.ShowChromeForShot();
+                    player.OpenDanmakuPanelForShot();
+                    await Task.Delay(900);
+                    UiCapture.Save(player, Path.Combine(dir, "play-danmaku-panel.png"));
+                    Trace.Write("danmaku panel " + player.DescribeFeatureState());
+                    break;
+
+                case "narrowdanmaku":
+                    // 窄窗口：弹幕面板要和字幕样式面板一样按窗口夹宽。
+                    player.ResizeForShot(430, 760);
+                    await Task.Delay(700);
+                    player.ShowChromeForShot();
+                    player.OpenDanmakuPanelForShot();
+                    await Task.Delay(900);
+                    UiCapture.Save(player, Path.Combine(dir, "play-danmaku-narrow.png"));
+                    Trace.Write("narrow danmaku " + player.DescribeFeatureState());
+                    break;
+
                 case "framesubs":
                     // 样式改完再截一帧（带字幕渲染），验证字号 / 位置真的跟着变。
                     player.SaveVideoFrameWithSubsForShot(
@@ -1928,7 +2001,7 @@ public partial class MainWindow : FluentWindow
     {
         var args = Environment.GetCommandLineArgs();
         var index = Array.IndexOf(args, "--screenshot");
-        var known = new[] { "libraries", "sources", "daily", "records", "search", "settings" };
+        var known = new[] { "libraries", "sources", "daily", "records", "search", "iptv", "settings" };
         if (index < 0 || index + 2 >= args.Length)
         {
             return known;
@@ -2199,6 +2272,15 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(600);
             }
 
+            // --plex-form：服务器页打开「添加服务器」并选中 Plex，
+            // 验证表单只剩「登录 Plex」按钮（没有地址 / 线路 / 密码）。
+            if (Environment.GetCommandLineArgs().Contains("--plex-form") &&
+                ContentFrame.Content is SourcesPage plexPage)
+            {
+                plexPage.ShowPlexAddFormForShot();
+                await Task.Delay(500);
+            }
+
             // --edit-source：服务器页打开第一个源的编辑表单。
             if (Environment.GetCommandLineArgs().Contains("--edit-source") &&
                 ContentFrame.Content is SourcesPage sourcesPage)
@@ -2207,26 +2289,41 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(400);
             }
 
-            // --inline-search <关键词>：截图时停在页内搜索结果。
+            // --inline-search <关键词>：截图时停在全局搜索结果。
+            // 「媒体 / 搜索 / 收藏」分段已随 #19 改版移除：搜索走顶栏搜索框
+            // （回填 → 防抖 → 切搜索页），这里直接喂给搜索页，不走防抖。
             var inlineQuery = ArgumentAfter("--inline-search");
-            if (inlineQuery is not null && ContentFrame.Content is LibrariesPage searchShot)
+            if (inlineQuery is not null)
             {
-                searchShot.ShowInlineSearchForShot(inlineQuery);
-                await Task.Delay(6000);
+                SetGlobalSearchText(inlineQuery);
+                if (ContentFrame.Content is SearchPage inlineSearch)
+                {
+                    inlineSearch.ApplyExternalQuery(inlineQuery);
+                }
+                else
+                {
+                    SelectNav("search");
+                    await Task.Delay(6000);
+                }
             }
 
-            // --favorites：截图时停在「收藏」分段，检查空态和顶栏。
+            // --favorites：截图时停在「收藏」。收藏分段在「记录」页
+            // （LibrariesPage 顶栏分段已移除），先导航过去。
             if (Environment.GetCommandLineArgs().Contains("--favorites"))
             {
-                if (ContentFrame.Content is LibrariesPage favPage)
+                // 显式声明为可空：as 的结果可能为 null，原先 is not RecordsPage favPage
+                // 的模式变量不可空，赋给它会报 CS8600。语义不变：不在记录页就先导航，再取一次。
+                RecordsPage? favPage = ContentFrame.Content as RecordsPage;
+                if (favPage is null)
                 {
-                    // 等真正的收藏请求回来再截：以前只等 600ms，慢源会截到空白。
-                    await favPage.ShowFavoritesForShotAsync().ConfigureAwait(true);
-                    await Task.Delay(600);
+                    SelectNav("records");
+                    await Task.Delay(1500);
+                    favPage = ContentFrame.Content as RecordsPage;
                 }
-                else if (ContentFrame.Content is RecordsPage recordsPage)
+
+                if (favPage is not null)
                 {
-                    recordsPage.ShowFavoritesForShot();
+                    favPage.ShowFavoritesForShot();
                     await Task.Delay(3000);
                 }
             }
@@ -2311,14 +2408,88 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(800);
             }
 
+            if (tag == "iptv" && ArgumentAfter("--iptv-edit") is { Length: > 0 } editSpec &&
+                ContentFrame.Content is IptvPage iptvPage)
+            {
+                iptvPage.OpenEditorForShot(editSpec);
+                await Task.Delay(1400);
+                UiCapture.Save(this, Path.Combine(dir, "iptv-edit.png"));
+                iptvPage.CloseEditorForShot();
+                await Task.Delay(300);
+            }
+
+            if (tag == "iptv" && ArgumentAfter("--iptv-play") is { Length: > 0 } playName &&
+                ContentFrame.Content is IptvPage playPage)
+            {
+                try
+                {
+                    var player = await playPage.PlayForShotAsync(playName);
+                    Trace.Write("iptv play window=" + (player is null ? "null" : "ok"));
+                    if (player is not null)
+                    {
+                        await Task.Delay(8000);
+                        var shotPath = Path.Combine(dir, "iptv-play.png");
+                        var before = Directory.GetFiles(dir, "*.png").ToHashSet();
+                        player.CaptureLiveFrame(shotPath);
+                        await Task.Delay(2500);
+                        if (!File.Exists(shotPath))
+                        {
+                            var newest = Directory.GetFiles(dir, "*.png")
+                                .Where(file => !before.Contains(file))
+                                .OrderByDescending(File.GetLastWriteTimeUtc)
+                                .FirstOrDefault();
+                            if (newest is not null) File.Move(newest, shotPath, overwrite: true);
+                        }
+                        Trace.Write("iptv play shot exists=" + File.Exists(shotPath));
+                        await Task.Delay(500);
+                        player.Close();
+                    }
+                }
+                catch (Exception error)
+                {
+                    Trace.Write("iptv play fail " + error.GetType().Name + " " + error.Message);
+                }
+            }
+
             UiCapture.Save(this, Path.Combine(dir, tag + ".png"));
+
+            // --lines：服务器页的线路选择器单独渲染一张（Popup 不在主窗口图层里）。
+            if (tag == "sources" &&
+                Environment.GetCommandLineArgs().Contains("--lines") &&
+                ContentFrame.Content is SourcesPage lineShot)
+            {
+                lineShot.ShowLinePickerForShot();
+                await Task.Delay(6500);
+                lineShot.CaptureLinePickerForShot(Path.Combine(dir, "sources-lines.png"));
+                lineShot.CloseLinePickerForShot();
+            }
+
+            // --lines-cycles：连续打开 / 关闭 7 次，再截最后一张，验证 Popup
+            // 不会像 macOS 的旧 popover 那样把首帧短内容的高度定死。
+            if (tag == "sources" &&
+                Environment.GetCommandLineArgs().Contains("--lines-cycles") &&
+                ContentFrame.Content is SourcesPage cyclePage)
+            {
+                for (var cycle = 0; cycle < 7; cycle++)
+                {
+                    cyclePage.ShowLinePickerForShot(probe: false);
+                    await Task.Delay(400);
+                    cyclePage.CloseLinePickerForShot();
+                    await Task.Delay(200);
+                }
+
+                cyclePage.ShowLinePickerForShot();
+                await Task.Delay(5500);
+                cyclePage.CaptureLinePickerForShot(Path.Combine(dir, "sources-lines-cycles.png"));
+                cyclePage.CloseLinePickerForShot();
+            }
         }
 
         // --browse：再进第一个库的网格，验证库内列表 / 过滤器。
         if (Environment.GetCommandLineArgs().Contains("--browse"))
         {
             Nav.SelectedItem = null;
-            ContentFrame.Navigate(new LibrariesPage());
+            ContentFrame.Navigate(CreateLibrariesPage());
             await Task.Delay(6000);
 
             if (ContentFrame.Content is LibrariesPage page)
@@ -2396,6 +2567,26 @@ public partial class MainWindow : FluentWindow
 
     /// <summary>从页面里跳到侧栏的某一项，并同步高亮。</summary>
     public void NavigateTo(string tag) => SelectNav(tag);
+
+    /// <summary>服务器页在「添加」弹框里选了直播：切到直播页并展开订阅表单。</summary>
+    public void OpenAddIptv()
+    {
+        NavigateTo("iptv");
+        if (ContentFrame.Content is IptvPage page)
+        {
+            page.ShowAddForm();
+        }
+    }
+
+    /// <summary>直播页在「添加」弹框里选了服务器：切到服务器页并展开对应表单。</summary>
+    public void OpenAddSource(string kind)
+    {
+        NavigateTo("sources");
+        if (ContentFrame.Content is SourcesPage page)
+        {
+            page.ShowAddForm(kind);
+        }
+    }
 
     /// <summary>
     /// 点的是已经高亮的菜单项时 SelectionChanged 不触发，单独补一次导航。
@@ -2652,6 +2843,7 @@ public partial class MainWindow : FluentWindow
             DailyPage => "daily",
             RecordsPage => "records",
             SearchPage => "search",
+            IptvPage => "iptv",
             SettingsPage => "settings",
             _ => null,
         };
@@ -3043,8 +3235,10 @@ public partial class MainWindow : FluentWindow
         _navDragVisual = null;
     }
 
-    /// <summary>把 dragId 挪到 targetId 的位置，顺序写回设置，两边列表一起刷新。</summary>
-    private void MoveSourceOrder(string dragId, string targetId)
+    /// <summary>把 dragId 挪到 targetId 的位置，两边列表一起刷新。
+    /// save 为 true 时顺序立即写回设置（右键菜单路径）；侧栏拖动每跨一格
+    /// 只改内存，由松手 / 丢捕获时统一落盘，避免拖动一次写十几次盘。</summary>
+    private void MoveSourceOrder(string dragId, string targetId, bool save = false)
     {
         var sources = AppServices.Instance.Settings.Sources;
         var from = sources.FindIndex(s => s.Id == dragId);
@@ -3059,6 +3253,11 @@ public partial class MainWindow : FluentWindow
         sources.RemoveAt(from);
         sources.Insert(to, item);
         Trace.Write("nav order " + string.Join(" | ", sources.Select(x => x.Name)));
+
+        if (save)
+        {
+            AppServices.Instance.Settings.Save();
+        }
 
         RefreshSourceStatus();
         (ContentFrame.Content as SourcesPage)?.ReloadOrder();
@@ -3076,6 +3275,50 @@ public partial class MainWindow : FluentWindow
                 }
             }
         }, DispatcherPriority.Loaded);
+    }
+
+    /// <summary>侧边栏右键：把当前源上移 / 下移一位。</summary>
+    private void OnSourceMoveUp(object sender, RoutedEventArgs e) => MoveSourceRelative(sender, -1);
+
+    private void OnSourceMoveDown(object sender, RoutedEventArgs e) => MoveSourceRelative(sender, 1);
+
+    /// <summary>侧边栏右键：置顶 / 置底。</summary>
+    private void OnSourceMoveTop(object sender, RoutedEventArgs e) => MoveSourceToEdge(sender, top: true);
+
+    private void OnSourceMoveBottom(object sender, RoutedEventArgs e) => MoveSourceToEdge(sender, top: false);
+
+    private void MoveSourceRelative(object sender, int delta)
+    {
+        if (sender is not System.Windows.Controls.MenuItem { Tag: string id })
+        {
+            return;
+        }
+        var sources = AppServices.Instance.Settings.Sources;
+        var index = sources.FindIndex(s => s.Id == id);
+        var target = index + delta;
+        if (index < 0 || target < 0 || target >= sources.Count)
+        {
+            return;
+        }
+        MoveSourceOrder(id, sources[target].Id, save: true);
+    }
+
+    private void MoveSourceToEdge(object sender, bool top)
+    {
+        if (sender is not System.Windows.Controls.MenuItem { Tag: string id })
+        {
+            return;
+        }
+        var sources = AppServices.Instance.Settings.Sources;
+        if (sources.Count < 2 || sources.All(s => s.Id != id))
+        {
+            return;
+        }
+        var target = top ? sources[0].Id : sources[^1].Id;
+        if (target != id)
+        {
+            MoveSourceOrder(id, target, save: true);
+        }
     }
 
     /// <summary>给设置页用：加完本地源直接跳到它的首页。</summary>
@@ -3103,7 +3346,7 @@ public partial class MainWindow : FluentWindow
             // 首页是菜单第一项：高亮落在「首页」上，不是把菜单清空。
             // 服务器项另有自己的高亮（表示当前范围），两者分工不冲突。
             SelectHomeNav();
-            ContentFrame.Navigate(new LibrariesPage());
+            ContentFrame.Navigate(CreateLibrariesPage());
             RefreshSourceNav(null);
             return;
         }
@@ -3126,7 +3369,7 @@ public partial class MainWindow : FluentWindow
         // 后者是「哪个源是当前范围」。先换页面再刷新侧栏：
         // RefreshSourceNav 靠当前页是不是源首页来决定高亮。
         SelectHomeNav();
-        ContentFrame.Navigate(new LibrariesPage());
+        ContentFrame.Navigate(CreateLibrariesPage());
         // 导航是异步落地的：这里直接点名要高亮哪个源，别等 Content 更新。
         RefreshSourceNav(id);
     }
@@ -3236,6 +3479,14 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    /// <summary>首页统一从这里创建：挂上「继续观看 ›」跳记录页。</summary>
+    private LibrariesPage CreateLibrariesPage()
+    {
+        var page = new LibrariesPage();
+        page.RecordsRequested += () => NavigateTo("records");
+        return page;
+    }
+
     private void Navigate(string tag)
     {
         // 已经在源首页了就别重建：重建会让首页把库列表、每个库、海报全再拉一遍。
@@ -3247,13 +3498,14 @@ public partial class MainWindow : FluentWindow
         Trace.Write("nav " + tag);
         Page page = tag switch
         {
-            "libraries" => new LibrariesPage(),
+            "libraries" => CreateLibrariesPage(),
             "sources" => new SourcesPage(),
             "daily" => new DailyPage(),
             "records" => new RecordsPage(),
             "search" => new SearchPage(),
+            "iptv" => new IptvPage(),
             "settings" => new SettingsPage(),
-            _ => new LibrariesPage(),
+            _ => CreateLibrariesPage(),
         };
 
         ContentFrame.Navigate(page);
@@ -3760,7 +4012,8 @@ public partial class MainWindow : FluentWindow
         Show();
         if (WindowState == WindowState.Minimized)
         {
-            WindowState = WindowState.Normal;
+            // 回到最小化之前的状态：最大化窗口最小化后再唤回，不能掉成普通窗口。
+            WindowState = _lastVisibleState;
         }
 
         Activate();
@@ -3795,6 +4048,65 @@ public partial class MainWindow : FluentWindow
             _lastVisibleState = WindowState;
         }
 
+        UpdateMaximizeVisual();
+        UpdateMaximizedPadding();
+    }
+
+    /// <summary>
+    /// Windows 10 上 WPF-UI 会额外给窗口补一根 1 DIP 边框（#3A3A3A，
+    /// ClientAreaBorder.ApplyDefaultWindowBorder）。最大化时这根边框在屏幕外，
+    /// 但内容仍被它往里推 1 DIP；再叠加 ClientAreaBorder 按缩放边设的
+    /// 6.5 DIP 内边距，内容就比窗口外扩多 1 DIP，顶部 / 左右露出一条透明像素
+    /// （底部贴着任务栏不明显）。这里把内边距减掉边框厚度，内容正好贴住屏幕边。
+    /// Win11 的边框为 0，算出来就是原值，行为不变。
+    /// 必须晚于 WPF-UI 自己的 StateChanged —— 它先按缩放边把 Padding 设好。
+    /// </summary>
+    private void UpdateMaximizedPadding()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (WindowState != WindowState.Maximized ||
+                FindClientAreaBorder(this) is not { } area)
+            {
+                return;
+            }
+
+            var frame = area.WindowChromeNonClientFrameThickness;
+            var edge = BorderThickness;
+            area.SetCurrentValue(System.Windows.Controls.Border.PaddingProperty, new Thickness(
+                Math.Max(0, frame.Left - edge.Left),
+                Math.Max(0, frame.Top - edge.Top),
+                Math.Max(0, frame.Right - edge.Right),
+                Math.Max(0, frame.Bottom - edge.Bottom)));
+        }, DispatcherPriority.Loaded);
+    }
+
+    /// <summary>WPF-UI 模板根 AdornerDecorator 下就是 ClientAreaBorder，按类型找一层就够。</summary>
+    private static ClientAreaBorder? FindClientAreaBorder(DependencyObject root)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is ClientAreaBorder area)
+            {
+                return area;
+            }
+
+            if (FindClientAreaBorder(child) is { } found)
+            {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 按当前 WindowState 同步右上角按钮的图标和提示。
+    /// 启动时在 Show() 之前设置最大化不会触发 StateChanged，必须显式调用一次。
+    /// </summary>
+    private void UpdateMaximizeVisual()
+    {
         if (MaximizeGlyph is null)
         {
             return;
@@ -4021,9 +4333,36 @@ public partial class MainWindow : FluentWindow
             // 没有旧日志就算了。
         }
 
+        // 内容左上角在屏幕上的位置 vs 窗口可见边（DWM 扩展帧）。
+        // 最大化时两者应当重合；不重合就是顶部 / 左右露出的那条缝。
+        // 注意 PointToScreen 给的是物理像素，窗口矩形也是物理像素。
+        void LogContentEdge(string label)
+        {
+            if (Content is not FrameworkElement root)
+            {
+                return;
+            }
+
+            var origin = root.PointToScreen(new Point(0, 0));
+            var handle = new WindowInteropHelper(this).Handle;
+            if (DwmGetWindowAttribute(handle, DwmwaExtendedFrameBounds, out var frame,
+                    Marshal.SizeOf<Win32Rect>()) != 0)
+            {
+                GetWindowRect(handle, out frame);
+            }
+
+            Log($"{label} state={WindowState} 内容原点={origin.X:0},{origin.Y:0} " +
+                $"屏幕边={frame.Left},{frame.Top} " +
+                $"缝隙={origin.X - frame.Left:0},{origin.Y - frame.Top:0}");
+        }
+
         await Task.Delay(800);
         var chrome = WindowChrome.GetWindowChrome(this);
-        Log($"起始 state={WindowState} size={ActualWidth:0}x{ActualHeight:0} 工作区={SystemParameters.WorkArea}");
+        Log($"起始 state={WindowState} size={ActualWidth:0}x{ActualHeight:0} 工作区={SystemParameters.WorkArea} " +
+            $"图标={(MaximizeGlyph.Text == "\uE923" ? "还原" : "最大化")} 提示={MaximizeButton.ToolTip}");
+        LogContentEdge("启动");
+        // 启动时就是最大化的情况：先留一张图，确认右上角画的是「还原」。
+        UiCapture.Save(this, Path.Combine(Path.GetDirectoryName(path)!, "window-test-start.png"));
 
         // 125% / 150% 缩放的工作区本机不一定有，用几组常见值验算「夹进工作区」：
         // 顶边为负就是这次要修的「窗口顶部超出屏幕」。
@@ -4063,6 +4402,7 @@ public partial class MainWindow : FluentWindow
         await Task.Delay(900);
         Log($"点最大化 → state={WindowState} size={ActualWidth:0}x{ActualHeight:0} " +
             $"图标={(MaximizeGlyph.Text == "\uE923" ? "还原" : "最大化")} 提示={MaximizeButton.ToolTip}");
+        LogContentEdge("点按钮");
 
         // 最大化时窗口会比工作区大出系统边框的厚度；FluentWindow 的模板里
         // ClientAreaBorder 会用内边距把内容收回工作区。这里把两边都量出来，
@@ -4079,7 +4419,7 @@ public partial class MainWindow : FluentWindow
         if (Content is FrameworkElement contentRoot)
         {
             var origin = contentRoot.TransformToAncestor(this).Transform(new Point(0, 0));
-            Log($"内容原点={origin.X:0},{origin.Y:0} 尺寸={contentRoot.ActualWidth:0}x{contentRoot.ActualHeight:0}");
+            Log($"内容窗口内偏移={origin.X:0},{origin.Y:0} 尺寸={contentRoot.ActualWidth:0}x{contentRoot.ActualHeight:0}");
         }
 
         // 顺便把最大化时的界面存一张，看看按钮有没有被裁掉。
@@ -4089,6 +4429,18 @@ public partial class MainWindow : FluentWindow
         await Task.Delay(700);
         Log($"再点一次 → state={WindowState} " +
             $"图标={(MaximizeGlyph.Text == "\uE923" ? "还原" : "最大化")}");
+        LogContentEdge("再点");
+
+        // 最大化 → 最小化 → 从托盘唤回：应回到最大化，不能掉成普通窗口。
+        WindowState = WindowState.Maximized;
+        await Task.Delay(600);
+        MinimizeButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Task.Delay(600);
+        ShowFromTray();
+        await Task.Delay(800);
+        Log($"托盘唤回 → state={WindowState} " +
+            $"图标={(MaximizeGlyph.Text == "\uE923" ? "还原" : "最大化")}");
+        LogContentEdge("托盘唤回");
 
         Log("点关闭 → 这行之后进程应该直接退出");
         CloseButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
@@ -4110,4 +4462,11 @@ public partial class MainWindow : FluentWindow
 
     [DllImport("user32.dll")]
     private static extern bool GetClientRect(IntPtr hwnd, out Win32Rect rect);
+
+    /// <summary>DWMWA_EXTENDED_FRAME_BOUNDS：屏幕上看得见的窗口边，不含被裁到屏幕外的缩放边。</summary>
+    private const int DwmwaExtendedFrameBounds = 9;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(
+        IntPtr hwnd, int attribute, out Win32Rect value, int size);
 }

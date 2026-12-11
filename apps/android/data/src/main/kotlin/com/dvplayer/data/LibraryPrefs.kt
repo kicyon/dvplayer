@@ -24,6 +24,8 @@ enum class LibrarySort(val id: String, val label: String) {
     /** 已连接优先 → 最近打开 → 名称。 */
     Recent("recent", "最近打开"),
     Name("name", "名称"),
+    /** 手动拖拽排序；顺序存在源配置里。 */
+    Custom("custom", "自定义"),
     ;
 
     companion object {

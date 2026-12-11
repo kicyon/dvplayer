@@ -59,9 +59,13 @@ struct BrowseView: View {
             header
                 .padding(.leading, state.contentLeading)
                 .padding(.trailing, 32)
-                // 正文已经从顶栏（52）下方起排，这里只留和首页一致的行距；
-                // 以前的 40 是叠了两层，标题和顶栏之间空出一大条。
-                .padding(.top, 12)
+                // 网格叠层保留全局顶栏（源胶囊 / 刷新 / 右侧搜索同一条，
+                // y 0–52）：返回钮和标题不能挤进顶栏带——收起态 ☰ 胶囊
+                // （x 14–132，y 8–44）和源胶囊 / 刷新（x 144 起）都在这条带里，
+                // 以前 header 从 y=12 起排，返回钮整个埋进胶囊玻璃里点不到。
+                // 整行下移到顶栏（52）+ 首页行距 12 之下，顶栏带上的控件
+                // 自然全部让开；展开态左缘 264 也照旧躲 224 面板。
+                .padding(.top, Theme.topBarHeight + 12)
 
             controls
                 .padding(.leading, state.contentLeading)
@@ -72,7 +76,8 @@ struct BrowseView: View {
             PageScroll(showsScroller: true) {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
                     ForEach(items) { item in
-                        PosterCard(item: item, width: 168) { onOpen(item.id) }
+                        // 库内 Grid 开「已看」角标（技术方案 §4.4-2 / D6）。
+                        PosterCard(item: item, width: 168, showsWatchedBadge: true) { onOpen(item.id) }
                             .onAppear { autoLoadMore(after: item) }
                     }
                 }

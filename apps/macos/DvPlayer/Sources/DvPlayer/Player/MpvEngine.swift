@@ -106,6 +106,11 @@ final class MpvEngine {
     private var pendingLoad: (url: String, headers: [String: String], start: Double, proxy: String?)?
     /// 当前挂着的弹幕 ASS 路径：从字幕菜单里排除。
     private var secondarySubtitlePath: String?
+    /// 弹幕 ASS 在 mpv `track-list` 里的 id（0 = 还没绑上）。
+    /// `sub-add` 不会自动清掉旧轨，反复开关 / 改区域要靠它把旧轨删掉。
+    private var danmakuTrackId: Int64 = 0
+    /// 每次加 / 删弹幕轨 +1：异步 `track-list` 回调回来时丢掉过期的那次绑定。
+    private var danmakuGeneration = 0
     /// 辅字幕占着 `secondary-sid` 时的轨道 id（0 = 没占）。
     private(set) var secondarySubtitleTrackId: Int64 = 0
 
@@ -113,6 +118,7 @@ final class MpvEngine {
     /// 主字幕字号倍数、垂直位置（0–100，0 = 最上，100 = 默认底部），
     /// 辅字幕相对主字幕的字号比例、垂直位置（0–100）。
     /// 用 `sub-scale` 而不是 `sub-font-size`：前者对内嵌 ASS 也生效。
+    private(set) var subtitleStyle: SubtitleStyle = .init()
     private(set) var subtitleScale: Double = 1
     private(set) var subtitlePosition: Double = 100
     private(set) var secondarySubtitleRatio: Double = 0.8
@@ -172,10 +178,12 @@ final class MpvEngine {
 
         // 字幕外观：默认值保持老观感（主字幕原样、辅字幕 0.8 倍并抬到 90）。
         // 夹取范围跟两端滑杆一致，手改配置的超范围值不会让起播值跟界面不一致。
-        subtitleScale = Self.clamp(settings.subtitleScale ?? 1, 0.6, 1.6)
-        subtitlePosition = Self.clamp(settings.subtitlePosition ?? 100, 0, 100)
-        secondarySubtitleRatio = Self.clamp(settings.secondarySubtitleRatio ?? 0.8, 0.4, 1.2)
-        secondarySubtitlePosition = Self.clamp(settings.secondarySubtitlePosition ?? 90, 0, 100)
+        let style = settings.effectiveSubtitleStyle
+        subtitleStyle = style
+        subtitleScale = style.size
+        subtitlePosition = style.position
+        secondarySubtitleRatio = style.secondaryRatio
+        secondarySubtitlePosition = style.secondaryPosition
 
         // 选项直接对应旧的命令行参数。和子进程时代相比去掉的：
         // `--input-ipc-server`（进程内了）、`--geometry` / `--screen` / `--ontop` /
@@ -197,8 +205,9 @@ final class MpvEngine {
             // 免得同一张字幕被加两次。
             "sub-auto": "no",
             "msg-level": "all=info,vo/gpu-next=warn",
-            // 出问题看这个文件：.app 里没有终端。
-            "log-file": NSTemporaryDirectory() + "dvplayer-mpv.log",
+            // 出问题看这个文件：.app 里没有终端。名字带时间、只留最近几份：
+            // mpv 启动会截断 log-file，固定名会让上一场的现场被下一次启动抹掉。
+            "log-file": Self.sessionLogPath(),
             // HDR → SDR 的目标：render API 没有 swapchain，gpu-next 拿不到
             // 显示器信息（`libmpv_gpu_next.c` 传的是空 `display_csp`），会按
             // 203 nit 的 SDR 参考白回退。Windows 走 DXGI swapchain，报的是
@@ -220,6 +229,7 @@ final class MpvEngine {
             "secondary-sub-scale": Self.fmt(subtitleScale * secondarySubtitleRatio),
             "secondary-sub-pos": Self.fmt(secondarySubtitlePosition),
         ]
+        options.merge(Self.mpvOptions(for: style)) { _, new in new }
 
         // 自检 / A/B 用：注入任意 vf（`scripts/fel-ab.sh` 用它关掉增强层做对照）。
         if let vf = ProcessInfo.processInfo.environment["DVPLAYER_VF"], !vf.isEmpty {
@@ -408,6 +418,9 @@ final class MpvEngine {
         // 换集 / 重开文件：mpv 自己会清掉 `secondary-sid`，本地记的辅字幕归属
         // 也要清，否则弹幕绑定会以为槽位还被辅字幕占着，静默跳过不绑。
         secondarySubtitleTrackId = 0
+        // 换集时把上一集挂上的弹幕轨也删掉：只清 secondary-sid 会累积轨道，
+        // 下一集 sub-add 后按路径找轨可能命中旧的那条。
+        removeDanmakuTrack()
         resetSecondarySubtitleStyle()
         startOverride = start > 1 ? start : 0
         lastPositionEmit = 0
@@ -638,29 +651,63 @@ final class MpvEngine {
         client.command(["set_property", "secondary-sub-ass-override", "scale"])
         client.command(["set_property", "secondary-sub-scale",
                         Self.fmt(subtitleScale * secondarySubtitleRatio)])
-        client.command(["set_property", "secondary-sub-pos", Self.fmt(secondarySubtitlePosition)])
+        client.command(["set_property", "secondary-sub-pos", Self.fmt(subtitleStyle.secondaryPosition)])
         client.command(["set_property", "secondary-sub-visibility", "yes"])
         client.command(["set_property", "secondary-sid", String(trackId)])
     }
 
-    /// 更新字幕外观（主字幕字号 / 位置、辅字幕相对字号 / 位置），立刻生效。
-    /// 只推属性、不挂轨：辅字幕没开时这些值等下次选轨再用；
-    /// 弹幕占着第二字幕槽时 override 是 `no`，不会被这里改坏。
-    func setSubtitleStyle(scale: Double, position: Double,
-                          secondaryRatio: Double, secondaryPosition: Double) {
-        // 夹取范围和两端滑杆一致：手改配置里的超范围值也按同一个范围生效，
-        // 不会出现 macOS 200%、Windows 160% 的差异。
-        subtitleScale = Self.clamp(scale, 0.6, 1.6)
-        subtitlePosition = Self.clamp(position, 0, 100)
-        secondarySubtitleRatio = Self.clamp(secondaryRatio, 0.4, 1.2)
-        secondarySubtitlePosition = Self.clamp(secondaryPosition, 0, 100)
+    /// 更新整套字幕外观，立刻生效。只推属性、不挂轨：辅字幕没开时这些值
+    /// 等下次选轨再用；弹幕占着第二字幕槽时 override 是 `no`，不会被这里改坏。
+    func setSubtitleStyle(_ style: SubtitleStyle) {
+        // 夹取范围跟设置页 / 播放页一致：手改配置里的超范围值也按同一个范围生效。
+        let normalized = style.normalized()
+        subtitleStyle = normalized
+        subtitleScale = normalized.size
+        subtitlePosition = normalized.position
+        secondarySubtitleRatio = normalized.secondaryRatio
+        secondarySubtitlePosition = normalized.secondaryPosition
 
-        client.command(["set_property", "sub-scale", Self.fmt(subtitleScale)])
-        client.command(["set_property", "sub-pos", Self.fmt(subtitlePosition)])
+        for (key, value) in Self.mpvOptions(for: normalized) {
+            client.command(["set_property", key, value])
+        }
+        client.command(["set_property", "sub-scale", Self.fmt(normalized.size)])
+        client.command(["set_property", "sub-pos", Self.fmt(normalized.position)])
         client.command(["set_property", "secondary-sub-scale",
-                        Self.fmt(subtitleScale * secondarySubtitleRatio)])
-        client.command(["set_property", "secondary-sub-pos", Self.fmt(secondarySubtitlePosition)])
+                        Self.fmt(normalized.size * normalized.secondaryRatio)])
+        client.command(["set_property", "secondary-sub-pos",
+                        Self.fmt(normalized.secondaryPosition)])
     }
+
+    /// 字体 / 粗体 / 透明度 / 描边 / 阴影 → mpv 属性。
+    /// 内嵌 ASS 默认只吃 scale（`sub-ass-override=scale`）；用户打开
+    /// 「覆盖 ASS 样式」才切到 force，把下面这些全部套上去。
+    private static func mpvOptions(for style: SubtitleStyle) -> [String: String] {
+        var options: [String: String] = [
+            "sub-bold": style.bold ? "yes" : "no",
+            "sub-color": SubtitleColor.white(alpha: style.opacity),
+            "sub-outline-size": fmt(style.outlineSize),
+            "sub-outline-color": style.outlineColor,
+            "sub-shadow-offset": fmt(style.shadowOffset),
+            "sub-shadow-color": style.shadowColor,
+            // mpv 没有独立的阴影大小，用边框高斯模糊近似「阴影柔和度」。
+            "sub-blur": fmt(style.shadowSize),
+            "sub-ass-override": style.assOverride ? "force" : "scale",
+        ]
+        // mpv 的 `sub-font` 是粘性属性，默认值就是 `sans-serif`；为空
+        // （「系统默认」）时也要显式下发，否则播放中切回默认字体不生效。
+        options["sub-font"] = Self.subtitleFontFamily(for: style)
+        return options
+    }
+
+    /// 字幕字体下发值：`sub-font` 是粘性属性，「系统默认」（空字族）也要显式
+    /// 下发默认族，否则同一次播放里从其它字体切回默认不会生效。
+    nonisolated static func subtitleFontFamily(for style: SubtitleStyle) -> String {
+        let family = style.resolvedFontFamily
+        return family.isEmpty ? defaultSubFontFamily : family
+    }
+
+    /// 「系统默认」字体下发给 mpv 的字族，和 mpv 的 `sub-font` 默认值一致。
+    private static let defaultSubFontFamily = "sans-serif"
 
     private static func clamp(_ value: Double, _ lower: Double, _ upper: Double) -> Double {
         Swift.min(upper, Swift.max(lower, value))
@@ -668,6 +715,31 @@ final class MpvEngine {
 
     private static func fmt(_ value: Double) -> String {
         String(format: "%.3f", value)
+    }
+
+    /// 这一场的 mpv 日志：`dvplayer-mpv-<时间>.log`，连同之前四份一起保留。
+    ///
+    /// mpv 启动会截断 log-file，固定名的话上一场出了「播完不关窗」这类问题，
+    /// 现场就被下一次启动抹掉了。时间戳在文件名里，字典序就是时间序。
+    private static func sessionLogPath() -> String {
+        let dir = NSTemporaryDirectory()
+        pruneSessionLogs(in: dir)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return dir + "dvplayer-mpv-\(formatter.string(from: Date())).log"
+    }
+
+    /// 只留最近四份旧日志，加这一场共五份。
+    private static func pruneSessionLogs(in dir: String) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return }
+        let logs = names
+            .filter { $0.hasPrefix("dvplayer-mpv-") && $0.hasSuffix(".log") }
+            .sorted()
+        for old in logs.dropLast(4) {
+            try? fm.removeItem(atPath: dir + old)
+        }
     }
 
     /// 把 `secondary-sid` 槽的字号 / 位置 / 样式覆盖还原成 mpv 默认。
@@ -683,18 +755,23 @@ final class MpvEngine {
     /// `sub-add` 在 JSON IPC 里不返回轨道 id，所以加完再查一次 `track-list`，
     /// 按 `external-filename` 找到刚加的那条。
     func addSecondarySubtitle(_ path: String) {
+        // 先移除旧轨：sub-add 会累加轨道，按路径找轨时可能命中上一次的，
+        // 而且旧 ASS 还挂在 mpv 里白占内存（区域改一次就多一条）。
+        removeDanmakuTrack()
         let primary = subtitleId
         let generation = loadGeneration
+        let danmakuGen = danmakuGeneration
         secondarySubtitlePath = path
         client.command(["sub-add", path, "auto"])
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let self, generation == self.loadGeneration else { return }
-            self.bindSecondarySubtitle(path: path, primary: primary)
+            guard let self, generation == self.loadGeneration,
+                  danmakuGen == self.danmakuGeneration else { return }
+            self.bindSecondarySubtitle(path: path, primary: primary, generation: danmakuGen)
         }
     }
 
-    private func bindSecondarySubtitle(path: String, primary: Int64) {
+    private func bindSecondarySubtitle(path: String, primary: Int64, generation: Int) {
         client.command(["get_property", "track-list"]) { [weak self] reply in
             guard let self, case .success(let value) = reply,
                   let list = value as? [[String: Any]] else { return }
@@ -709,11 +786,13 @@ final class MpvEngine {
             }
 
             DispatchQueue.main.async {
+                guard generation == self.danmakuGeneration else { return }
                 // 辅字幕占着槽时让位（后开的赢）：弹幕不抢。
                 if self.secondarySubtitleTrackId > 0 {
                     NSLog("[Danmaku] secondary subtitle holds the slot, skip id=\(id)")
                     return
                 }
+                self.danmakuTrackId = id
                 // 弹幕是 ASS，字号 / 位置用 mpv 默认：辅字幕的 0.8 和 scale
                 // 覆盖不能带过来（换集后选项还留在 mpv 里）。
                 self.resetSecondarySubtitleStyle()
@@ -727,6 +806,20 @@ final class MpvEngine {
         }
     }
 
+    /// 关掉弹幕 / 换集 / 改区域前调用：先让出 `secondary-sid`，
+    /// 再把之前 `sub-add` 的轨道从 mpv 里删掉，避免轨道累积和命中旧轨。
+    func removeDanmakuTrack() {
+        danmakuGeneration += 1
+        client.command(["set_property", "secondary-sid", "no"])
+        if danmakuTrackId > 0 {
+            client.command(["sub-remove", String(danmakuTrackId)])
+        }
+        danmakuTrackId = 0
+        secondarySubtitlePath = nil
+    }
+
+    /// 关辅字幕：只让出 secondary-sid，不碰弹幕轨。
+    /// 弹幕轨只在明确的「关弹幕 / 换集 / 改区域」时由 removeDanmakuTrack 删除。
     func clearSecondarySubtitle() {
         client.command(["set_property", "secondary-sid", "no"])
     }

@@ -238,6 +238,14 @@
                   </StackPanel>
                 </ListBoxItem>
 
+                <ListBoxItem Tag="iptv">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE7F4;" FontFamily="{StaticResource IconFont}" FontSize="14"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="直播" FontSize="14" Margin="12,0,0,0" VerticalAlignment="Center" />
+                  </StackPanel>
+                </ListBoxItem>
+
                 <ListBoxItem Tag="settings">
                   <StackPanel Orientation="Horizontal">
                     <TextBlock Text="&#xE713;" FontFamily="{StaticResource IconFont}" FontSize="14"
@@ -263,6 +271,19 @@
                 <ListBox.ItemTemplate>
                   <DataTemplate>
                     <Grid Tag="{Binding Id}" Cursor="Hand">
+                      <Grid.ContextMenu>
+                        <ContextMenu>
+                          <MenuItem Header="上移" Click="OnSourceMoveUp"
+                                    Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                          <MenuItem Header="下移" Click="OnSourceMoveDown"
+                                    Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                          <Separator />
+                          <MenuItem Header="移到最前" Click="OnSourceMoveTop"
+                                    Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                          <MenuItem Header="移到最后" Click="OnSourceMoveBottom"
+                                    Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                        </ContextMenu>
+                      </Grid.ContextMenu>
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />

@@ -1,5 +1,7 @@
 package com.dvplayer.ui.phone.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
@@ -14,8 +16,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,8 +33,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,6 +64,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dvplayer.core.PlexLogin
+import com.dvplayer.core.PlexLoginException
+import com.dvplayer.core.PlexServer
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
@@ -67,16 +74,16 @@ import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.pressScale
 import com.dvplayer.data.SourceAddress
 import com.dvplayer.data.sourceKindLabel
+import com.dvplayer.data.LibraryCollageOptions
+import com.dvplayer.data.LibraryCollageStyle
+import com.dvplayer.data.lockedSourceKind
+import com.dvplayer.ui.phone.data.SourceKindCatalog
 import com.dvplayer.ui.phone.ui.DvPill
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
-
-private val SourceKinds = listOf(
-    "emby" to "Emby",
-    "jellyfin" to "Jellyfin",
-    "fnos" to "FnOS",
-    "local" to "本地目录",
-)
 
 /**
  * 添加 / 编辑媒体源的底部抽屉。
@@ -92,19 +99,31 @@ private val SourceKinds = listOf(
  * 核心的 emby 适配器从配置里读。SMB / WebDAV 的凭据才走 Keystore 加密的
  * `CredentialStore`。改这条要动 Rust 侧，不在这一批。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AddSourceSheet(
     onDismiss: () -> Unit,
-    onConfirm: (SourceConfig) -> Unit,
+    onConfirm: (SourceConfig, LibraryCollageOptions) -> Unit,
     initial: SourceConfig? = null,
+    /** 新增时「添加」弹框选中的类型；编辑时以 [initial] 为准。 */
+    presetKind: String? = null,
+    initialCollage: LibraryCollageOptions = LibraryCollageOptions(),
 ) {
     val p = DvTheme.palette
     val editing = initial != null
     // 旧配置里飞牛可能写成 `feiniu`，抽屉里统一归到 `fnos` 这一档。
-    val initialKind = initial?.kind?.let { if (it.equals("feiniu", true)) "fnos" else it.lowercase() }
-    var kind by remember { mutableStateOf(initialKind ?: "emby") }
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
+    // 新增类型由「添加」弹框选定，表单里不再切类型。
+    val startingKind = if (initial != null) {
+        initial.kind.let { if (it.equals("feiniu", true)) "fnos" else it.lowercase() }
+    } else {
+        SourceKindCatalog.normalize(presetKind ?: "emby")
+    }
+    var kind by remember { mutableStateOf(startingKind) }
+    var name by remember {
+        mutableStateOf(
+            initial?.name
+                ?: if (startingKind == "local") sourceKindLabel(startingKind) else "",
+        )
+    }
     // 地址拆成「协议 / 主机 / 端口」三栏：手机上敲 `http://` 很费劲，而且从
     // 别处复制来的地址通常已经带了协议，粘进主机栏也能自动拆开。
     val initialParts = remember { SourceAddress.parse(initial?.base.orEmpty()) }
@@ -121,7 +140,14 @@ fun AddSourceSheet(
     // 网络源的备用线路：每行和主线路一样拆成「协议 / 主机 / 端口」，
     // 免得在小屏上改一条长 URL。平时收进一张摘要卡，点开才展开编辑。
     var extraLines by remember {
-        mutableStateOf(initial?.lines.orEmpty().map(::lineDraftOf))
+        mutableStateOf(
+            initial?.lines.orEmpty().map { url ->
+                lineDraftOf(url, initial?.lineNames?.get(url).orEmpty())
+            },
+        )
+    }
+    var mainLineName by remember {
+        mutableStateOf(initial?.let { it.lineNames[it.base] }.orEmpty())
     }
     var linesExpanded by remember { mutableStateOf(false) }
     // 刚添加的那一行：展开后请求焦点，键盘直接弹出来。
@@ -134,17 +160,30 @@ fun AddSourceSheet(
     var proxy by remember { mutableStateOf(initial?.proxy.orEmpty()) }
     // 默认沿用旧行为：接受自签名证书（mpv 的 tls-verify=no）。只有 https 源才显示。
     var allowSelfSigned by remember { mutableStateOf(initial?.allowSelfSigned ?: true) }
+    var collage by remember(initial?.id, initialCollage) { mutableStateOf(initialCollage) }
+    var collageStyleExpanded by remember { mutableStateOf(false) }
 
-    // 编辑一个不在四档里的源（SMB / NFS 之类）时，把当前种类也列出来，别把选中态弄丢。
-    val kinds = remember(initialKind) {
-        if (initialKind != null && SourceKinds.none { it.first == initialKind }) {
-            SourceKinds + (initialKind to sourceKindLabel(initialKind))
-        } else {
-            SourceKinds
+    // Plex 网页登录：会话、返回的服务器、选中项、状态行。
+    var plexSession by remember { mutableStateOf<String?>(null) }
+    var plexServers by remember { mutableStateOf<List<PlexServer>>(emptyList()) }
+    var plexSelected by remember { mutableStateOf("") }
+    var plexStatus by remember { mutableStateOf<String?>(null) }
+    var plexStatusIsError by remember { mutableStateOf(false) }
+
+    // 面板不走 dismiss() 也被销毁时（导航切走 / 父视图移除）的兜底清理：
+    // 此时组合的 scope 正随组合一起拆掉，靠不住，只能另发清理——cancel
+    // 幂等，失败还有核心的 TTL（600s）兜底。正常关闭仍走 dismiss()。
+    DisposableEffect(Unit) {
+        onDispose {
+            plexSession?.let { session ->
+                GlobalScope.launch(Dispatchers.IO) { PlexLogin.cancel(session) }
+            }
         }
     }
 
     val isLocal = kind == "local"
+    // Plex 没有账号密码，也不让手填地址：登录后由核心带出主地址和全部线路。
+    val isPlex = kind == "plex"
     // 拼成核心要的完整 URL；本地源直接用目录原文。
     //
     // 新建时端口留空按类型补默认端口（Emby 8096、FnOS 8005）；编辑已有源时
@@ -162,28 +201,109 @@ fun AddSourceSheet(
     val addressError = if (isLocal) null else SourceAddress.validate(host, portText)
     // 备用线路同样要能解析；任何一条不合法就不让提交，并就地标出来。
     val lineErrors = extraLines.map { SourceAddress.validate(it.host, it.port) }
-    val canSubmit = name.isNotBlank() && host.isNotBlank() &&
+    // Plex / Emby / Jellyfin 登录后会由核心回报服务器名；无需强迫用户填写占位名称。
+    val usesServerName = kind == "plex" || kind == "emby" || kind == "jellyfin"
+    val canSubmit = (name.isNotBlank() || usesServerName) && host.isNotBlank() &&
         addressError == null && lineErrors.all { it == null }
 
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     // 0 = 完全收起，1 = 完全展开。拖动时直接改这个值，面板位置和蒙层透明度都跟着走。
     val progress = remember { Animatable(0f) }
+    // 从类型弹框翻过来：新增时表单以 90° 侧面进入，编辑直接正面出现。
+    val flip = remember { Animatable(if (presetKind != null && initial == null) 1f else 0f) }
     var sheetHeight by remember { mutableIntStateOf(0) }
     var closing by remember { mutableStateOf(false) }
+
+    /** 按核心给的间隔轮询登录，直到授权 / 过期 / 关闭面板。 */
+    fun pollPlex(session: String, firstDelayMs: Int = 2000) {
+        scope.launch {
+            var delay = firstDelayMs.coerceAtLeast(1000)
+            while (plexSession == session) {
+                kotlinx.coroutines.delay(delay.toLong())
+                if (plexSession != session) return@launch
+                // 一次网络抖动不该让整次登录作废：PIN 有 5 分钟，退避重试。
+                // 只有会话失效 / 需要重新授权才结束（和 mac `isFatalForLogin` 同一条）。
+                val fatalCodes = setOf("SESSION_UNKNOWN", "NEEDS_AUTH", "INVALID_ARGUMENT")
+                val poll = try {
+                    // PlexLogin 的所有方法都是阻塞 JNI 调用，必须离开主线程。
+                    withContext(Dispatchers.IO) { PlexLogin.poll(session) }
+                } catch (err: Exception) {
+                    val code = (err as? PlexLoginException)?.code
+                    if (code !in fatalCodes) {
+                        plexStatus = "网络暂时不可用，正在重试…"
+                        plexStatusIsError = false
+                        delay = (delay * 2).coerceIn(1500, 5000)
+                        continue
+                    }
+                    plexStatus = "登录状态读取失败：${err.message}"
+                    plexStatusIsError = true
+                    plexSession = null
+                    return@launch
+                }
+                if (poll.isAuthorized) {
+                    plexServers = poll.servers
+                    plexSession = null
+                    // 和 macOS / Windows 对齐：授权成功后把核心会话也丢掉，
+                    // 服务器列表已经拿到，不再留着让核心白轮询。
+                    withContext(Dispatchers.IO) { PlexLogin.cancel(session) }
+                    plexStatus = if (poll.servers.isEmpty()) {
+                        "登录成功，但这个账号没有可见的 Plex 服务器。"
+                    } else {
+                        "已登录，找到 ${poll.servers.size} 台服务器。"
+                    }
+                    plexStatusIsError = poll.servers.isEmpty()
+                    val preferred = poll.servers.indexOfFirst { it.online }.let {
+                        if (it >= 0) it else 0
+                    }
+                    poll.servers.getOrNull(preferred)?.let { server ->
+                        plexSelected = server.machineId
+                        SourceAddress.parse(server.base)?.let { parts ->
+                            scheme = parts.scheme
+                            host = parts.host
+                            portText = parts.port?.toString().orEmpty()
+                        }
+                        pass = server.token
+                        extraLines = server.lines.map { lineDraftOf(it) }
+                        mainLineName = ""
+                    }
+                    return@launch
+                }
+                if (poll.isExpired) {
+                    plexStatus = "登录已超时，请重新点「登录 Plex」。"
+                    plexStatusIsError = true
+                    plexSession = null
+                    return@launch
+                }
+                delay = poll.pollAfterMs.coerceIn(1000, 30_000)
+            }
+        }
+    }
 
     fun dismiss(confirm: SourceConfig? = null) {
         if (closing) return
         closing = true
+        val confirmedCollage = collage
         scope.launch {
+            // 和 macOS / Windows 对齐：关掉面板就把进行中的 Plex 登录会话丢掉。
+            plexSession?.let { session ->
+                plexSession = null
+                withContext(Dispatchers.IO) { PlexLogin.cancel(session) }
+            }
             progress.animateTo(0f, tween(230, easing = FastOutLinearInEasing))
-            if (confirm != null) onConfirm(confirm) else onDismiss()
+            if (confirm != null) onConfirm(confirm, confirmedCollage) else onDismiss()
         }
     }
 
     fun submit() {
         if (!canSubmit) return
+        // 编辑已有源时类型锁定：沿用原类型（含 feiniu 旧别名），只有新增才用
+        // 弹框里选的类型。#26 的规则，和 PhoneRepository 保存前的兜底同一份。
+        val savedKind = lockedSourceKind(initial, kind)
+        val savedLocal = savedKind == "local"
+        val savedPlex = savedKind == "plex"
         // 本地源先把目录清单理干净：去空白、去重，第一个当 base。
-        val dirs = if (isLocal) {
+        val dirs = if (savedLocal) {
             (listOf(base) + moreDirs).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         } else {
             emptyList()
@@ -192,7 +312,7 @@ fun AddSourceSheet(
             SourceConfig(
                 id = initial?.id ?: "s-" + UUID.randomUUID().toString().take(8),
                 name = name.trim(),
-                kind = kind,
+                kind = savedKind,
                 base = dirs.firstOrNull() ?: base.trim(),
                 // 单目录只写 base（paths 为空），多目录才把全部路径存下来。
                 paths = if (dirs.size > 1) dirs else emptyList(),
@@ -203,13 +323,36 @@ fun AddSourceSheet(
                 proxy = proxy.trim(),
                 allowSelfSigned = allowSelfSigned,
                 // 备用线路也统一拼成完整 URL，去掉空行、和主线路重复的。
-                lines = if (isLocal) {
+                lines = if (savedLocal) {
                     emptyList()
                 } else {
-                    val fallback = if (editing) null else SourceAddress.defaultPort(kind)
+                    val fallback = if (editing) null else SourceAddress.defaultPort(savedKind)
                     extraLines.map { it.toUrl(fallback) }
                         .filter { it.isNotBlank() && it != base.trim() }
                         .distinct()
+                },
+                // 别名以 URL 为键：切线路 / 自动换线不会让名字错位。
+                // Plex 的线路由登录带出、表单里没有别名输入：保留已有别名。
+                lineNames = if (savedLocal) {
+                    emptyMap()
+                } else if (savedPlex) {
+                    initial?.lineNames.orEmpty()
+                } else {
+                    buildMap {
+                        val primary = base.trim()
+                        val primaryName = mainLineName.trim()
+                        if (primary.isNotEmpty() && primaryName.isNotEmpty()) {
+                            put(primary, primaryName)
+                        }
+                        val fallback = if (editing) null else SourceAddress.defaultPort(savedKind)
+                        extraLines.forEach { draft ->
+                            val url = draft.toUrl(fallback).trim()
+                            val lineName = draft.name.trim()
+                            if (url.isNotEmpty() && url != primary && lineName.isNotEmpty()) {
+                                put(url, lineName)
+                            }
+                        }
+                    }
                 },
             ),
         )
@@ -221,6 +364,9 @@ fun AddSourceSheet(
             targetValue = 1f,
             animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMedium),
         )
+        if (flip.value > 0f) {
+            flip.animateTo(0f, tween(300, easing = FastOutLinearInEasing))
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -259,6 +405,8 @@ fun AddSourceSheet(
                     .onSizeChanged { sheetHeight = it.height }
                     .graphicsLayer {
                         translationY = (1f - progress.value) * size.height
+                        rotationY = flip.value * 90f
+                        cameraDistance = 16 * density
                     }
                     .clip(shape)
                     .drawBehind {
@@ -330,12 +478,18 @@ fun AddSourceSheet(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            if (editing) "编辑媒体源" else "添加媒体源",
+                            (if (editing) "编辑 " else "添加 ") + sourceKindLabel(kind),
                             style = DvType.SectionTitle,
                             color = p.text,
                         )
                         Text(
-                            if (editing) "只改要改的，密码留空表示不修改" else "填服务器地址和账号",
+                            when {
+                                editing -> "只改要改的，密码留空表示不修改"
+                                // Plex 没有地址 / 密码可填：只有登录按钮。
+                                isPlex -> "登录 Plex 后自动带出服务器与线路"
+                                isLocal -> "本地目录直接读文件系统，不需要账号"
+                                else -> "填服务器地址和账号"
+                            },
                             style = DvType.Micro,
                             color = p.faint,
                             modifier = Modifier.padding(top = 2.dp),
@@ -361,19 +515,11 @@ fun AddSourceSheet(
                         .padding(horizontal = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp),
                 ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        kinds.forEach { (value, label) ->
-                            DvPill(label, selected = kind == value, onClick = { kind = value })
-                        }
-                    }
 
-                    Field("名称", name, { name = it }, "客厅 Emby")
+                    Field("名称", name, { name = it }, if (usesServerName) "留空使用服务器名称" else "名称")
                     if (isLocal) {
                         Field("目录", host, { host = it }, "/sdcard/Movies")
-                    } else {
+                    } else if (!isPlex) {
                         // 地址拆成「协议 / 主机 / 端口」：
                         // - 主机栏可以只写 `192.168.1.10`，也可以整段粘
                         //   `https://media.example.com:8096/web`，自动拆开；
@@ -403,6 +549,12 @@ fun AddSourceSheet(
                                 lastHostTyped = host
                             },
                             onPort = { portText = it.filter(Char::isDigit) },
+                        )
+                        Field(
+                            "主线路别名（可选）",
+                            mainLineName,
+                            { mainLineName = it },
+                            "主线路",
                         )
                     }
                     if (isLocal) {
@@ -451,7 +603,7 @@ fun AddSourceSheet(
                                 .padding(vertical = 6.dp, horizontal = 2.dp),
                         )
                     }
-                    if (!isLocal) {
+                    if (!isLocal && !isPlex) {
                         BackupLines(
                             lines = extraLines,
                             errors = lineErrors,
@@ -495,14 +647,77 @@ fun AddSourceSheet(
                         )
                     }
                     if (!isLocal) {
-                        Field("用户名", userName, { userName = it }, "可留空")
-                        Field(
-                            "密码",
-                            pass,
-                            { pass = it },
-                            if (editing) "留空表示不修改" else "",
-                            isSecret = true,
-                        )
+                        // Plex 没有账号密码：授权只能在官方页面完成，这里换成登录行。
+                        if (isPlex) {
+                            PlexLoginRow(
+                                session = plexSession,
+                                servers = plexServers,
+                                selected = plexSelected,
+                                status = plexStatus,
+                                statusIsError = plexStatusIsError,
+                                onSignIn = {
+                                    scope.launch {
+                                        plexStatus = null
+                                        // PlexLogin.start 是阻塞调用（向 plex.tv 申请 PIN，
+                                        // 最长 ~15s）：必须在工作线程，不能压着主线程。
+                                        runCatching { withContext(Dispatchers.IO) { PlexLogin.start() } }
+                                            .onSuccess { begun ->
+                                                plexSession = begun.session
+                                                // 只打开核心给出的官方地址。
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(Intent.ACTION_VIEW, Uri.parse(begun.authUrl))
+                                                    )
+                                                }
+                                                plexStatus = "已在浏览器打开 Plex 授权页，确认后回到这里。"
+                                                plexStatusIsError = false
+                                                pollPlex(
+                                                    session = begun.session,
+                                                    firstDelayMs = begun.pollAfterMs,
+                                                )
+                                            }
+                                            .onFailure { err ->
+                                                plexStatus = "无法开始登录：${err.message}"
+                                                plexStatusIsError = true
+                                            }
+                                    }
+                                },
+                                onCancel = {
+                                    // cancel 同为 JNI 调用：一并放到工作线程。
+                                    scope.launch {
+                                        plexSession?.let { session ->
+                                            plexSession = null
+                                            withContext(Dispatchers.IO) { PlexLogin.cancel(session) }
+                                        }
+                                        plexServers = emptyList()
+                                        plexSelected = ""
+                                        plexStatus = null
+                                    }
+                                },
+                                onSelect = { machineId ->
+                                    plexSelected = machineId
+                                    plexServers.firstOrNull { it.machineId == machineId }?.let { server ->
+                                        SourceAddress.parse(server.base)?.let { parts ->
+                                            scheme = parts.scheme
+                                            host = parts.host
+                                            portText = parts.port?.toString().orEmpty()
+                                        }
+                                        pass = server.token
+                                        extraLines = server.lines.map { lineDraftOf(it) }
+                                        mainLineName = ""
+                                    }
+                                },
+                            )
+                        } else {
+                            Field("用户名", userName, { userName = it }, "可留空")
+                            Field(
+                                "密码",
+                                pass,
+                                { pass = it },
+                                if (editing) "留空表示不修改" else "",
+                                isSecret = true,
+                            )
+                        }
                         Field(
                             "HTTP 代理（可选）",
                             proxy,
@@ -540,6 +755,7 @@ fun AddSourceSheet(
                                 "本地目录直接读文件系统，不需要账号。"
                             }
                             "fnos" -> "FnOS 影视接口一般走 http://主机:8005（也有 15666）。"
+                            "plex" -> "点「登录 Plex」在官方页面授权，登录后自动列出服务器，并带出主地址和全部备用线路。"
                             else -> "地址填服务器根地址，不要带 /web 后缀。"
                         },
                         style = DvType.Micro,
@@ -552,6 +768,53 @@ fun AddSourceSheet(
                             style = DvType.Micro,
                             color = p.faint,
                         )
+                    }
+                    // 和设置页的开关行同一套版式：左侧主文案 + 说明，右侧控件。
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("为此媒体库生成海报墙", style = DvType.Caption, color = p.text)
+                            Text(
+                                "用库里的海报拼成一张合成封面，替换服务器自带的封面图",
+                                style = DvType.Micro,
+                                color = p.faint,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        DvToggle(collage.enabled) { collage = collage.copy(enabled = it) }
+                    }
+                    if (collage.enabled) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("海报墙风格", style = DvType.Caption, color = p.text)
+                                Text(
+                                    "17 款构图，按服务器分别保存",
+                                    style = DvType.Micro,
+                                    color = p.faint,
+                                )
+                            }
+                            Box {
+                                OutlinedButton(onClick = { collageStyleExpanded = true }) {
+                                    Text("${collage.style.label} ▾")
+                                }
+                                DropdownMenu(
+                                    expanded = collageStyleExpanded,
+                                    onDismissRequest = { collageStyleExpanded = false },
+                                ) {
+                                    LibraryCollageStyle.entries.forEach { style ->
+                                        DropdownMenuItem(
+                                            text = { Text(style.label) },
+                                            onClick = {
+                                                collage = collage.copy(style = style)
+                                                collageStyleExpanded = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -579,7 +842,7 @@ fun AddSourceSheet(
                     horizontalArrangement = Arrangement.Center,
                 ) {
                     Text(
-                        if (editing) "保存" else "添加媒体源",
+                        if (editing) "保存" else "添加并连接",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (canSubmit) p.onAccent else p.faint,
@@ -691,6 +954,8 @@ private fun AddressFields(
  */
 private data class LineDraft(
     val id: String = UUID.randomUUID().toString().take(8),
+    /** 显示名（别名）；空 = 用核心默认名。 */
+    val name: String = "",
     val scheme: String = "http",
     val host: String = "",
     val port: String = "",
@@ -700,9 +965,10 @@ private data class LineDraft(
         SourceAddress.compose(scheme, host, port, fallbackPort)
 }
 
-private fun lineDraftOf(url: String): LineDraft {
+private fun lineDraftOf(url: String, name: String = ""): LineDraft {
     val parts = SourceAddress.parse(url)
     return LineDraft(
+        name = name,
         scheme = parts?.scheme ?: "http",
         host = parts?.host ?: url,
         port = parts?.port?.toString().orEmpty(),
@@ -739,7 +1005,7 @@ private fun BackupLines(
     val filled = lines.filter { it.host.isNotBlank() }
     val errorCount = errors.count { it != null }
     val preview = filled.take(2).joinToString(" · ") {
-        it.host + if (it.port.isNotBlank()) ":${it.port}" else ""
+        it.name.ifBlank { it.host + if (it.port.isNotBlank()) ":$it.port" else "" }
     }
 
     if (!expanded) {
@@ -847,6 +1113,18 @@ private fun BackupLines(
                 LineAction("下移", index < lines.lastIndex) { onMove(index, index + 1) }
                 LineAction("删除", true) { onRemove(index) }
             }
+            OutlinedTextField(
+                value = line.name,
+                onValueChange = { onChange(index, line.copy(name = it)) },
+                singleLine = true,
+                label = { Text("别名（可选）", style = DvType.Micro, color = p.faint) },
+                placeholder = {
+                    Text("线路 ${index + 2}", style = DvType.Caption, color = p.faint)
+                },
+                textStyle = DvType.Caption.copy(color = p.text),
+                shape = RoundedCornerShape(9.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
             if (error != null) {
                 // 放在地址栏上面：键盘弹起时下面容易被挡住，这里始终看得见。
                 Text(error, style = DvType.Micro, color = p.danger)
@@ -944,6 +1222,95 @@ private fun LineAction(label: String, enabled: Boolean, onClick: () -> Unit) {
             .then(if (enabled) Modifier.clickableNoRipple(onClick) else Modifier)
             .padding(horizontal = 8.dp, vertical = 10.dp),
     )
+}
+
+/**
+ * Plex 登录行：账号状态 + 登录按钮，登录成功后展开服务器下拉。
+ *
+ * Plex 没有账号密码，授权只能在官方页面完成，所以这里不放输入框。
+ */
+@Composable
+private fun PlexLoginRow(
+    session: String?,
+    servers: List<PlexServer>,
+    selected: String,
+    status: String?,
+    statusIsError: Boolean,
+    onSignIn: () -> Unit,
+    onCancel: () -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    val p = DvTheme.palette
+    var expanded by remember { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Plex 账号", style = DvType.Caption, color = p.text)
+                Text(
+                    when {
+                        session != null -> "已在浏览器打开授权页，确认后回到这里"
+                        servers.isNotEmpty() -> "已登录，找到 ${servers.size} 台服务器" +
+                            (servers.sumOf { it.lines.size }.takeIf { it > servers.size }
+                                ?.let { "，共 $it 条线路" } ?: "")
+                        else -> "登录后自动列出这个账号能访问的服务器"
+                    },
+                    style = DvType.Micro,
+                    color = p.faint,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(onClick = if (session != null) onCancel else onSignIn) {
+                Text(if (session != null) "取消登录" else "登录 Plex", style = DvType.Caption)
+            }
+        }
+
+        if (servers.isNotEmpty()) {
+            Box {
+                OutlinedButton(
+                    onClick = { expanded = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                ) {
+                    Text(
+                        servers.firstOrNull { it.machineId == selected }?.let(::plexServerLabel)
+                            ?: "选择服务器",
+                        style = DvType.Caption,
+                    )
+                }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    servers.forEach { server ->
+                        DropdownMenuItem(
+                            text = { Text(plexServerLabel(server), style = DvType.Caption) },
+                            onClick = {
+                                expanded = false
+                                onSelect(server.machineId)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (status != null) {
+            Text(
+                status,
+                style = DvType.Micro,
+                color = if (statusIsError) p.danger else p.faint,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+private fun plexServerLabel(server: PlexServer): String = buildString {
+    append(server.name)
+    if (!server.online) append("（离线）")
+    if (!server.owned) append("（共享）")
+    // 登录后核心会把本地 / 远程 / relay 线路一起带出来：显示条数，
+    // 用户知道「地址不用自己填」到底带回了什么。
+    if (server.lines.size > 1) append(" · ${server.lines.size} 条线路")
 }
 
 @Composable

@@ -26,11 +26,14 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
     public var proxy: String?
     /// 网络服务器的备用线路。`base` 是当前使用的那条，这里按顺序放其它地址。
     public var lines: [String]?
+    /// 线路的自定义显示名，键是配置里原样的 URL。缺省 = 用核心的默认名
+    /// （单线路「主线路」，多线路「线路 N」）。
+    public var lineNames: [String: String]?
 
     public init(id: String = UUID().uuidString, name: String, kind: String = "fnos",
                 base: String, username: String = "", password: String = "",
                 dataDir: String? = nil, paths: [String]? = nil, proxy: String? = nil,
-                lines: [String]? = nil) {
+                lines: [String]? = nil, lineNames: [String: String]? = nil) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -41,6 +44,7 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
         self.paths = paths
         self.proxy = proxy
         self.lines = lines
+        self.lineNames = lineNames
     }
 
     /// 所有线路：当前地址在前，其余按保存顺序，去空去重。
@@ -64,12 +68,101 @@ public struct SourceConfig: Codable, Identifiable, Hashable, Sendable {
         updated.lines = rest.isEmpty ? nil : rest
         return updated
     }
+
+    /// 换显示名：登录后核心会把占位名换成服务器自己的名字。
+    public func withName(_ name: String) -> SourceConfig {
+        var updated = self
+        updated.name = name
+        return updated
+    }
+}
+
+/// 编辑已有媒体源时类型锁定：保存沿用原类型，只有新增才采用界面选择的类型。
+///
+/// 表单在编辑态把类型显示成只读；这里再兜一层，界面状态被绕过时也不会改掉已有源的类型。
+public enum SourceTypeLock {
+    public static func effectiveKind(_ original: SourceConfig?, selected: String) -> String {
+        original?.kind ?? selected
+    }
 }
 
 public struct SourceInfo: Codable, Identifiable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let kind: String
+}
+
+/// 一条线路（核心 `lines::LineInfo`，serde camelCase）。
+///
+/// 类型、协议、主机、端口都由核心解析，界面不自己拆地址。
+public struct LineInfo: Codable, Identifiable, Hashable, Sendable {
+    public let url: String
+    /// 显示名：自定义别名，或核心给的默认名（主线路 / 线路 N）。
+    public let name: String
+    /// `local` / `remote` / `relay`。
+    public let kind: String
+    /// 本地 / 远程 / 中继。
+    public let kindLabel: String
+    public let scheme: String
+    public let host: String
+    public let port: Int
+    /// `host:port`，IPv6 带方括号，直接显示。
+    public let address: String
+    /// 是不是当前正在用的那条。
+    public let current: Bool
+
+    public var id: String { url }
+}
+
+/// 测速后的线路：线路信息 + 可达性与延迟。
+public struct ProbedLine: Codable, Identifiable, Hashable, Sendable {
+    public let url: String
+    /// 与 `LineInfo.name` 相同，测速结果里一起带回来。
+    public let name: String
+    public let kind: String
+    public let kindLabel: String
+    public let scheme: String
+    public let host: String
+    public let port: Int
+    public let address: String
+    public let current: Bool
+    public let reachable: Bool
+    public let latencyMs: Int?
+    /// `good` / `slow` / `unreachable`，阈值由核心统一给出。
+    public let latencyTone: String
+
+    public var id: String { url }
+}
+
+/// 一次测速的结果；`best` 是延迟最低且可达的线路。
+public struct LineProbeReport: Codable, Sendable {
+    public let lines: [ProbedLine]
+    public let best: String?
+}
+
+/// 线路列表的返回外壳。
+public struct LineInfoList: Codable, Sendable {
+    public let lines: [LineInfo]
+}
+
+/// 库统计（服务器卡片上的「电影:N 剧集:N」）。拿不到的字段缺省。
+public struct SourceCounts: Codable, Sendable, Equatable {
+    public let movies: Int?
+    public let series: Int?
+
+    public init(movies: Int? = nil, series: Int? = nil) {
+        self.movies = movies
+        self.series = series
+    }
+
+    /// 卡片文案：「电影:5234  剧集:859」。直接十进制整数，不加千分位，
+    /// 也不跟系统区域走；两项都没有返回 nil。
+    public var displayText: String? {
+        var parts: [String] = []
+        if let movies { parts.append("电影:\(movies)") }
+        if let series { parts.append("剧集:\(series)") }
+        return parts.isEmpty ? nil : parts.joined(separator: "  ")
+    }
 }
 
 /// 一个源连没连上。设置页和侧栏都用它。
@@ -116,6 +209,8 @@ public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
     public var runtimeSeconds: Int?
     public var progress: Double = 0
     public var isFavorite: Bool = false
+    /// 是否已看完（Emby / 飞牛 会给；源不支持时缺省 nil）。选集卡据此打「已看」标记。
+    public var isWatched: Bool?
     public var overview: String?
     public var resolution: String?
     public var lastPlayed: Int?
@@ -202,6 +297,8 @@ public struct PlayRecord: Codable, Identifiable, Hashable, Sendable {
     public let seasonNumber: Int?
     public let episodeNumber: Int?
     public let posterPath: String?
+    /// 横版剧照：继续观看卡铺满画面用（与 Windows / Android 同图源）。
+    public let backdropPath: String?
     public let positionSeconds: Int
     public let durationSeconds: Int
     public let lastPlayed: Int?

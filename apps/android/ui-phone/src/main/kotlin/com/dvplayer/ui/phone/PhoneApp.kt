@@ -37,18 +37,25 @@ import com.dvplayer.design.DvType
 import com.dvplayer.data.AppearanceMode
 import com.dvplayer.data.AppearancePrefs
 import com.dvplayer.data.DiscoverPrefs
+import com.dvplayer.data.DvRepoHolder
+import com.dvplayer.data.DvRepository
 import com.dvplayer.data.LibraryPrefs
 import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.SearchPrefs
-import com.dvplayer.data.DvRepoHolder
-import com.dvplayer.data.DvRepository
 import com.dvplayer.data.discover.DiscoverStore
+import com.dvplayer.ui.phone.data.HomeLibraryPrefs
+import com.dvplayer.ui.phone.data.SourceKindCatalog
+import com.dvplayer.ui.phone.data.SubtitleStylePrefs
+import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
+import com.dvplayer.ui.phone.screens.AddSourceKindDialog
 import com.dvplayer.ui.phone.screens.AddSourceSheet
 import com.dvplayer.ui.phone.screens.SourceSwitchSheet
 import com.dvplayer.ui.phone.screens.busyOf
 import com.dvplayer.ui.phone.screens.CategoryScreen
 import com.dvplayer.ui.phone.screens.DiscoverScreen
+import com.dvplayer.ui.phone.screens.MyMediaScreen
 import com.dvplayer.ui.phone.screens.DetailScreen
+import com.dvplayer.ui.phone.screens.IptvScreen
 import com.dvplayer.ui.phone.screens.SearchScreen
 import com.dvplayer.ui.phone.screens.SettingsScreen
 import com.dvplayer.ui.phone.screens.SourceHomeScreen
@@ -64,10 +71,14 @@ sealed interface PhoneRoute {
     data class SourceHome(val sourceId: String) : PhoneRoute
     data class Category(val sourceId: String, val libraryId: String, val title: String) : PhoneRoute
     data class Detail(val itemId: String) : PhoneRoute
+    data class MyMedia(val sourceId: String) : PhoneRoute
+    /** 「我的媒体」的排序 / 改名 / 隐藏管理页。 */
+    data class ManageMedia(val sourceId: String) : PhoneRoute
 }
 
 private val PhoneTabs = listOf(
     DvTab("媒体", DvGlyph.Media),
+    DvTab("直播", DvGlyph.Live),
     DvTab("观看", DvGlyph.Watch),
     DvTab("发现", DvGlyph.Star),
     DvTab("搜索", DvGlyph.Search),
@@ -86,14 +97,21 @@ private val PhoneTabs = listOf(
  * [onPlay] 第二个参数是「这部剧」的条目 id（剧集播放时用来取同季的其他集）；
  * 电影没有父级，传 null。
  */
-fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
+fun PhoneApp(
+    onPlay: (String, String?) -> Unit = { _, _ -> },
+    onPlayLive: (url: String, title: String, headersJson: String, proxy: String) -> Unit = { _, _, _, _ -> },
+) {
     val context = LocalContext.current
     val repo = remember { DvRepository(context) }
     // 外观偏好：设置页改、这里读，Compose 状态一变整页立刻跟着换色。
     val appearance = remember { AppearancePrefs(context) }
     // 媒体库页面的版式 / 排序 / 最近打开，和源配置分开存。
     val libraryPrefs = remember { LibraryPrefs(context) }
+    // 首页媒体库的顺序 / 别名 / 隐藏，按源各一份。
+    val homePrefs = remember { HomeLibraryPrefs(context) }
     val playbackPrefs = remember { PlaybackPrefs(context) }
+    val subtitleStylePrefs = remember { SubtitleStylePrefs(context) }
+    val danmakuPrefs = remember { DanmakuPrefs(context) }
     val discoverPrefs = remember { DiscoverPrefs(context) }
     val searchPrefs = remember { SearchPrefs(context) }
     val discoverStore = remember { DiscoverStore(context, repo) }
@@ -111,6 +129,11 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
     var tab by remember { mutableStateOf(0) }
     val stack = remember { mutableStateListOf<PhoneRoute>(PhoneRoute.Sources) }
     var addingSource by remember { mutableStateOf(false) }
+    // 统一「添加」弹框选中的类型；新增表单不再自己切类型。
+    var addingKind by remember { mutableStateOf<String?>(null) }
+    var addPickerOpen by remember { mutableStateOf(false) }
+    // 从「添加」弹框选了直播：切到直播 tab 后由 IptvScreen 展开订阅表单。
+    var iptvAddOpen by remember { mutableStateOf(false) }
     // 编辑 / 删除走同一份配置；添加和编辑共用一个弹窗（有 initial 就是编辑）。
     var editingSource by remember { mutableStateOf<SourceConfig?>(null) }
     var deletingSource by remember { mutableStateOf<SourceConfig?>(null) }
@@ -154,39 +177,51 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
                     tabs = PhoneTabs,
                     selectedTab = tab,
                     onTab = { next ->
-                        if (next == 1 && tab != 1) watchRevision += 1
+                        if (next == 2 && tab != 2) watchRevision += 1
                         tab = next
                     },
                     showTab = !keyboardOpen,
                     backdropKey = tab to stack.lastOrNull(),
                     topInset = !heroPage && !discoverDetailOpen,
                     // 搜索照参考图单独做成右侧的圆形按钮，胶囊里只留三个页签。
-                    detachedTab = 3,
+                    detachedTab = 4,
                 ) {
                     when (tab) {
                         0 -> MediaHost(
                             repo = repo,
                             prefs = libraryPrefs,
+                            homePrefs = homePrefs,
                             stack = stack,
+                            onOpenWatch = {
+                                watchRevision += 1
+                                // #20 在索引 1 插了直播 tab：观看现在是 2。
+                                tab = 2
+                            },
                             onPlay = onPlay,
-                            onAddSource = { addingSource = true },
+                            onAddSource = { addPickerOpen = true },
                             onEditSource = { editingSource = it },
                             onDeleteSource = { deletingSource = it },
                             onOpenSwitcher = { switchingSource = true },
                         )
-                        1 -> WatchScreen(
+                        1 -> IptvScreen(
+                            onPlay = onPlayLive,
+                            onAdd = { addPickerOpen = true },
+                            openAdd = iptvAddOpen,
+                            onOpenAddConsumed = { iptvAddOpen = false },
+                        )
+                        2 -> WatchScreen(
                             repo = repo,
                             revision = watchRevision,
                             onPlay = onPlay,
                             onOpenDetail = { stack.add(PhoneRoute.Detail(it)); tab = 0 },
                         )
-                        2 -> DiscoverScreen(
+                        3 -> DiscoverScreen(
                             prefs = discoverPrefs,
                             store = discoverStore,
                             onOpenDetail = { discoverResourceId = it },
                             onDetailOpenChange = { discoverDetailOpen = it },
                         )
-                        3 -> SearchScreen(
+                        4 -> SearchScreen(
                             repo = repo,
                             search = searchPrefs,
                             onOpenDetail = { stack.add(PhoneRoute.Detail(it)); tab = 0 },
@@ -195,8 +230,10 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
                             repo = repo,
                             appearance = appearance,
                             playback = playbackPrefs,
+                            subtitleStyle = subtitleStylePrefs,
+                            danmaku = danmakuPrefs,
                             discover = discoverPrefs,
-                            onAddSource = { addingSource = true },
+                            onAddSource = { addPickerOpen = true },
                             onReconnect = { scope.launch { repo.reconnect(it) } },
                             // 设置页里那个旧列表的删除也走同一套二次确认。
                             onRemoveSource = { deletingSource = it },
@@ -246,7 +283,7 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
                         },
                         onAddSource = {
                             switchingSource = false
-                            addingSource = true
+                            addPickerOpen = true
                         },
                         onDismiss = { switchingSource = false },
                     )
@@ -256,19 +293,42 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
                     val initial = editingSource
                     AddSourceSheet(
                         initial = initial,
+                        presetKind = addingKind,
+                        initialCollage = initial?.let { repo.libraryCollagePrefs[it.id] }
+                            ?: com.dvplayer.data.LibraryCollageOptions(),
                         onDismiss = {
                             addingSource = false
+                            addingKind = null
                             editingSource = null
                         },
-                        onConfirm = { config ->
+                        onConfirm = { config, collage ->
                             val wasEditing = initial != null
                             addingSource = false
+                            addingKind = null
                             editingSource = null
-                            repo.addSource(config)
+                            repo.addSource(config, collage)
                             // 编辑就只重连这一条（顺带把新密码 / 新地址用上），
                             // 新增才整体重连——都是一次登录，差别只是别把别的源也重来一遍。
                             scope.launch {
                                 if (wasEditing) repo.reconnect(config.id) else repo.connect()
+                            }
+                        },
+                    )
+                }
+
+                if (addPickerOpen) {
+                    AddSourceKindDialog(
+                        onDismiss = { addPickerOpen = false },
+                        onPick = { kind ->
+                            addPickerOpen = false
+                            if (kind == "iptv") {
+                                // 直播表单在 IptvScreen 里，切过去后由它展开。
+                                iptvAddOpen = true
+                                tab = 1
+                            } else {
+                                addingKind = SourceKindCatalog.normalize(kind)
+                                addingSource = true
+                                tab = 0
                             }
                         },
                     )
@@ -281,6 +341,9 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
                         onConfirm = {
                             deletingSource = null
                             libraryPrefs.forget(config.id)
+                            // 首页库配置（别名 / 排序 / 隐藏）一起清掉，
+                            // 不然下次加回同一个 id 会带着旧配置回来。
+                            homePrefs.forget(config.id)
                             repo.removeSource(config.id)
                             scope.launch { repo.connect() }
                         },
@@ -317,7 +380,9 @@ private fun SystemBarIcons(dark: Boolean) {
 private fun MediaHost(
     repo: DvRepository,
     prefs: LibraryPrefs,
+    homePrefs: HomeLibraryPrefs,
     stack: MutableList<PhoneRoute>,
+    onOpenWatch: () -> Unit,
     onPlay: (String, String?) -> Unit,
     onAddSource: () -> Unit,
     onEditSource: (SourceConfig) -> Unit,
@@ -351,10 +416,36 @@ private fun MediaHost(
         is PhoneRoute.SourceHome -> SourceHomeScreen(
             repo = repo,
             sourceId = route.sourceId,
+            homePrefs = homePrefs,
             onPlay = onPlay,
             onOpenCategory = { libId, title -> stack.add(PhoneRoute.Category(route.sourceId, libId, title)) },
             onOpenDetail = { stack.add(PhoneRoute.Detail(it)) },
             onOpenSwitcher = onOpenSwitcher,
+            onOpenMyMedia = { stack.add(PhoneRoute.MyMedia(route.sourceId)) },
+            onOpenWatch = onOpenWatch,
+        )
+
+        is PhoneRoute.MyMedia -> SourceHomeScreen(
+            repo = repo,
+            sourceId = route.sourceId,
+            homePrefs = homePrefs,
+            onPlay = onPlay,
+            onOpenCategory = { libId, title -> stack.add(PhoneRoute.Category(route.sourceId, libId, title)) },
+            onOpenDetail = { stack.add(PhoneRoute.Detail(it)) },
+            onOpenSwitcher = onOpenSwitcher,
+            onOpenMyMedia = { stack.add(PhoneRoute.ManageMedia(route.sourceId)) },
+            onOpenWatch = onOpenWatch,
+            myMediaMode = true,
+            onBack = { stack.removeAt(stack.lastIndex) },
+            onManageMedia = { stack.add(PhoneRoute.ManageMedia(route.sourceId)) },
+        )
+
+        is PhoneRoute.ManageMedia -> MyMediaScreen(
+            repo = repo,
+            prefs = homePrefs,
+            sourceId = route.sourceId,
+            onBack = { stack.removeAt(stack.lastIndex) },
+            onOpenCategory = { libId, title -> stack.add(PhoneRoute.Category(route.sourceId, libId, title)) },
         )
 
         is PhoneRoute.Category -> CategoryScreen(
