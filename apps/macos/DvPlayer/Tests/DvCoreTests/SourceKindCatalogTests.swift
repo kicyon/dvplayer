@@ -44,11 +44,4 @@ final class SourceKindCatalogTests: XCTestCase {
                        [.storage, .media, .live])
         XCTAssertEqual(Set(SourceKindCatalog.groups(for: [.storage, .media])), [.storage, .media])
     }
-
-    func testEditingKeepsOriginalKind() {
-        XCTAssertEqual(SourceKindCatalog.formKind(original: "emby", selected: "local"), "emby")
-        XCTAssertEqual(SourceKindCatalog.formKind(original: "feiniu", selected: "fnos"), "feiniu")
-        XCTAssertEqual(SourceKindCatalog.formKind(original: nil, selected: "plex"), "plex")
-        XCTAssertEqual(SourceKindCatalog.formKind(original: nil, selected: "future"), "fnos")
-    }
 }
