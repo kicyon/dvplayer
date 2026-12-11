@@ -26,7 +26,7 @@ import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.TabReserve
-import com.dvplayer.ui.phone.data.PhoneRepository
+import com.dvplayer.data.DvRepository
 import com.dvplayer.ui.phone.ui.PosterCard
 import com.dvplayer.ui.phone.ui.ScreenHeader
 
@@ -40,7 +40,7 @@ private data class FolderLevel(val id: String, val title: String)
  */
 @Composable
 fun CloudFolderScreen(
-    repo: PhoneRepository,
+    repo: DvRepository,
     parentId: String,
     title: String,
     onBack: () -> Unit,
