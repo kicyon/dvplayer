@@ -1184,6 +1184,13 @@ impl MediaSource for LocalSource {
         &self.name
     }
 
+    /// 具体实现写在 `impl LocalSource` 里；这里必须显式转发，否则
+    /// `Box<dyn MediaSource>` 会落到 trait 的默认空实现，STRM 刮削永远
+    /// 报「没有可刮削的条目」。
+    fn scrape_inputs(&self) -> Vec<crate::scrape::ScrapeInput> {
+        LocalSource::scrape_inputs(self)
+    }
+
     fn login(&mut self) -> Result<()> {
         let mut missing: Vec<String> = Vec::new();
         // 每个可用根带一个内容签名：签名没变就说明上次的索引还能用。
@@ -4399,6 +4406,9 @@ mod tests {
 
         let inputs = source.scrape_inputs();
         assert_eq!(inputs.len(), 1);
+        // 走 trait 的路径（FFI/run_source 实际用的就是 Box<dyn MediaSource>）：
+        // 只测具体类型会漏掉「trait 默认空实现盖住固有方法」这种错。
+        assert_eq!(MediaSource::scrape_inputs(&source).len(), 1);
         assert_eq!(inputs[0].item_id, page.items[0].id);
         assert!(inputs[0].local_path.as_deref().unwrap_or("").ends_with("Dune.2021.strm"));
 
