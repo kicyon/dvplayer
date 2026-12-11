@@ -82,6 +82,11 @@ class PlaybackSession(
     private val danmakuYear: Int? = null,
     /** 播放地址里已知的时长（毫秒）：判断「短视频不自动加载」。 */
     private val mediaDurationMs: Long = 0,
+    /**
+     * 通知栏 / 锁屏标题：与播放页顶栏同源（[com.dvplayer.ui.phone.player.PlayerUiModelFactory]
+     * 规整后的结果），不再是可能为空的裸 source.title。
+     */
+    val notificationTitle: String = source.title,
 ) : AutoCloseable {
 
     private companion object {
@@ -173,7 +178,6 @@ class PlaybackSession(
 
     /** 挂起 / 回滚时 [PlaybackHolder] 要按原样把这些挂回去。 */
     val sourceUrl: String get() = source.url
-    val sourceTitle: String get() = source.title
     val proxyValue: String get() = proxy
 
     /**
@@ -287,6 +291,10 @@ class PlaybackSession(
             }.getOrNull()
             engine.displayHdrPeakNits = display?.hdrCapabilities
                 ?.desiredMaxLuminance?.toFloat() ?: -1f
+            // 手机默认 SDR 前置：峰值不够（或未知）就在 load 前定下 SDR，首帧
+            // 即 tone-map，消掉 HDR10/HLG 的起步直出窗口。判据与属性时序见
+            // MpvPlayer.preDecideHdrOutput；电视（峰值够）这里空转。
+            engine.preDecideHdrOutput()
             // DV：P5 软解（IPTPQc2 少了 RPU 发绿紫），P7 / P8 硬解，见 MpvPlayer。
             engine.setDolbyVisionProfile(dvProfile)
 

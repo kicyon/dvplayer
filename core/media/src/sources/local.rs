@@ -1014,6 +1014,9 @@ impl LocalSource {
             resolution: resolution_label(rel),
             color_range: None,
             dolby_vision: false,
+            // 本地 DV 由播放端起播前的 DolbyVisionProbe 探（dvcC / dvvC），
+            // 核心不读码流。
+            dv_profile: None,
             video_codec: None,
             audio_codec: None,
             audio_streams: Vec::new(),

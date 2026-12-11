@@ -345,6 +345,13 @@ data class PlaySource(
     /** HDR10 / HDR10+ / HLG / DV；空表示 SDR。 */
     val colorRange: String? = null,
     val dolbyVision: Boolean = false,
+    /**
+     * Dolby Vision 的 profile（5 / 7 / 8）；null = 源没给。
+     *
+     * 有值时播放端在 load 前就做 DV 决策（P5 软解、P7 / P8 的 SDR 呈现），
+     * 不再等起播后的补判；null 时退回内核补判（见 MpvPlayer.checkDolbyVisionProfile）。
+     */
+    val dvProfile: Int? = null,
     val videoCodec: String? = null,
     val audioCodec: String? = null,
     val audioStreams: List<AudioTrack> = emptyList(),

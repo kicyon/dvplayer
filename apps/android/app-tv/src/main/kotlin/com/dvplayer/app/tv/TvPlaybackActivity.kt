@@ -47,6 +47,7 @@ import com.dvplayer.core.PlaySource
 import com.dvplayer.data.DvRepoHolder
 import com.dvplayer.data.DvRepository
 import com.dvplayer.data.PlaybackPrefs
+import com.dvplayer.data.PlayerTitles
 import com.dvplayer.design.DvTheme
 import com.dvplayer.player.DolbyVisionProbe
 import com.dvplayer.player.EngineId
@@ -506,9 +507,10 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
                 com.dvplayer.player.RoutingPolicy.Decision(EngineId.MPV, "路由失败"),
             ).engine
         }
-        // 本地文件起播前探 DV profile；网络源由 mpv 打开后从容器头读。
+        // 本地文件起播前探 DV profile；网络源用核心 play_source 带出来的 profile
+        // （拿不到为 null），再由下面的 dvForRoute 决定是否 HTTP 探测兜底路由。
         val dvProfile = if (play.url.contains("://")) {
-            null
+            play.dvProfile
         } else {
             runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
         }
@@ -569,7 +571,11 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
         )
 
         Load.Ready(
-            title = play.title.ifBlank { detail?.title.orEmpty() }.ifBlank { itemId },
+            // 顶栏标题过一遍共享的 PlayerTitles：飞牛 / Emby 刮削失败写的
+            // 「（未命名）」「(未命名)」不算数，退到详情标题，再退到 itemId。
+            title = PlayerTitles.realTitle(play.title)
+                ?: PlayerTitles.realTitle(detail?.title)
+                ?: itemId,
             sourceId = sourceId,
             play = play,
             engineId = engineId,

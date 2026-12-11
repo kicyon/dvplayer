@@ -646,6 +646,8 @@ class PlaybackActivity : ComponentActivity() {
                 danmakuEpisode = danmakuEpisode,
                 danmakuYear = danmakuYear,
                 mediaDurationMs = model.durationMs,
+                // 通知栏标题与顶栏同源（规整后的），不再是可能为空的裸 source.title。
+                notificationTitle = model.title,
             )
         }
 
@@ -1122,10 +1124,13 @@ class PlaybackActivity : ComponentActivity() {
                     }.getOrDefault(EngineId.MPV)
                 }
                 // DV 的 profile 决定解码方式：P5（IPTPQc2）必须软解，P7 / P8 走硬解。
-                // 本地文件起播前探一次；网络源不额外读码流（会拖慢起播），profile 由
-                // mpv 打开文件后从容器头里报（`current-tracks/video/dolby-vision-profile`）。
+                // 本地文件起播前探一次；网络源用核心 play_source 带出来的 profile
+                // （飞牛 dv_profile / Emby / Jellyfin 的 dolby_vision_profile）：拿得到
+                // 就在 load 前定下软解 / SDR 呈现，不再等起播后的补判闪窗口；拿不到
+                // （null）不额外读码流（会拖慢起播），由 mpv 打开文件后从容器头里报
+                // （`current-tracks/video/dolby-vision-profile`）补判兜住。
                 val dvProfile = if (play.url.contains("://")) {
-                    null
+                    play.dvProfile
                 } else {
                     runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
                 }
@@ -1142,6 +1147,11 @@ class PlaybackActivity : ComponentActivity() {
                         episodes = episodes,
                         hasNext = episodes.indexOfFirst { it.current }
                             .let { it in 0 until episodes.size - 1 },
+                        // 顶栏标题：剧集拼「剧名 + 第 N 集」。多季时 seriesTitle 是季名，
+                        // 优先用整部剧名（和弹幕匹配同一口径）。
+                        seriesTitle = episodeList.rootSeriesTitle
+                            ?: episodeList.seriesTitle,
+                        currentEpisodeNumber = episodeList.currentEpisodeNumber,
                     ),
                     play = play,
                     engine = engineId,

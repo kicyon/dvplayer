@@ -110,6 +110,10 @@ object PlaybackHolder {
         danmakuYear: Int? = null,
         /** 播放地址里已知的时长（毫秒）：短视频不自动加载弹幕。 */
         mediaDurationMs: Long = 0,
+        /**
+         * 通知栏 / 锁屏标题：调用方传播放页顶栏的规整结果（同源），缺省用源标题。
+         */
+        notificationTitle: String = source.title,
     ): PlaybackSession {
         val appContext = context.applicationContext
         val proxyValue = proxy.trim()
@@ -148,6 +152,7 @@ object PlaybackHolder {
             danmakuEpisode = danmakuEpisode,
             danmakuYear = danmakuYear,
             mediaDurationMs = mediaDurationMs,
+            notificationTitle = notificationTitle,
         )
         session = created
         closed = false
@@ -165,10 +170,10 @@ object PlaybackHolder {
             source.itemId, source.positionSeconds, source.durationSeconds,
         )
 
-        // 通知栏 / 锁屏控制 + 前台服务。
+        // 通知栏 / 锁屏控制 + 前台服务。标题与顶栏同源（规整后的），不再是裸 source.title。
         runCatching {
             val controller = MediaSessionController(
-                appContext, created.engine, source.title,
+                appContext, created.engine, created.notificationTitle,
                 positionMs = { created.state.value.positionMs },
                 onSeekTo = created::seekTo,
             )
@@ -264,7 +269,7 @@ object PlaybackHolder {
             val controller = MediaSessionController(
                 AppContextHolder.get(),
                 old.engine,
-                old.sourceTitle,
+                old.notificationTitle,
                 positionMs = { old.state.value.positionMs },
                 onSeekTo = old::seekTo,
             )

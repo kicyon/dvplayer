@@ -208,6 +208,40 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         setHdrPassthrough(canPassthrough)
     }
 
+    /**
+     * 起播前的 HDR 输出预判（手机默认 SDR 前置）。
+     *
+     * [maybeDecideHdrOutput] 只能起播后判——片源的 gamma 要文件打开才就绪，而
+     * native 在 gamma 就绪的那一刻就切 PQ 直出（mpv_gl.cpp 的 update_colorspace）。
+     * 手机屏峰值不足 1000 nit 时首帧可能先落到 PQ surface 上、判定跟过来才切回
+     * SDR：起步窗口里暗部死黑、发青蓝。这里趁起播前屏幕峰值已知先定下来：
+     * 不够（或未知）就 [setHdrPassthrough]（false），首帧即 tone-map。
+     * SDR 片不受影响：tone-mapping 属性对 SDR 输入是空转，update_colorspace
+     * 本来就恒给 SDR 片 sRGB surface。
+     *
+     * 峰值够的设备（电视）这里什么都不做：保持默认直出，起播后由
+     * [maybeDecideHdrOutput] 按片源确认——它退化成确认逻辑，判定口径不变。
+     *
+     * 属性时序：[MpvNative.create] 已同步完成 mpv_initialize（handle 在构造器里
+     * 就建好），本调用是 initialize 之后的 JNI，不是 create 之前的 option 写入。
+     * 即使 gpu-next 的属性要等 render context 建好才认，native 的 hdr_passthrough
+     * 原子标志此刻也已置位——片源参数就绪时 update_colorspace 读它，恒按 SDR
+     * 走（hint=no + sRGB surface），首帧不会再上 PQ surface。本地 DV 的起播前
+     * 前置（setDolbyVisionProfile → setHdrPassthrough(false)）走的就是同一条时序。
+     */
+    fun preDecideHdrOutput() {
+        if (hdrDecisionOverride) return
+        val peak = displayHdrPeakNits
+        val known = peak > 0f
+        if (known && peak >= HdrCapablePeakNits) return
+        setHdrPassthrough(false)
+        Log.i(
+            TAG,
+            "屏幕峰值" + (if (known) "$peak nit" else "未知") +
+                " < ${HdrCapablePeakNits.toInt()} nit：SDR 前置（首帧即 tone-map，无直出窗口）",
+        )
+    }
+
     /** GL 就绪前的调用会被 native 侧暂存，等 render context 建好再真正加载。 */
     /** 起播前就知道的 DV profile（本地文件的 `dvcC` / `dvvC`）。 */
     private var dvProfile: Int? = null
@@ -379,7 +413,14 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
             return
         }
         dvChecked = true
-        applyDolbyVisionRendering(profile)
+        // 补判路径也必须置 native 的 is_dolby_vision 标志：setDolbyVisionProfile
+        // 先告诉 native 是不是 DV、再切 SDR 呈现，和起播前路径
+        // （PlaybackSession.init → setDolbyVisionProfile）同一套。以前这里只调
+        // applyDolbyVisionRendering，native 的 BL-only 补偿（contrast / saturation /
+        // gamma，见 mpv_gl.cpp 的 setHdrPassthrough）对网络 DV 永远不生效，整片偏灰。
+        // 顺带把 dvProfile 置上：maybeDecideHdrOutput 见到非 null 就不会在峰值
+        // ≥ 1000 nit 的设备上把 DV 翻回直出。
+        setDolbyVisionProfile(profile)
         if (profile != 5 || getProperty("hwdec") == "no") {
             Log.i(
                 TAG,
