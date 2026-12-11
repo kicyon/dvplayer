@@ -13,15 +13,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -668,6 +674,185 @@ private fun EpisodeCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/**
+ * 选集面板的竖排列表：一行一集（剧照 + 集号 + 进度），当前集白框高亮。
+ *
+ * 面板加高到约 2/3 屏高后横排卡片一条摆不下几集（用户反馈「太小了，
+ * 选集都不方便」），改成像桌面端右侧选集面板那样的竖排列表：打开时滚到
+ * 当前集（前面留一集，和横排卡片条同一约定），内部滚动。
+ *
+ * 每集的播放进度与「观看」页继续观看同源（核心 `records()`，见
+ * [withEpisodeRecords]）：剧照底部一条细进度条，已看完（≥ 98%）显示
+ * 「已看完」；阈值与详情页选集卡、观看页同一条规则。
+ *
+ * 集数少（≤ [EAGER_ROW_LIMIT]）时用 Column + verticalScroll：面板跟着
+ * 内容收，三五个集的短剧不会撑出一大截空玻璃；集数多才用 LazyColumn
+ * （剧照位图按需组合，一百多集不会一次全解出来）。
+ */
+@Composable
+fun EpisodeRecordList(
+    episodes: List<PlayerEpisode>,
+    onPickEpisode: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    maxHeight: Dp,
+) {
+    val currentIndex = episodes.indexOfFirst { it.current }
+    // 当前集上面留一行：打开面板就能看到前一集和它。
+    val firstVisible = (currentIndex - 1).coerceAtLeast(0)
+    val listModifier = modifier
+        .fillMaxWidth()
+        .heightIn(max = maxHeight)
+    if (episodes.size <= EAGER_ROW_LIMIT) {
+        Column(
+            modifier = listModifier.verticalScroll(rememberScrollState()),
+        ) {
+            episodes.forEachIndexed { index, episode ->
+                EpisodeRecordRow(
+                    episode = episode,
+                    index = index,
+                    onClick = { onPickEpisode(index) },
+                )
+            }
+        }
+    } else {
+        val state = rememberLazyListState(initialFirstVisibleItemIndex = firstVisible)
+        LazyColumn(
+            state = state,
+            modifier = listModifier,
+        ) {
+            itemsIndexed(episodes) { index, episode ->
+                EpisodeRecordRow(
+                    episode = episode,
+                    index = index,
+                    onClick = { onPickEpisode(index) },
+                )
+            }
+        }
+    }
+}
+
+/** 集数不超过它就直接组合所有行（面板随内容收），多了才走 LazyColumn。 */
+private const val EAGER_ROW_LIMIT = 10
+
+/** 选集列表的一行：96×54 剧照 + 集号 + 分集名 / 进度；点整行换集。 */
+@Composable
+private fun EpisodeRecordRow(
+    episode: PlayerEpisode,
+    index: Int,
+    onClick: () -> Unit,
+) {
+    val current = episode.current
+    // 剧照要现取：和横排卡片条同一个加载器（复用 DvRepository 的缓存）。
+    val loader = LocalStillLoader.current
+    var still by remember(episode.stillPath) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(episode.stillPath, loader) {
+        val path = episode.stillPath?.takeIf { it.isNotBlank() }
+        still = if (path != null) loader?.invoke(path) else null
+    }
+    val record = episode.record
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 16.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 96.dp, height = 54.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(stillBrush(index))
+                .border(
+                    width = if (current) 1.5.dp else 0.5.dp,
+                    color = if (current) Color.White else Color(0x1FFFFFFF),
+                    shape = RoundedCornerShape(7.dp),
+                ),
+        ) {
+            // 有真剧照就铺上；没有时用一角柔光占位（和横排卡片条一致）。
+            still?.let {
+                Image(
+                    bitmap = it.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            } ?: Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.radialGradient(
+                            0f to Color(0x33FFFFFF),
+                            1f to Color.Transparent,
+                        ),
+                    ),
+            )
+            if (current) {
+                Text(
+                    text = "播放中",
+                    color = Color.White,
+                    fontSize = DvType.Badge.fontSize,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                        .background(Color(0xB3000000), RoundedCornerShape(3.dp))
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                )
+            }
+            // 细进度条：压在看图底部（详情页选集卡同一位置）。当前集的
+            // 高亮是白框，进度条用强调色不会和它连成一条。
+            if (record != null && record.showsBar) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.4f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(record.fraction)
+                            .fillMaxHeight()
+                            .background(DvTheme.palette.accent),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = episode.title,
+                    color = if (current) Color.White else white90,
+                    fontSize = DvType.Caption.fontSize,
+                    fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.weight(1f))
+                if (record?.finished == true) {
+                    Text(
+                        text = "已看完",
+                        color = white55,
+                        fontSize = DvType.Micro.fontSize,
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
+                }
+            }
+            Text(
+                text = episode.subtitle ?: episode.duration,
+                color = if (current) white70 else white55,
+                fontSize = DvType.Badge.fontSize,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

@@ -35,7 +35,8 @@ val LocalStillLoader = staticCompositionLocalOf<(suspend (String) -> android.gra
  * 远程海报。
  *
  * 图片要现取：`imageSource(path)` 给出的是带 token 的 URL，只有核心知道怎么拼。
- * 解码结果进 `DvRepository` 的 LruCache，滚动回来不再走网络。
+ * 解码结果进 `DvRepository` 的 LruCache：滚回来的卡片先同步查一次缓存，
+ * 立刻画出已有位图，不闪一帧占位；未命中才走异步取图。
  */
 @Composable
 fun RemoteImage(
@@ -51,7 +52,12 @@ fun RemoteImage(
         // 用显示宽度给解码降采样：104dp 的海报不必解一张 2000px 的原图。
         // 没有确定宽度（少见）时才按原图解码。
         val targetPx = if (constraints.hasBoundedWidth) constraints.maxWidth else 0
-        var bitmap by remember(path, targetPx) { mutableStateOf<android.graphics.Bitmap?>(null) }
+        // 先同步查一次缓存：滚回来的卡片立刻画出已有位图，不闪一帧占位。
+        var bitmap by remember(path, targetPx) {
+            mutableStateOf<android.graphics.Bitmap?>(
+                if (path == null) null else repo.cachedBitmap(path, targetPx),
+            )
+        }
 
         LaunchedEffect(path, targetPx) {
             bitmap = if (path == null) null else repo.bitmap(path, targetPx)

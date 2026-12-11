@@ -75,8 +75,6 @@ enum Theme {
     static let switchTrack = dyn(0x3A3A46, 0xCDD2DA)
     /// 浮在图片上的分段条 / 胶囊底。
     static let glassPanel = dyn(0x000000, 0xFFFFFF, darkAlpha: 0.45, lightAlpha: 0.82)
-    /// 顶栏浮在大图上时压的渐变起点。
-    static let scrimTop = dyn(0x000000, 0xFFFFFF, darkAlpha: 0.55, lightAlpha: 0.80)
     /// 轮播圆点。
     static let dotActive = dyn(0xFFFFFF, 0x171A20, darkAlpha: 0.90, lightAlpha: 0.85)
     static let dotIdle = dyn(0xFFFFFF, 0x171A20, darkAlpha: 0.35, lightAlpha: 0.35)
@@ -98,6 +96,13 @@ enum Theme {
     static let glass = dyn(0x17171D, 0xFBFBFD, darkAlpha: 0.58, lightAlpha: 0.86)
     /// 玻璃层的 1px 发丝亮边（深色白 10% / 浅色黑 7%）。
     static let glassStroke = dyn(0xFFFFFF, 0x000000, darkAlpha: 0.10, lightAlpha: 0.07)
+
+    /// 跟随主题的浮层菜单底（源切换弹层）：弹层浮在首页 Hero 上、
+    /// 不压在播放器画面上，必须跟浅 / 深主题走（2026-12-11 Owner 真机反馈：
+    /// 浅色模式下弹层还是写死深色面板，菜单文字几乎不可读）。
+    /// 深色值沿用旧 `onImagePanelBg` 原值，深色观感不变；浅色值近白
+    /// 半透明面，配 `Theme.text` 深字读得清。
+    static let menuPanel = dyn(0x141419, 0xFCFBF7, darkAlpha: 0.96, lightAlpha: 0.96)
 
     /// 压在海报 / 大图 / 播放器上的文字、角标、遮罩、轨道：双外观同值，
     /// 不跟主题走（规范 §1「压在图上的东西固定白色」）。对应 Windows `OnImage*Brush`。

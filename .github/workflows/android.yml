@@ -8,15 +8,18 @@ name: Android
 #                渲染回归用 Robolectric 在 JVM 上真跑 android.graphics。
 #                几分钟出结果，每个 PR 都跑。
 #   apk       —— 装 NDK、还原 libmpv 缓存、编两个壳的 debug APK，并校验
-#                16KB 页对齐（M2 头号风险：libmpv.so 必须是 0x4000 对齐）。
+#                ELF LOAD 对齐（按 ABI 分下限：64 位 0x4000，armeabi-v7a 0x1000）。
 #                打 android-* 标签时不跑（标签只出发版包）。
 #   release   —— 只在打标签时跑（android-phone-v* / android-tv-v*）：用仓库
 #                Secrets 里的密钥签一个发版 APK，附到同名 Release 上。手机端和
 #                TV 端各一条版本线，和桌面端的 0.1.x 也互不相干
 #                （见 docs/M2-ANDROID.md §7.10）。
 #
-# libmpv 编译一次约 20–40 分钟，所以缓存 `build/android-mpv/arm64/prefix`
-# （含 .so、头文件与 .done 标记）。key 只跟构建脚本走：改脚本 = 换产物。
+# libmpv 每个架构编一次约 20–40 分钟，CI 要同时出 arm64 和 armeabi-v7a 两份
+# （player-mpv 的 abiFilters 固定带这两个架构，缺一份 CMake configure 就 FATAL）。
+# 缓存盖两个架构的 prefix：`build/android-mpv/arm64/prefix` 和
+# `build/android-mpv/armeabi-v7a/prefix`（含 .so、头文件与 .done 标记）。
+# key 只跟构建脚本走：改脚本 = 换产物。
 # 首次运行（缓存未命中）会真的编一遍，之后都直接命中。
 
 on:
@@ -131,32 +134,39 @@ jobs:
       - uses: actions/cache@v4
         id: mpv-cache
         with:
-          path: build/android-mpv/arm64/prefix
-          key: libmpv-${{ runner.os }}-arm64-${{ hashFiles('scripts/android/build-mpv.sh', 'scripts/android/env.sh') }}
+          path: |
+            build/android-mpv/arm64/prefix
+            build/android-mpv/armeabi-v7a/prefix
+          key: libmpv-${{ runner.os }}-arm64-armeabi-v7a-${{ hashFiles('scripts/android/build-mpv.sh', 'scripts/android/env.sh') }}
           restore-keys: |
-            libmpv-${{ runner.os }}-arm64-
+            libmpv-${{ runner.os }}-arm64-armeabi-v7a-
 
       # libdovi（Dolby Vision RPU 解析）是 Rust：要 cbindgen 生成头文件，
       # 还要 Android 的 std。开发机上都装着，runner 上得自己补。
+      # target 跟 build-mpv.sh 各架构的 RUST_TRIPLE 走：arm64 → aarch64-linux-android，
+      # armeabi-v7a → armv7-linux-androideabi。
       - name: 准备 libdovi 的 Rust 工具
         if: steps.mpv-cache.outputs.cache-hit != 'true'
         run: |
-          rustup target add aarch64-linux-android
+          rustup target add aarch64-linux-android armv7-linux-androideabi
           cargo install cbindgen --locked
 
       - name: 编译 libmpv（缓存未命中时）
         if: steps.mpv-cache.outputs.cache-hit != 'true'
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
-          JOBS="$(nproc)" scripts/android/build-mpv.sh --arch arm64 --stage
+          ARCHES="arm64 armeabi-v7a" JOBS="$(nproc)" scripts/android/build-mpv.sh --stage
 
       - name: 还原产物到 jniLibs（缓存命中时）
         if: steps.mpv-cache.outputs.cache-hit == 'true'
         run: |
           mkdir -p apps/android/core/src/main/jniLibs/arm64-v8a \
+                   apps/android/core/src/main/jniLibs/armeabi-v7a \
                    apps/android/player-mpv/src/main/cpp/include/mpv
           cp build/android-mpv/arm64/prefix/lib/libmpv.so \
              apps/android/core/src/main/jniLibs/arm64-v8a/libmpv.so
+          cp build/android-mpv/armeabi-v7a/prefix/lib/libmpv.so \
+             apps/android/core/src/main/jniLibs/armeabi-v7a/libmpv.so
           cp build/android-mpv/arm64/prefix/include/mpv/*.h \
              apps/android/player-mpv/src/main/cpp/include/mpv/
 
@@ -166,7 +176,7 @@ jobs:
       # 不编它，APK 能装能起，但设置页永远「核心未加载」。
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi
 
       - name: 安装 cargo-ndk
         run: cargo install cargo-ndk --version 4.1.2 --locked
@@ -180,10 +190,10 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-
 
-      - name: 编译原生核心（arm64-v8a）
+      - name: 编译原生核心（arm64-v8a + armeabi-v7a）
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
-          ABIS=arm64-v8a PROFILE=release scripts/android/build-native.sh
+          ABIS="arm64-v8a armeabi-v7a" PROFILE=release scripts/android/build-native.sh
 
       - name: 编译手机 + TV 壳
         working-directory: apps/android
@@ -273,30 +283,35 @@ jobs:
       - uses: actions/cache@v4
         id: mpv-cache
         with:
-          path: build/android-mpv/arm64/prefix
-          key: libmpv-${{ runner.os }}-arm64-${{ hashFiles('scripts/android/build-mpv.sh', 'scripts/android/env.sh') }}
+          path: |
+            build/android-mpv/arm64/prefix
+            build/android-mpv/armeabi-v7a/prefix
+          key: libmpv-${{ runner.os }}-arm64-armeabi-v7a-${{ hashFiles('scripts/android/build-mpv.sh', 'scripts/android/env.sh') }}
           restore-keys: |
-            libmpv-${{ runner.os }}-arm64-
+            libmpv-${{ runner.os }}-arm64-armeabi-v7a-
 
       - name: 准备 libdovi 的 Rust 工具
         if: steps.mpv-cache.outputs.cache-hit != 'true'
         run: |
-          rustup target add aarch64-linux-android
+          rustup target add aarch64-linux-android armv7-linux-androideabi
           cargo install cbindgen --locked
 
       - name: 编译 libmpv（缓存未命中时）
         if: steps.mpv-cache.outputs.cache-hit != 'true'
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
-          JOBS="$(nproc)" scripts/android/build-mpv.sh --arch arm64 --stage
+          ARCHES="arm64 armeabi-v7a" JOBS="$(nproc)" scripts/android/build-mpv.sh --stage
 
       - name: 还原产物到 jniLibs（缓存命中时）
         if: steps.mpv-cache.outputs.cache-hit == 'true'
         run: |
           mkdir -p apps/android/core/src/main/jniLibs/arm64-v8a \
+                   apps/android/core/src/main/jniLibs/armeabi-v7a \
                    apps/android/player-mpv/src/main/cpp/include/mpv
           cp build/android-mpv/arm64/prefix/lib/libmpv.so \
              apps/android/core/src/main/jniLibs/arm64-v8a/libmpv.so
+          cp build/android-mpv/armeabi-v7a/prefix/lib/libmpv.so \
+             apps/android/core/src/main/jniLibs/armeabi-v7a/libmpv.so
           cp build/android-mpv/arm64/prefix/include/mpv/*.h \
              apps/android/player-mpv/src/main/cpp/include/mpv/
 
@@ -304,7 +319,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi
 
       - name: 安装 cargo-ndk
         run: cargo install cargo-ndk --version 4.1.2 --locked
@@ -318,10 +333,10 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-
 
-      - name: 编译原生核心（arm64-v8a）
+      - name: 编译原生核心（arm64-v8a + armeabi-v7a）
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
-          ABIS=arm64-v8a PROFILE=release scripts/android/build-native.sh
+          ABIS="arm64-v8a armeabi-v7a" PROFILE=release scripts/android/build-native.sh
 
       - name: 取标签里的版本
         id: version

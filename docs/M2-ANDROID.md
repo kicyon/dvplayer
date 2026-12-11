@@ -224,7 +224,9 @@ DV 必须排在 HDR10+ 之前：P7 的 SEI 会被 HDR10+ 探针误认成 ST2094-
 - harfbuzz 是 C++ 静态库，mpv 用 C 链接器，所以 `libc++_static.a` /
   `libc++abi.a` / `libunwind.a` 静态链进 `libmpv.so`，不额外带 `libc++_shared.so`。
 - strip 后 arm64 约 **28.0 MiB**（29,310,920 字节；含 libdovi / mbedTLS；
-  x86_64 只给模拟器，平时不编），`LOAD` 对齐 `0x4000`。
+  x86_64 只给模拟器，平时不编），`LOAD` 对齐 `0x4000`；armeabi-v7a 约
+  **24.8 MiB**（TV 老盒子，CI 一起编），32 位 ARM 永远 4KB 页，`LOAD` 下限只
+  要求 `0x1000`——check-apk.sh 按 ABI 分对齐下限（权威值是本脚本的 verify()）。
 - **包体裁剪**：试过 `--enable-small`（28.0 → 22.8 MiB），但 4K HEVC 软解 17.5
   秒掉了 314 帧（`-O3` 时 1 帧）。P5 必须软解，已回退；继续裁只能逐组件关
   decoder / demuxer，会牺牲格式覆盖，暂不做。
@@ -282,8 +284,9 @@ DV 探测」，断言 19 步全过。2026-11-26 x86_64 模拟器（`p5.mkv`）�
 RESULT PASS (19 步)
 ```
 
-CI 的 `apk` job 现在会装 Rust + `cargo-ndk 4.1.2`、编 `arm64-v8a` 核心，
-再打两个壳，`check-apk.sh` 会一并校验 `libdvplayer_media_jni.so` 的 16KB 对齐。
+CI 的 `apk` job 现在会装 Rust + `cargo-ndk 4.1.2`、编双架构核心，
+再打两个壳，`check-apk.sh` 会一并校验 `libdvplayer_media_jni.so` 的 ELF 对齐
+（16KB 校验只对 64 位，v7a 按 `0x1000` 下限）。
 
 ### 7.2 出画与播放控制（A4）
 
@@ -1301,6 +1304,138 @@ Android 的纯函数，`ImageDecodeTest` 3 条覆盖「取能覆盖显示宽度�
 变 `播放 06:09`，再进从 06:17 起（含缓冲）；片尾退出
 `上报停止 pos=6186 dur=6186`。单测 `:player` 35 条、`:ui-phone` 84 条 0 失败。
 
+#### 7.9.12 选集面板加长 + 每集观看记录（2026-12-11）
+
+Owner 反馈：「播放器里选集列表做长点太小了，选集都不方便。选集列表里的集
+没有播放记录显示，把媒体页面的记录同步一下」。
+
+- **面板加高**：竖屏底部抽屉高度上限 46% → **2/3 屏高**（横屏右侧竖面板
+  76% 不动）。音轨 / 字幕列表本来就短，面板跟着内容收，不受影响。
+- **横排卡片条改竖排列表**：选集面板从横排 `EpisodeStrip` 改成竖排
+  `EpisodeRecordList`（一行一集：96×54 剧照 + 集号 + 分集名 / 时长）。
+  ≤ 10 集用 Column + verticalScroll（面板跟内容收，短剧不撑出一大截空
+  玻璃）；集数多才用 LazyColumn（剧照位图按需组合，一百多集不会一次全
+  解出来）。打开时滚到当前集（上面留一行，和原横排卡片条同一约定）；
+  当前集白框高亮 + 「播放中」角标，沿用原卡片条约定。视频下方的竖屏选集条
+  （`PlayerPortraitDetails`）保持横排卡片不动，只改面板。手机面板本来就没有
+  季切换（`loadEpisodes` 只取一季），本次不新增导航。
+- **每集观看记录**：与「观看」页继续观看同源——核心 `records()`（跨源合并、
+  按最近播放倒序；itemId 带源前缀，和 `children()` 的条目 id 一一对应）。
+  记录挂在**实际播放的条目**上（剧集就是那一集的 id，`reportProgress` 报的
+  就是它），按 itemId 精确匹配；`parentId` / `seriesId` 是「从记录找回容器」
+  用的（详情页续播、桌面端 `Playlists`），不属于单集，不映射。映射是纯函数
+  `withEpisodeRecords`（`EpisodeRecords.kt`）。显示形态跟媒体页一致：剧照底部
+  3dp 细进度条（黑 40% 底、强调色填充），≤ 1% 不画（没开始）、≥ 98% 不画
+  （已看完，满格条误导；98% 与观看页「已看完」同阈值），已看完的在集号行
+  右侧标「已看完」。
+- **取数时机**：起播**不拉**——`records()` 是服务器请求（Emby
+  `/Items/Resume`、飞牛 `/play/list`），拉它会拖慢起播。起播就绪后在后台
+  先拉一份（`RealPlayback`），选集面板每次打开再刷一次（`PlayerScreen`
+  新增 `onEpisodePanelOpened` 回调，「打开即最新」）。失败 / 核心没就绪当
+  没有记录，不挡播放；换集时 `remember(playingItemId)` 归零随新 load 重拉。
+  Emby 的 records 只回最近 30 条（`/Items/Resume` 的 Limit），和继续观看页
+  同一口径——更早的集没有记录、不显示进度。
+- **实时**：当前集的进度条跟内核实时位置（records 每 10 秒才上报一次，面板
+  要显示「现在看到哪」）；其它集用快照，本次会话里不会变。没有引入新的观察
+  机制或持久化。
+- **TV 端**：一并做了。`TvEpisode.progress` + 抽屉卡细进度条 / 「已看完」
+  角标（阈值同手机）；记录随 `load()` 一起拉（TV 原有「选集和起播同一次
+  load 里拿」的约定），换集重跑 load 即重拉。TV 抽屉尺寸不动（148dp 卡
+  本来就够大）。
+- **边界**：不 commit、不推送；`PlaybackActivity` 只做加法（新记录拉取 +
+  透传参数），不碰 item 162 在改的标题拼装 / DV / 会话初始化路径，
+  `load()` / `loadEpisodes()` / `PlayerUiModelFactory` 未动；core 未动。
+
+**验证**（无满足条件的真机回归，按任务约定以代码级 + 单测为准）：
+
+- JVM 单测 `:ui-phone` `EpisodeRecordsTest` 9 条（itemId 精确匹配 / 秒→毫秒 /
+  父级记录不挂单集 / 同 id 取最近 / 空记录原样返回 / 预览数据无 id /
+  已看完 98% 阈值 / 1% 起画阈值 / 时长未知 / 负数位置），0 失败。
+- gradle 全量 `./gradlew testDebugUnitTest`：365 条，0 失败 0 错误，
+  2 跳过（`SmbLiveTest` / `NfsLiveTest`，要真实 SMB/NFS 服务器，预存在）。
+- `:app-phone` / `:app-tv` / `:ui-tv` / `:ui-phone` 编译通过（只有预存在警告）。
+
+**真机验证方案**（有设备 / 构建产物后执行）：
+
+1. `source scripts/android/env.sh && scripts/android/build-native.sh &&
+   scripts/android/build-mpv.sh --stage`（本工作区未构建 native / mpv 产物），
+   `./gradlew :app-phone:compileDebugKotlin`，装到手机
+   （QS4832022001677，API 28 ≥ minSdk 26）。
+2. 从「观看」页选一部**看过一半**的剧进播放页 → 底栏「选集」开面板：
+   - 面板高度约 2/3 屏、竖排列表、打开即停在当前集（上一行可见）；
+   - 看过的集：剧照底部细进度条；没看的集：无条；
+   - 点一集换片 → 再开面板：新一集的条在涨（当前集跟实时位置），
+     上一集的条停在退出位置（`reportStopped` 后 records 已更新）。
+3. 看完一集（拖到片尾再退）→ 重进 → 面板该集显示「已看完」、无进度条。
+4. 截图放 `/var/folders/yv/rzq878d168l8ysh97hdg0jn80000gn/T/opencode/`：
+   竖屏面板 / 横屏右侧面板 / 已看完集 / 无记录（电影）各一张。
+5. TV 盒子（192.168.0.217，Android 4.4.2 < minSdk 23，**装不上**）：
+   TV 改动只能等满足 minSdk 的 TV 设备或模拟器（`-Pdvplayer.debugAbi=x86_64`）。
+
+#### 7.9.13 详情页选中集：单击选中、双击播放，媒体信息跟随选中集（2026-12-11）
+
+Owner 原话（item 175）：「剧集详情页，点击改成选中，双击才播放（现在是点击就播放）」。
+一并解决详情页媒体信息与播放器不一致（调查报告
+`INVESTIGATION-android-detail-player-media-info.md`：详情页媒体信息只取一次、
+目标固定「续播集 ?: 第 1 集」，点选其它集播放后详情页停在旧集信息上）。
+
+- **单击 = 选中、双击 = 播放**：集卡点击不再直接起播——第一击立即选中
+  （强调色描边高亮 + 媒体信息切到该集），300ms 内再点同一集才起播
+  （`isEpisodeDoubleTap`，纯函数有单测）。选中不等双击超时，没有迟滞感；
+  点了别的集会重置点击记录，跨两集连点不会误判成双击；双击起播后清记录，
+  第三击不会再触发一次播放。
+- **选中集**：`selectedEpisodeId` 状态。初始 = 续播集（有则）否则本季第 1 集
+  （与原媒体信息目标同口径，但可切换）；切季后旧选中集不在集列表里自然失效。
+  媒体信息区块按选中集重取 `mediaInfo`：独立的
+  `LaunchedEffect(itemId, selectedEpisodeId)`，换 key 取消旧协程 + 回包后再确认
+  一次选中没变，快速连选多集时旧回包不会盖掉新选中。成本：核心 hub 对
+  mediaInfo 有 30 分钟缓存，来回切已看过的集不打服务器；重选同一集状态不变、
+  不触发重取（天然去重），没有另加防抖。
+- **播放按钮跟随选中集**：`playTarget` 首选选中集；按钮文案「播放 第 N 集
+  01:53」的集号与位置取选中集（没记录就从头发、不显示时间）；选集分段
+  高亮也跟随选中集（没解析出来再退续播集）。
+- **时长口径**：标题 meta 行与兜底卡「时长」改用选中集的 `runtimeSeconds`
+  （children 里就有），缺了再退系列级 `d.runtimeSeconds`——短剧的 TMDB 系列
+  片长 45 分钟、每集实际 24 分钟，显示系列级值会和播放器对不上。
+- **播放后刷新跟随「刚播的那集」**：`PlaybackEvents` 新增 `lastPlayedItemId`，
+  `notifyPlaybackClosed(itemId)` 先落条目 id 再 +1 revision；`PlaybackHolder`
+  记下当前会话的 `source.itemId`、退出时带上。详情页播放结束刷新后选中集
+  优先取「刚播的那集」——续播集挑选会跳过 ≥99.5% 的集、回落到更旧的集，
+  媒体信息若跟着它挑会再次和播放器不一致（调查报告场景 A 的残留）。
+- **音轨 / 字幕偏好跟随选中集**：轨道选择弹窗与选中态都基于选中集的轨道表；
+  选中变化重取 mediaInfo 后按那一集的轨道表重新对齐选择态——存过的下标越界
+  （各集轨道布局不同）时，字幕退回「没选过」按默认规则重挑、音轨退回
+  「不指定」交给播放器，都不写回 TrackPrefs（用户不是对这一集做的选择，
+  其它集还要生效）。起播时播放器把下标套在实际播放（= 选中）那一集的
+  轨道表上，口径一致。
+- **边界**：只做 Android 手机端；TV 详情页没有媒体信息区块，不涉及。播放器
+  取数始终是当前播放条目（`PlaybackActivity.load`），口径正确，未动；core 未动。
+  报告 §4.4（兜底卡口径标注）/ §4.5（字段格式对齐）本轮未做：标注文案需三端
+  对齐且兜底路径还覆盖「老版本服务器」、无法精确标注；字段格式对齐属体验
+  打磨，详情页没有内核、与播放器本就不宜完全一致。
+
+**验证**：
+
+- 单测：`:ui-phone` `DetailSelectionTest` 13 条（选中集解析 9 + 双击判定 4）、
+  `:data` `PlaybackEventsTest` 2 条（条目 id 透传 / 拿不到时清空）；gradle 全量
+  `./gradlew testDebugUnitTest`：418 条，0 失败 0 错误，2 跳过
+  （`SmbLiveTest` / `NfsLiveTest`，要真实服务器，预存在）。
+- 真机验证（手机 5502，debug 包 `adb install -r` 覆盖安装，验证前备份
+  `/data/data`、验证后恢复）：
+  - 单击某集：高亮描边移到该集、「第 N 集」小字变强调色，**不起播**；
+    媒体信息按该集重取（码率 940 → 746 kbps），播放按钮文案实时跟
+    「播放 第 N 集」。验证中还抓出一处响应性 bug：按钮集号原先只在加载
+    effect 里赋值，单击换集不重算——已改为按 `selectedEpisodeId` + 播放
+    记录表实时派生。
+  - 双击同一集：`PlaybackActivity` 起播（SurfaceView 24fps 正常出帧）。
+  - 播放中退出回详情页：选中集跟随「刚播的那集」，按钮
+    「播放 第 2 集 00:21」（新进度记录的位置），选集行自动定位到该集，
+    meta 时长用该集 `runtimeSeconds`。
+  - 局限：手边源的剧集都是单音轨 / 单字幕，轨道偏好跟随选中集的逻辑
+    真机覆盖不到（越界退回的规则见上文，代码评审过）；「继续观看」里
+    单集入口点进详情是空标题、无选集——源不给单集的 parentId / 标题，
+    基线代码同路径，预存在，与本次改动无关。
+
 ### 7.10 工程化（单测 / CI / 凭据 / 控制器）
 
 **单测**（纯 JVM，不依赖设备与 native）：
@@ -1333,10 +1468,11 @@ smoke + 取色通道断言）原为 androidTest，需要设备、进不了 CI；
 | job | 内容 |
 | --- | --- |
 | `unit-test` | JDK 17 + SDK 36，跑上面四个模块的单测 |
-| `apk` | 装 NDK r28 + Rust + `cargo-ndk`、还原/编译 libmpv、编 `arm64-v8a` 核心、编 `:app-phone` + `:app-tv`、`check-apk.sh` 校验 APK（打标签时跳过） |
+| `apk` | 装 NDK r28 + Rust + `cargo-ndk`、还原/编译 libmpv（arm64 + armeabi-v7a 两架构）、编双架构核心、编 `:app-phone` + `:app-tv`、`check-apk.sh` 校验 APK（打标签时跳过） |
 | `release` | 只在 `android-phone-v*` / `android-tv-v*` 上跑：签名后出对应端的发版 APK，附到同名 Release |
 
-libmpv 缓存在 `build/android-mpv/arm64/prefix`，key 是
+libmpv 缓存同时盖两个架构的 prefix：`build/android-mpv/arm64/prefix` 和
+`build/android-mpv/armeabi-v7a/prefix`（一个 cache 条目盖两架构），key 是
 `build-mpv.sh` + `env.sh` 的哈希——改脚本才重编，日常 PR 直接命中。
 `build-mpv.sh` 的 NDK prebuilt 目录与 CPU 数已改为按宿主探测
 （darwin / linux、`sysctl` / `nproc`），否则 Linux runner 找不到 clang。
@@ -1351,7 +1487,7 @@ TV 界面还没做完，可以一直停在自己的 0.1.x。
 | 标签 | `android-phone-v0.1.1` / `android-tv-v0.1.0` 各发各的；标签上只跑 `release`，不出 debug 包 |
 | 覆盖 | 标签里的版本用 `-Pdvplayer.<app>.versionName` / `.versionCode` 覆盖进对应模块的 APK，打完用 `aapt2 dump badging` 核对 |
 | 签名 | 两端共用一套密钥；Secrets：`DVPLAYER_ANDROID_KEYSTORE_BASE64` / `_STORE_PASSWORD` / `_KEY_ALIAS` / `_KEY_PASSWORD`，用 `scripts/android/make-keystore.sh` 生成。缺密钥时 job 直接失败——debug 签名每次不同，用户没法覆盖安装 |
-| 产物 | 按 ABI 拆成 `DVPlayer-Phone-<版本>-<abi>.apk` / `DVPlayer-TV-<版本>-<abi>.apk`（CI 的 `splits.abi`，默认只出 arm64；真拆不出 ABI 时标 `universal`），各自附到同名 Release（手机端正式版、TV 在界面做完前 prerelease，都不抢 latest），正文在 `.github/release-notes-android-{phone,tv}.md` |
+| 产物 | 按 ABI 拆成 `DVPlayer-Phone-<版本>-<abi>.apk` / `DVPlayer-TV-<版本>-<abi>.apk`（CI 的 `splits.abi`：手机只出 arm64，TV 出 arm64 + armeabi-v7a；真拆不出 ABI 时标 `universal`），各自附到同名 Release（手机端正式版、TV 在界面做完前 prerelease，都不抢 latest），正文在 `.github/release-notes-android-{phone,tv}.md` |
 
 本机出签名包：设好那四个 `DVPLAYER_ANDROID_*` 变量后
 `./gradlew :app-phone:assembleRelease`（TV 换成 `:app-tv`）；不设就退回 debug
@@ -1818,7 +1954,8 @@ TV 包 0.1.0。片源「决斗：复仇」（星球大战：幻境 S03E01，hevc
 - **ABI 矩阵**：发版 = arm64 + **armeabi-v7a**（32 位 ARM 老盒子；splits 只给
   app-tv 加 v7a，手机端暂不加）；x86_64 只作模拟器调试（`-Pdvplayer.debugAbi=x86_64`）。
   v7a 的 FFmpeg cpu 钉 cortex-a9（armeabi-v7a 基线带 NEON）；32 位 ARM 只有
-  4KB 页，v7a 不参与 16KB 校验（16KB 页只出现在 64 位 API 35+）。
+  4KB 页，`check-apk.sh` 对 v7a 只要求 `LOAD` 下限 `0x1000`（64 位要 `0x4000`；
+  16KB 页只出现在 64 位 API 35+）。
 - **验证环境**：TV 模拟器，镜像 ABI 必须和包 ABI 对上——日常用
   `system-images;android-36;android-tv;x86_64`（全库唯一 x86_64 TV 镜像，x86_64
   主机可硬件加速）。x86（32 位）TV 镜像和我们的任何包 ABI 都不匹配，弃用。

@@ -3,6 +3,7 @@ package com.dvplayer.player.mpv
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import com.dvplayer.player.CacheBudget
 import com.dvplayer.player.ChapterInfo
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.PlaybackState
@@ -53,6 +54,9 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
          * 默认值就是 `sans-serif`；为空时跳过会让播放中切回默认字体不生效。
          */
         const val DefaultSubFontFamily = "sans-serif"
+
+        /** 缓存预算运行时精化的等待上限：直播流没有 duration，30 秒后放弃。 */
+        const val CacheRefineTimeoutMs = 30_000L
     }
 
     private var handle: Long = MpvNative.create(verbose)
@@ -72,6 +76,28 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
     /** 连续几次轮询都看到 idle-active=yes：一次可能是 loadfile 还没生效。 */
     @Volatile
     private var idlePolls = 0
+
+    // —— 缓存预算（item 164，见 setCacheBudget / maybeRefineCacheBudget）——
+
+    /** 「播放缓冲」MB 硬上限；0 = 没调过 setCacheBudget。 */
+    @Volatile
+    private var cacheCapMb = 0
+
+    /** 「缓存时长」档位（分钟）；≤ 0 = 无限制。 */
+    @Volatile
+    private var cacheWindowMinutes = 0
+
+    /** setCacheBudget 是否调用过；没调用就不做运行时精化。 */
+    @Volatile
+    private var cacheBudgetConfigured = false
+
+    /** 本次 load 的预算是否已精化过（每个文件一次）。 */
+    @Volatile
+    private var cacheBudgetRefined = true
+
+    /** 当前生效的预算字节数（精化比较用）。 */
+    @Volatile
+    private var appliedBudgetBytes = 0L
 
     @Volatile
     private var listener: PlayerEngine.Listener? = null
@@ -208,6 +234,40 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         setHdrPassthrough(canPassthrough)
     }
 
+    /**
+     * 起播前的 HDR 输出预判（手机默认 SDR 前置）。
+     *
+     * [maybeDecideHdrOutput] 只能起播后判——片源的 gamma 要文件打开才就绪，而
+     * native 在 gamma 就绪的那一刻就切 PQ 直出（mpv_gl.cpp 的 update_colorspace）。
+     * 手机屏峰值不足 1000 nit 时首帧可能先落到 PQ surface 上、判定跟过来才切回
+     * SDR：起步窗口里暗部死黑、发青蓝。这里趁起播前屏幕峰值已知先定下来：
+     * 不够（或未知）就 [setHdrPassthrough]（false），首帧即 tone-map。
+     * SDR 片不受影响：tone-mapping 属性对 SDR 输入是空转，update_colorspace
+     * 本来就恒给 SDR 片 sRGB surface。
+     *
+     * 峰值够的设备（电视）这里什么都不做：保持默认直出，起播后由
+     * [maybeDecideHdrOutput] 按片源确认——它退化成确认逻辑，判定口径不变。
+     *
+     * 属性时序：[MpvNative.create] 已同步完成 mpv_initialize（handle 在构造器里
+     * 就建好），本调用是 initialize 之后的 JNI，不是 create 之前的 option 写入。
+     * 即使 gpu-next 的属性要等 render context 建好才认，native 的 hdr_passthrough
+     * 原子标志此刻也已置位——片源参数就绪时 update_colorspace 读它，恒按 SDR
+     * 走（hint=no + sRGB surface），首帧不会再上 PQ surface。本地 DV 的起播前
+     * 前置（setDolbyVisionProfile → setHdrPassthrough(false)）走的就是同一条时序。
+     */
+    fun preDecideHdrOutput() {
+        if (hdrDecisionOverride) return
+        val peak = displayHdrPeakNits
+        val known = peak > 0f
+        if (known && peak >= HdrCapablePeakNits) return
+        setHdrPassthrough(false)
+        Log.i(
+            TAG,
+            "屏幕峰值" + (if (known) "$peak nit" else "未知") +
+                " < ${HdrCapablePeakNits.toInt()} nit：SDR 前置（首帧即 tone-map，无直出窗口）",
+        )
+    }
+
     /** GL 就绪前的调用会被 native 侧暂存，等 render context 建好再真正加载。 */
     /** 起播前就知道的 DV profile（本地文件的 `dvcC` / `dvvC`）。 */
     private var dvProfile: Int? = null
@@ -295,16 +355,74 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
     }
 
     /**
-     * demuxer 缓存大小（MB），对应设置里的「播放缓冲」，和桌面端同一套参数。
+     * demuxer 缓存预算（item 164）。
      *
-     * `cache` 让网络流走 packet cache，`demuxer-max-bytes` 是预读上限；
-     * 回看缓存给一半，拖动进度条回退时不用重新下载。必须在 [load] 之前设。
+     * 旧版只有一个「播放缓冲」MB：几百兆的小片会被一次性整文件拉进缓存。
+     * 现在预算 = min(MB 硬上限, 估算码率 × 「缓存时长」分钟数)，由
+     * [CacheBudget] 统一计算（mpv / Media3 共用同一份）。
+     *
+     * `cache` 让网络流走 packet cache；`demuxer-max-bytes` 是预读上限；
+     * 回看缓存保持 `max(64MB, 预算/2)` 的现有比例语义。必须在 [load] 之前设。
+     *
+     * @param capMb 「播放缓冲」设置（128–8192MB 硬上限）
+     * @param windowMinutes 「缓存时长」档位（分钟）；≤ 0 = 无限制（仅 MB 上限，旧行为）
+     * @param estimatedBitRateBps 起播前的码率估算（bit/s）；null = 用保守默认码率
+     */
+    fun setCacheBudget(capMb: Int, windowMinutes: Int, estimatedBitRateBps: Long?) {
+        cacheCapMb = capMb.coerceIn(128, 8192)
+        cacheWindowMinutes = windowMinutes
+        appliedBudgetBytes = CacheBudget.budgetBytes(cacheCapMb, windowMinutes, estimatedBitRateBps)
+        applyCacheBudget(appliedBudgetBytes)
+        // 起播后拿 file-size / duration 的真实码率再精化一次（见 maybeRefineCacheBudget）。
+        cacheBudgetConfigured = true
+        cacheBudgetRefined = windowMinutes <= 0
+    }
+
+    /**
+     * 兼容入口：无限制档（仅 MB 硬上限），等价于旧的「播放缓冲」行为。
+     * 手机端播放路径走 [setCacheBudget]；TV 骨架仍用这个。
      */
     fun setCacheSizeMb(mb: Int) {
-        val size = mb.coerceIn(128, 8192)
+        setCacheBudget(mb, 0, null)
+    }
+
+    private fun applyCacheBudget(bytes: Long) {
         setProperty("cache", "yes")
-        setProperty("demuxer-max-bytes", "${size}MiB")
-        setProperty("demuxer-max-back-bytes", "${maxOf(64, size / 2)}MiB")
+        setProperty("demuxer-max-bytes", bytes.toString())
+        setProperty("demuxer-max-back-bytes", CacheBudget.backBytes(bytes).toString())
+    }
+
+    /**
+     * 运行时预算精化：起播后 mpv 报出 `file-size` / `duration`，真实码率 =
+     * file-size × 8 / duration，比元数据估算更准——也覆盖起播前时长未知、
+     * 只能按默认码率给预算的情况（本地源首播常见）。`demuxer-max-bytes`
+     * 可以运行时改（mpv 0.42 实测：改后立即约束预读，已缓存的包播放消费后释放）。
+     *
+     * 每个文件只做一次；直播流没有 duration，[CacheRefineTimeoutMs] 后放弃。
+     */
+    private fun maybeRefineCacheBudget() {
+        if (!cacheBudgetConfigured || cacheBudgetRefined) return
+        if (SystemClock.elapsedRealtime() - loadAtMs > CacheRefineTimeoutMs) {
+            cacheBudgetRefined = true
+            return
+        }
+        val durationS = propSeconds("duration")
+        if (durationS <= 0) return
+        val fileSize = getProperty("file-size")?.trim()?.toLongOrNull() ?: return
+        if (fileSize <= 0) return
+        val actualBps = (fileSize * 8 / durationS).toLong()
+        val refined = CacheBudget.budgetBytes(cacheCapMb, cacheWindowMinutes, actualBps)
+        cacheBudgetRefined = true
+        if (refined != appliedBudgetBytes) {
+            Log.i(
+                TAG,
+                "缓存预算精化：码率 ${actualBps / 1000}kbps（size=${fileSize / (1024 * 1024)}MB" +
+                    " duration=${durationS}s）预算 ${appliedBudgetBytes / (1024 * 1024)}MB" +
+                    " -> ${refined / (1024 * 1024)}MB",
+            )
+            appliedBudgetBytes = refined
+            applyCacheBudget(refined)
+        }
     }
 
     override fun load(url: String) {
@@ -327,6 +445,9 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         loadStarted = false
         errorReported = false
         idlePolls = 0
+        // 缓存预算精化状态复位：新文件要重新按 file-size / duration 算一次
+        // （无限制档 / 没配预算时直接置真，跳过精化）。
+        cacheBudgetRefined = cacheWindowMinutes <= 0
         MpvNative.play(handle, url)
         startFrameRateProbe()
     }
@@ -379,7 +500,14 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
             return
         }
         dvChecked = true
-        applyDolbyVisionRendering(profile)
+        // 补判路径也必须置 native 的 is_dolby_vision 标志：setDolbyVisionProfile
+        // 先告诉 native 是不是 DV、再切 SDR 呈现，和起播前路径
+        // （PlaybackSession.init → setDolbyVisionProfile）同一套。以前这里只调
+        // applyDolbyVisionRendering，native 的 BL-only 补偿（contrast / saturation /
+        // gamma，见 mpv_gl.cpp 的 setHdrPassthrough）对网络 DV 永远不生效，整片偏灰。
+        // 顺带把 dvProfile 置上：maybeDecideHdrOutput 见到非 null 就不会在峰值
+        // ≥ 1000 nit 的设备上把 DV 翻回直出。
+        setDolbyVisionProfile(profile)
         if (profile != 5 || getProperty("hwdec") == "no") {
             Log.i(
                 TAG,
@@ -625,6 +753,8 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
                 listener?.onPlayerEvent(PlayerEvent.Tracks(tracks))
             }
             checkStartup(state, tracks)
+            // 缓存预算运行时精化（item 164）：起播后按 file-size / duration 的真实码率再算一次。
+            maybeRefineCacheBudget()
             // 网络源的 DV profile 只有打开文件后才报得出来（本地文件起播前已探）。
             // 这段以前漏了调用：P5 的软解兜底和 DV 的 SDR 呈现对网络源都没生效。
             checkDolbyVisionProfile()

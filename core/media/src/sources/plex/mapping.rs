@@ -228,6 +228,7 @@ impl MediaSource for PlexSource {
             resolution: None,
             color_range: None,
             dolby_vision: false,
+            dv_profile: None,
             video_codec: played.video_codec,
             audio_codec: played.audio_codec,
             audio_streams: Vec::new(),

@@ -65,15 +65,33 @@
   媒体信息（视频、每条音轨、每条字幕各一张卡，横向排开）、
   文件信息（放在媒体信息之后；电影 / 单集显示文件大小、添加日期和完整文件路径，
   剧集 / 季的「位置」是目录，大小 / 日期不显示；路径可选中复制）
+- 集卡交互（item 177，Owner 定稿）：**单击 = 选中**（强调色描边、集号变色；
+  媒体信息 / 顶部时长口径 / 音轨字幕偏好都跟着选中集走），**双击 = 播放该集**，
+  单击不再起播。第一次点击立即生效，不等双击窗口；已选中的集在 0.45s
+  （`doubleClickWindow`，略宽于系统双击间隔）内再点一次才起播，三连击只播一次。
+  顶部「播放」按钮不变：仍播续播集（`playTargetId`，「继续观看」语义），
+  选中只驱动展示与轨道偏好。自检：`DVPLAYER_SELECT_EP=<集>` 走单击同一条路
+  选中、`DVPLAYER_DOUBLE_TAP_EP=<集>` 模拟双击起播、
+  `DVPLAYER_SELECT_SEQ=<集,集,集>` 间隔 150ms 连选验竞态。
+- 时长口径跟选中集：顶部 meta 行时长取 `children` 里每集自带的
+  `runtimeSeconds`（和播放器同一口径，消掉「飞牛短剧 TMDB 45 分钟、实际
+  24 分钟」这类分叉）；选中集没给再退回系列级。
+- 选中集重取与竞态防护：选中集的轨道清单走 `Core.mediaInfo`（只取 info，
+  hub 缓存 30 分钟），`target != infoEpisodeId` 去重——选集没真变不重取；
+  `loadSelectedMediaInfo` 用世代号 + 选中 id 双闸门，快速连选多集时旧响应
+  晚到直接丢掉，不会用旧集的轨道表盖掉新选中集。
 - 详情页一次取全：`Core.mediaBundle` 一次拿媒体信息 + 播放源（核心
   `dv_hub_media_bundle`），飞牛共用 `/play/info` + `/stream`；轨道清单在核心
   缓存 30 分钟，重进详情只取续播点。
 - 播放窗关闭后详情页重取：`PlayerWindowController.windowWillClose` 在停止 / 回写
-  进度后发 `.dvPlayerPlaybackClosed`，`DetailPage` 收到后清掉 `DetailCache` 并重新
-  `load()`。这样「续播 / 继续观看」不会停在播放前那一集，与 Windows 的
+  进度后发 `.dvPlayerPlaybackClosed`（`object` 带刚播那集的 id），`DetailPage`
+  收到后清掉 `DetailCache`、把选中集落到刚播的那集（在集列表里的话）再重新
+  `load()`。这样「续播 / 继续观看」不会停在播放前那一集，选中集 / 媒体信息
+  也不会落回更旧的集（续播挑选会跳过 ≥99.5% 的集），与 Windows 的
   `RefreshAfterPlaybackAsync` 对齐。自检：`DVPLAYER_DETAIL_PLAY=<秒>` 会等详情
-  就绪、点一次播放、到时关窗，日志应出现 `[Detail] play shot start` / `closing`，
-  随后一条 `[Detail] … resume=…` 是新值。
+  + 集列表就绪、点一次播放、到时关窗，日志应出现 `[Detail] play shot start` /
+  `closing`、`[Detail] 播放关闭 跟随选中=… played=…`，随后一条
+  `[Detail] … resume=…` 是新值。
 - 切换详情时，旧的季 / 集 / 续播状态先清空再加载，避免嵌套详情或换条目的一瞬间
   `playTargetId` 指向上一部片的集。
 - 海报按显示尺寸取：`PosterStore.image(path:width:)` 把 2 倍显示宽度传给
@@ -250,7 +268,8 @@ core.playSource() ──► PlaySource(url, headers, position, duration, 轨道)
   打开阶段不能这么干。
 - 详情页带续播（某一集进度 1%–99.5%）时：「播放」按钮写成 `播放 第 20 集 01:47`，
   那一集的卡片用强调色描边、集号变色（进度条向里缩 4pt 并改成白色，免得和描边
-  连成一条），看完的集（≥99.5%）不画进度条，进页面后选集行自动滚到它（`resumeEpisode`
+  连成一条）——描边即「选中集」的高亮，初值落在续播集，单击选集会把它移走
+  （见 2.2）；看完的集（≥99.5%）不画进度条，进页面后选集行自动滚到它（`resumeEpisode`
   + `jumpEpisodeID`，只做一次：之后用户自己滚到别处不会被补页拽回来）。续播集
   落在后面的分页时，集数变多（`onChange(of: episodes.count)`）再试一次，补到那页
   才定位。回归：`DVPLAYER_DETAIL=<剧集 id> DVPLAYER_SHOT=…`，日志有

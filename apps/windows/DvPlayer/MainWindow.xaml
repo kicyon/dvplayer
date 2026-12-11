@@ -42,19 +42,10 @@
            Background="Transparent"
            Navigated="OnContentNavigated" />
 
-    <!-- 顶栏渐变（沉浸式第一层，对齐 macOS TopBar 的 scrimTop 渐变）：
-         顶栏始终浮在内容上、不做实底（docs §3），只靠这条自上而下的渐变
-         压暗——首页 Hero 铺到窗口顶后，源胶囊 / 搜索框压在图上靠它读得清。
-         高度 76 = 顶栏 52 + 24 收尾，同 macOS；首页往下滚后页面内再淡入
-         更浓的第二层（LibrariesPage 的 TopBarScrim / TopBarScrimStrong）。 -->
-    <Border x:Name="TopBarScrim" Height="76" VerticalAlignment="Top"
-            IsHitTestVisible="False" Panel.ZIndex="19"
-            Background="{DynamicResource TopBarScrimBrush}" />
-
     <!-- 顶栏 52 浮层：源胶囊 + 刷新，右对齐全局搜索。
          右边距 150 躲开右上角自绘的窗口按钮。左缘跟正文对齐（代码调）。
          首页时正文（Hero）铺到窗口顶，这条浮层压在 Hero 上，
-         底下垫 TopBarScrim 渐变。 -->
+         底下不垫任何压暗层（§3 顶栏契约，可读性靠各控件玻璃底）。 -->
     <Grid x:Name="TopBar" Height="52" VerticalAlignment="Top"
           Margin="72,0,150,0" Panel.ZIndex="20">
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">

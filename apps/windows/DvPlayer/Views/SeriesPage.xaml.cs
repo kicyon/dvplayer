@@ -71,12 +71,21 @@ public partial class SeriesPage : Page
     /// <summary>补页和「跳段」共用：同一时间只拉一页，别两边各拉一遍。</summary>
     private readonly SemaphoreSlim _fillGate = new(1, 1);
 
+    /// <summary>
+    /// 当前选中的集：媒体信息 / 轨道偏好 / 播放按钮的目标，也是双击起播的目标。
+    /// 初始 = 续播集，没有则第 1 集；单击集卡切换它（<see cref="SelectEpisode"/>），
+    /// 双击才播放（<see cref="OnEpisodeClick"/>）。
+    /// </summary>
     private string? _playTargetId;
     /// <summary>续播集在全剧列表里的序号（滚动 / 区间用）。</summary>
     private int _resumeNumber;
     /// <summary>续播集在本季里的集号（标题 / 播放按钮 / 跨源匹配用）。</summary>
     private int _resumeEpisode;
     private int _resumeSeason;
+    /// <summary>续播集的条目 id：跨源进度按它合并；选中集不是它时不套用。</summary>
+    private string? _resumeTargetId;
+    /// <summary>用户已单击选中过某一集：后台补页 / 续播挑选不再抢选中。</summary>
+    private bool _episodePicked;
 
     /// <summary>进详情后已经自动滚到续播集：只做一次。</summary>
     private bool _didAutoScrollResume;
@@ -242,6 +251,110 @@ public partial class SeriesPage : Page
 
         ScrollEpisodeRowTo(tile.Number);
         return true;
+    }
+
+    /// <summary>
+    /// 截图巡检用：对集卡发一次 MouseLeftButtonUp（和真实鼠标走同一条点击路由，
+    /// 单击 = 选中）。集还没铺出来时返回 false，调用方可以重试。
+    /// 双击起播见 <see cref="DoubleClickEpisodeForShotAsync"/>（ClickCount 只读，
+    /// 模拟不了双击的第二下 down，播放段直接走双击分支调的同一个 PlayAndWaitAsync）。
+    /// </summary>
+    public bool ClickEpisodeForShot(int season, int episode)
+    {
+        var tile = _episodeTiles.FirstOrDefault(t =>
+            t.SeasonNumber == season && t.EpisodeNumber == episode);
+        if (tile is null)
+        {
+            return false;
+        }
+
+        ScrollEpisodeRowTo(tile.Number);
+        EpisodeList.UpdateLayout();
+
+        if (FindEpisodeCard(tile) is not { } card)
+        {
+            Trace.Write($"shot episode click failed: card not found S{season}E{episode:00}");
+            return false;
+        }
+
+        card.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount,
+            MouseButton.Left)
+        {
+            RoutedEvent = UIElement.MouseLeftButtonUpEvent,
+        });
+        Trace.Write($"shot episode click S{season}E{episode:00}");
+        return true;
+    }
+
+    /// <summary>
+    /// 截图巡检用：模拟双击某一集——先发单击（选中），再走和双击同一个
+    /// <see cref="PlayAndWaitAsync"/> 起播，播几秒自动关窗，等页面刷新完才返回。
+    /// 用来验证「双击起播」和「播完回详情，选中跟刚播的那集」。
+    /// </summary>
+    public async Task<bool> DoubleClickEpisodeForShotAsync(
+        int season, int episode, double closeAfterSeconds)
+    {
+        var tile = _episodeTiles.FirstOrDefault(t =>
+            t.SeasonNumber == season && t.EpisodeNumber == episode);
+        if (tile is null)
+        {
+            return false;
+        }
+
+        ScrollEpisodeRowTo(tile.Number);
+        EpisodeList.UpdateLayout();
+        await Task.Delay(300);
+
+        // 双击的第一下：选中。
+        if (!ClickEpisodeForShot(season, episode))
+        {
+            return false;
+        }
+
+        await Task.Delay(200);
+
+        // 双击的第二下：起播（和真实双击同一条 PlayAndWaitAsync，含截图自动关窗）。
+        Trace.Write($"shot episode double play S{season}E{episode:00}");
+        await PlayAndWaitAsync(tile.Id, null, closeAfterSeconds).ConfigureAwait(true);
+        return true;
+    }
+
+    /// <summary>按 id 找到集卡模板的根节点（挂点击处理的那一层）。</summary>
+    private FrameworkElement? FindEpisodeCard(EpisodeTile tile)
+    {
+        var index = _episodeTiles.IndexOf(tile);
+        if (index < 0)
+        {
+            return null;
+        }
+
+        EpisodeList.UpdateLayout();
+        if (EpisodeList.ItemContainerGenerator.ContainerFromIndex(index)
+                is not DependencyObject container)
+        {
+            return null;
+        }
+
+        return FindTaggedDescendant(container, tile.Id);
+    }
+
+    private static FrameworkElement? FindTaggedDescendant(DependencyObject root, string id)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is FrameworkElement element && Equals(element.Tag, id))
+            {
+                return element;
+            }
+
+            if (FindTaggedDescendant(child, id) is { } found)
+            {
+                return found;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>截图巡检用：取第 N 个有 id 的演职人员（默认第一个）。</summary>
@@ -787,14 +900,19 @@ public partial class SeriesPage : Page
 
         // 换季 / 重渲染：自动定位重新来一次。
         _didAutoScrollResume = false;
-        MarkActiveEpisode(resume);
 
         if (_episodeTiles.Count > 0)
         {
-            _playTargetId = resume?.Id ?? _episodeTiles[0].Id;
+            // 初始选中：续播集优先，没有就第 1 集；选中的集高亮，
+            // 媒体信息 / 播放按钮 / 轨道偏好都跟着它走。
+            _episodePicked = false;
+            var selected = resume ?? _episodeTiles[0];
+            _playTargetId = selected.Id;
+            MarkActiveEpisode(selected);
             _resumeNumber = resume?.Number ?? 0;
             _resumeEpisode = resume?.EpisodeNumber ?? 0;
             _resumeSeason = resume?.SeasonNumber ?? 0;
+            _resumeTargetId = resume?.Id;
 
             if (_crossSeason)
             {
@@ -823,6 +941,8 @@ public partial class SeriesPage : Page
             }
             StatusText.Text = string.Empty;
             UpdatePlayButton();
+            // 时长口径跟选中集：集列表到了就按选中集自己的片长刷 meta 行。
+            UpdateMetaLine();
             AutoScrollToResume();
         }
         else
@@ -833,6 +953,7 @@ public partial class SeriesPage : Page
             _resumeNumber = 0;
             _resumeEpisode = 0;
             _resumeSeason = 0;
+            _resumeTargetId = null;
             _activeSeason = 0;
             _activeEpisode = 0;
             _rangePicked = false;
@@ -1008,9 +1129,11 @@ public partial class SeriesPage : Page
             resume = _episodeTiles.FirstOrDefault(t => t.Progress is > 0.01 and < 0.995);
         }
 
-        if (resume is not null)
+        // 用户已经单击选中过某一集时，晚到的续播集不再抢选中。
+        if (resume is not null && !_episodePicked)
         {
             _playTargetId = resume.Id;
+            _resumeTargetId = resume.Id;
             _resumeNumber = resume.Number;
             _resumeEpisode = resume.EpisodeNumber;
             _resumeSeason = resume.SeasonNumber;
@@ -1137,12 +1260,12 @@ public partial class SeriesPage : Page
         }
     }
 
-    /// <summary>把「看到一半」的那一集标成 active（其余取消），集卡描边跟着变。</summary>
-    private void MarkActiveEpisode(EpisodeTile? resume)
+    /// <summary>把选中的那一集标成 active（其余取消），集卡描边跟着选中走。</summary>
+    private void MarkActiveEpisode(EpisodeTile? selected)
     {
         foreach (var tile in _episodeTiles)
         {
-            tile.IsActive = resume is not null && ReferenceEquals(tile, resume);
+            tile.IsActive = selected is not null && ReferenceEquals(tile, selected);
         }
     }
 
@@ -1258,8 +1381,7 @@ public partial class SeriesPage : Page
             RatingText.Visibility = Visibility.Collapsed;
         }
 
-        MetaText.Text = BuildMeta();
-        MetaText.Visibility = string.IsNullOrEmpty(MetaText.Text) ? Visibility.Collapsed : Visibility.Visible;
+        UpdateMetaLine();
 
         if (!string.IsNullOrWhiteSpace(_detail?.Overview))
         {
@@ -1325,13 +1447,32 @@ public partial class SeriesPage : Page
         SetHeroInk(true);
     }
 
+    /// <summary>标题下的 meta 行重画；时长跟着选中集走，切集后要重写。</summary>
+    private void UpdateMetaLine()
+    {
+        MetaText.Text = BuildMeta();
+        MetaText.Visibility = string.IsNullOrEmpty(MetaText.Text)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+    }
+
     private string BuildMeta()
     {
         var parts = new List<string>();
 
-        if (_detail?.RuntimeSeconds is { } seconds && seconds > 0)
+        // 剧集用选中集自己的片长（children 里每集都带），电影用详情片长。
+        // 系列级时长和单集时长可能差很多（短剧、特辑），口径和播放器统一。
+        long? seconds = _detail?.RuntimeSeconds;
+        if (_episodeTiles.Count > 0 && _playTargetId is { } selectedId &&
+            _episodeTiles.FirstOrDefault(t => t.Id == selectedId)
+                is { RuntimeSeconds: > 0 } selected)
         {
-            parts.Add(FormatRuntime(seconds));
+            seconds = selected.RuntimeSeconds;
+        }
+
+        if (seconds is > 0)
+        {
+            parts.Add(FormatRuntime(seconds.Value));
         }
 
         if (_detail?.ReleaseDate is { Length: >= 4 } date)
@@ -1456,9 +1597,11 @@ public partial class SeriesPage : Page
         }
 
         var own = (double)ownSeconds / duration;
+        // 跨源进度是按续播集找的；选中集不是续播集时不套用，
+        // 免得拿别的集的进度来起播这一集。
         var best = isMovie
             ? Math.Max(_sourcesMaxProgress, _traktProgress ?? 0)
-            : _crossEpisodeProgress ?? 0;
+            : _playTargetId == _resumeTargetId ? _crossEpisodeProgress ?? 0 : 0;
 
         if (best >= 0.995)
         {
@@ -1491,12 +1634,13 @@ public partial class SeriesPage : Page
 
         RestartButton.IsEnabled = !string.IsNullOrEmpty(_playTargetId);
 
-        // 续播时把季集号写出来，和详情页集卡的强调描边对得上；
+        // 按钮标出当前选中的集（和集卡的高亮描边对得上）；
         // 时间紧跟在后面（`播放 S1E18 01:53`）。
-        var text = _resumeEpisode > 0
-            ? _resumeSeason > 0
-                ? $"播放 S{_resumeSeason}E{_resumeEpisode:00}"
-                : $"播放 第 {_resumeEpisode} 集"
+        var tile = _episodeTiles.FirstOrDefault(t => t.Id == _playTargetId);
+        var text = tile is not null
+            ? tile.SeasonNumber > 0
+                ? $"播放 S{tile.SeasonNumber}E{tile.EpisodeNumber:00}"
+                : $"播放 第 {tile.EpisodeNumber} 集"
             : _episodesAreFlat ? "播放" : "从第 1 集开始";
 
         // 有进度就把时间也显示出来。
@@ -1972,14 +2116,73 @@ public partial class SeriesPage : Page
             _mergedStart is { } merged ? merged : null).ConfigureAwait(true);
     }
 
-    private async void OnEpisodeClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    /// <summary>
+    /// 集卡按下：双击的第二下 = 播放这一集。
+    /// ClickCount 只有 down 事件带（up 事件不带，见 WPF MouseDevice /
+    /// UIElement 的按钮事件拆分），所以双击要在 down 上认；
+    /// 单击的第一下 ClickCount=1，什么都不做，等抬起时选中。
+    /// </summary>
+    private async void OnEpisodeDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (e.ClickCount < 2)
+        {
+            return;
+        }
+
+        if (sender is not FrameworkElement { Tag: string id } || string.IsNullOrEmpty(id))
+        {
+            return;
+        }
+
+        Trace.Write($"episode double click play id={id}");
+        // 双击的第一下已经选中过，这里再调一次只是兜底。
+        SelectEpisode(id);
+        await PlayAndWaitAsync(id, null).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// 集卡抬起：单击 = 选中（高亮，媒体信息 / 播放按钮 / 轨道偏好跟着切）。
+    /// 播放不在这里发生（双击才播）。
+    /// </summary>
+    private void OnEpisodeClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string id } || string.IsNullOrEmpty(id))
         {
             return;
         }
 
-        await PlayAndWaitAsync(id, null).ConfigureAwait(true);
+        SelectEpisode(id);
+    }
+
+    /// <summary>
+    /// 选中某一集：集卡高亮，媒体信息重取这集的、播放按钮和轨道偏好跟着切。
+    /// 播放不在这里发生（双击才播）。
+    /// </summary>
+    private void SelectEpisode(string id)
+    {
+        if (string.IsNullOrEmpty(id) || _playTargetId == id)
+        {
+            return;
+        }
+
+        _episodePicked = true;
+        _playTargetId = id;
+        var tile = _episodeTiles.FirstOrDefault(t => t.Id == id);
+        MarkActiveEpisode(tile);
+
+        // 区间 chip / 季选择器的高亮也跟着选中集走；不同步的话跨季
+        // 选中别季集后高亮还停在续播 / 点段位置，和新交互对不上。
+        SyncActivePosition(tile);
+
+        // 先把旧集的续播点清掉，新集的 bundle 回来后再算（ApplyMergedResume）。
+        _resumeSeconds = _resumeCache.TryGetValue(id, out var own) ? own : 0;
+        _mergedStart = null;
+        UpdatePlayButton();
+        UpdateMetaLine();
+
+        // 重取选中集的媒体信息；请求途中又选了别的集，
+        // LoadMediaInfoAsync 里的 pending 机制会记最新目标补跑，旧回包不覆盖。
+        _ = LoadMediaInfoAsync();
     }
 
     /// <summary>打开播放窗口，等它真的关掉再刷新：起播那一刻服务端还没收到新进度。</summary>
@@ -2244,8 +2447,16 @@ public partial class SeriesPage : Page
         var index = (int)Math.Round((center - step / 2) / step);
         index = Math.Clamp(index, 0, _episodeTiles.Count - 1);
 
-        var tile = _episodeTiles[index];
-        if (tile.SeasonNumber <= 0)
+        SyncActivePosition(_episodeTiles[index]);
+    }
+
+    /// <summary>
+    /// 区间 chip / 季选择器的高亮同步到某一集卡：横向滚动和单击选中共用，
+    /// 让两处高亮跟同一个「当前位置」走，不与续播 / 点段位置脱节。
+    /// </summary>
+    private void SyncActivePosition(EpisodeTile? tile)
+    {
+        if (tile is null || tile.SeasonNumber <= 0)
         {
             return;
         }
@@ -2873,9 +3084,13 @@ public partial class SeriesPage : Page
             }
         }
 
-        MediaInfoTitle.Text = MediaInfoPanel.Children.Count > 0
-            ? $"媒体信息 · {MediaInfoPanel.Children.Count} 条轨道"
-            : "媒体信息";
+        // 标题带上选中集的集号：信息属于哪一集一眼可见（电影没有集号就不带）。
+        var selectedTile = _episodeTiles.FirstOrDefault(t => t.Id == _playTargetId);
+        MediaInfoTitle.Text = MediaInfoPanel.Children.Count == 0
+            ? "媒体信息"
+            : selectedTile is not null
+                ? $"媒体信息 · {selectedTile.Badge} · {MediaInfoPanel.Children.Count} 条轨道"
+                : $"媒体信息 · {MediaInfoPanel.Children.Count} 条轨道";
 
         MediaInfoSection.Visibility = MediaInfoPanel.Children.Count > 0
             ? Visibility.Visible
@@ -3244,7 +3459,7 @@ public partial class SeriesPage : Page
     {
         private bool _isActive;
 
-        /// <summary>看到一半的那一集：描边 + 集号强调色，和播放按钮的集号对应。</summary>
+        /// <summary>选中的集：描边 + 集号强调色，和播放按钮的集号对应。</summary>
         public bool IsActive
         {
             get => _isActive;

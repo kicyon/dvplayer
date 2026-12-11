@@ -82,6 +82,19 @@ class CheckApkTest(unittest.TestCase):
         self.headers.write_text(ALIGNED.replace("0x4000", "0x1000"))
         self.assert_rejected()
 
+    def test_v7a_four_kib_load_segment_passes(self):
+        # 32-bit ARM devices always use 4KB pages: armeabi-v7a only needs
+        # 0x1000, the same floor build-mpv.sh verify() checks.
+        self.headers.write_text(ALIGNED.replace("0x4000", "0x1000"))
+        self.archive([("lib/armeabi-v7a/libv7a.so", zipfile.ZIP_STORED)])
+        result = self.run_check()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_v7a_still_rejects_non_power_of_two(self):
+        self.headers.write_text(ALIGNED.replace("0x4000", "0x6000"))
+        self.archive([("lib/armeabi-v7a/libv7a.so", zipfile.ZIP_STORED)])
+        self.assert_rejected()
+
     def test_malformed_load_alignment_fails(self):
         self.headers.write_text(ALIGNED.replace("0x4000", "invalid"))
         self.assert_rejected()

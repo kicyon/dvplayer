@@ -110,9 +110,13 @@ private fun PlayerGlass(
  * 音轨 / 字幕 / 选集面板。
  *
  * 横屏：右侧一枚竖向面板，宽 ≤ 38% 屏宽、高 ≤ 76% 屏高，视频主体在左边照常
- * 可见；竖屏：底部 sheet，高 ≤ 46% 屏高。两种都不加全屏遮罩——遮罩会把整幅
+ * 可见；竖屏：底部 sheet，高 ≤ 2/3 屏高。两种都不加全屏遮罩——遮罩会把整幅
  * 画面压黑，横屏时尤其明显（用户实测「把播放窗口遮挡完」）。列表太长时面板
  * 内部滚动，面板本身永远不铺满。
+ *
+ * 竖屏 sheet 从 46% 加到 2/3：选集从横排卡片条改成竖排列表后要装得下
+ * 足够多的集（用户反馈「选集列表太小了，选集都不方便」，2026-12 item 163）；
+ * 音轨 / 字幕列表本来就短，面板跟着内容收，不受影响。
  */
 @Composable
 fun PlayerBottomSheet(
@@ -149,8 +153,8 @@ fun PlayerBottomSheet(
         ) {
             val shape = if (wide) RoundedCornerShape(16.dp) else RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
             val hostHeight = maxHeight
-            // 面板本体的高度上限：横屏右侧竖面板 76%，竖屏底部 sheet 46%。
-            val panelMax = if (wide) hostHeight * 0.76f else hostHeight * 0.46f
+            // 面板本体的高度上限：横屏右侧竖面板 76%，竖屏底部 sheet 2/3。
+            val panelMax = if (wide) hostHeight * 0.76f else hostHeight * 0.66f
             // 标题栏 + 底部留白：列表可用的高度要扣掉这两块，否则最后一行会被
             // 面板下边缘切掉半截（看着像「列表没滚动」）。
             val header = 46.dp
@@ -256,10 +260,11 @@ fun PlayerBottomSheet(
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                             )
                         } else {
-                            EpisodeStrip(
+                            // 竖排列表：一行一集 + 播放记录（见 [EpisodeRecordList]）。
+                            EpisodeRecordList(
                                 episodes = model.episodes,
                                 onPickEpisode = onPickEpisode,
-                                cardWidth = if (wide) 168.dp else 132.dp,
+                                maxHeight = listMax,
                             )
                         }
                         else -> Unit

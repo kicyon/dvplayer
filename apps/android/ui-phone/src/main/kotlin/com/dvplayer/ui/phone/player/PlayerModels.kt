@@ -127,6 +127,11 @@ data class PlayerEpisode(
      * `DvRepository.bitmap()` 换成位图；为空时卡片画一个深色占位。
      */
     val stillPath: String? = null,
+    /**
+     * 这一集的播放记录（与「观看」页继续观看同源，核心 `records()`）。
+     * null = 没看过 / 记录没取到；选集面板据此画细进度条和「已看完」。
+     */
+    val record: PlayerEpisodeRecord? = null,
 )
 
 data class PlayerUiModel(

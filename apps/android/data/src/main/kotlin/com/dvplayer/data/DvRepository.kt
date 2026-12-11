@@ -606,6 +606,16 @@ class DvRepository(context: Context) {
     // ---------------------------------------------------------------- 图片
 
     /**
+     * 同步查图片缓存（不取图、不解码）：给 `RemoteImage` 这类「滚回来重新组合」
+     * 的卡片在组合时先查一次，命中就直接画出已有位图，不闪一帧占位。
+     * [LruCache.get] 自带同步，开销可忽略。
+     */
+    fun cachedBitmap(path: String?, targetWidth: Int = 0): Bitmap? {
+        val trimmed = path?.takeIf { it.isNotBlank() } ?: return null
+        return images.get(imageCacheKey(trimmed, targetWidth))
+    }
+
+    /**
      * 图片按 URL 缓存：Emby 的海报 URL 里带 token，同一个条目的 URL 是稳定的，
      * 所以 URL 当 key 比自己拼 `sourceId:itemId` 更省事。
      */

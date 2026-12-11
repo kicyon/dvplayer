@@ -46,8 +46,14 @@ import java.io.File
 @UnstableApi
 class Media3Player(
     context: Context,
-    /** 播放缓冲上限（MB），和 mpv 的「播放缓冲」设置共用同一个值。 */
-    bufferSizeMb: Int = 512,
+    /**
+     * 预读预算（字节）：[com.dvplayer.player.CacheBudget] 按
+     * min(MB 硬上限, 估算码率 × 「缓存时长」分钟数) 算好的值。
+     *
+     * LoadControl 建好后不可改，所以 Media3 没有运行时精化（那只在 mpv 侧有）；
+     * 切内核 / 换集会新建会话，按最新元数据重算预算。
+     */
+    bufferBytes: Long = 512L * 1024 * 1024,
 ) : PlayerEngine {
 
     override val id: EngineId = EngineId.MEDIA3
@@ -71,15 +77,11 @@ class Media3Player(
             DefaultMediaSourceFactory(dataSourceFactory)
                 .setSubtitleParserFactory(DvSubtitleParserFactory()),
         )
-        // 缓冲上限跟着设置走：默认 512 MB，原盘可以再放大。
-        // 这个 API 以字节为单位收 Int，最大只到 2 GB，超过的部分压回上限。
+        // 缓冲预算跟着「缓存时长 × 码率」估算走（见 bufferBytes）。
+        // 这个 API 以字节为单位收 Int，最大只到约 2 GB，超过的部分压回上限。
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setTargetBufferBytes(
-                    (bufferSizeMb.coerceIn(128, 8192).toLong() * 1024 * 1024)
-                        .coerceAtMost(Int.MAX_VALUE.toLong())
-                        .toInt(),
-                )
+                .setTargetBufferBytes(bufferBytes.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
                 .build(),
         )
         .build()

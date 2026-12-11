@@ -1896,6 +1896,7 @@ mod tests {
                 resolution: None,
                 color_range: None,
                 dolby_vision: false,
+                dv_profile: None,
                 video_codec: None,
                 audio_codec: None,
                 audio_streams: Vec::new(),

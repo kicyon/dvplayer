@@ -10,6 +10,7 @@ import android.view.SurfaceView
 import androidx.media3.common.text.CueGroup
 import com.dvplayer.core.PlaySource
 import com.dvplayer.core.SubtitleStyle
+import com.dvplayer.player.CacheBudget
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.PlayerEngine
@@ -62,8 +63,14 @@ class PlaybackSession(
     private val preferredSubtitleIndex: Int = -1,
     /** 这个源的 HTTP 代理；空表示直连。网络源只有 mpv 一条路，所以只设给 mpv。 */
     private val proxy: String = "",
-    /** 播放缓冲上限（MB），跟设置里的「播放缓冲」一个值。 */
+    /** 播放缓冲上限（MB），跟设置里的「播放缓冲」一个值；现在是硬上限。 */
     private val bufferSizeMb: Int = 512,
+    /**
+     * 「缓存时长」档位（分钟），见 [com.dvplayer.data.PlaybackPrefs]；
+     * 0 = 无限制（只受 [bufferSizeMb] 硬上限约束，旧行为）。
+     * 预读预算 = min(MB 硬上限, 估算码率 × 本档位)，见 [CacheBudget]。
+     */
+    private val cacheMinutes: Int = 0,
     /**
      * 服务器的媒体信息（ffprobe 读到的轨道表）。
      *
@@ -82,6 +89,11 @@ class PlaybackSession(
     private val danmakuYear: Int? = null,
     /** 播放地址里已知的时长（毫秒）：判断「短视频不自动加载」。 */
     private val mediaDurationMs: Long = 0,
+    /**
+     * 通知栏 / 锁屏标题：与播放页顶栏同源（[com.dvplayer.ui.phone.player.PlayerUiModelFactory]
+     * 规整后的结果），不再是可能为空的裸 source.title。
+     */
+    val notificationTitle: String = source.title,
 ) : AutoCloseable {
 
     private companion object {
@@ -173,7 +185,6 @@ class PlaybackSession(
 
     /** 挂起 / 回滚时 [PlaybackHolder] 要按原样把这些挂回去。 */
     val sourceUrl: String get() = source.url
-    val sourceTitle: String get() = source.title
     val proxyValue: String get() = proxy
 
     /**
@@ -187,9 +198,24 @@ class PlaybackSession(
         onVolumeScale = { engine.setVolume(it) },
     )
 
+    /**
+     * 起播前的码率估算（bit/s），见 [CacheBudget.estimateBitRateBps]：
+     * 服务器报的流码率优先；拿不到时用「文件大小 ÷ 时长」（sizeBytes 来自
+     * Rust core 的 size_bytes，本地源是 stat）；再拿不到走保守默认码率，
+     * 起播后 MpvPlayer 按 file-size / duration 的真实码率精化一次。
+     */
+    private val estimatedBitRateBps: Long? = CacheBudget.estimateBitRateBps(
+        serverInfo?.video?.bitRate,
+        serverInfo?.sizeBytes,
+        maxOf(mediaDurationMs, source.durationSeconds * 1000L),
+    )
+
     /** 内核实例。`PlaybackHolder` 要把同一个实例交给通知栏控制。 */
     val engine: PlayerEngine = when (engineId) {
-        EngineId.MEDIA3 -> Media3Player(context.applicationContext, bufferSizeMb)
+        EngineId.MEDIA3 -> Media3Player(
+            context.applicationContext,
+            CacheBudget.budgetBytes(bufferSizeMb, cacheMinutes, estimatedBitRateBps),
+        )
         EngineId.MPV -> MpvPlayer()
     }
 
@@ -271,8 +297,10 @@ class PlaybackSession(
         if (engine is MpvPlayer) {
             // 播完停在最后一帧：否则 mpv 会 unload 文件，duration 归零、画面变黑。
             engine.setProperty("keep-open", "yes")
-            // 缓冲上限要在 load 之前设：mpv 打开流时才读 demuxer 缓存选项。
-            engine.setCacheSizeMb(bufferSizeMb)
+            // 预读预算要在 load 之前设：mpv 打开流时才读 demuxer 缓存选项。
+            // 预算 = min(「播放缓冲」MB 硬上限, 估算码率 × 「缓存时长」)；
+            // 起播后 MpvPlayer 还会按 file-size / duration 的真实码率精化一次。
+            engine.setCacheBudget(bufferSizeMb, cacheMinutes, estimatedBitRateBps)
             // 屏幕峰值：判断 HDR10 直出靠不靠谱（手机屏 500–1000 nit，母版按
             // 1000–4000 nit 制作，直出会暗部死黑）。
             //
@@ -287,6 +315,10 @@ class PlaybackSession(
             }.getOrNull()
             engine.displayHdrPeakNits = display?.hdrCapabilities
                 ?.desiredMaxLuminance?.toFloat() ?: -1f
+            // 手机默认 SDR 前置：峰值不够（或未知）就在 load 前定下 SDR，首帧
+            // 即 tone-map，消掉 HDR10/HLG 的起步直出窗口。判据与属性时序见
+            // MpvPlayer.preDecideHdrOutput；电视（峰值够）这里空转。
+            engine.preDecideHdrOutput()
             // DV：P5 软解（IPTPQc2 少了 RPU 发绿紫），P7 / P8 硬解，见 MpvPlayer。
             engine.setDolbyVisionProfile(dvProfile)
 

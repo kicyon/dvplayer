@@ -24,15 +24,29 @@ object PlaybackEvents {
     /** 播放结束（进度已回写）之后 +1。 */
     val revision: StateFlow<Int> = _revision.asStateFlow()
 
+    private val _lastPlayedItemId = MutableStateFlow<String?>(null)
+
+    /**
+     * 刚播完那一集的条目 id（拿不到时 null）。
+     *
+     * 详情页靠它把「选中集」切到刚播的那一集（item 177）：续播集挑选会跳过
+     * 已看完（≥99.5%）的集，若只按续播集挑，媒体信息会停在不一致的那一集上。
+     */
+    val lastPlayedItemId: StateFlow<String?> = _lastPlayedItemId.asStateFlow()
+
     /**
      * 通知「刚才那次播放结束了」。
      *
      * 调用方必须在最后一次上报**完成之后**再调：否则详情页重取会和写续播点
      * 并发，网络慢时会读回旧的续播点（桌面版 `PlayerWindow.swift:929` 的
      * 注释写的就是这个坑）。
+     *
+     * [itemId] 是刚播完的条目 id：在 revision +1 **之前**落好，详情页被
+     * revision 唤醒重取时读到的就是这一轮的播放条目。
      */
-    fun notifyPlaybackClosed() {
+    fun notifyPlaybackClosed(itemId: String? = null) {
+        _lastPlayedItemId.value = itemId
         val next = _revision.updateAndGet { it + 1 }
-        Log.i("DvPlaybackEvents", "播放结束，通知详情页刷新 rev=$next")
+        Log.i("DvPlaybackEvents", "播放结束，通知详情页刷新 rev=$next itemId=$itemId")
     }
 }

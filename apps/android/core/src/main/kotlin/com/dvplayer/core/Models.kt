@@ -354,6 +354,13 @@ data class PlaySource(
     /** HDR10 / HDR10+ / HLG / DV；空表示 SDR。 */
     val colorRange: String? = null,
     val dolbyVision: Boolean = false,
+    /**
+     * Dolby Vision 的 profile（5 / 7 / 8）；null = 源没给。
+     *
+     * 有值时播放端在 load 前就做 DV 决策（P5 软解、P7 / P8 的 SDR 呈现），
+     * 不再等起播后的补判；null 时退回内核补判（见 MpvPlayer.checkDolbyVisionProfile）。
+     */
+    val dvProfile: Int? = null,
     val videoCodec: String? = null,
     val audioCodec: String? = null,
     val audioStreams: List<AudioTrack> = emptyList(),
@@ -415,6 +422,8 @@ data class Person(
 @Serializable
 data class MediaInfo(
     val path: String? = null,
+    /** 文件大小（字节）：服务器流信息或本地 stat；缓存预算的码率估算用（item 164）。 */
+    val sizeBytes: Long? = null,
     val video: VideoInfo? = null,
     val audios: List<AudioInfo> = emptyList(),
     val subtitles: List<SubtitleInfo> = emptyList(),

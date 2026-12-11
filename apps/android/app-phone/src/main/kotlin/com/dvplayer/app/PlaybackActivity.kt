@@ -44,6 +44,7 @@ import androidx.media3.ui.SubtitleView
 import com.dvplayer.core.HttpHeader
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaHub
+import com.dvplayer.core.PlayRecord
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.MediaInfo
 import com.dvplayer.core.SubtitleStyle
@@ -74,6 +75,7 @@ import com.dvplayer.ui.phone.player.SkipMarker
 import com.dvplayer.ui.phone.player.SkipMarkerStore
 import com.dvplayer.ui.phone.player.recordSeriesTitleFor
 import com.dvplayer.ui.phone.player.skipMarkerKey
+import com.dvplayer.ui.phone.player.withEpisodeRecords
 import com.dvplayer.ui.phone.ui.LocalStillLoader
 import com.dvplayer.ui.phone.ui.runtimeLabel
 import com.dvplayer.ui.phone.player.PlayerUiModel
@@ -441,6 +443,9 @@ class PlaybackActivity : ComponentActivity() {
             danmakuTitle = null,
             danmakuEpisode = null,
             danmakuYear = null,
+            // IPTV 直播没有选集，不用拉观看记录。
+            episodeRecords = null,
+            onEpisodePanelOpened = {},
             panel = panel,
             menuOpen = menuOpen,
             autoHide = autoHide,
@@ -516,6 +521,28 @@ class PlaybackActivity : ComponentActivity() {
             value = withContext(Dispatchers.IO) { load(playingItemId) }
         }
 
+        // 选集面板的观看记录：和「观看」页继续观看同源（核心 records()）。
+        // 起播时不拉——records() 是服务器请求（Emby /Items/Resume、飞牛
+        // /play/list），拉它会拖慢起播；起播就绪后在后台先拉一份，选集面板
+        // 每次打开再刷一次（「打开即最新」）。失败 / 核心没就绪就当没有记录，
+        // 只是不显示进度，不挡播放。换集时 remember 归零，随新 load 重拉。
+        var episodeRecords by remember(playingItemId) { mutableStateOf<List<PlayRecord>?>(null) }
+        val recordScope = rememberCoroutineScope()
+        val refreshEpisodeRecords: () -> Unit = {
+            recordScope.launch {
+                val fresh = withContext(Dispatchers.IO) {
+                    runCatching { DvRepoHolder.repo?.records() }.getOrNull()
+                }
+                // 拿到才覆盖：核心没就绪 / 请求失败时保留上一份快照。
+                if (fresh != null) episodeRecords = fresh
+            }
+        }
+        // 有选集才值得拉：电影没有集，面板也不会停在选集上。
+        val hasEpisodes = (state as? Load.Ready)?.model?.episodes?.isNotEmpty() == true
+        LaunchedEffect(hasEpisodes, playingItemId) {
+            if (hasEpisodes) refreshEpisodeRecords()
+        }
+
         when (val current = state) {
             Load.Loading -> PlayerLoadingScreen()
             is Load.Failed -> PlayerErrorScreen(current.message, onBack)
@@ -531,6 +558,8 @@ class PlaybackActivity : ComponentActivity() {
                 danmakuTitle = current.danmakuTitle,
                 danmakuEpisode = current.danmakuEpisode,
                 danmakuYear = current.danmakuYear,
+                episodeRecords = episodeRecords,
+                onEpisodePanelOpened = refreshEpisodeRecords,
                 panel = panel,
                 menuOpen = menuOpen,
                 autoHide = autoHide,
@@ -566,6 +595,10 @@ class PlaybackActivity : ComponentActivity() {
         danmakuTitle: String?,
         danmakuEpisode: Int?,
         danmakuYear: Int?,
+        /** 选集面板的观看记录快照；null = 还没拉到 / 拉失败。 */
+        episodeRecords: List<PlayRecord>?,
+        /** 选集面板被打开：再刷一次记录（打开即最新）。 */
+        onEpisodePanelOpened: () -> Unit,
         panel: PlayerPanel,
         menuOpen: Boolean,
         autoHide: Boolean,
@@ -584,6 +617,12 @@ class PlaybackActivity : ComponentActivity() {
         var sessionVersion by remember(play.url) { mutableStateOf(0) }
         // 切内核重建 session 时，用这个把位置接上。
         var lastKnownPositionMs by remember(play.url) { mutableStateOf(0L) }
+
+        // 选集播放记录：按 itemId 映射到集上（与「观看」页继续观看同源、
+        // 同阈值）。记录还没拉到时原样返回，面板只是暂不显示进度。
+        val episodesWithRecords = remember(model.episodes, episodeRecords) {
+            withEpisodeRecords(model.episodes, episodeRecords.orEmpty())
+        }
 
         // 续播：本地记录和服务端记录取较晚的那个。
         // 桌面版只读服务端（`PlayerSession.resumePoint(for:)` 用 `source.positionSeconds`，
@@ -646,6 +685,8 @@ class PlaybackActivity : ComponentActivity() {
                 danmakuEpisode = danmakuEpisode,
                 danmakuYear = danmakuYear,
                 mediaDurationMs = model.durationMs,
+                // 通知栏标题与顶栏同源（规整后的），不再是可能为空的裸 source.title。
+                notificationTitle = model.title,
             )
         }
 
@@ -916,7 +957,10 @@ class PlaybackActivity : ComponentActivity() {
                 // 内核报出的真实比例仍交给 model：横竖屏判断和 Demo 预览要用。
                 // 真内核路径下视频区是整屏，画面形状由内核按内容比例居中决定，
                 // 这里不再用它收窄容器（那样超宽屏会多留一圈黑边）。
-                model = model.copy(videoAspect = reportedAspect ?: model.videoAspect),
+                model = model.copy(
+                    videoAspect = reportedAspect ?: model.videoAspect,
+                    episodes = episodesWithRecords,
+                ),
                 onBack = onBack,
                 onRotate = onRotate,
                 onPip = onPip,
@@ -925,6 +969,8 @@ class PlaybackActivity : ComponentActivity() {
                     cast.scan()
                 },
                 onPlayEpisode = onPlayEpisode,
+                // 选集面板打开即刷记录；电影没有集，不用刷。
+                onEpisodePanelOpened = if (model.episodes.isEmpty()) null else onEpisodePanelOpened,
                 inPip = inPipState.value,
                 initialPanel = panel,
                 initialMenuOpen = menuOpen,
@@ -1122,10 +1168,13 @@ class PlaybackActivity : ComponentActivity() {
                     }.getOrDefault(EngineId.MPV)
                 }
                 // DV 的 profile 决定解码方式：P5（IPTPQc2）必须软解，P7 / P8 走硬解。
-                // 本地文件起播前探一次；网络源不额外读码流（会拖慢起播），profile 由
-                // mpv 打开文件后从容器头里报（`current-tracks/video/dolby-vision-profile`）。
+                // 本地文件起播前探一次；网络源用核心 play_source 带出来的 profile
+                // （飞牛 dv_profile / Emby / Jellyfin 的 dolby_vision_profile）：拿得到
+                // 就在 load 前定下软解 / SDR 呈现，不再等起播后的补判闪窗口；拿不到
+                // （null）不额外读码流（会拖慢起播），由 mpv 打开文件后从容器头里报
+                // （`current-tracks/video/dolby-vision-profile`）补判兜住。
                 val dvProfile = if (play.url.contains("://")) {
-                    null
+                    play.dvProfile
                 } else {
                     runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
                 }
@@ -1142,6 +1191,11 @@ class PlaybackActivity : ComponentActivity() {
                         episodes = episodes,
                         hasNext = episodes.indexOfFirst { it.current }
                             .let { it in 0 until episodes.size - 1 },
+                        // 顶栏标题：剧集拼「剧名 + 第 N 集」。多季时 seriesTitle 是季名，
+                        // 优先用整部剧名（和弹幕匹配同一口径）。
+                        seriesTitle = episodeList.rootSeriesTitle
+                            ?: episodeList.seriesTitle,
+                        currentEpisodeNumber = episodeList.currentEpisodeNumber,
                     ),
                     play = play,
                     engine = engineId,
