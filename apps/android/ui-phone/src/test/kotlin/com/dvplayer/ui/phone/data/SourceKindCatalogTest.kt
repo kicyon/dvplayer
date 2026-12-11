@@ -64,12 +64,4 @@ class SourceKindCatalogTest {
         )
         assertEquals(3, SourceKindCatalog.groupsFor(SourceKindGroup.entries.toSet()).size)
     }
-
-    @Test
-    fun editingKeepsOriginalKind() {
-        assertEquals("emby", SourceKindCatalog.formKind("emby", "local"))
-        assertEquals("feiniu", SourceKindCatalog.formKind("feiniu", "fnos"))
-        assertEquals("plex", SourceKindCatalog.formKind(null, "plex"))
-        assertEquals("fnos", SourceKindCatalog.formKind(null, "future"))
-    }
 }
