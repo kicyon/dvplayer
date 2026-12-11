@@ -224,7 +224,9 @@ DV 必须排在 HDR10+ 之前：P7 的 SEI 会被 HDR10+ 探针误认成 ST2094-
 - harfbuzz 是 C++ 静态库，mpv 用 C 链接器，所以 `libc++_static.a` /
   `libc++abi.a` / `libunwind.a` 静态链进 `libmpv.so`，不额外带 `libc++_shared.so`。
 - strip 后 arm64 约 **28.0 MiB**（29,310,920 字节；含 libdovi / mbedTLS；
-  x86_64 只给模拟器，平时不编），`LOAD` 对齐 `0x4000`。
+  x86_64 只给模拟器，平时不编），`LOAD` 对齐 `0x4000`；armeabi-v7a 约
+  **24.8 MiB**（TV 老盒子，CI 一起编），32 位 ARM 永远 4KB 页，`LOAD` 下限只
+  要求 `0x1000`——check-apk.sh 按 ABI 分对齐下限（权威值是本脚本的 verify()）。
 - **包体裁剪**：试过 `--enable-small`（28.0 → 22.8 MiB），但 4K HEVC 软解 17.5
   秒掉了 314 帧（`-O3` 时 1 帧）。P5 必须软解，已回退；继续裁只能逐组件关
   decoder / demuxer，会牺牲格式覆盖，暂不做。
@@ -282,8 +284,9 @@ DV 探测」，断言 19 步全过。2026-11-26 x86_64 模拟器（`p5.mkv`）�
 RESULT PASS (19 步)
 ```
 
-CI 的 `apk` job 现在会装 Rust + `cargo-ndk 4.1.2`、编 `arm64-v8a` 核心，
-再打两个壳，`check-apk.sh` 会一并校验 `libdvplayer_media_jni.so` 的 16KB 对齐。
+CI 的 `apk` job 现在会装 Rust + `cargo-ndk 4.1.2`、编双架构核心，
+再打两个壳，`check-apk.sh` 会一并校验 `libdvplayer_media_jni.so` 的 ELF 对齐
+（16KB 校验只对 64 位，v7a 按 `0x1000` 下限）。
 
 ### 7.2 出画与播放控制（A4）
 
@@ -1333,10 +1336,11 @@ smoke + 取色通道断言）原为 androidTest，需要设备、进不了 CI；
 | job | 内容 |
 | --- | --- |
 | `unit-test` | JDK 17 + SDK 36，跑上面四个模块的单测 |
-| `apk` | 装 NDK r28 + Rust + `cargo-ndk`、还原/编译 libmpv、编 `arm64-v8a` 核心、编 `:app-phone` + `:app-tv`、`check-apk.sh` 校验 APK（打标签时跳过） |
+| `apk` | 装 NDK r28 + Rust + `cargo-ndk`、还原/编译 libmpv（arm64 + armeabi-v7a 两架构）、编双架构核心、编 `:app-phone` + `:app-tv`、`check-apk.sh` 校验 APK（打标签时跳过） |
 | `release` | 只在 `android-phone-v*` / `android-tv-v*` 上跑：签名后出对应端的发版 APK，附到同名 Release |
 
-libmpv 缓存在 `build/android-mpv/arm64/prefix`，key 是
+libmpv 缓存同时盖两个架构的 prefix：`build/android-mpv/arm64/prefix` 和
+`build/android-mpv/armeabi-v7a/prefix`（一个 cache 条目盖两架构），key 是
 `build-mpv.sh` + `env.sh` 的哈希——改脚本才重编，日常 PR 直接命中。
 `build-mpv.sh` 的 NDK prebuilt 目录与 CPU 数已改为按宿主探测
 （darwin / linux、`sysctl` / `nproc`），否则 Linux runner 找不到 clang。
@@ -1351,7 +1355,7 @@ TV 界面还没做完，可以一直停在自己的 0.1.x。
 | 标签 | `android-phone-v0.1.1` / `android-tv-v0.1.0` 各发各的；标签上只跑 `release`，不出 debug 包 |
 | 覆盖 | 标签里的版本用 `-Pdvplayer.<app>.versionName` / `.versionCode` 覆盖进对应模块的 APK，打完用 `aapt2 dump badging` 核对 |
 | 签名 | 两端共用一套密钥；Secrets：`DVPLAYER_ANDROID_KEYSTORE_BASE64` / `_STORE_PASSWORD` / `_KEY_ALIAS` / `_KEY_PASSWORD`，用 `scripts/android/make-keystore.sh` 生成。缺密钥时 job 直接失败——debug 签名每次不同，用户没法覆盖安装 |
-| 产物 | 按 ABI 拆成 `DVPlayer-Phone-<版本>-<abi>.apk` / `DVPlayer-TV-<版本>-<abi>.apk`（CI 的 `splits.abi`，默认只出 arm64；真拆不出 ABI 时标 `universal`），各自附到同名 Release（手机端正式版、TV 在界面做完前 prerelease，都不抢 latest），正文在 `.github/release-notes-android-{phone,tv}.md` |
+| 产物 | 按 ABI 拆成 `DVPlayer-Phone-<版本>-<abi>.apk` / `DVPlayer-TV-<版本>-<abi>.apk`（CI 的 `splits.abi`：手机只出 arm64，TV 出 arm64 + armeabi-v7a；真拆不出 ABI 时标 `universal`），各自附到同名 Release（手机端正式版、TV 在界面做完前 prerelease，都不抢 latest），正文在 `.github/release-notes-android-{phone,tv}.md` |
 
 本机出签名包：设好那四个 `DVPLAYER_ANDROID_*` 变量后
 `./gradlew :app-phone:assembleRelease`（TV 换成 `:app-tv`）；不设就退回 debug
@@ -1818,7 +1822,8 @@ TV 包 0.1.0。片源「决斗：复仇」（星球大战：幻境 S03E01，hevc
 - **ABI 矩阵**：发版 = arm64 + **armeabi-v7a**（32 位 ARM 老盒子；splits 只给
   app-tv 加 v7a，手机端暂不加）；x86_64 只作模拟器调试（`-Pdvplayer.debugAbi=x86_64`）。
   v7a 的 FFmpeg cpu 钉 cortex-a9（armeabi-v7a 基线带 NEON）；32 位 ARM 只有
-  4KB 页，v7a 不参与 16KB 校验（16KB 页只出现在 64 位 API 35+）。
+  4KB 页，`check-apk.sh` 对 v7a 只要求 `LOAD` 下限 `0x1000`（64 位要 `0x4000`；
+  16KB 页只出现在 64 位 API 35+）。
 - **验证环境**：TV 模拟器，镜像 ABI 必须和包 ABI 对上——日常用
   `system-images;android-36;android-tv;x86_64`（全库唯一 x86_64 TV 镜像，x86_64
   主机可硬件加速）。x86（32 位）TV 镜像和我们的任何包 ABI 都不匹配，弃用。

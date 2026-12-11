@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 校验 APK 里的 native 库：未压缩、且在 APK 内按 16KB 页对齐。
+# 校验 APK 里的 native 库：未压缩、APK 内按 16KB 对齐、ELF LOAD 对齐按 ABI 分下限。
 #
 #   scripts/android/check-apk.sh apps/android/app-phone/build/outputs/apk/debug/app-phone-debug.apk
 set -euo pipefail
@@ -20,8 +20,8 @@ fi
 echo "==> $APK"
 "$ZIPALIGN" -c -P 16 -v 4 "$APK"
 
-# zipalign 只保证「APK 内的偏移」，还要确认 ELF 自己的 PT_LOAD 按 0x4000
-# 对齐——16KB 页设备上 dlopen 读的是后者。
+# zipalign 只保证「APK 内的偏移」，还要确认 ELF 自己的 PT_LOAD 对齐——
+# 16KB 页设备上 dlopen 读的是后者。下限按 ABI 取（见下方循环）。
 READELF=
 for candidate in \
     "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf" \
@@ -70,9 +70,19 @@ while IFS= read -r so; do
         status=1
         continue
     fi
-    if python3 - "$tmp/program-headers" <<'PY'
+    # LOAD 对齐下限按 ABI 取，与 build-mpv.sh verify() 一致：16KB 页只出现在
+    # 64 位（arm64 / x86_64，要 0x4000）；32 位 ARM（armeabi-v7a）永远 4KB 页，
+    # 只要求 0x1000。未知 ABI 按最严的 0x4000 兜底。
+    abi=${so#"$tmp/lib/"}
+    abi=${abi%%/*}
+    case "$abi" in
+        armeabi-v7a) min_align=0x1000 ;;
+        *) min_align=0x4000 ;;
+    esac
+    if python3 - "$tmp/program-headers" "$min_align" <<'PY'
 import sys
 
+min_align = int(sys.argv[2], 16)
 with open(sys.argv[1], encoding="utf-8") as source:
     loads = [line.split() for line in source if line.split()[:1] == ["LOAD"]]
 if not loads:
@@ -82,13 +92,13 @@ for load in loads:
         alignment = int(load[-1], 16)
     except ValueError:
         raise SystemExit("ELF LOAD 对齐值无效")
-    if len(load) < 8 or alignment < 0x4000 or alignment & (alignment - 1):
-        raise SystemExit("ELF LOAD 对齐必须是至少 0x4000 的 2 次幂")
+    if len(load) < 8 or alignment < min_align or alignment & (alignment - 1):
+        raise SystemExit(f"ELF LOAD 对齐必须是至少 {sys.argv[2]} 的 2 次幂")
 PY
     then
-        echo "✓ $(basename "$so") LOAD 全部 ≥ 0x4000"
+        echo "✓ $(basename "$so") LOAD 全部 ≥ ${min_align}（${abi}）"
     else
-        echo "✗ $(basename "$so") 的 ELF 对齐检查失败" >&2
+        echo "✗ $(basename "$so") 的 ELF 对齐检查失败（${abi}，下限 ${min_align}）" >&2
         status=1
     fi
 done < <(find "$tmp/lib" -type f -name '*.so')
