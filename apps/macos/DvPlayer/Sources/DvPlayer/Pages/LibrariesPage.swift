@@ -1684,6 +1684,10 @@ struct LibrariesPage: View {
     /// 一轮随机取样最多取多少条详情：库多时别把详情请求打成几十个。
     private var heroSampleBudget: Int { 32 }
 
+    /// Hero 取样只认顶层内容：电影 + 剧集（词汇与 BrowsePage 的筛选一致）。
+    /// 不带它的话飞牛等源会把单集 / 季混进候选（见 `sampleHeroDetails`）。
+    private var heroKindsQuery: ListQuery { ListQuery(kinds: ["movie", "tv", "series"]) }
+
     /// 库内随机页号（1 起）；条目数未知时就在第一页取。
     private func randomPage(of total: Int) -> Int {
         let pages = max(1, (total + heroSamplePageSize - 1) / heroSamplePageSize)
@@ -1698,10 +1702,21 @@ struct LibrariesPage: View {
         var ids: [String] = []
 
         for section in built {
-            let page = randomPage(of: section.total)
-            guard let paged = try? await core.items(section.library.id, page: page,
-                                                    pageSize: heroSamplePageSize),
+            // 飞牛等的祖先列表绝大多数是单集 / 季（本库 10 万+ 条里顶层电影 / 剧集
+            // 才一千多）：无过滤的随机页号几乎碰不到顶层内容，而单集详情是空对象、
+            // 没有横版图，Hero 会全落进虚化分支（2026-12-11 复现：sampled=12
+            // withBackdrop=2）。先带类型过滤探第一页拿过滤后的 total，再在过滤
+            // 范围内随机翻页。
+            guard let first = try? await core.items(section.library.id, page: 1,
+                                                    pageSize: heroSamplePageSize,
+                                                    query: heroKindsQuery),
                   !Task.isCancelled, loadedScopeKey == scopeKey else { return [] }
+            let page = randomPage(of: first.total)
+            let paged = page == 1 ? first
+                : ((try? await core.items(section.library.id, page: page,
+                                          pageSize: heroSamplePageSize,
+                                          query: heroKindsQuery)) ?? first)
+            guard !Task.isCancelled, loadedScopeKey == scopeKey else { return [] }
 
             let picked = paged.items
                 .filter { !$0.isFolder && hasArt($0) }

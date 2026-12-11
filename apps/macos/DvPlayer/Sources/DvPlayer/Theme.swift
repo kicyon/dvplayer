@@ -75,8 +75,6 @@ enum Theme {
     static let switchTrack = dyn(0x3A3A46, 0xCDD2DA)
     /// 浮在图片上的分段条 / 胶囊底。
     static let glassPanel = dyn(0x000000, 0xFFFFFF, darkAlpha: 0.45, lightAlpha: 0.82)
-    /// 顶栏浮在大图上时压的渐变起点。
-    static let scrimTop = dyn(0x000000, 0xFFFFFF, darkAlpha: 0.55, lightAlpha: 0.80)
     /// 轮播圆点。
     static let dotActive = dyn(0xFFFFFF, 0x171A20, darkAlpha: 0.90, lightAlpha: 0.85)
     static let dotIdle = dyn(0xFFFFFF, 0x171A20, darkAlpha: 0.35, lightAlpha: 0.35)
