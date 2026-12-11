@@ -681,6 +681,41 @@ fn init_commit_pull_and_request_budget() {
     assert!(!outcome.pending);
 }
 
+/// 远端只改了值分区、本机没改：必须下发可应用包，不能回 noChanges 把变化吞掉。
+#[test]
+fn remote_only_value_change_is_applied() {
+    let mock = MockDav::start(MockConfig::default());
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+
+    let mut a = Engine::open(dir_a.path()).unwrap();
+    let init = a
+        .sync(request(&mock.url(), "aaaaaaaa", "init", sections_value(json!({"theme": "a"}))))
+        .unwrap();
+    a.commit(&init.package_id).unwrap();
+
+    let mut b = Engine::open(dir_b.path()).unwrap();
+    let first = b
+        .sync(request(&mock.url(), "bbbbbbbb", "merge", sections_value(json!({"theme": "a"}))))
+        .unwrap();
+    assert_eq!(first.status, "merged");
+    b.commit(&first.package_id).unwrap();
+
+    let mut a = Engine::open(dir_a.path()).unwrap();
+    let push = a
+        .sync(request(&mock.url(), "aaaaaaaa", "merge", sections_value(json!({"theme": "b"}))))
+        .unwrap();
+    a.commit(&push.package_id).unwrap();
+
+    let mut b = Engine::open(dir_b.path()).unwrap();
+    let pull = b
+        .sync(request(&mock.url(), "bbbbbbbb", "merge", sections_value(json!({"theme": "a"}))))
+        .unwrap();
+    assert_eq!(pull.status, "merged", "远端值变化必须下发");
+    let package = pull.package.expect("远端变化应返回可应用包");
+    assert_eq!(package["sections"]["appearance"]["data"]["theme"], "b");
+}
+
 #[test]
 fn concurrent_push_with_strong_etag_merges_both() {
     let mock = MockDav::start(MockConfig { concurrent_writers: true, ..Default::default() });
