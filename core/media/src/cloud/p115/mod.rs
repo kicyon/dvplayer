@@ -706,7 +706,7 @@ pub(crate) fn trusted_115_url(raw: &str) -> CloudResult<url::Url> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]

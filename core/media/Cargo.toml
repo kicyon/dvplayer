@@ -64,8 +64,9 @@ quick-xml = "0.42.0"
 # 口令 NFC 归一化，避免 macOS 组合字符与其它端不一致
 # （(MIT OR Apache-2.0) AND Unicode-3.0）。
 unicode-normalization = "0.1.26"
+# 二维码矩阵（MIT OR Apache-2.0，零依赖）：扫码登录由核心给布尔矩阵，三端自己画。
+qrcodegen = "1.8"
+
 # 连接测试的临时目录。
 [dev-dependencies]
 tempfile = "3"
-# Phase 0 二维码 SVG（MIT，零依赖）；只用于 ignored 实测辅助，不进入产品代码。
-qrcodegen = "1.8"

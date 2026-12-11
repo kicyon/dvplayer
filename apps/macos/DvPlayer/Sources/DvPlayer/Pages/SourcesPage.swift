@@ -22,6 +22,9 @@ struct SourcesPage: View {
     @State private var username = ""
     @State private var password = ""
     @State private var proxy = ""
+    /// 网盘登录拿到的凭据：保存时进 Keychain，不写 settings.json。
+    @State private var cloudCredential = ""
+    @State private var cloudAccount = ""
     /// HTTP 服务器源的备用线路：当前地址连不上时按顺序自动试。
     @State private var spareLines: [LineDraft] = []
     /// 主线路的别名（空 = 用核心默认名「主线路」）。
@@ -87,7 +90,7 @@ struct SourcesPage: View {
     }
 
     private var currentAddressMissing: Bool {
-        if needsPlexLogin { return false }  // 地址由登录回填，未登录时点击保存会给出提示
+        if needsPlexLogin || isCloud { return false }  // 地址由登录回填
         return isFolder ? cleanedFolderPaths.isEmpty : base.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
@@ -170,6 +173,10 @@ struct SourcesPage: View {
         if config.kind == "local", paths.count > 1 {
             return "\(paths.count) 个文件夹 · \(paths.first ?? "")"
         }
+        if config.kind == "p115" || config.kind == "quark" {
+            let account = config.account?.trimmingCharacters(in: .whitespaces) ?? ""
+            return account.isEmpty ? "网盘 · 未登录" : "网盘 · \(account)"
+        }
         if config.allLines.count > 1 {
             return "\(config.base) · \(config.allLines.count) 条线路"
         }
@@ -185,9 +192,12 @@ struct SourcesPage: View {
     /// Plex 走官方网页授权，登录后由核心列服务器。
     private var needsPlexLogin: Bool { kind == "plex" }
 
+    /// 115 / 夸克：扫码或粘贴 Cookie，地址与账号密码都不适用。
+    private var isCloud: Bool { kind == "p115" || kind == "quark" }
+
     /// 走 HTTP 的服务器才有代理；本地目录、SMB / NFS / WebDAV 是系统挂载。
     private var needsProxy: Bool {
-        ["fnos", "feiniu", "emby", "jellyfin", "plex"].contains(kind)
+        ["fnos", "feiniu", "emby", "jellyfin", "plex", "p115", "quark"].contains(kind)
     }
 
     private static func typeNoun(_ kind: String) -> String {
@@ -247,6 +257,10 @@ struct SourcesPage: View {
             return "Jellyfin 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。"
         case "plex":
             return "点「登录 Plex」在官方页面授权，登录后自动列出服务器、地址和线路。"
+        case "p115":
+            return "扫码或粘贴 Cookie 登录 115 网盘；按目录浏览，播放时才取直链，不在后台扫全盘。"
+        case "quark":
+            return "扫码或粘贴 Cookie 登录夸克网盘；按目录浏览，播放时才取直链。"
         default:
             return "飞牛影视用账号密码登录。"
         }
@@ -696,8 +710,8 @@ struct SourcesPage: View {
                 InputField(placeholder: usesServerName ? "留空使用服务器名称" : "名称", text: $name)
             }
 
-            // Plex 的地址与线路由登录后自动带出，不再让用户手填。
-            if !needsPlexLogin {
+            // Plex 的地址与线路由登录后自动带出，不再让用户手填；网盘没有地址。
+            if !needsPlexLogin && !isCloud {
             VStack(alignment: .leading, spacing: 6) {
                 FieldLabel(text: isFolder ? "文件夹 / ISO（可以加多个）" : addressLabel)
                 if isFolder {
@@ -733,6 +747,15 @@ struct SourcesPage: View {
                     }
                 }
             }
+            }
+
+            if isCloud {
+                CloudLoginPanel(
+                    kind: kind,
+                    proxy: proxy.trimmingCharacters(in: .whitespaces),
+                    credential: $cloudCredential,
+                    account: $cloudAccount
+                )
             }
 
             if needsPlexLogin {
@@ -780,7 +803,7 @@ struct SourcesPage: View {
                 }
             }
 
-            if needsProxy && !needsPlexLogin {
+            if needsProxy && !needsPlexLogin && !isCloud {
                 VStack(alignment: .leading, spacing: 6) {
                     FieldLabel(text: "线路别名（可选）")
                     HStack(spacing: 8) {
@@ -895,7 +918,10 @@ struct SourcesPage: View {
             HStack(spacing: 10) {
                 Button(saving ? "保存中…" : (isExisting ? "保存" : "添加并连接")) { save() }
                     .buttonStyle(PrimaryButtonStyle())
-                    .disabled(saving || (!usesServerName && name.trimmingCharacters(in: .whitespaces).isEmpty) || currentAddressMissing)
+                    .disabled(saving
+                        || (!usesServerName && name.trimmingCharacters(in: .whitespaces).isEmpty)
+                        || currentAddressMissing
+                        || (isCloud && cloudCredential.isEmpty))
 
                 Button("取消") {
                     closeForm()
@@ -945,12 +971,15 @@ struct SourcesPage: View {
         }
         editing = SourceConfig(name: "", kind: selected, base: "")
         kind = selected
-        name = selected == "local" ? Self.defaultName(for: selected) : ""
+        name = ["local", "p115", "quark"].contains(selected)
+            ? Self.defaultName(for: selected) : ""
         base = ""
         folderPaths = [""]
         username = ""
         password = ""
         proxy = ""
+        cloudCredential = ""
+        cloudAccount = ""
         spareLines = []
         mainLineName = ""
         collage = LibraryCollageOptions()
@@ -1006,6 +1035,8 @@ struct SourcesPage: View {
         username = config.username
         password = config.password
         proxy = config.proxy ?? ""
+        cloudCredential = CloudCredentialStore.load(sourceId: config.id) ?? ""
+        cloudAccount = config.account ?? ""
         spareLines = (config.lines ?? [])
             .filter { !$0.isEmpty }
             .map { LineDraft(name: config.lineNames?[$0] ?? "", url: $0) }
@@ -1039,6 +1070,16 @@ struct SourcesPage: View {
             config.password = password
         }
         config.proxy = proxy.trimmingCharacters(in: .whitespaces)
+        if config.kind == "p115" || config.kind == "quark" {
+            config.base = ""
+            config.paths = nil
+            config.username = ""
+            config.password = ""
+            config.lines = nil
+            config.lineNames = nil
+            config.credential = cloudCredential.isEmpty ? nil : cloudCredential
+            config.account = cloudAccount.isEmpty ? nil : cloudAccount
+        }
         // 备用线路只在 HTTP 服务器源上有意义；本地 / 挂载源把地址当路径用。
         config.lines = Self.httpKinds.contains(config.kind) && !cleanedSpareLines.isEmpty
             ? cleanedSpareLines
@@ -1052,9 +1093,12 @@ struct SourcesPage: View {
         saving = true
         let savedCollage = collage
         Task {
-            await state.saveSource(config, collage: savedCollage)
+            let ok = await state.saveSource(config, collage: savedCollage)
             // 连接在后台继续（可能被慢源拖很久），这里只负责把表单收起来。
             saving = false
+            // Keychain 写失败时表单留在原处，AppState 已弹了原因；
+            // 只有真存进去才关表单报「已保存」。
+            guard ok else { return }
             closeForm()
             state.showToast("已保存")
         }

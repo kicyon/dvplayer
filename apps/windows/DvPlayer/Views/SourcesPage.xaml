@@ -3,6 +3,7 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:controls="clr-namespace:DvPlayer.Controls"
       xmlns:local="clr-namespace:DvPlayer.Views"
+      xmlns:cloud="clr-namespace:DvPlayer.Views.Cloud"
       Background="Transparent">
 
   <Page.Resources>
@@ -172,6 +173,7 @@
         </StackPanel>
 
         <!-- 添加表单：从工具条的「添加媒体源」展开 -->
+
 
 
       </StackPanel>
@@ -358,6 +360,9 @@
              别预填「飞牛影视」，否则切换类型时会被当成用户取的名字锁住。 -->
         <TextBox x:Name="NameBox" Style="{StaticResource Input}"
                  ToolTip="留空则使用服务器自己的名字" />
+
+        <!-- 网盘：扫码 / 粘贴 Cookie，登录后凭据进 SourceConfig，存盘走 DPAPI。 -->
+        <cloud:CloudLoginPanel x:Name="CloudLoginPanel" Visibility="Collapsed" Margin="0,10,0,0" />
 
         <TextBlock x:Name="BaseLabel" Text="服务器地址" Style="{StaticResource FieldLabel}" />
         <Grid x:Name="AddressPanel">

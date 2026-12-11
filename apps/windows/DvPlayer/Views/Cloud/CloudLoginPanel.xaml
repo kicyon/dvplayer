@@ -1,0 +1,48 @@
+<UserControl x:Class="DvPlayer.Views.Cloud.CloudLoginPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="{StaticResource AppFont}"
+             Foreground="{DynamicResource TextBrush}">
+  <StackPanel>
+    <TextBlock x:Name="AccountTitle" Text="115 账号" FontSize="13"
+               Foreground="{DynamicResource TextBrush}" />
+    <TextBlock x:Name="AccountHint" Text="用 115 App 扫码"
+               Style="{StaticResource Caption}" Margin="0,2,0,0" TextWrapping="Wrap" />
+
+    <StackPanel x:Name="AppPanel" Visibility="Collapsed" Margin="0,10,0,0">
+      <TextBlock Text="扫码端" Style="{StaticResource FieldLabel}" />
+      <ComboBox x:Name="AppBox" Style="{StaticResource Select}" Height="34"
+                HorizontalAlignment="Left" MinWidth="220"
+                SelectionChanged="OnAppChanged" />
+    </StackPanel>
+
+    <Border x:Name="QrBox" Visibility="Collapsed" Background="White"
+            CornerRadius="10" Padding="10" HorizontalAlignment="Left" Margin="0,12,0,0">
+      <Image x:Name="QrImage" Width="188" Height="188"
+             RenderOptions.BitmapScalingMode="NearestNeighbor" />
+    </Border>
+
+    <TextBlock x:Name="HintText" Style="{StaticResource Caption}"
+               Margin="0,8,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+    <TextBlock x:Name="StatusText" Style="{StaticResource Caption}"
+               Margin="0,6,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+
+    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+      <Button x:Name="CancelButton" Content="取消登录" Click="OnCancelClick"
+              Style="{StaticResource GhostButton}" Visibility="Collapsed" />
+      <Button x:Name="ReloginButton" Content="重新登录" Click="OnReloginClick"
+              Style="{StaticResource GhostButton}" Margin="8,0,0,0" Visibility="Collapsed" />
+      <Button x:Name="CookieToggle" Content="粘贴 Cookie" Click="OnCookieToggle"
+              Style="{StaticResource GhostButton}" Margin="8,0,0,0" />
+    </StackPanel>
+
+    <StackPanel x:Name="CookiePanel" Visibility="Collapsed" Margin="0,8,0,0">
+      <!-- Cookie 是凭据：PasswordBox 掩码输入（和密码框同一套样式），
+           登录成功后清空。 -->
+      <PasswordBox x:Name="CookieBox" Style="{StaticResource InputPassword}" />
+      <Button x:Name="CookieButton" Content="用 Cookie 登录" Click="OnCookieLogin"
+              Style="{StaticResource AccentButton}" HorizontalAlignment="Left"
+              Padding="14,6" Margin="0,8,0,0" />
+    </StackPanel>
+  </StackPanel>
+</UserControl>

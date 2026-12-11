@@ -2344,6 +2344,25 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(500);
             }
 
+            // --cloud-form p115|quark：服务器页打开对应的网盘添加表单，
+            // 验证选中网盘类型后登录区接上类型并开始出码（回归 H-W1：
+            // 出二维码或网络错误都算接线成功，空面板才是坏了）。
+            if (ArgumentAfter("--cloud-form") is { Length: > 0 } cloudForm &&
+                ContentFrame.Content is SourcesPage cloudPage)
+            {
+                cloudPage.ShowCloudAddFormForShot(cloudForm.Trim().ToLowerInvariant());
+                await Task.Delay(3000);
+            }
+
+            // --cookie-panel：网盘添加表单的 Cookie 粘贴区展开并填一段示例凭据，
+            // 核对掩码显示（M-6 回归：以前 Cookie 明文摆在输入框里）。
+            if (Environment.GetCommandLineArgs().Contains("--cookie-panel") &&
+                ContentFrame.Content is SourcesPage cookiePage)
+            {
+                cookiePage.CloudLoginPanel.ShowMaskedCookieForShot();
+                await Task.Delay(400);
+            }
+
             // --edit-source：服务器页打开第一个源的编辑表单。
             if (Environment.GetCommandLineArgs().Contains("--edit-source") &&
                 ContentFrame.Content is SourcesPage sourcesPage)
@@ -2461,6 +2480,16 @@ public partial class MainWindow : FluentWindow
                     await Task.Delay(600);
                     UiCapture.Save(this, Path.Combine(dir, $"libraries-hero{step}.png"));
                 }
+            }
+
+            // --browse-folder：媒体库页进第一个库的第一个目录、再进一层，
+            // 核对栈与面包屑跟着层走（M-8 回归：以前面包屑停在库名）。
+            if (Environment.GetCommandLineArgs().Contains("--browse-folder") &&
+                tag == "libraries" && ContentFrame.Content is LibrariesPage folderPage)
+            {
+                var trail = await folderPage.EnterTwoFoldersForShotAsync();
+                Trace.Write("browse-folder trail " + (trail ?? "(none)"));
+                await Task.Delay(600);
             }
 
             // --scroll <像素>：把服务器首页往下滚，检查横幅下面的分组行。

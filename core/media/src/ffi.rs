@@ -1173,6 +1173,80 @@ pub extern "C" fn dv_plex_login_cancel(session: *const c_char) -> *mut c_char {
     })
 }
 
+// —— 网盘扫码登录 ——
+//
+// 115 / 夸克都没有账号密码接口：授权只能在手机 App 里扫码完成。三个函数把
+// 二维码矩阵、状态轮询和 Cookie 兑换封在核心；三端只画方块、按间隔轮询。
+// 凭据以不透明 JSON 返回，三端写自己的安全存储，不落普通配置、不进日志。
+
+/// 开始一次网盘登录。参数 `{"kind":"p115|quark","app":"...","cookie":"...","proxy":"..."}`。
+///
+/// `cookie` 非空时直接校验并返回 `state=authorized`，不生成二维码。
+#[no_mangle]
+pub extern "C" fn dv_cloud_login_start(options: *const c_char) -> *mut c_char {
+    guard("dv_cloud_login_start", || {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Start {
+            #[serde(default)]
+            kind: String,
+            #[serde(default)]
+            app: String,
+            #[serde(default)]
+            cookie: String,
+            #[serde(default)]
+            proxy: String,
+        }
+        let parsed = read_cstr(options)
+            .ok_or_else(|| MediaError::Other("缺少网盘登录参数".into()))
+            .and_then(|json| {
+                serde_json::from_str::<Start>(&json)
+                    .map_err(|_| MediaError::Other("网盘登录参数不是合法 JSON".into()))
+            });
+        match parsed {
+            Ok(start) if start.kind.trim().is_empty() => {
+                reply::<serde_json::Value>(Err(MediaError::Other("缺少网盘类型".into())))
+            }
+            Ok(start) => reply(
+                crate::cloud::source::start(
+                    &start.kind,
+                    &start.app,
+                    &start.cookie,
+                    &start.proxy,
+                )
+                .map_err(cloud_error),
+            ),
+            Err(error) => reply::<serde_json::Value>(Err(error)),
+        }
+    })
+}
+
+/// 轮询一次扫码状态。返回 `state=authorized` 时 `credential` 只出现这一次。
+#[no_mangle]
+pub extern "C" fn dv_cloud_login_poll(session: *const c_char) -> *mut c_char {
+    guard("dv_cloud_login_poll", || {
+        let Some(session) = read_cstr(session) else {
+            return reply::<serde_json::Value>(Err(MediaError::Other("缺少登录会话".into())));
+        };
+        reply(crate::cloud::source::poll(&session).map_err(cloud_error))
+    })
+}
+
+/// 取消并清理登录会话（关掉登录界面时调）。幂等。
+#[no_mangle]
+pub extern "C" fn dv_cloud_login_cancel(session: *const c_char) -> *mut c_char {
+    guard("dv_cloud_login_cancel", || {
+        if let Some(session) = read_cstr(session) {
+            crate::cloud::source::cancel(&session);
+        }
+        write_json(&Envelope::ok(true))
+    })
+}
+
+fn cloud_error(error: crate::cloud::CloudError) -> MediaError {
+    MediaError::Other(format!("{}: {}", error.code(), error.message()))
+}
+
 /// IPTV 单一入口：`op` 是操作名，`payload` 是 JSON。
 ///
 /// 为什么不像其它接口那样一操作一个函数：直播有 13 个操作（订阅 CRUD、刷新、
@@ -1266,6 +1340,34 @@ mod tests {
         let value = read(dv_plex_login_poll(ptr::null()));
         assert_eq!(value["ok"], false);
         let value = read(dv_plex_login_cancel(ptr::null()));
+        assert_eq!(value["ok"], true);
+    }
+
+    /// 网盘登录 FFI 的错误路径：未知类型与不存在的会话都不碰网络。
+    #[test]
+    fn cloud_login_ffi_rejects_unknown_kind_and_missing_session() {
+        let read = |text: *mut c_char| -> serde_json::Value {
+            assert!(!text.is_null(), "FFI 必须返回 JSON");
+            let parsed = unsafe { CStr::from_ptr(text) }.to_str().expect("UTF-8").to_owned();
+            dv_string_free(text);
+            serde_json::from_str(&parsed).expect("返回值必须是合法 JSON")
+        };
+
+        let unknown = CString::new(r#"{"kind":"dropbox"}"#).unwrap();
+        let value = read(dv_cloud_login_start(unknown.as_ptr()));
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap_or_default().contains("INVALID_ARGUMENT"));
+
+        let missing = CString::new("cloud-missing").unwrap();
+        let value = read(dv_cloud_login_poll(missing.as_ptr()));
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap_or_default().contains("AUTH_EXPIRED"));
+
+        for _ in 0..2 {
+            let value = read(dv_cloud_login_cancel(missing.as_ptr()));
+            assert_eq!(value["ok"], true);
+        }
+        let value = read(dv_cloud_login_cancel(ptr::null()));
         assert_eq!(value["ok"], true);
     }
 }

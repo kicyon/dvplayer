@@ -100,6 +100,8 @@ public partial class SourcesPage : Page
         "emby" => "Emby",
         "jellyfin" => "Jellyfin",
         "plex" => "Plex",
+        "p115" => "115 网盘",
+        "quark" => "夸克网盘",
         _ => "服务器",
     };
 
@@ -120,10 +122,29 @@ public partial class SourcesPage : Page
         // 飞牛影视也要账号密码（原来漏了，加文件协议源时把凭据面板一起藏掉了）。
         // Plex 例外：它没有账号密码，走官方网页登录，凭据面板换成登录面板。
         var plex = kind == "plex";
+        var cloud = kind is "p115" or "quark";
         var needsCredentials =
             kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "smb" or "cifs" or "webdav";
 
         CredentialPanel.Visibility = needsCredentials ? Visibility.Visible : Visibility.Collapsed;
+        if (CloudLoginPanel is not null)
+        {
+            CloudLoginPanel.Visibility = cloud ? Visibility.Visible : Visibility.Collapsed;
+            if (cloud)
+            {
+                // 添加路径：切到网盘类型就把登录区接到当前类型并开始扫码；
+                // 编辑路径（StartEdit）随后会带着已存凭据再 SetSource 一次，
+                // 这里不抢，免得把「已登录」盖成一次扫码会话。
+                if (_editingId is null)
+                {
+                    CloudLoginPanel.SetSource(kind, null, null, ProxyBox.Text);
+                }
+            }
+            else
+            {
+                CloudLoginPanel.Reset();
+            }
+        }
         if (plex && UserBox is not null && PassBox is not null)
         {
             // 凭据面板在 Plex 下是收起的：切过来先把账号密码清掉，
@@ -141,17 +162,17 @@ public partial class SourcesPage : Page
         }
         Services.Trace.Write($"source form kind={kind} credentials={CredentialPanel.Visibility}");
         // 只有走 HTTP 的服务器才有代理 / 多线路：本地目录、SMB / NFS / WebDAV 是系统挂载。
-        var http = kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "plex";
+        var http = kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "plex" or "p115" or "quark";
         ProxyPanel.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
-        // Plex 的地址与线路由登录后自动带出，不再让用户手填。
-        LinePanel.Visibility = http && !plex ? Visibility.Visible : Visibility.Collapsed;
-        AddressPanel.Visibility = local || plex ? Visibility.Collapsed : Visibility.Visible;
+        // Plex 的地址与线路由登录后自动带出，不再让用户手填；网盘没有地址。
+        LinePanel.Visibility = http && !plex && !cloud ? Visibility.Visible : Visibility.Collapsed;
+        AddressPanel.Visibility = local || plex || cloud ? Visibility.Collapsed : Visibility.Visible;
         LocalPathsPanel.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
         if (local)
         {
             EnsureLocalPathRows();
         }
-        BaseLabel.Visibility = plex ? Visibility.Collapsed : Visibility.Visible;
+        BaseLabel.Visibility = plex || cloud ? Visibility.Collapsed : Visibility.Visible;
         BaseLabel.Text = kind switch
         {
             "local" => "文件夹 / ISO（可以加多个）",
@@ -170,6 +191,8 @@ public partial class SourcesPage : Page
             "emby" => "Emby 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。",
             "jellyfin" => "Jellyfin 用账号密码登录；也可以只填 API Key（用户名留空，密码框填 Key）。",
             "plex" => "点「登录 Plex」在官方页面授权，登录后自动列出服务器、地址和线路。",
+            "p115" => "扫码或粘贴 Cookie 登录 115 网盘；按目录浏览，播放时才取直链，不在后台扫全盘。",
+            "quark" => "扫码或粘贴 Cookie 登录夸克网盘；按目录浏览，播放时才取直链。",
             _ => "飞牛影视用账号密码登录。",
         };
 
@@ -190,7 +213,7 @@ public partial class SourcesPage : Page
         // 切换类型时别把上一个类型的示例值留在框里。
         var sample = kind switch
         {
-            "local" => string.Empty,
+            "local" or "p115" or "quark" => string.Empty,
             "smb" or "cifs" => "smb://192.168.1.10/影视",
             "nfs" => "nfs://192.168.1.10:/volume1/media",
             "webdav" => "https://192.168.1.10:5006/dav",
@@ -210,9 +233,13 @@ public partial class SourcesPage : Page
         // 反向也一样：从飞牛（名字还是默认的「飞牛影视」）改成 Emby，得把这个
         // 默认名清掉，否则「飞牛影视」会被当成用户取的名字存进 Emby 源里，
         // 之后既不会重新获取，卡片也一直叫飞牛影视。
-        if (IsDefaultName(NameBox.Text))
+        if (!cloud && IsDefaultName(NameBox.Text))
         {
             NameBox.Text = string.Empty;
+        }
+        if (cloud && string.IsNullOrWhiteSpace(NameBox.Text))
+        {
+            NameBox.Text = TypeNoun(kind);
         }
     }
 
@@ -415,6 +442,12 @@ public partial class SourcesPage : Page
     /// <summary>卡片上的一行地址：多目录时显示数量 + 第一个路径；多线路时显示线路数。</summary>
     private static string AddressSummary(SourceConfig source)
     {
+        if (source.Kind is "p115" or "quark")
+        {
+            return string.IsNullOrWhiteSpace(source.Account)
+                ? "网盘 · 未登录"
+                : $"网盘 · {source.Account}";
+        }
         var paths = source.Paths?.Where(path => !string.IsNullOrWhiteSpace(path)).ToList()
                     ?? new List<string>();
         if (source.Kind == "local" && paths.Count > 1)
@@ -1051,6 +1084,9 @@ public partial class SourcesPage : Page
     /// <summary>按弹框选定的类型展开添加表单（切页过来时也走这里）。</summary>
     public void ShowAddForm(string kind)
     {
+        // 这一定是「添加」路径：把可能残留的编辑态清掉，
+        // UpdateKindUi 里的网盘登录接线才认得出该走添加分支。
+        _editingId = null;
         ResetAddPanel();
         SelectKind(kind);
         if (SelectedKind() == "local" && string.IsNullOrWhiteSpace(NameBox.Text))
@@ -1103,6 +1139,7 @@ public partial class SourcesPage : Page
         UserBox.Text = string.Empty;
         PassBox.Password = string.Empty;
         ProxyBox.Text = string.Empty;
+        CloudLoginPanel.Reset();
         ResetPlexLogin();
         LoadCollageOptions(null);
         SelectKind("fnos");
@@ -1386,6 +1423,9 @@ public partial class SourcesPage : Page
     /// <summary>截图巡检用：打开「添加服务器」并选中 Plex（只有登录按钮的表单）。</summary>
     public void ShowPlexAddFormForShot() => ShowAddForm("plex");
 
+    /// <summary>截图巡检用：打开 115 / 夸克「添加网盘源」表单（自动出二维码）。</summary>
+    public void ShowCloudAddFormForShot(string kind) => ShowAddForm(kind);
+
     /// <summary>截图巡检用：打开第一个源的编辑表单。</summary>
     public void EditFirstSourceForShot()
     {
@@ -1451,6 +1491,10 @@ public partial class SourcesPage : Page
         UserBox.Text = source.Username;
         PassBox.Password = string.Empty;
         ProxyBox.Text = source.Proxy;
+        if (source.Kind is "p115" or "quark")
+        {
+            CloudLoginPanel.SetSource(source.Kind, source.Credential, source.Account, source.Proxy);
+        }
         LoadCollageOptions(id);
 
         MainLineNameBox.Text = source.LineNames?.TryGetValue(source.Base, out var primaryName) == true
@@ -1887,6 +1931,51 @@ public partial class SourcesPage : Page
             ? null
             : settings.Sources.FirstOrDefault(s => s.Id == _editingId);
         var kind = SourceTypeLock.EffectiveKind(editing?.Kind, SelectedKind());
+
+        // 网盘：扫码 / Cookie 登录后的凭据直接进 SourceConfig；存盘时由
+        // AppSettings 用 DPAPI 密封，不写明文。地址与账号密码都不适用。
+        if (kind is "p115" or "quark")
+        {
+            var credential = CloudLoginPanel.Credential;
+            if (string.IsNullOrWhiteSpace(credential))
+            {
+                credential = editing?.Credential ?? "";
+            }
+            if (string.IsNullOrWhiteSpace(credential))
+            {
+                AddStatus.Text = "请先扫码或粘贴 Cookie 登录。";
+                return;
+            }
+            var displayName = string.IsNullOrWhiteSpace(name) ? TypeNoun(kind) : name;
+            var account = CloudLoginPanel.Account;
+            if (string.IsNullOrWhiteSpace(account))
+            {
+                account = editing?.Account ?? "";
+            }
+            var cloudConfig = new SourceConfig(
+                editing?.Id ?? "src-" + Guid.NewGuid().ToString("N")[..8],
+                displayName,
+                kind,
+                string.Empty,
+                string.Empty,
+                string.Empty,
+                Path.GetDirectoryName(AppSettings.FilePath) ?? string.Empty,
+                proxy,
+                Credential: credential,
+                Account: string.IsNullOrWhiteSpace(account) ? null : account);
+            settings.Sources.RemoveAll(s => s.Id == cloudConfig.Id);
+            settings.Sources.Add(cloudConfig);
+            settings.LastSourceId = cloudConfig.Id;
+            SaveCollageOptions(settings, cloudConfig.Id);
+            settings.Save();
+
+            PassBox.Password = string.Empty;
+            CloseAddPanel();
+            _ = ReconnectAsync(null);
+            _ = RefreshCardDataAsync();
+            (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
+            return;
+        }
 
         // 本地文件夹：校验路径，不要账号密码，进度文件放本机配置目录。
         if (kind == "local")

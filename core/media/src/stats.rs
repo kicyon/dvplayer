@@ -242,6 +242,7 @@ mod tests {
             proxy: String::new(),
             lines: Vec::new(),
             line_names: BTreeMap::new(),
+            ..SourceConfig::default()
         }
     }
 

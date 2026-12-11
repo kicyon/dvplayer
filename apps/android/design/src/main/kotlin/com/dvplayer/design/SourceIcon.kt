@@ -35,6 +35,8 @@ private fun sourceIconRes(kind: String): Int = when (kind.lowercase()) {
     "emby" -> R.drawable.source_emby
     "jellyfin" -> R.drawable.source_jellyfin
     "plex" -> R.drawable.source_plex
+    "p115" -> R.drawable.source_p115
+    "quark" -> R.drawable.source_quark
     "smb", "cifs" -> R.drawable.source_smb
     "nfs" -> R.drawable.source_nfs
     "webdav" -> R.drawable.source_webdav

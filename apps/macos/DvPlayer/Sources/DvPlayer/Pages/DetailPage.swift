@@ -245,6 +245,17 @@ struct DetailPage: View {
     // MARK: - 主体
 
     private var content: some View {
+        Group {
+            if let detail, detail.kind == "folder" {
+                // 网盘 / 文件目录不是剧集：直接进文件浏览器，别再画空的选集行。
+                CloudFolderBrowser(itemId: detail.id, title: detail.title, onBack: onBack)
+            } else {
+                detailContent
+            }
+        }
+    }
+
+    private var detailContent: some View {
         GeometryReader { screen in
             ZStack(alignment: .top) {
                 // 图滚过去之后露出来的底色。

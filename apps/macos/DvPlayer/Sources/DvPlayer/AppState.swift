@@ -511,7 +511,8 @@ final class AppState: ObservableObject {
 
         // 每个源先以「正在连接」出现在列表里：谁先连完谁先变状态，
         // 不用等最慢的那个（以前是全部完成才一次性写结果）。
-        let configs = settings.sources
+        // 网盘凭据从 Keychain 注入；settings.json 里只有非机密配置。
+        let configs = settings.sources.map(cloudConfigWithCredential)
         pendingConnections = Set(configs.map(\.id))
         connections = configs.map {
             SourceConnection(id: $0.id, name: $0.name, kind: $0.kind,
@@ -835,13 +836,34 @@ final class AppState: ObservableObject {
 
     // MARK: - 源管理
 
-    func saveSource(_ incoming: SourceConfig, collage: LibraryCollageOptions? = nil) async {
+    /// 连接前把网盘凭据从 Keychain 注入；其它类型原样返回。
+    private func cloudConfigWithCredential(_ config: SourceConfig) -> SourceConfig {
+        guard ["p115", "quark"].contains(config.kind) else { return config }
+        var copy = config
+        copy.credential = CloudCredentialStore.load(sourceId: config.id)
+        return copy
+    }
+
+    /// 保存源配置。网盘凭据进 Keychain；Keychain 写不进去就整体失败
+    /// （返回 false，什么都不落盘）——存了个没凭据的网盘源只会让用户
+    /// 看到一个「已登录」却用不了的源。
+    @discardableResult
+    func saveSource(_ incoming: SourceConfig, collage: LibraryCollageOptions? = nil) async -> Bool {
         var config = incoming
-        // 本地 / 文件协议源一定要有 data_dir，否则进度只活在内存里。
-        if (config.kind == "local" || MountSources.isMount(config.kind)),
+        // 本地 / 文件协议 / 网盘源一定要有 data_dir，否则进度只活在内存里。
+        let cloud = ["p115", "quark"].contains(config.kind)
+        if (config.kind == "local" || MountSources.isMount(config.kind) || cloud),
            (config.dataDir ?? "").isEmpty {
             config.dataDir = AppSettings.directory.path
         }
+        // 网盘凭据进 Keychain，普通配置里只留账号名。
+        if cloud, let credential = config.credential, !credential.isEmpty {
+            guard CloudCredentialStore.save(sourceId: config.id, credential: credential) else {
+                showToast("凭据写入 Keychain 失败，请检查系统权限后重试")
+                return false
+            }
+        }
+        config.credential = nil
         let previous = settings.sources.first(where: { $0.id == config.id })
         let previousCollage = settings.libraryCollages[config.id] ?? LibraryCollageOptions()
         let appearanceOnly = previous == config && collage.map { $0 != previousCollage } == true
@@ -866,10 +888,12 @@ final class AppState: ObservableObject {
         // 重连放后台：某个源登录特别慢（或干脆不返回）时，不能让
         // 「保存」按钮一直卡在「保存中…」，也不能把表单关不上。
         if !appearanceOnly { Task { await connectAll() } }
+        return true
     }
 
     func removeSource(_ id: String) async {
         await releaseMount(id)
+        CloudCredentialStore.delete(sourceId: id)
         settings.sources.removeAll { $0.id == id }
         settings.libraryCollages[id] = nil
         settings.homeLibraries.removeValue(forKey: id)
