@@ -396,6 +396,10 @@ public sealed class AppSettings
         TraktRefreshToken = Unseal(TraktRefreshToken);
         TmdbApiKey = Unseal(TmdbApiKey);
         MoviePilotToken = Unseal(MoviePilotToken);
+        // 同步口令与 WebDAV 密码在保存时被 Seal；读取时必须解开，
+        // 否则第二次启动会把密文当口令发给核心（INVALID_PASSPHRASE）。
+        SyncPassword = Unseal(SyncPassword);
+        SyncPassphrase = Unseal(SyncPassphrase);
         // 弹幕自定义源地址同口径：带密封前缀的解开，老配置明文原样保留。
         Danmaku = Danmaku?.UnsealedUrls(Unseal);
     }

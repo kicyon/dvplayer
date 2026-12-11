@@ -174,6 +174,20 @@ public partial class SyncSettingsCard : UserControl
             var data = root["data"];
             ApplyPackage(data?["package"], settings, selected);
             settings.Save();
+            var packageId = data?["packageId"]?.GetValue<string>();
+            if (data?["pending"]?.GetValue<bool>() == true && !string.IsNullOrEmpty(packageId))
+            {
+                var dataDir = Path.GetDirectoryName(AppSettings.FilePath) ?? "";
+                var commitRaw = await Task.Run(() => MediaCore.SyncCall("commit",
+                    JsonSerializer.Serialize(new { dataDir, packageId })));
+                var commit = JsonNode.Parse(commitRaw);
+                if (commit?["ok"]?.GetValue<bool>() != true)
+                {
+                    StatusText.Text = "已应用，基线提交失败：" +
+                                      (commit?["error"]?.GetValue<string>() ?? "未知错误");
+                    return;
+                }
+            }
             if (selected.Contains("servers") || selected.Contains("strm"))
             {
                 await AppServices.Instance.ConnectAllAsync();
@@ -379,7 +393,7 @@ public partial class SyncSettingsCard : UserControl
         {
             var kept = settings.Sources.Where(source =>
                 source.Kind is "local" or "strm" or "p115" or "quark").ToList();
-            foreach (var source in DecodeSources(section))
+            foreach (var source in DecodeSources(section, settings.Sources))
             {
                 var old = settings.Sources.FirstOrDefault(item => item.Id == source.Id);
                 var next = old is null ? source : source with
@@ -395,7 +409,7 @@ public partial class SyncSettingsCard : UserControl
         if (selected.Contains("strm") && sections["strmLibraries"] is JsonObject strmSection)
         {
             var kept = settings.Sources.Where(source => source.Kind != "strm").ToList();
-            foreach (var source in DecodeSources(strmSection))
+            foreach (var source in DecodeSources(strmSection, settings.Sources))
             {
                 var old = settings.Sources.FirstOrDefault(item => item.Id == source.Id);
                 var next = source with
@@ -474,13 +488,23 @@ public partial class SyncSettingsCard : UserControl
         }
     }
 
-    private static IEnumerable<SourceConfig> DecodeSources(JsonObject section)
+    private static IEnumerable<SourceConfig> DecodeSources(
+        JsonObject section, IReadOnlyList<SourceConfig> local)
     {
         if (section["items"] is not JsonArray items) yield break;
         foreach (var item in items.OfType<JsonObject>())
         {
             if (item["deleted"]?.GetValue<bool>() == true) continue;
             if (item["data"] is not JsonObject data) continue;
+            // 关闭「包含服务器登录凭据」时上传的条目没有 password 字段；
+            // 应用时保留本机同 id 源的密码，避免反序列化失败或把源清空。
+            if (data["password"] is null)
+            {
+                var id = data["id"]?.GetValue<string>();
+                var copy = (JsonObject)data.DeepClone();
+                copy["password"] = local.FirstOrDefault(source => source.Id == id)?.Password ?? "";
+                data = copy;
+            }
             var source = data.Deserialize<SourceConfig>(Json);
             if (source is not null) yield return source;
         }

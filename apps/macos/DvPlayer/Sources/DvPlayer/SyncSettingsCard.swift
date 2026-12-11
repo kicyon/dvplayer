@@ -225,6 +225,16 @@ struct SyncSettingsCard: View {
                     Task { await state.connectAll() }
                 }
                 state.settings.save()
+                if data["pending"] as? Bool == true,
+                   let packageId = data["packageId"] as? String, !packageId.isEmpty {
+                    let commit = SyncBridge.sync(op: "commit", payload: [
+                        "dataDir": AppSettings.directory.path, "packageId": packageId])
+                    if commit["ok"] as? Bool != true {
+                        statusIsError = true
+                        status = "已应用，基线提交失败：" + (commit["error"] as? String ?? "未知错误")
+                        return
+                    }
+                }
                 refreshScrapeStats()
                 let statusText = data["status"] as? String ?? "done"
                 let conflicts = (data["conflicts"] as? [String])?.count ?? 0
@@ -423,7 +433,7 @@ enum SyncCatalog {
         let dir = AppSettings.directory.path
 
         if categories.contains("servers"), let section = sections["sources"] {
-            let remote = decodeSourceList(section)
+            let remote = decodeSourceList(section, local: settings.sources)
             var kept = settings.sources.filter { $0.isFolderKind || $0.kind == "p115" || $0.kind == "quark" }
             for var source in remote {
                 if let old = settings.sources.first(where: { $0.id == source.id }) {
@@ -438,7 +448,7 @@ enum SyncCatalog {
         }
 
         if categories.contains("strm"), let section = sections["strmLibraries"] {
-            let remote = decodeSourceList(section)
+            let remote = decodeSourceList(section, local: settings.sources)
             var kept = settings.sources.filter { !$0.isFolderKind }
             for var source in remote {
                 if let old = settings.sources.first(where: { $0.id == source.id }) {
@@ -507,14 +517,20 @@ enum SyncCatalog {
         return result
     }
 
-    private static func decodeSourceList(_ section: Any) -> [SourceConfig] {
+    private static func decodeSourceList(_ section: Any, local: [SourceConfig]) -> [SourceConfig] {
         guard let section = section as? [String: Any],
               let items = section["items"] as? [[String: Any]] else { return [] }
         var out: [SourceConfig] = []
         for item in items {
             if item["deleted"] as? Bool == true { continue }
-            guard let data = item["data"],
-                  let source = SyncBridge.decodeObject(SourceConfig.self, from: data) else { continue }
+            guard var data = item["data"] as? [String: Any] else { continue }
+            // 关闭「包含服务器登录凭据」时，上传的条目没有 password 字段。
+            // 应用时必须保留本机同 id 源的密码，不能因为缺字段解码失败把源丢掉。
+            if data["password"] == nil {
+                let id = (data["id"] as? String) ?? (item["id"] as? String) ?? ""
+                data["password"] = local.first(where: { $0.id == id })?.password ?? ""
+            }
+            guard let source = SyncBridge.decodeObject(SourceConfig.self, from: data) else { continue }
             out.append(source)
         }
         return out
