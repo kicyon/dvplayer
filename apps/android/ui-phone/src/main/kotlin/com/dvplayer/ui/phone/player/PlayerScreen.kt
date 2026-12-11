@@ -127,6 +127,13 @@ fun PlayerScreen(
     onDanmakuImport: (() -> Unit)? = null,
     /** 选集面板里点了某一集：带上这一集的条目 id 去换片。 */
     onPlayEpisode: ((String) -> Unit)? = null,
+    /**
+     * 选集面板被打开（含 `initialPanel` 直接落在选集的第一帧）。
+     *
+     * 上层借此在打开时刷新一份最新的观看记录：`records()` 是服务器请求，
+     * 起播时不拉（不拖慢起播），打开面板才拉——「打开即最新」。
+     */
+    onEpisodePanelOpened: (() -> Unit)? = null,
     /** 换内核（重建 session）。为 null 表示只改本地状态（Demo）。 */
     onSwitchEngine: ((String) -> Unit)? = null,
     /**
@@ -197,6 +204,11 @@ fun PlayerScreen(
         if (!danmakuSettings.enabled && panel == PlayerPanel.Danmaku) {
             panel = PlayerPanel.None
         }
+    }
+    // 选集面板打开时通知上层刷新观看记录：records() 是服务器请求，起播时
+    // 不拉（不拖慢起播），打开面板才拉最新的一份。
+    LaunchedEffect(panel) {
+        if (panel == PlayerPanel.Episodes) onEpisodePanelOpened?.invoke()
     }
     var menuOpen by remember { mutableStateOf(initialMenuOpen) }
     var scrubbing by remember { mutableStateOf(false) }
@@ -454,6 +466,21 @@ fun PlayerScreen(
         speed = playback?.speed ?: model.speed,
         chips = liveChips,
     )
+
+    // 选集面板里当前集的进度跟内核的实时位置走：records 每 10 秒才上报一次，
+    // 面板要显示「现在看到哪」；其它集用 records() 的快照（本次会话里不会变）。
+    // 时长还没报出来（0）时退回快照。
+    val shownEpisodes = if (playback != null && playback.durationMs > 0) {
+        model.episodes.map { episode ->
+            if (episode.current) {
+                episode.copy(record = PlayerEpisodeRecord(playback.positionMs, playback.durationMs))
+            } else {
+                episode
+            }
+        }
+    } else {
+        model.episodes
+    }
 
     /** 画面手势：点击唤出 / 收起、双击暂停、长按 2×、左右滑 seek。 */
     val gestures = Modifier
@@ -980,7 +1007,11 @@ fun PlayerScreen(
         ) {
             PlayerBottomSheet(
                 panel = panel,
-                model = shownModel.copy(audios = shownAudios, subtitles = shownSubtitles),
+                model = shownModel.copy(
+                    audios = shownAudios,
+                    subtitles = shownSubtitles,
+                    episodes = shownEpisodes,
+                ),
                 backdrop = panelBackdrop,
                 wide = landscape,
                 onDismiss = { panel = PlayerPanel.None },

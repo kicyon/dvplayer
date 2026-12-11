@@ -1304,6 +1304,74 @@ Android 的纯函数，`ImageDecodeTest` 3 条覆盖「取能覆盖显示宽度�
 变 `播放 06:09`，再进从 06:17 起（含缓冲）；片尾退出
 `上报停止 pos=6186 dur=6186`。单测 `:player` 35 条、`:ui-phone` 84 条 0 失败。
 
+#### 7.9.12 选集面板加长 + 每集观看记录（2026-12-11）
+
+Owner 反馈：「播放器里选集列表做长点太小了，选集都不方便。选集列表里的集
+没有播放记录显示，把媒体页面的记录同步一下」。
+
+- **面板加高**：竖屏底部抽屉高度上限 46% → **2/3 屏高**（横屏右侧竖面板
+  76% 不动）。音轨 / 字幕列表本来就短，面板跟着内容收，不受影响。
+- **横排卡片条改竖排列表**：选集面板从横排 `EpisodeStrip` 改成竖排
+  `EpisodeRecordList`（一行一集：96×54 剧照 + 集号 + 分集名 / 时长）。
+  ≤ 10 集用 Column + verticalScroll（面板跟内容收，短剧不撑出一大截空
+  玻璃）；集数多才用 LazyColumn（剧照位图按需组合，一百多集不会一次全
+  解出来）。打开时滚到当前集（上面留一行，和原横排卡片条同一约定）；
+  当前集白框高亮 + 「播放中」角标，沿用原卡片条约定。视频下方的竖屏选集条
+  （`PlayerPortraitDetails`）保持横排卡片不动，只改面板。手机面板本来就没有
+  季切换（`loadEpisodes` 只取一季），本次不新增导航。
+- **每集观看记录**：与「观看」页继续观看同源——核心 `records()`（跨源合并、
+  按最近播放倒序；itemId 带源前缀，和 `children()` 的条目 id 一一对应）。
+  记录挂在**实际播放的条目**上（剧集就是那一集的 id，`reportProgress` 报的
+  就是它），按 itemId 精确匹配；`parentId` / `seriesId` 是「从记录找回容器」
+  用的（详情页续播、桌面端 `Playlists`），不属于单集，不映射。映射是纯函数
+  `withEpisodeRecords`（`EpisodeRecords.kt`）。显示形态跟媒体页一致：剧照底部
+  3dp 细进度条（黑 40% 底、强调色填充），≤ 1% 不画（没开始）、≥ 98% 不画
+  （已看完，满格条误导；98% 与观看页「已看完」同阈值），已看完的在集号行
+  右侧标「已看完」。
+- **取数时机**：起播**不拉**——`records()` 是服务器请求（Emby
+  `/Items/Resume`、飞牛 `/play/list`），拉它会拖慢起播。起播就绪后在后台
+  先拉一份（`RealPlayback`），选集面板每次打开再刷一次（`PlayerScreen`
+  新增 `onEpisodePanelOpened` 回调，「打开即最新」）。失败 / 核心没就绪当
+  没有记录，不挡播放；换集时 `remember(playingItemId)` 归零随新 load 重拉。
+  Emby 的 records 只回最近 30 条（`/Items/Resume` 的 Limit），和继续观看页
+  同一口径——更早的集没有记录、不显示进度。
+- **实时**：当前集的进度条跟内核实时位置（records 每 10 秒才上报一次，面板
+  要显示「现在看到哪」）；其它集用快照，本次会话里不会变。没有引入新的观察
+  机制或持久化。
+- **TV 端**：一并做了。`TvEpisode.progress` + 抽屉卡细进度条 / 「已看完」
+  角标（阈值同手机）；记录随 `load()` 一起拉（TV 原有「选集和起播同一次
+  load 里拿」的约定），换集重跑 load 即重拉。TV 抽屉尺寸不动（148dp 卡
+  本来就够大）。
+- **边界**：不 commit、不推送；`PlaybackActivity` 只做加法（新记录拉取 +
+  透传参数），不碰 item 162 在改的标题拼装 / DV / 会话初始化路径，
+  `load()` / `loadEpisodes()` / `PlayerUiModelFactory` 未动；core 未动。
+
+**验证**（无满足条件的真机回归，按任务约定以代码级 + 单测为准）：
+
+- JVM 单测 `:ui-phone` `EpisodeRecordsTest` 9 条（itemId 精确匹配 / 秒→毫秒 /
+  父级记录不挂单集 / 同 id 取最近 / 空记录原样返回 / 预览数据无 id /
+  已看完 98% 阈值 / 1% 起画阈值 / 时长未知 / 负数位置），0 失败。
+- gradle 全量 `./gradlew testDebugUnitTest`：365 条，0 失败 0 错误，
+  2 跳过（`SmbLiveTest` / `NfsLiveTest`，要真实 SMB/NFS 服务器，预存在）。
+- `:app-phone` / `:app-tv` / `:ui-tv` / `:ui-phone` 编译通过（只有预存在警告）。
+
+**真机验证方案**（有设备 / 构建产物后执行）：
+
+1. `source scripts/android/env.sh && scripts/android/build-native.sh &&
+   scripts/android/build-mpv.sh --stage`（本工作区未构建 native / mpv 产物），
+   `./gradlew :app-phone:compileDebugKotlin`，装到手机
+   （QS4832022001677，API 28 ≥ minSdk 26）。
+2. 从「观看」页选一部**看过一半**的剧进播放页 → 底栏「选集」开面板：
+   - 面板高度约 2/3 屏、竖排列表、打开即停在当前集（上一行可见）；
+   - 看过的集：剧照底部细进度条；没看的集：无条；
+   - 点一集换片 → 再开面板：新一集的条在涨（当前集跟实时位置），
+     上一集的条停在退出位置（`reportStopped` 后 records 已更新）。
+3. 看完一集（拖到片尾再退）→ 重进 → 面板该集显示「已看完」、无进度条。
+4. 截图放 `/var/folders/yv/rzq878d168l8ysh97hdg0jn80000gn/T/opencode/`：
+   竖屏面板 / 横屏右侧面板 / 已看完集 / 无记录（电影）各一张。
+5. TV 盒子（192.168.0.217，Android 4.4.2 < minSdk 23，**装不上**）：
+   TV 改动只能等满足 minSdk 的 TV 设备或模拟器（`-Pdvplayer.debugAbi=x86_64`）。
+
 ### 7.10 工程化（单测 / CI / 凭据 / 控制器）
 
 **单测**（纯 JVM，不依赖设备与 native）：

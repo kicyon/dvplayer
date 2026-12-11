@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaInfo
 import com.dvplayer.core.MediaItem
+import com.dvplayer.core.PlayRecord
 import com.dvplayer.core.PlaySource
 import com.dvplayer.data.DvRepoHolder
 import com.dvplayer.data.DvRepository
@@ -233,6 +234,8 @@ private sealed interface Load {
         /** 当前季的集列表（未过滤，[mapEpisodes] 负责）。 */
         val episodes: List<MediaItem>,
         val seasonIndex: Int,
+        /** 观看记录（核心 records()，与手机端选集面板 / 观看页同源）；电影为空。 */
+        val records: List<PlayRecord> = emptyList(),
         /** 降级原因（DV P5 改路由等），播放页规格 chips / 信息层写清；无降级为 null。 */
         val kernelNote: String?,
     ) : Load
@@ -394,8 +397,8 @@ private fun ReadyPlayback(
         ui.episodesAvailable = load.seasons.isNotEmpty() || load.episodes.isNotEmpty()
     }
 
-    val episodes = remember(seasonEpisodes, load.itemId) {
-        mapEpisodes(seasonEpisodes, load.itemId)
+    val episodes = remember(seasonEpisodes, load.itemId, load.records) {
+        mapEpisodes(seasonEpisodes, load.itemId, load.records)
     }
 
     // 实际输出规格（B2-c / §5）：内核来自路由结果，分辨率 / 帧率 / 动态范围来自
@@ -569,6 +572,14 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             "选集门控：detail=${detail?.kind ?: "null"} seasons=${episodeBox.seasons.size} " +
                 "eps=${episodeBox.episodes.size} first=${episodeBox.episodes.firstOrNull()?.title?.take(24)}",
         )
+        // 选集抽屉的播放记录：和手机端选集面板、观看页继续观看同源（核心
+        // records()）。TV 侧沿用「和起播同一次 load 里拿」的约定；有集才拉，
+        // 失败当没有记录（抽屉只是不显示进度，不挡播放）。
+        val records = if (episodeBox.episodes.isNotEmpty()) {
+            runCatching { repo.records() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
 
         Load.Ready(
             // 顶栏标题过一遍共享的 PlayerTitles：飞牛 / Emby 刮削失败写的
@@ -588,6 +599,7 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             seasons = episodeBox.seasons,
             episodes = episodeBox.episodes,
             seasonIndex = episodeBox.seasonIndex,
+            records = records,
             kernelNote = kernelNote,
         )
     } catch (err: Exception) {
@@ -640,8 +652,12 @@ private suspend fun loadEpisodes(repo: DvRepository, detail: MediaDetail?): Epis
     return EpisodeBox(episodes = eps)
 }
 
-/** 集列表 → 抽屉卡：过滤可播、按集号排、标当前集。 */
-private fun mapEpisodes(list: List<MediaItem>, currentId: String): List<TvEpisode> =
+/** 集列表 → 抽屉卡：过滤可播、按集号排、标当前集、挂观看进度。 */
+private fun mapEpisodes(
+    list: List<MediaItem>,
+    currentId: String,
+    records: List<PlayRecord> = emptyList(),
+): List<TvEpisode> =
     list.filter { it.kind == "episode" || it.isPlayable }
         .sortedBy { it.episodeNumber ?: Int.MAX_VALUE }
         .mapIndexed { index, ep ->
@@ -654,5 +670,10 @@ private fun mapEpisodes(list: List<MediaItem>, currentId: String): List<TvEpisod
                 name = ep.title.trim().takeIf { it.isNotBlank() && it != numLabel },
                 image = ep.backdropPath ?: ep.posterPath,
                 current = ep.id == currentId,
+                // 观看记录挂在实际播放的条目 id 上（剧集就是那一集），精确
+                // 匹配；parentId / seriesId 是「从记录找回容器」用的，不属于
+                // 单集，不映射。无记录 = 0，卡上不画进度。
+                progress = records.firstOrNull { it.itemId == ep.id }?.progress?.toFloat()
+                    ?: 0f,
             )
         }
