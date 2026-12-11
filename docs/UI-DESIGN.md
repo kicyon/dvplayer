@@ -246,7 +246,26 @@ Android 手机端是同一套语义（存的值、派生规则都一样），实
 - **下拉框**：不要用系统模板（深色主题下弹层是白底），统一用
   `{StaticResource Select}`，里面已经把弹层、选中项、箭头都重画了；
 - **顶栏**：始终浮在内容上，只用顶部渐变压暗，**不要做实底**——实底会在海报上
-  切出一条黑带。滚动后把第二层渐变淡入即可，别换成纯色块；
+  切出一条黑带。滚动后把第二层渐变淡入即可，别换成纯色块。Windows 沉浸式
+  （2026-12-11 对齐 mac，见 §8.2）：首页正文从窗口顶起排、Hero 铺到顶栏底下，
+  顶栏浮层 + 外壳 `TopBarScrim` 渐变（76 = 52 + 24，同 mac 渐变高度）压暗；
+  其余页正文照旧让出顶栏带 52；
+- **控件颜色统一走色板（防漏网）**：Windows 外壳的颜色只来自两处——
+  `Themes/Palette.Dark|Light.xaml` 两套同 key 色板（ThemeService 整本替换）
+  与它派生的强调色档位（`ThemeService.ApplyAccentOverrides`）；控件样式一律
+  写在 `Themes/AppTheme.xaml`，取色一律 `{DynamicResource …}`，不写死 hex。
+  注意 WPF-UI 的 ControlsDictionary 对很多类型自带**隐式样式**（CheckBox /
+  ToolTip / ProgressBar / ComboBox 等），但取的是它自己那套强调色体系，
+  不认我们的色板和 AccentTheme。要让某类型跟我们的主题，就在 AppTheme.xaml
+  给该类型写**隐式样式**（只写 TargetType、不给 x:Key）：App.xaml 里
+  AppTheme 排在 ControlsDictionary 之后，WPF 查合并字典从后往前，
+  AppTheme 的隐式样式压过 WPF-UI 的，该类型所有控件（含今后新增的）
+  自动跟主题——设置页弹幕「类型」复选框 2026-12 选中块不跟主题色就是
+  栽在这里（Owner 报），修法是补 CheckBox 隐式样式。刻意维持 WPF-UI
+  内置样式的例外：滚动条 / 窗口圆角 / ToolTip（深浅色都跟随外观切换、
+  不含强调色，见 ThemeService 注释）。写死颜色只允许既有固定色族：
+  OnImage 一族（压图恒白）、播放窗固定深色、关闭钮系统红；新增控件类型
+  先查它现在吃的是哪套色；
 - **半透明浮层**（顶栏分段、海报角标）：黑白叠加透明度，不引入新色相；
 - **滚动条**：常规页面纵向滚动条隐藏；**网格页**（库内容 / 搜索结果）右侧显示
   一条 10px 宽的深色滚动条（滑块白 24%，悬停 35%，拖动 46%），让用户知道还能
@@ -827,6 +846,21 @@ v2 的 56px 常驻图标栏撤了，内容区拿到整宽。v3.1 把开合改成
   Windows 的刷新是「换一批推荐」，按 mac 规则只在**底层页是首页**时出现
   （详情从首页进来显示、从搜索 / 记录页进来不显示），详情页里按回退栈
   找首页实例执行。macOS 详情页不走这条规则，见下条；
+- **Windows 沉浸式顶栏**（2026-12-11，Owner 手动验证反馈「顶栏没把内容
+  覆盖上去」；对齐 mac ShellView 的首页沉浸，只动 Windows 外壳）：首页
+  （LibrariesPage）正文从窗口顶起排——`ApplyShellLayout` 对首页把
+  ContentFrame 上边距设 0，Hero 一直铺到顶栏底下；顶栏浮层（Z20）压在
+  Hero 上，底下垫外壳新增的 `TopBarScrim` 渐变（Z19，76 = 顶栏 52 + 24
+  收尾，同 mac TopBar 的 scrimTop 渐变；色取 `TopBarScrimBrush`，深浅两
+  套色板各自有值，不做实底）。其余页照旧让出顶栏带 52（mac 非首页同样
+  垫一条 Spacer）；Windows 详情页保留顶栏、正文从 52 起排的规则不变。
+  首页页内叠层保留顶栏，照「叠层自垫顶栏带」契约自己让位：库网格
+  BrowseRoot 垫 64（52 + 行距 12，同 mac BrowsePage）、我的媒体墙
+  MyMediaRoot 垫 52（同 mac myMediaWall）。滚动后首页淡入页内第二层
+  渐变（LibrariesPage 的 TopBarScrim / TopBarScrimStrong，既有逻辑不动）。
+  顶栏带同时是窗口拖动区（`CaptionDragHeight` 52）：沉浸式首页上这条
+  带压在 Hero 顶部，带内非按钮区域拖动移窗；带内的 Hero 点击不打开详情
+  （`OnHeroClick` 按窗口 Y < 52 让位给拖动），带以下的 Hero 本体点击不受影响；
 - **顶栏带 / 左上角让位契约**（2026-12-11 Owner 定稿版；取代
   2026-12-10「详情打开时返回钮让位 144」的旧规则，勿再改回）：
   1. **外壳对非首页垫 52**：ShellView 给非首页内容先垫一条 52px 顶栏带，

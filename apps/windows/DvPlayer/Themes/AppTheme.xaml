@@ -268,6 +268,65 @@
     </Setter>
   </Style>
 
+  <!-- 复选框（设置页弹幕「类型」这类）：WPF-UI 自带隐式 CheckBox 样式，但取的是
+       它自己那套强调色（Accent.xaml），不认我们的色板和 AccentTheme——选中块
+       跟主题色对不上（2026-12 Owner 报「颜色不是主题颜色」）。AppTheme 合并在
+       ControlsDictionary 之后、WPF 查合并字典从后往前，这里给**隐式样式**
+       （只写 TargetType、不给 x:Key）就压过它：所有 CheckBox 不用逐个挂 Style
+       就自动跟主题，今后新加的 CheckBox 也一样自动生效。
+       方块 18×18 圆角 6（小角标档）：未选中 Surface 底 + Line 描边，选中
+       Accent 底 + OnAccent 对勾，悬停描边提亮（同下拉框），禁用整块压暗
+       0.45（同 GhostButton 的禁用档）。 -->
+  <Style TargetType="CheckBox">
+    <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}" />
+    <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="CheckBox">
+          <StackPanel Orientation="Horizontal" Background="Transparent">
+            <Border x:Name="Box" Width="18" Height="18" CornerRadius="6"
+                    Background="{DynamicResource SurfaceBrush}"
+                    BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
+                    VerticalAlignment="Center" SnapsToDevicePixels="True">
+              <TextBlock x:Name="Check" Text="&#xE73E;" FontFamily="{StaticResource IconFont}"
+                         FontSize="10" Foreground="{DynamicResource OnAccentBrush}"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"
+                         Visibility="Collapsed" />
+            </Border>
+            <ContentPresenter Margin="7,0,0,0" VerticalAlignment="Center"
+                              RecognizesAccessKey="True" />
+          </StackPanel>
+          <ControlTemplate.Triggers>
+            <MultiTrigger>
+              <MultiTrigger.Conditions>
+                <Condition Property="IsMouseOver" Value="True" />
+                <Condition Property="IsChecked" Value="False" />
+              </MultiTrigger.Conditions>
+              <Setter TargetName="Box" Property="BorderBrush"
+                      Value="{DynamicResource ControlHoverLineBrush}" />
+            </MultiTrigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Box" Property="Background" Value="{DynamicResource AccentBrush}" />
+              <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+              <Setter TargetName="Check" Property="Visibility" Value="Visible" />
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter Property="Opacity" Value="0.45" />
+              <Setter Property="Cursor" Value="Arrow" />
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- 提示气泡不在这重画：WPF-UI 自带 ToolTip 隐式样式（ToolTip.xaml），深浅色
+       都跟 ApplicationThemeManager 切换（ThemeService 有调），且不带强调色，
+       不属于「颜色不跟主题」那一类；自带样式还有 MaxWidth / 阴影 / 屏幕边缘
+       避让，覆盖它反而丢功能。维持不动（同滚动条的先例，见 ThemeService 注释）。 -->
+
   <!-- 播放器 -->
   <!-- 危险操作（删除 / 清空）：红色实底，和窗口关闭按钮悬停同一个红。 -->
   <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource GhostButton}">

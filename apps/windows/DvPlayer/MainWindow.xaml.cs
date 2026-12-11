@@ -2272,6 +2272,16 @@ public partial class MainWindow : FluentWindow
                 await Task.Delay(600);
             }
 
+            // --settings-scroll <像素>：设置页再滚一段，核对首屏以下的项
+            // （弹幕「类型」复选框这种在「弹幕 / 字幕」分组深处的）。
+            if (ArgumentAfter("--settings-scroll") is { Length: > 0 } settingsScroll &&
+                double.TryParse(settingsScroll, out var settingsOffset) &&
+                ContentFrame.Content is SettingsPage scrolledSettings)
+            {
+                scrolledSettings.ScrollForShot(settingsOffset);
+                await Task.Delay(400);
+            }
+
             // --plex-form：服务器页打开「添加服务器」并选中 Plex，
             // 验证表单只剩「登录 Plex」按钮（没有地址 / 线路 / 密码）。
             if (Environment.GetCommandLineArgs().Contains("--plex-form") &&
@@ -3570,7 +3580,11 @@ public partial class MainWindow : FluentWindow
         // 切页直接摆值（可能正停在开合动画中途，按当前态对齐）；
         // 先把推挤动画的 hold 释放掉，不然 SetValue 会被动画值盖住。
         ReleaseInsetAnimations();
-        ContentFrame.Margin = new Thickness(_railExpanded ? 224 : 0, 52, 0, 0);
+        // 上边距按页走（沉浸式顶栏，对齐 macOS ShellView）：首页正文从窗口顶
+        // 开始，Hero 一直铺到顶栏底下，顶栏浮层压在图上（底下垫 TopBarScrim
+        // 渐变）；其余页照旧让出顶栏带 52——macOS 非首页同样垫一条。
+        var immersiveTop = ContentFrame.Content is LibrariesPage;
+        ContentFrame.Margin = new Thickness(_railExpanded ? 224 : 0, immersiveTop ? 0 : 52, 0, 0);
         // 顶栏 68 = 躲左上 ☰（12+32+余量），与正文左缘不再对齐（正文 0+页面 padding 28）。
         TopBar.Margin = new Thickness(_railExpanded ? 240 : 68, 0, 150, 0);
         // 刷新 = 换一批推荐，mac 规则是「底层页是首页才出现」——详情从首页

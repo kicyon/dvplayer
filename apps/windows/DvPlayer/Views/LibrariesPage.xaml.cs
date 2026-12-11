@@ -2150,7 +2150,18 @@ public partial class LibrariesPage : Page
     private string _sourceTitle = "媒体库";
 
     /// <summary>点 Hero 进影片详情，不直接播放——详情页再决定从哪一集开始。</summary>
-    private void OnHeroClick(object sender, MouseButtonEventArgs e) => OpenHero();
+    private void OnHeroClick(object sender, MouseButtonEventArgs e)
+    {
+        // 沉浸式顶栏之后，Hero 顶部 52px 落在窗口拖动带里（同 MainWindow
+        // 的 CaptionDragHeight）：点那条带是拖窗口用的，别再顺手打开详情页；
+        // 带以下的 hero 本体照旧。
+        if (e.GetPosition(Window.GetWindow(this)).Y < 52)
+        {
+            return;
+        }
+
+        OpenHero();
+    }
 
     private void OnHeroDetailClick(object sender, RoutedEventArgs e) => OpenHero();
 

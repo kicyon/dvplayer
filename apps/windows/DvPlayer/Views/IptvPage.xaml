@@ -424,6 +424,7 @@
                     <TextBlock Text="刷新间隔" FontSize="13"
                                Foreground="{DynamicResource TextBrush}" VerticalAlignment="Center" />
                     <ComboBox x:Name="IntervalCombo" Width="150" HorizontalAlignment="Right"
+                              Style="{StaticResource Select}"
                               DisplayMemberPath="Label" SelectionChanged="OnIntervalChanged" />
                   </Grid>
                   <Border Height="1" Background="{DynamicResource HairlineBrush}" Margin="0,10,0,10" />

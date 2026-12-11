@@ -806,6 +806,9 @@ public partial class SettingsPage : Page
         }
     }
 
+    /// <summary>自检用：设置页滚动一段，让首屏以下的项（弹幕「类型」这类）进画面。</summary>
+    public void ScrollForShot(double offset) => SettingsScroll.ScrollToVerticalOffset(offset);
+
     private void OnTabChanged(object sender, RoutedEventArgs e)
     {
         if (GeneralPanel is null)
