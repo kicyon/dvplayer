@@ -1035,7 +1035,8 @@ impl LocalSource {
                 }
             }
         }
-        out.truncate(crate::scrape::MAX_ITEMS);
+        // 不在源层截断：批次大小由 scrape::run_source 的 limit 控制，
+        // 否则大库永远只暴露前 200 条，界面拿不到真实总数。
         out
     }
 

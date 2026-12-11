@@ -142,32 +142,59 @@ fun SourceListScreen(
     val syncJson = remember { Json { encodeDefaults = true; explicitNulls = false } }
 
     fun scrape(config: SourceConfig) {
-        Toast.makeText(context, "正在刮削「${config.name}」…", Toast.LENGTH_SHORT).show()
+        // 源级刮削按批跑完整个库；同一 Toast 更新进度，不排队刷屏。
+        val progressToast = Toast.makeText(
+            context, "正在刮削「${config.name}」…", Toast.LENGTH_SHORT,
+        )
+        progressToast.show()
         scope.launch {
-            val payload = buildJsonObject {
-                put("config", syncJson.encodeToJsonElement(SourceConfig.serializer(), config))
-                put("online", config.onlineScrape)
-                put("tmdbApiKey", discover.tmdbApiKey)
-                put("language", "zh-CN")
-                put("proxy", discover.tmdbProxy)
-            }
-            val result = withContext(Dispatchers.IO) {
-                Native.scrapeSource(payload.toString())
-            }
-            runCatching {
-                syncJson.parseToJsonElement(result).let { root ->
-                    val ok = root.jsonObject["ok"]?.jsonPrimitive?.booleanOrNull == true
-                    val data = root.jsonObject["data"]?.jsonObject
-                    val count = data?.get("scraped")?.jsonPrimitive?.intOrNull ?: 0
-                    if (ok) Toast.makeText(context, "已刮削 $count 条", Toast.LENGTH_SHORT).show()
-                    else {
-                        val error = root.jsonObject["error"]?.jsonPrimitive?.content ?: "刮削失败"
-                        Toast.makeText(context, error, Toast.LENGTH_LONG).show()
-                    }
+            var offset = 0
+            var total = 0
+            var scraped = 0
+            var skipped = 0
+            while (true) {
+                val payload = buildJsonObject {
+                    put("config", syncJson.encodeToJsonElement(SourceConfig.serializer(), config))
+                    put("online", config.onlineScrape)
+                    put("tmdbApiKey", discover.tmdbApiKey)
+                    put("language", "zh-CN")
+                    put("proxy", discover.tmdbProxy)
+                    put("offset", offset)
+                    put("limit", 200)
                 }
+                val result = withContext(Dispatchers.IO) {
+                    Native.scrapeSource(payload.toString())
+                }
+                val root = runCatching {
+                    syncJson.parseToJsonElement(result).jsonObject
+                }.getOrNull()
+                if (root?.get("ok")?.jsonPrimitive?.booleanOrNull != true) {
+                    val error = root?.get("error")?.jsonPrimitive?.content ?: "刮削失败"
+                    Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                val data = root["data"]?.jsonObject
+                total = data?.get("total")?.jsonPrimitive?.intOrNull ?: total
+                scraped += data?.get("scraped")?.jsonPrimitive?.intOrNull ?: 0
+                skipped += data?.get("skipped")?.jsonPrimitive?.intOrNull ?: 0
+                val next = data?.get("nextOffset")?.jsonPrimitive?.intOrNull ?: total
+                if (data?.get("done")?.jsonPrimitive?.booleanOrNull ?: true) {
+                    val text = "已刮削 $scraped 条" +
+                        if (skipped > 0) "，跳过 $skipped 条" else ""
+                    Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                progressToast.setText("刮削中 $next/$total…")
+                progressToast.show()
+                if (next <= offset) {
+                    Toast.makeText(context, "刮削失败：批次进度没有前进", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                offset = next
             }
         }
     }
+
     var lineNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var sourceCounts by remember { mutableStateOf<Map<String, SourceCounts>>(emptyMap()) }
     val connectedKey = repo.connections.filterValues { it.ok }.keys.sorted().joinToString(",")

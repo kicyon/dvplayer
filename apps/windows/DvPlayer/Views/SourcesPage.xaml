@@ -98,8 +98,8 @@
           <!-- 手动刮削的就地反馈：进行中 / 成功条数 / 失败原因。 -->
           <TextBlock Text="{Binding ScrapeStatusText}" FontSize="11.5"
                      Foreground="{Binding ScrapeStatusBrush}" Margin="0,6,0,0"
-                     TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="34"
-                     ToolTip="{Binding ScrapeStatusText}"
+                     TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                     ToolTip="{Binding ScrapeStatusTip}"
                      Visibility="{Binding ScrapeStatusVisibility}" />
 
           <!-- 只在不健康时给一句原因：正在连接 / 失败。 -->
