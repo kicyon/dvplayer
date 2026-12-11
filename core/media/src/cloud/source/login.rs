@@ -52,7 +52,7 @@ pub struct CloudAccount {
     pub avatar_url: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartView {
     /// Cookie 直登时为空。
@@ -78,7 +78,28 @@ pub struct StartView {
     pub credential: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// 手写 Debug：`credential` 就是 Cookie 本体，`{:?}` 绝不能输出明文
+/// （与 [`super::credential::CredentialFile`] 同一套脱敏口径）。
+impl std::fmt::Debug for StartView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartView")
+            .field("session", &self.session)
+            .field("kind", &self.kind)
+            .field("state", &self.state)
+            .field("qr", &self.qr)
+            .field("hint", &self.hint)
+            .field("poll_after_ms", &self.poll_after_ms)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .field("app", &self.app)
+            .field("app_label", &self.app_label)
+            .field("apps", &self.apps)
+            .field("account", &self.account)
+            .field("credential", &self.credential.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PollView {
     pub state: String,
@@ -88,6 +109,19 @@ pub struct PollView {
     pub account: Option<CloudAccount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+}
+
+/// 手写 Debug：同 [`StartView`]，`credential` 只输出占位符。
+impl std::fmt::Debug for PollView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollView")
+            .field("state", &self.state)
+            .field("message", &self.message)
+            .field("poll_after_ms", &self.poll_after_ms)
+            .field("account", &self.account)
+            .field("credential", &self.credential.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 struct SessionEntry {
@@ -377,6 +411,9 @@ fn status_view(state: &str, message: impl Into<String>, poll_after_ms: u64) -> P
 }
 
 /// 轮询一次。`authorized` 时带上凭据，并由调用方写入安全存储。
+///
+/// 会话取出后只在终态（authorized / expired / canceled / failed）真正释放；
+/// 网络错误等可恢复失败会把会话放回注册表，下一次轮询接着用。
 pub fn poll(session_id: &str) -> CloudResult<PollView> {
     let entry = {
         let mut sessions = lock();
@@ -415,7 +452,16 @@ fn poll_p115(
     client: P115,
     qr: P115QrSession,
 ) -> CloudResult<PollView> {
-    let state = client.poll_qr(&qr.uid, qr.time, &qr.sign)?;
+    let state = match client.poll_qr(&qr.uid, qr.time, &qr.sign) {
+        Ok(state) => state,
+        // 瞬时网络错误：把会话放回去，下一次轮询还能继续。poll 开头已经
+        // remove，不放回的话一次抖动就永久杀死会话，5 分钟的码必须重扫，
+        // 界面上的「正在重试」分支也成了死逻辑。
+        Err(error) => {
+            restore(session_id, Session::P115 { client, qr });
+            return Err(error);
+        }
+    };
     let poll_after = state.poll_after_ms.max(800);
     match state.status {
         P115QrStatus::Waiting => {
@@ -427,7 +473,15 @@ fn poll_p115(
             Ok(status_view("scanned", state.message, poll_after))
         }
         P115QrStatus::Confirmed => {
-            let login = client.exchange_qr(&qr.uid, qr.app)?;
+            let login = match client.exchange_qr(&qr.uid, qr.app) {
+                Ok(login) => login,
+                // 换 Cookie 失败（多半也是网络抖动）：二维码还没过期，
+                // 放回会话让下一次轮询重试。
+                Err(error) => {
+                    restore(session_id, Session::P115 { client, qr });
+                    return Err(error);
+                }
+            };
             let canonical = login.credential.cookie_header();
             let account = p115_account(login.account, String::new());
             let credential = p115_credential(canonical, &account, qr.app)?;
@@ -445,7 +499,14 @@ fn poll_p115(
 }
 
 fn poll_quark(session_id: &str, client: Quark, id: String) -> CloudResult<PollView> {
-    let state = client.poll_qr(&id)?;
+    let state = match client.poll_qr(&id) {
+        Ok(state) => state,
+        // 同 poll_p115：错误路径放回会话，只有终态才真正释放。
+        Err(error) => {
+            restore(session_id, Session::Quark { client, id });
+            return Err(error);
+        }
+    };
     let poll_after = state.poll_after_ms.max(800);
     match state.status {
         QuarkQrStatus::Waiting => {
@@ -457,7 +518,13 @@ fn poll_quark(session_id: &str, client: Quark, id: String) -> CloudResult<PollVi
             Ok(status_view("scanned", state.message, poll_after))
         }
         QuarkQrStatus::Confirmed => {
-            let login = client.exchange_qr(&id)?;
+            let login = match client.exchange_qr(&id) {
+                Ok(login) => login,
+                Err(error) => {
+                    restore(session_id, Session::Quark { client, id });
+                    return Err(error);
+                }
+            };
             let canonical = login.credential.cookie_header();
             let account = quark_account(login.account, String::new());
             let credential = quark_credential(canonical, &account)?;
@@ -515,5 +582,103 @@ mod tests {
         let error = poll("cloud-missing").unwrap_err();
         assert_eq!(error.code(), "AUTH_EXPIRED");
         cancel("cloud-missing");
+    }
+
+    fn qr_session() -> P115QrSession {
+        P115QrSession {
+            uid: "42".to_owned(),
+            time: 1_765_000_000,
+            sign: "SG".to_owned(),
+            url: "https://115.com/scan/dg-42".to_owned(),
+            app: LoginApp::AlipayMini,
+            app_label: LoginApp::AlipayMini.label().to_owned(),
+            expires_in_seconds: 300,
+        }
+    }
+
+    /// M-1 回归：poll 开头先把会话取出，网络错误必须放回。
+    /// 否则一次抖动就永久杀死会话，5 分钟的码必须重扫，
+    /// 界面上的「正在重试」分支也成了死逻辑。
+    #[test]
+    fn poll_error_restores_session_and_later_poll_succeeds() {
+        use crate::cloud::p115::tests::test_options;
+        use crate::cloud::test_http::{MockServer, Reply};
+
+        // 第一次轮询 500（瞬时故障），第二次网络恢复、返回 waiting。
+        let server = MockServer::start(vec![
+            Reply::text(500, "boom"),
+            Reply::json(200, r#"{"state":1,"data":{"status":0}}"#),
+        ]);
+        // test_options 已把重试压到 1 次：一次错误恰好消耗一个响应。
+        let client = P115::anonymous(test_options(server.base())).unwrap();
+        let session_id = "p115-test-error-restore";
+        cancel(session_id);
+        restore(session_id, Session::P115 { client, qr: qr_session() });
+
+        let error = poll(session_id).unwrap_err();
+        assert!(!error.message().is_empty());
+        assert!(
+            lock().contains_key(session_id),
+            "错误路径之后会话应当被 restore，仍可继续轮询"
+        );
+
+        let view = poll(session_id).unwrap();
+        assert_eq!(view.state, "waiting");
+        assert!(lock().contains_key(session_id));
+
+        cancel(session_id);
+        assert!(!lock().contains_key(session_id));
+    }
+
+    /// 终态（服务商侧过期）才真正释放会话。
+    #[test]
+    fn terminal_provider_status_drops_session() {
+        use crate::cloud::p115::tests::test_options;
+        use crate::cloud::test_http::{MockServer, Reply};
+
+        let server =
+            MockServer::start(vec![Reply::json(200, r#"{"state":1,"data":{"status":-1}}"#)]);
+        let client = P115::anonymous(test_options(server.base())).unwrap();
+        let session_id = "p115-test-terminal-drop";
+        cancel(session_id);
+        restore(session_id, Session::P115 { client, qr: qr_session() });
+
+        let view = poll(session_id).unwrap();
+        assert_eq!(view.state, "expired");
+        assert!(!lock().contains_key(session_id), "终态会话应当被移除");
+    }
+
+    /// M-2 回归：StartView / PollView 的 Debug 不能输出 Cookie 明文。
+    #[test]
+    fn credential_never_appears_in_debug_output() {
+        let start = StartView {
+            session: "p115-test-debug".to_owned(),
+            kind: "p115".to_owned(),
+            state: "authorized".to_owned(),
+            qr: None,
+            hint: String::new(),
+            poll_after_ms: 0,
+            expires_in_ms: 0,
+            app: String::new(),
+            app_label: String::new(),
+            apps: Vec::new(),
+            account: None,
+            credential: Some("UID=1; CID=2; SEID=TOP-SECRET-SEID".to_owned()),
+        };
+        let text = format!("{start:?}");
+        assert!(!text.contains("TOP-SECRET-SEID"), "{text}");
+        assert!(!text.contains("UID=1"), "{text}");
+        assert!(text.contains("redacted"), "{text}");
+
+        let poll = PollView {
+            state: "authorized".to_owned(),
+            message: String::new(),
+            poll_after_ms: 0,
+            account: None,
+            credential: Some("UID=1; CID=2; SEID=TOP-SECRET-SEID".to_owned()),
+        };
+        let text = format!("{poll:?}");
+        assert!(!text.contains("TOP-SECRET-SEID"), "{text}");
+        assert!(text.contains("redacted"), "{text}");
     }
 }

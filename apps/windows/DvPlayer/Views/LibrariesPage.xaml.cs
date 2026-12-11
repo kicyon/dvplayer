@@ -2833,6 +2833,45 @@ public partial class LibrariesPage : Page
         }
     }
 
+    /// <summary>进入一个目录层：压栈（栈顶 = 当前层）并加载它的子项。</summary>
+    private async Task EnterFolderAsync(string id, string title)
+    {
+        _stack.Add((id, title));
+        await LoadAsync(id, title, children: true).ConfigureAwait(true);
+    }
+
+    /// <summary>截图巡检用：进第一个库的第一个目录、再进一层子目录，返回面包屑文本（M-8 回归）。</summary>
+    public async Task<string?> EnterTwoFoldersForShotAsync()
+    {
+        if (!AppServices.Instance.IsConnected)
+        {
+            return null;
+        }
+        var library = _libraries.FirstOrDefault();
+        if (library is null)
+        {
+            return null;
+        }
+        await ShowLibraryAsync(library.Id);
+        await Task.Delay(1500);
+        var first = _allCards.FirstOrDefault(
+            item => item.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase));
+        if (first is null)
+        {
+            return null;
+        }
+        await EnterFolderAsync(first.Id, first.Title);
+        await Task.Delay(1500);
+        var second = _allCards.FirstOrDefault(
+            item => item.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase));
+        if (second is not null)
+        {
+            await EnterFolderAsync(second.Id, second.Title);
+            await Task.Delay(800);
+        }
+        return BreadcrumbText.Text;
+    }
+
     private async void OnCardClick(object sender, MouseButtonEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string id } || string.IsNullOrEmpty(id))
@@ -2841,18 +2880,25 @@ public partial class LibrariesPage : Page
         }
 
         // 网盘 / 文件浏览器：目录卡片进下一层，视频卡片直接起播。
-        var entryCard = _allCards.FirstOrDefault(item => item.Id == id);
-        if (entryCard?.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase) == true)
+        // 只在浏览视图里生效：首页 / 搜索的卡片共用这个处理器，而 _allCards
+        // 是上一次浏览留下的旧表——不加守卫，首页点卡片可能被旧条目
+        // 引进错误的层。
+        if (BrowseRoot.Visibility == Visibility.Visible)
         {
-            _stack.Add((_parentId ?? _libraryId ?? "", BrowseTitle.Text));
-            await LoadAsync(id, entryCard.Title, children: true).ConfigureAwait(true);
-            return;
-        }
-        if (entryCard?.Kind.Equals("video", StringComparison.OrdinalIgnoreCase) == true
-            && IsCloudItem(id))
-        {
-            await PlayWindow.OpenAsync(Window.GetWindow(this), id).ConfigureAwait(true);
-            return;
+            var entryCard = _allCards.FirstOrDefault(item => item.Id == id);
+            if (entryCard?.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                // 压入「进入的」这一层（栈顶 = 当前层）：返回时弹掉当前层，
+                // 回到下面一层。压「离开的层」会让返回跳层。
+                await EnterFolderAsync(id, entryCard.Title);
+                return;
+            }
+            if (entryCard?.Kind.Equals("video", StringComparison.OrdinalIgnoreCase) == true
+                && IsCloudItem(id))
+            {
+                await PlayWindow.OpenAsync(Window.GetWindow(this), id).ConfigureAwait(true);
+                return;
+            }
         }
 
         // 网格卡片、库分组海报、搜索结果、继续观看卡片共用这个处理器。
@@ -3084,6 +3130,9 @@ public partial class LibrariesPage : Page
 
         _parentId = parentId;
         _childrenMode = children;
+        // 标题跟随当前层：进目录 / 返回 / 切库都靠这一行刷新顶栏与面包屑，
+        // 以前 title 参数收而不发，面包屑停在库名、文件夹名永远不出现。
+        BrowseTitle.Text = title;
         UpdateBreadcrumb();
 
         if (CategoryKey == "genre")
@@ -3693,9 +3742,9 @@ public partial class LibrariesPage : Page
 
         if (inFolder)
         {
-            // 父链从库根之后开始；再把当前这一层接上，用户能看到完整路径。
-            var trail = string.Join("  ›  ", _stack.Skip(1).Select(s => s.Title)
-                .Append(BrowseTitle.Text));
+            // _stack 就是进入的路径（栈顶 = 当前层，LoadAsync 已把 BrowseTitle
+            // 同步成栈顶标题）：整链接在库名后面就是完整路径。
+            var trail = string.Join("  ›  ", _stack.Select(s => s.Title));
             BreadcrumbText.Text = string.IsNullOrEmpty(trail)
                 ? $"{_libraryTitle}"
                 : $"{_libraryTitle}  ›  {trail}";

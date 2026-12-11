@@ -41,6 +41,22 @@ class SourceStore(context: Context) {
             .apply()
     }
 
+    /**
+     * 原样写列表：只剥离凭据、不重写 Keystore。
+     *
+     * 给排序、删除这类「结构性」重写用——凭据没变、已经躺在 Keystore 里，
+     * 没必要再加密存一遍；走 [save] 的话，Keystore 一时抖动会把排序 / 删除
+     * 一起拖失败。
+     */
+    fun saveInPlace(sources: List<SourceConfig>) {
+        val stored = sources.map {
+            if (isCloud(it.kind)) it.copy(credential = "") else it
+        }
+        prefs.edit()
+            .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), stored))
+            .apply()
+    }
+
     /** 同 id 覆盖，否则追加。 */
     fun upsert(config: SourceConfig) {
         val list = load().toMutableList()
@@ -51,7 +67,8 @@ class SourceStore(context: Context) {
 
     fun remove(id: String) {
         credentials.removeSecret(cloudScope(id))
-        save(load().filterNot { it.id == id })
+        // 剩下的源凭据没变，别借机重写 Keystore（见 saveInPlace）。
+        saveInPlace(load().filterNot { it.id == id })
     }
 
     fun clear() {
@@ -66,10 +83,16 @@ class SourceStore(context: Context) {
     }
 
     /// 写普通配置前把凭据剥离，先写进 Keystore；返回的副本可以安全落盘。
+    ///
+    /// Keystore 写失败直接抛：[save] / [upsert] 会原样传播异常、prefs 一点不动，
+    /// 由调用方提示用户。否则源落了盘、凭据丢了，用户看到一个「已保存」
+    /// 却用不了的网盘源。
     private fun storeCredential(config: SourceConfig): SourceConfig {
         if (!isCloud(config.kind)) return config
         if (config.credential.isNotEmpty()) {
-            credentials.saveSecret(cloudScope(config.id), config.credential)
+            if (!credentials.saveSecret(cloudScope(config.id), config.credential)) {
+                error("凭据写入安全存储失败，请检查系统权限后重试")
+            }
         }
         return config.copy(credential = "")
     }

@@ -411,7 +411,8 @@ class DvRepository(context: Context) {
         if (from < 0 || to < 0) return
         val item = list.removeAt(from)
         list.add(to, item)
-        store.save(list)
+        // 排序只动顺序：凭据没变，别重写 Keystore（save 失败会连累排序）。
+        store.saveInPlace(list)
         configs = list
     }
 

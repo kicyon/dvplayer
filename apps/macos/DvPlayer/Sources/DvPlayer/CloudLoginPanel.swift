@@ -100,6 +100,14 @@ struct CloudLoginPanel: View {
                     }
                     .buttonStyle(SecondaryButtonStyle())
                 }
+                // 终态（过期 / 取消 / 失败）或启动失败之后 session、qr、凭据全空，
+                // 取消 / 重登按钮都藏着；没有这个按钮，用户只能关表单重开。
+                if session == nil, qr == nil, credential.isEmpty, !busy {
+                    Button("重新获取二维码") {
+                        begin()
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                }
                 Button(showCookie ? "收起 Cookie" : "粘贴 Cookie") {
                     showCookie.toggle()
                 }
@@ -114,14 +122,22 @@ struct CloudLoginPanel: View {
             }
 
             if showCookie {
-                TextEditor(text: $cookieText)
-                    .font(.system(size: 12, design: .monospaced))
-                    .frame(height: 70)
-                    .padding(6)
-                    .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1)
-                    )
+                // Cookie 是凭据：SecureField 掩码（macOS 没有多行密文输入，
+                // 单行密文框与应用里密码框同一套做法）；登录成功后清空。
+                SecureField(
+                    isP115 ? "粘贴包含 UID/CID/SEID 的整段 Cookie" : "粘贴包含 __puus 的整段 Cookie",
+                    text: $cookieText
+                )
+                .font(.system(size: 12, design: .monospaced))
+                .textFieldStyle(.plain)
+                .foregroundStyle(Theme.text)
+                .frame(height: 22)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1)
+                )
                 Button(busy ? "验证中…" : "用 Cookie 登录") {
                     begin(cookie: cookieText.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
@@ -151,6 +167,10 @@ struct CloudLoginPanel: View {
             CloudLogin.cancel(session: session)
         }
         session = nil
+        // 会话结束就把二维码一并清掉：终态 / 取消 / 重开都走这里，
+        // 否则界面上会留一张已经过期的码误导用户继续扫。
+        qr = nil
+        hint = ""
     }
 
     private func begin(cookie: String = "") {
@@ -205,6 +225,8 @@ struct CloudLoginPanel: View {
             let display = account.userName.isEmpty ? account.userId : account.userName
             if !display.isEmpty { self.account = display }
         }
+        // 登录成功：粘贴框里的 Cookie 是凭据，立刻从输入框清掉。
+        cookieText = ""
         session = nil
         qr = nil
         pollTask?.cancel()
@@ -226,7 +248,11 @@ struct CloudLoginPanel: View {
                     poll = try await Task.detached(priority: .userInitiated) {
                         try CloudLogin.poll(session: session)
                     }.value
+                    // await 期间用户可能已取消 / 重开会话：回包属于旧会话就丢弃，
+                    // 否则取消后还会被旧结果盖成「已登录」。
+                    guard self.session == session else { return }
                 } catch {
+                    guard self.session == session else { return }
                     let text = error.localizedDescription
                     if text.contains("AUTH_EXPIRED") || text.contains("不存在") {
                         endSession()
