@@ -108,6 +108,7 @@ impl CloudSource {
             client: Some(client),
             init_error: None,
             progress: ProgressStore::new(data_dir, "cloud-test"),
+            scrape: ScrapeCache::open(std::path::Path::new(data_dir)),
         }
     }
 
