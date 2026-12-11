@@ -791,8 +791,11 @@
     </Grid>
 
     <!-- 我的媒体：全部库的斜切拼图卡清单。首页「我的媒体 ›」进这里；
-         排序 / 改名 / 隐藏是「管理」，只在右上角，别再让箭头直接开面板。 -->
-    <Grid x:Name="MyMediaRoot" Margin="32,12,32,0" Visibility="Collapsed">
+         排序 / 改名 / 隐藏是「管理」，只在右上角，别再让箭头直接开面板。
+         顶部让出顶栏带 52：首页沉浸式后正文从窗口顶起排，这个叠层盖在
+         Hero 上、顶栏仍在，自己垫一条（同 mac myMediaWall 的
+         Theme.topBarHeight）。 -->
+    <Grid x:Name="MyMediaRoot" Margin="32,52,32,0" Visibility="Collapsed">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto" />
         <RowDefinition Height="*" />
@@ -841,9 +844,10 @@
       </ScrollViewer>
     </Grid>
 
-    <!-- 媒体库内容（原网格视图）。顶部 12：ContentFrame 已从顶栏（52）
-         下方起排，以前的 40 是叠了两层，标题和顶栏之间空出一大条。 -->
-    <Grid x:Name="BrowseRoot" Margin="32,12,32,0" Visibility="Collapsed">
+    <!-- 媒体库内容（原网格视图）。顶部 64 = 顶栏带 52 + 首页行距 12：
+         首页沉浸式后正文从窗口顶起排，这个叠层保留全局顶栏，自己垫一条
+         （同 mac BrowsePage 的 Theme.topBarHeight + 12）。 -->
+    <Grid x:Name="BrowseRoot" Margin="32,64,32,0" Visibility="Collapsed">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto" />
         <RowDefinition Height="Auto" />

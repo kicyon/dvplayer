@@ -16,11 +16,13 @@
   <!-- v3 外壳（docs/UI-DESIGN.md §8）：全部浮层叠在一个 Grid 上，
        正文（ContentFrame）用代码调左边距：收起 0（左右间隔都由页面
        自身 28 padding 管，用户报「左间隔太大按右边走」2026-12-01），
-       展开推挤到 224。
-       层级：底色(垫底) → 氛围 wash → 正文 → 顶栏(20) → 导航胶囊/面板(31/32)
-       → 窗口按钮(60)。整窗 BgBrush 垫底 + AmbientWashBrush 全窗铺：
-       页边的带必须是「Hero 映出的氛围光」——灰白底色带是采样主色过亮
-       导致的，封顶在 AmbientTint.cs（2026-12-01 用户拍板，mac 不动）。 -->
+       展开推挤到 224。上边距按页走：首页 0（Hero 沉浸到窗口顶，顶栏浮在
+       其上），其余页 52（给顶栏让位，同 macOS 非首页）。
+       层级：底色(垫底) → 氛围 wash → 正文 → 顶栏渐变(19) → 顶栏(20)
+       → 导航胶囊/面板(31/32) → 窗口按钮(60)。整窗 BgBrush 垫底 +
+       AmbientWashBrush 全窗铺：页边的带必须是「Hero 映出的氛围光」——
+       灰白底色带是采样主色过亮导致的，封顶在 AmbientTint.cs
+       （2026-12-01 用户拍板，mac 不动）。 -->
   <Grid>
 
     <!-- v3：页面底色整窗垫底。左边距露出的 Mica 条在关了壁纸 / 透明效果、
@@ -32,14 +34,27 @@
          由 Services/AmbientTint.cs 运行时写入，离开首页自动清空。 -->
     <Border Background="{DynamicResource AmbientWashBrush}" IsHitTestVisible="False" />
 
-    <!-- 内容区：底色透明让根层氛围透过来（页面自己不再铺底）。 -->
+    <!-- 内容区：底色透明让根层氛围透过来（页面自己不再铺底）。
+         上边距由代码按页摆：首页 0（Hero 沉浸到窗口顶，顶栏浮在其上），
+         其余页 52（给顶栏让位，同 macOS 非首页垫一条顶栏带）。 -->
     <Frame x:Name="ContentFrame" NavigationUIVisibility="Hidden"
            Margin="0,52,0,0"
            Background="Transparent"
            Navigated="OnContentNavigated" />
 
+    <!-- 顶栏渐变（沉浸式第一层，对齐 macOS TopBar 的 scrimTop 渐变）：
+         顶栏始终浮在内容上、不做实底（docs §3），只靠这条自上而下的渐变
+         压暗——首页 Hero 铺到窗口顶后，源胶囊 / 搜索框压在图上靠它读得清。
+         高度 76 = 顶栏 52 + 24 收尾，同 macOS；首页往下滚后页面内再淡入
+         更浓的第二层（LibrariesPage 的 TopBarScrim / TopBarScrimStrong）。 -->
+    <Border x:Name="TopBarScrim" Height="76" VerticalAlignment="Top"
+            IsHitTestVisible="False" Panel.ZIndex="19"
+            Background="{DynamicResource TopBarScrimBrush}" />
+
     <!-- 顶栏 52 浮层：源胶囊 + 刷新，右对齐全局搜索。
-         右边距 150 躲开右上角自绘的窗口按钮。左缘跟正文对齐（代码调）。 -->
+         右边距 150 躲开右上角自绘的窗口按钮。左缘跟正文对齐（代码调）。
+         首页时正文（Hero）铺到窗口顶，这条浮层压在 Hero 上，
+         底下垫 TopBarScrim 渐变。 -->
     <Grid x:Name="TopBar" Height="52" VerticalAlignment="Top"
           Margin="72,0,150,0" Panel.ZIndex="20">
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
@@ -272,15 +287,17 @@
                   <DataTemplate>
                     <Grid Tag="{Binding Id}" Cursor="Hand">
                       <Grid.ContextMenu>
-                        <ContextMenu>
-                          <MenuItem Header="上移" Click="OnSourceMoveUp"
+                        <!-- 侧栏源的右键菜单也要走深色浮层（之前漏挂样式，
+                             弹出来是系统浅色菜单，和页面其它右键菜单两套样）。 -->
+                        <ContextMenu Style="{StaticResource DarkContextMenu}">
+                          <MenuItem Style="{StaticResource DarkMenuItem}" Header="上移" Click="OnSourceMoveUp"
                                     Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
-                          <MenuItem Header="下移" Click="OnSourceMoveDown"
+                          <MenuItem Style="{StaticResource DarkMenuItem}" Header="下移" Click="OnSourceMoveDown"
                                     Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
-                          <Separator />
-                          <MenuItem Header="移到最前" Click="OnSourceMoveTop"
+                          <Separator Style="{StaticResource DarkMenuSeparator}" />
+                          <MenuItem Style="{StaticResource DarkMenuItem}" Header="移到最前" Click="OnSourceMoveTop"
                                     Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
-                          <MenuItem Header="移到最后" Click="OnSourceMoveBottom"
+                          <MenuItem Style="{StaticResource DarkMenuItem}" Header="移到最后" Click="OnSourceMoveBottom"
                                     Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                         </ContextMenu>
                       </Grid.ContextMenu>
