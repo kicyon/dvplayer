@@ -1655,3 +1655,185 @@ UPnP 错误、SSDP 头）、`DlnaClientTest`（SOAPAction、状态 / 进度、�
 | B3 | 兼容矩阵 | tunneling 取舍、HDMI → AVR 直通、老盒子降级、TV 默认内核最终值 |
 | B4 | 交付 | 侧载 APK（含更新检查）、Play TV 材料 |
 | B5 | 原盘边读边播（可选） | libbluray 自定义 stream + 缓存 |
+
+### 10.1 进展（2026-12-07）
+
+设计定稿见概念稿 v3（首页跨源聚合 + Hero 轮播；播放页 ↓ 键底部选集抽屉，
+图片卡片横滑；键位 OK 播放/暂停、←→ seek、↑ 音频轨、↓ 选集面板、MENU 信息层）。
+
+- **`:data` 共享层抽出**：`ui-phone/data` 机械迁出（`PhoneRepository` → `DvRepository`），
+  手机 / TV 共用；CI 登记 `:data:testDebugUnitTest`。`coreKtx` 目录版本降回 1.18.0
+  （1.19.x 要 compileSdk 37 / AGP 9.1，超基线）。
+- **TV 骨架**：顶栏五 tab + 「源」按钮；焦点环 2dp 主色永不隐藏；初始焦点等窗口
+  焦点到位再要（启动动画期间 requestFocus 会静默失败）。
+- **首页**：`HomeFeed` 跨源聚合——继续观看 = hub `records()`；最近添加 = 对每个已连接源
+  并发取首库第一页、按源轮流交错、流式填充。Hero 轮播走库候选管线
+  （见下条「首页 Hero 取数」），无数据回退续播；源徽标标出处。
+- **Hero 聚焦与播放（2026-12-08）**：Hero 原先纯展示（不进焦点序、无 OK），
+  补上行卡片同款接法：可聚焦 + 2dp 焦点环、OK 直接进播放、聚焦时暂停 6s
+  轮播（失焦自动恢复；同桌面端悬停暂停约定，UI-DESIGN §6.4）。模拟器验证：
+  焦点环出现、7s 停轮播、OK 出画、失焦恢复轮播。
+- **源列表**：网格卡片（品牌块 / 名称地址 / 状态点 / 库指标），顶栏「源」直达，BACK 收起。
+- **验证**：HBY 5502 真机 `wm size 1440x810 @240dpi` 模拟 960×540dp 横屏 + DPAD 键事件；
+  源配置用 run-as 从手机包种进 TV 包（两包数据目录独立，TV 首启为空属预期）。
+- **TV 模拟器验证（2026-12-08）**：`dv36`（android-36 android-tv x86_64，硬件加速）
+  冒烟全过——种源连接（fnos 凭据在 `dv_sources.xml` 内可跨设备种；本地源在 TV
+  沙箱失败属预期）、首页聚合（Hero + 继续观看）、播放出画（https + mediacodec-copy
+  硬解 + 字幕）、播放失败错误层（OK 重试 / BACK 退出）。截图存
+  `/var/folders/.../opencode/tv36-{home,focus-ok,play3}.png`。底线 23 的静态门：
+  merger 过 + `:app-tv:lintDebug` NewApi 0；23 运行时冒烟留给 Amlogic v7a 真盒子
+  （emulator 37 的 QEMU2 起不了 32 位 ARM 镜像）。
+- **播放页（B2-a）**：`TvPlaybackActivity` + 精简会话 `TvPlaybackSession`（无弹幕 / 投屏 /
+  PiP），整屏 SurfaceView、续播点取本地与服务端较晚者、引擎走 `EngineRouter`（默认 mpv）。
+  键位：OK 播放/暂停（错误时重试）、←→ seek ±10s、↑ 音轨循环、MENU 信息层、BACK 停播退出；
+  控制层有按键出现、4.5s 淡出，进度条含缓冲段。首页卡片 OK 已接播放。
+- **详情页与首页路由（2026-12-08）**：`TvDetailActivity` + `TvDetailScreen`
+  （整屏剧照铺底 + 左海报右文字 + 播放按钮，数据一到初始焦点落播放按钮）；
+  取数走手机侧同一条 `DvRepository.detail` 管线。路由约定：**只有「继续观看」
+  行直接进播放，其余媒体（最近添加卡片、Hero 轮播）先落详情页**；Hero 候选池
+  空回退续播卡时按续播走播放。模拟器验证：详情渲染（剧照 / 海报 / 元信息行 /
+  简介）、三条路由分支、详情页 OK 以正确 id 起播。
+- **起播 stall：已定位机制、修掉放大器，活锁本体未修（2026-12-08 专查）**。
+  现象：pos 恒 0 / 速度 0B/s，`[ffmpeg/video] h264_mediacodec` 报
+  `Both surface and native_window are NULL` + `Input packet is missing PTS`
+  后全静默；手动 seek / 暂停救不活。查下来的因果链（与最初猜测相反）：
+  **不是服务端零字节**——stall 会话的 TCP 连接 rx_queue 积压 2.6~2.7MB 没人读
+  （服务端一直在发）；是解码器先活锁：`MediaCodec_loop` 与一条原生线程各烧
+  ≈1 核空转、mpv 的 `mpv-state`/`mpv-fps`/`vo` 线程 CPU 恒 0，libmpv 的
+  dispatch/核心锁被活锁方长期持有（`mpv_get_property` 走 `run_locked` 攥这把锁），
+  于是轮询线程与一切属性读永挂；demuxer 因背压停读，socket 积压。
+  **放大器（已修）**：`TvPlaybackSession.close()` 在主线程（DisposableEffect
+  onDispose）先 `snapshot()` 读 mpv 属性——撞上活锁的锁就是主线程陪葬，实测
+  换集 / 退出触发 input-dispatch ANR 并被系统 signal 9 杀进程。修了三处：
+  ① 会话加专用守护命令线程（`tv-play-cmd`），seek / pause / 选轨 / save / close
+  全部投线程串行执行，主线程不再碰引擎同步调用；② close 整段移进命令线程；
+  ③ `MpvNative.destroy` 的 join 改有界等（3s，等线程退出标志），超时 detach 并
+  泄漏该 Player（泄漏一条线程好过拖死 UI）；标志置位后仍要 join 收尾——不 join
+  就 delete 的话 joinable 的 std::thread 析构直接 std::terminate（实测 SIGABRT）。
+  修后受控复测（tv4k 无头）：活锁中抽屉照开、换集照换、BACK 照退、pid 全程不变、
+  无 ANR 无崩溃；健康播放 / 暂停 / seek / 退出回归全绿（destroy 在命令线程跑完）。
+  **活锁本体（未修）**：复现文件稳定是《麦田现怪异味体》的集（ep1 / ep2 都锁，
+  1080p 电影与竖屏短剧等其它文件正常）；该文件 425MB、MKV 容器，EBML Segment
+  尺寸编码异常（`18538067 01000000`，非标准 unknown-size 写法）。指向
+  mpv/ffmpeg mediacodec 对该 MKV 的活锁，客户端暂无最小修复手段（软解兜底 /
+  重试策略改动面大），留作已知问题；受影响片目表现为「正在起播…」永驻但 UI 全活。
+- **未落地**：搜索 / 观看 / 发现 / 设置屏；
+  本地源在 TV 沙箱读不到手机侧路径（源列表显示失败，待源管理 / 权限链路）。
+- **libmpv 硬解修复（2026-12-07）**：ffmpeg mediacodec wrapper 报
+  `No Java virtual machine has been registered`——没人调 `av_jni_set_java_vm`。
+  `player-mpv` native 加 `JNI_OnLoad` 注册 JavaVM（libmpv.so 本就导出该符号，
+  不需重编 libmpv）。修复后 1080p HEVC 走 `mediacodec-copy` 硬解出画，
+  两端共享同一 native 同受益。
+- **TV DV P5 路由 + 黑屏看门狗（2026-12-07）**：`DolbyVisionProbe.probeRemote`
+  （HTTP Range + 源鉴权头 + 自签证书；不支持 Range 时顺序读头 1MB 兜底）；
+  TV 侧 DV P5 改路由 Media3（带代理的源不切）；`Media3Player.setHttpHeaders`
+  补鉴权头（否则 ExoPlayer 报 `PARSING_CONTAINER_UNSUPPORTED`）。4K DV P5 在
+  老设备上两内核仍黑屏（见 §10.2），起播 8s 无视频帧时播放页盖提示层解释。
+- **首页 Hero 取数（2026-12-07）**：照手机端 SourceHomeScreen 管线移植进
+  `:data` 的 `HomeFeed`（仅 TV 用，手机零影响）：每个已连接源取第一库一页
+  （24 条、最新入库在前）当候选 → 有图过滤 + 去重 + 打散 → 前 8 张基础卡先发布
+  → 分批拉详情补全（chunked(3)，第一轮最多 24 条、横版图 ≥8 停；横版图 <4 时
+  第二轮按 movie / tv kind 补、≥4 停）→ 按「有横版图 > 有简介 > 评分」排序发布；
+  取数失败保留旧状态，候选池空回退续播卡。轮播索引不再随数据更新跳回第一屏。
+  真机验证：候选 24 → 补到 8 张横版图 → heroes=8，6s 轮播正常。
+- **选集抽屉与换集（B2-b，2026-12-07）**：控制条里再按 ↓ 开底部抽屉
+  （`episodesAvailable` 门控，没选集不开）；抽屉 = 季胶囊 + 剧集剧照横滑，
+  当前集强调色描边 + 「正在播」角标，打开滚到当前集并拿焦点。取集和手机侧
+  同一条路（集 → 季 → 整部剧拿季列表；上溯不到就把当前容器当集源；电影空），
+  换季重拉该季的集。键位：抽屉内 ←→ 移焦、OK 换集（先收抽屉；load 的 producer
+  先清值出「正在连接媒体源」——produceState 换键不重置旧值，旧会话会在新 load
+  完成前继续出声，手机侧同款先停旧会话；旧会话在 DisposableEffect 里 close）、↑ 收起且
+  焦点回控制条；多季焦点先落当前季胶囊、↓ 进剧集行。
+  集名第二行（2026-12-08 补）：刮削出来的集名显示在「第 N 集」下面
+  （10sp 单行省略），没刮削（title 空或同集号串）不占位；同批修快速 ↓↓
+  开抽屉的焦点竞态（第一下 ↓ 的 requestFocus 异步，连按第二下可能还落在
+  「请求中」被当第一下；`focusBarRequested` 也算已在条内，且抽屉已开时
+  控制条不再抢焦点）。真机验证：S03E01 续播开
+  抽屉，标记 / 季胶囊 / 提示正确，换第 2 集标记跟随，↑ 焦点回控制条；黑屏提示层
+  在抽屉开着时让位不压剧集卡。
+- **轨道 / 字幕面板 + 规格 chips + 信息层（B2-c，2026-12-07）**：控制条音轨 /
+   字幕胶囊 OK 开横排可聚焦面板（选中态填强调色、开时焦点落选中行；字幕面板多
+   一行「关」，含住旧开关）；←→ 移焦、OK 选中（选完关面板、焦点回控制条）、↑
+   收起；面板外 ↑ 仍是音轨快速循环（定稿键位不动）。信息层加「内核」「降级」行；
+   底部实际输出 chips 按 §5：内核 / 实际解码编码 / 分辨率·帧率 / 动态范围 / 降级
+   原因，拿不到的不占位。真机验证：面板开 / 选 / 收与焦点回条、信息层、chips 全
+   对；4K DV 碟降级原因「DV P5 → 只播 BL」在 chips 和信息层都写清。附带发现：
+   该设备无 EAC3 音频解码器，eac3 源起播数秒后 fatal（见 §10.2 矩阵）。
+
+### 10.2 B3 兼容矩阵（首版，2026-12-07）
+
+测试设备：HBY 5502（MediaTek，API 28）`wm size 1440x810 @240dpi` 模拟横屏；
+TV 包 0.1.0。片源「决斗：复仇」（星球大战：幻境 S03E01，hevc 3840×2160，DV P5）。
+
+| 内容 | mpv | Media3 | 结论 |
+| --- | --- | --- | --- |
+| 1080p HEVC | JVM 修复后 `mediacodec-copy` 硬解出画 | 未测 | OK |
+| 4K HEVC 非 DV | 未测（修复前软解 4K 不出画） | 未测 | 待补 |
+| 4K DV P5 | 零拷贝 mediacodec 无 surface、copy 起不来；策略强制软解后软解不出帧 → 有声无画 | 容器 / 轨道解析正常（`dvhe.05.06`、续播正常），但 ExoPlayer 不初始化视频解码器 → 黑屏 | **老设备不可播**：播放页黑屏看门狗盖提示层（换 1080p 源或换设备） |
+| EAC3 音频 | 未单测（ffmpeg 软解应出声） | 设备无 EAC3 解码器（`dumpsys media.codec` 无对应项）：起播数秒后 `ERROR_CODE_DECODER_INIT_FAILED`（`NO_UNSUPPORTED_SUBTYPE`），与换轨无关 | **Media3 路由必 fatal**：播放页出错误层，OK 重试可暂时恢复；DV 碟走 Media3 连带中招 |
+
+降级记录：DV P5 在 mpv 侧强制软解是防绿紫色偏的既有策略（`MpvPlayer` P5 分支），
+不因黑屏回退；老设备上的正确表现是「说清为什么黑」，不是硬解出偏色画面。
+
+### 10.3 最低装机线与 ABI 矩阵（2026-12-08 定稿）
+
+- **TV 最低线 = Android 6.0（API 23）**。依据是全依赖图扫描（101 个 AAR
+  manifest）：现依赖线上 **53 个 artifact 全部声明 minSdk 23**——Compose 1.11.x、
+  media3 1.11.1、activity 1.13、core 1.18、lifecycle 2.10+，这是 AndroidX 2025
+  起的整体基线抬升，不是个别库。支持 21 的最后一代线是 2024 年的（activity
+  1.8.x / core 1.16 / lifecycle 2.9.x / 老 Compose BOM / 更老的 media3）；再往下
+  只有两条路，都不取：整栈降回 2024 代（手机侧连带、依赖长期老化），或
+  `tools:overrideLibrary` 硬装（Google 明示可能运行时崩溃，等于在 23 设备上赌
+  53 个库的 23+ API 路径）。**4.x / 5.x 明确声明不支持**（不是漏做：Compose
+  界面物理到不了 4.x，5.x 的 TV 盒子市面基本绝迹）。手机端在 `app-phone` 显式
+  覆盖回 minSdk 26 保持原行为底线；库模块跟 TV 走 23，对手机 APK 无影响
+  （application 的 minSdk 取各模块最高）。
+  - `androidx.tv:tv-material` 声明 minSdk 23（= 底线，本可保留），但 TV 只用到
+    它的 `Text` 一个符号，已换 material3 同名组件并移除依赖（ui-tv / app-tv 六处
+    import），少一个依赖面；以后给 TV 加依赖留意底线，manifest-merger 会直接报。
+  - native 库 `--platform 21`（`build-native.sh` / `build-mpv.sh`）：21 ≤ 底线 23，
+    符号集不比底线新即可，不必跟底线同步改（改了反而全量重建）。构建配方带
+    API，平台变了旧标记自动失效重建（老标记没有 API 前缀，天然对不上）。
+    两个踩过的坑都记在脚本注释里：① `is_done` 无配方参数的组件（mbedtls /
+    ffmpeg / libdovi）曾留「标记在就算完成」的短路，平台换了旧产物照旧复用
+    （x86_64 的 https 缺失就是这么漏的）；② libmpv 静态链 libavformat.a，
+    ffmpeg 重建后 mpv 标记若判完成不重链，会把旧 ffmpeg 冻进 libmpv.so——
+    mpv 配方里因此带 ffmpeg 产物 stamp，ffmpeg 一变 mpv 必重链。
+- **API 23 路径审计**（TV 会跑到的代码里无未守卫的高版本 API）：
+  `Display.hdrCapabilities` / `desiredMaxLuminance`（**24**，不是先前估的 26）在
+  `TvPlaybackSession` 里改成显式 `SDK_INT >= N` 守卫 + `runCatching` 兜底（lint
+  NewApi 认守卫不认异常兜底）；`EngineRouter.supportsHdr10Plus` 有 `< Q` 守卫；
+  `MediaCodecList.ALL_CODECS`（23）恰达标线；通知渠道（26）的调用方只在手机端。
+  `:app-tv:lintDebug` 的 **NewApi 清零**即底线静态门通过。
+  - **lint 欠账（本轮不修，CI 不跑 lint）**：22 个 error 全是存量——
+    RestrictedApi 13（TV 键位路由故意调 `ComponentActivity.dispatchKeyEvent`）、
+    DiscouragedApi 2、UseKtx 1、NotificationPermission 1（共享 `:player` 进 TV 包
+    但运行时不调 MediaSessionController）、GestureBackNavigation 1（B2 键位的
+    back 处理）。修它们要动键位路由设计，超出本轮范围；记在这里防遗忘。
+- **ABI 矩阵**：发版 = arm64 + **armeabi-v7a**（32 位 ARM 老盒子；splits 只给
+  app-tv 加 v7a，手机端暂不加）；x86_64 只作模拟器调试（`-Pdvplayer.debugAbi=x86_64`）。
+  v7a 的 FFmpeg cpu 钉 cortex-a9（armeabi-v7a 基线带 NEON）；32 位 ARM 只有
+  4KB 页，v7a 不参与 16KB 校验（16KB 页只出现在 64 位 API 35+）。
+- **验证环境**：TV 模拟器，镜像 ABI 必须和包 ABI 对上——日常用
+  `system-images;android-36;android-tv;x86_64`（全库唯一 x86_64 TV 镜像，x86_64
+  主机可硬件加速）。x86（32 位）TV 镜像和我们的任何包 ABI 都不匹配，弃用。
+  重建/重启模拟器的三个坑（都踩过）：① `-gpu host` 在这台 Mac 走 AMD OpenGL
+  窗口全黑，用 `-gpu swiftshader_indirect`；② `tv_1080p` 硬件 profile 自带
+  `hw.keyboard = no`（TV 无键盘假设），宿主键盘接不进 guest（getevent 零 KEY
+  事件），建 AVD 后要改 config.ini 为 `yes` 并冷启动；③ 杀实例后立刻重启会撞
+  「multiple emulators with the same AVD」锁，等旧进程退干净再拉。Extended
+  Controls 的 Remote controls 面板注入通道不可靠（按了零事件），手动测试用
+  宿主键盘（窗口拿焦点后方向键 = D-pad）。
+- **4K 载体（tv4k AVD，2026-12-08）**：`tv_4k` profile = 3840×2160 @640dpi，
+  dp 画布 960×540 与 dv36（1920×1080 @320）一致——布局验证两边等价；4K 额外
+  验真实像素密度与 4K 视频管线。这台 Mac 的坑：窗口 + SwiftShader 的 4K 冷启动
+  十几分钟 adb 不上线（软件 raster 太贵）；**无头 + `-gpu host` 才跑得动**——
+  窗口 `-gpu host` 在 AMD 卡上是 presentation 全黑（guest 渲染一直走硬件 GL，
+  无头没有 presentation 环节，screencap 照常）。真实 4K 电视多为 320dpi 档
+  （dp 1920×1080），要照那个口径改 tv4k 的 `hw.lcd.density` 即可。无头实例没法
+  手动玩，键位用 adb 驱动、截图回传。
+  **底线（23）的运行时冒烟做不了**：emulator 37.3.10 的 QEMU2 已弃经典引擎，
+  32 位 ARM 镜像（v7a，23 唯一和包 ABI 匹配的 TV 镜像）起不来；x86_64 镜像最老
+  36。底线验证改用静态门：manifest-merger（依赖声明 ≤ 底线，构建期强制）+
+  lint NewApi（fatal 级，覆盖自有代码）；23 真机运行冒烟留给 §8 设备表里的
+  Amlogic v7a 盒子。不再用 HBY 5502 低配真机做日常验证。

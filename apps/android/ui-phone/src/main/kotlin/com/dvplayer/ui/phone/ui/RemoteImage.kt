@@ -19,15 +19,15 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
-import com.dvplayer.ui.phone.data.PhoneRepository
+import com.dvplayer.data.DvRepository
 
-val LocalRepo = staticCompositionLocalOf<PhoneRepository> { error("PhoneRepository 未提供") }
+val LocalRepo = staticCompositionLocalOf<DvRepository> { error("DvRepository 未提供") }
 
 /**
  * 播放页的剧照加载器。
  *
  * 播放页不在 `PhoneApp` 的树里，拿不到 [LocalRepo]；由播放 Activity 把
- * [PhoneRepository.bitmap] 包成 lambda 提供进来。没提供时剧照退回占位色块。
+ * [DvRepository.bitmap] 包成 lambda 提供进来。没提供时剧照退回占位色块。
  */
 val LocalStillLoader = staticCompositionLocalOf<(suspend (String) -> android.graphics.Bitmap?)?> { null }
 
@@ -35,7 +35,7 @@ val LocalStillLoader = staticCompositionLocalOf<(suspend (String) -> android.gra
  * 远程海报。
  *
  * 图片要现取：`imageSource(path)` 给出的是带 token 的 URL，只有核心知道怎么拼。
- * 解码结果进 `PhoneRepository` 的 LruCache，滚动回来不再走网络。
+ * 解码结果进 `DvRepository` 的 LruCache，滚动回来不再走网络。
  */
 @Composable
 fun RemoteImage(

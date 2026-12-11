@@ -3,7 +3,7 @@ package com.dvplayer.ui.phone.player
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaInfo
 import com.dvplayer.core.PlaySource
-import com.dvplayer.ui.phone.data.TrackLabels
+import com.dvplayer.data.TrackLabels
 
 /**
  * 把共享核心的 [MediaDetail] / [PlaySource] / [MediaInfo] 映射成播放页的展示模型。

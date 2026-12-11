@@ -56,11 +56,11 @@ import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.TabReserve
 import com.dvplayer.design.clickableNoRipple
-import com.dvplayer.ui.phone.data.DiscoverPrefs
-import com.dvplayer.ui.phone.data.discover.DiscoverItem
-import com.dvplayer.ui.phone.data.discover.DiscoverKind
-import com.dvplayer.ui.phone.data.discover.DiscoverSection
-import com.dvplayer.ui.phone.data.discover.DiscoverStore
+import com.dvplayer.data.DiscoverPrefs
+import com.dvplayer.data.discover.DiscoverItem
+import com.dvplayer.data.discover.DiscoverKind
+import com.dvplayer.data.discover.DiscoverSection
+import com.dvplayer.data.discover.DiscoverStore
 import com.dvplayer.ui.phone.ui.DiscoverImage
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.EmptyHint

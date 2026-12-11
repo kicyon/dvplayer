@@ -3,6 +3,15 @@ package com.dvplayer.player
 import android.util.Log
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 /**
  * Dolby Vision 探测（A7 路由用）。
@@ -53,6 +62,126 @@ object DolbyVisionProbe {
             Log.w(TAG, "探测失败：$path", t)
             null
         }
+    }
+
+    /**
+     * 探测网络流的 DV 配置记录：HTTP Range 读头 1MB / 尾 2MB，复用同一套随机读探测。
+     * 源站得支持 Range（流媒体后端都支持）；探测失败（不支持 Range、证书被拒、
+     * 超时）返回 null，调用方保持原路由，不产生副作用。
+     *
+     * 不走源代理：需要代理的源探测失败就回原路由。起播前同步跑，头尾共十来次
+     * Range 请求，局域网 / CDN 下约一秒内。
+     */
+    fun probeRemote(
+        url: String,
+        headers: List<Pair<String, String>> = emptyList(),
+        allowSelfSigned: Boolean = true,
+        timeoutMs: Int = 5_000,
+    ): Info? {
+        return try {
+            val probe = openRangeConn(url, headers, allowSelfSigned, timeoutMs)
+            probe.setRequestProperty("Range", "bytes=0-0")
+            when (probe.responseCode) {
+                206 -> {
+                    val size = probe.getHeaderField("Content-Range")
+                        ?.substringAfterLast('/', "")?.toLongOrNull()
+                    probe.disconnect()
+                    size?.let { probe({ o, b, c -> remoteReadAt(url, headers, allowSelfSigned, timeoutMs, o, c, b) }, it) }
+                }
+                // 源站不吃 Range（直接 200 全量）：只能顺序读头 1MB 扫一遍。
+                200 -> {
+                    val want = minOf(1L shl 20, probe.contentLengthLong.coerceIn(1L, 1L shl 20)).toInt()
+                    val head = ByteArray(want)
+                    var done = 0
+                    probe.inputStream.use { input ->
+                        while (done < want) {
+                            val n = input.read(head, done, want - done)
+                            if (n <= 0) break
+                            done += n
+                        }
+                    }
+                    probe.disconnect()
+                    if (done <= 0) return null
+                    probe(
+                        { offset, buffer, count ->
+                            if (offset >= done) {
+                                0
+                            } else {
+                                val n = minOf(count, done - offset.toInt())
+                                System.arraycopy(head, offset.toInt(), buffer, 0, n)
+                                n
+                            }
+                        },
+                        done.toLong(),
+                    )
+                }
+                else -> {
+                    probe.disconnect()
+                    null
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "远端探测失败：$url", t)
+            null
+        }
+    }
+
+    private fun remoteReadAt(
+        url: String,
+        headers: List<Pair<String, String>>,
+        allowSelfSigned: Boolean,
+        timeoutMs: Int,
+        offset: Long,
+        count: Int,
+        buffer: ByteArray,
+    ): Int {
+        val conn = openRangeConn(url, headers, allowSelfSigned, timeoutMs)
+        conn.setRequestProperty("Range", "bytes=$offset-${offset + count - 1}")
+        if (conn.responseCode != 206) {
+            conn.disconnect()
+            return -1
+        }
+        val input = conn.inputStream
+        var done = 0
+        while (done < count) {
+            val n = input.read(buffer, done, count - done)
+            if (n <= 0) break
+            done += n
+        }
+        conn.disconnect()
+        return done
+    }
+
+    private fun openRangeConn(
+        url: String,
+        headers: List<Pair<String, String>>,
+        allowSelfSigned: Boolean,
+        timeoutMs: Int,
+    ): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
+            requestMethod = "GET"
+            // 不透明转发：别让源站压缩，否则 Range 长度全乱。
+            setRequestProperty("Accept-Encoding", "identity")
+            // 源站鉴权头跟播放链路同一套，缺了会被挡成一页 JSON。
+            headers.forEach { (name, value) -> setRequestProperty(name, value) }
+            if (allowSelfSigned && this is HttpsURLConnection) {
+                sslSocketFactory = trustAllSslSocketFactory
+                hostnameVerifier = HostnameVerifier { _, _ -> true }
+            }
+        }
+
+    private val trustAllManager = object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
+        override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+
+    private val trustAllSslSocketFactory: javax.net.ssl.SSLSocketFactory by lazy {
+        SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf<TrustManager>(trustAllManager), SecureRandom())
+        }.socketFactory
     }
 
     /**

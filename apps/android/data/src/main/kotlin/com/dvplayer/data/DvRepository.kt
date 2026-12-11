@@ -1,0 +1,525 @@
+package com.dvplayer.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Log
+import android.util.LruCache
+import com.dvplayer.core.CoreException
+import com.dvplayer.core.Genre
+import com.dvplayer.core.ImageSource
+import com.dvplayer.core.ListQuery
+import com.dvplayer.core.MediaDetail
+import com.dvplayer.core.MediaHub
+import com.dvplayer.core.MediaInfo
+import com.dvplayer.core.MediaItem
+import com.dvplayer.core.MediaLibrary
+import com.dvplayer.core.Page
+import com.dvplayer.core.Person
+import com.dvplayer.core.PlayRecord
+import com.dvplayer.core.PlaySource
+import com.dvplayer.core.SearchResult
+import com.dvplayer.core.SourceConfig
+import com.dvplayer.core.SourceConnection
+import com.dvplayer.core.config.SourceStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
+import java.net.URL
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+/**
+ * 手机端唯一的数据入口。
+ *
+ * 一个 `MediaHub` 活到进程结束：每次进页面重连会重新登录所有源，Emby 上一次就是
+ * 几百毫秒，切个 tab 就卡一下。源配置走 [SourceStore]（播放页读的是同一份），
+ * 连接结果留在 [connections] 里，失败的源也保留，让源列表能显示「失败 + 重试」。
+ *
+ * 所有网络 / 解码方法都是 suspend，内部切到 IO。
+ */
+class DvRepository(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val store = SourceStore(appContext)
+
+    /** 配置里有哪些源（含连不上的）。 */
+    var configs by mutableStateOf<List<SourceConfig>>(emptyList())
+        private set
+
+    /** 每个源的连接结果；key 是 sourceId。 */
+    val connections = mutableStateMapOf<String, SourceConnection>()
+
+    /** 连上的源返回的库（按 sourceId 分组前）。 */
+    var libraries by mutableStateOf<List<MediaLibrary>>(emptyList())
+        private set
+
+    /** 每个库的条目总数；拿不到就不放这个 key（界面显示 —）。 */
+    var counts by mutableStateOf<Map<String, Long>>(emptyMap())
+        private set
+
+    var connecting by mutableStateOf(false)
+        private set
+
+    /** 正在单独重连的源；卡片据此显示「重连中」。 */
+    var reconnecting by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** 第一次连接流程走完（无论成功失败）。 */
+    var ready by mutableStateOf(false)
+        private set
+
+    var lastError by mutableStateOf<String?>(null)
+        private set
+
+    private var hubHandle: MediaHub? = null
+
+    /** 源配置被删过：下次取句柄时先丢掉旧的再重建。 */
+    private var hubDirty = false
+    private val hubLock = Mutex()
+
+    /**
+     * 图片缓存按**字节**计数（32 MB）。之前只写 maxSize、没重写 [LruCache.sizeOf]，
+     * 默认每张图记 1 个「单位」——等于永远不淘汰，滑过的海报全留在内存里，
+     * 原生堆一路涨到几百 MB，GC 和纹理上传把滚动拖卡。
+     */
+    private val images = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private val imageLock = Mutex()
+
+    // ---------------------------------------------------------------- 连接
+
+    suspend fun connect() {
+        val loaded = withContext(Dispatchers.IO) { store.load() }
+        configs = loaded.sortedBy { it.name }
+        if (loaded.isEmpty()) {
+            ready = true
+            return
+        }
+        // 这一轮开始时每个源的主线路：用户中途手动切过线的源不再写回，
+        // 否则旧轮次的结果会把刚选的线路盖回去（桌面端用同样的快照）。
+        val attemptedBase = loaded.associate { it.id to it.base }
+        connecting = true
+        lastError = null
+        try {
+            val h = ensureHub() ?: run {
+                lastError = "核心未加载"
+                return
+            }
+            val padded = loaded.map {
+                if (it.dataDir.isBlank()) it.copy(dataDir = appContext.filesDir.absolutePath) else it
+            }
+            val results = withContext(Dispatchers.IO) {
+                val result = runCatching { h.addMany(padded) }
+                val list = result.getOrElse { err ->
+                    lastError = err.message ?: err.toString()
+                    emptyList()
+                }
+                connections.clear()
+                list.forEach { connections[it.id] = it }
+                // 配置里有、核心没回的（配置解析失败之类）也要占位。
+                padded.filter { cfg -> list.none { it.id == cfg.id } }.forEach { cfg ->
+                    connections[cfg.id] = SourceConnection(
+                        id = cfg.id,
+                        name = cfg.name,
+                        kind = cfg.kind,
+                        ok = false,
+                        error = "未返回连接结果",
+                    )
+                }
+                libraries = runCatching { h.libraries() }.getOrDefault(emptyList())
+                counts = loadCounts(h, libraries, connections)
+                list
+            }
+            // 多线路源自动换过线路：把真正连上的那条记下来，下次启动先试它。
+            adoptActiveLines(results, attemptedBase)
+        } finally {
+            connecting = false
+            ready = true
+        }
+    }
+
+    /** 重新连单个源（失败卡片点一下重试）。 */
+    suspend fun reconnect(sourceId: String) {
+        val cfg = configs.firstOrNull { it.id == sourceId } ?: return
+        val h = ensureHub() ?: return
+        reconnecting = reconnecting + sourceId
+        val attemptedBase = mapOf(cfg.id to cfg.base)
+        try {
+            withContext(Dispatchers.IO) {
+                val padded = cfg.copy(dataDir = cfg.dataDir.ifBlank { appContext.filesDir.absolutePath })
+                // 用 addMany 而不是 add：多线路源要拿回这次实际连上的线路（`base`），
+                // 单条 add 只回 id / name / kind，没法把新线路写回设置。
+                val conn = runCatching { h.addMany(listOf(padded)).firstOrNull() }.fold(
+                    onSuccess = {
+                        it ?: SourceConnection(
+                            id = sourceId,
+                            name = cfg.name,
+                            kind = cfg.kind,
+                            ok = false,
+                            error = "未返回连接结果",
+                        )
+                    },
+                    onFailure = { err ->
+                        // 界面只显示一句人话，原始错误留给 logcat 排查。
+                        Log.w("DvSource", "重连 ${cfg.name} 失败", err)
+                        SourceConnection(sourceId, cfg.name, cfg.kind, ok = false, error = err.message)
+                    },
+                )
+                connections[sourceId] = conn
+                libraries = runCatching { h.libraries() }.getOrDefault(emptyList())
+                counts = loadCounts(h, libraries, connections)
+            }
+            // 自动换过线路就把新线路写回设置，下次启动优先试它。
+            connections[sourceId]?.let { adoptActiveLines(listOf(it), attemptedBase) }
+        } finally {
+            reconnecting = reconnecting - sourceId
+        }
+    }
+
+    /**
+     * 核心回报了这次实际连上的线路时，把它写回 `base`（下次启动先试它）。
+     *
+     * [attemptedBase] 是这一轮开始时每个源的主线路。用户在这一轮里手动切过线的
+     * 源不再写回，否则旧轮次的结果会把用户刚选的线路盖回去。
+     *
+     * 只在「HTTP 服务器源 + 新线路确实在候选里 + 与当前 base 不同」时落盘，
+     * 本地目录、SMB / NFS / WebDAV 不参与多线路。
+     */
+    private fun adoptActiveLines(
+        results: List<SourceConnection>,
+        attemptedBase: Map<String, String>,
+    ) {
+        if (results.isEmpty()) return
+        // 重新读一遍：这一轮连接期间用户可能已经改过设置（手动切线路、编辑源）。
+        val latest = store.load()
+        var changed = false
+        for (conn in results) {
+            val active = conn.base?.trim().orEmpty()
+            if (!conn.ok || active.isEmpty()) continue
+            val current = latest.firstOrNull { it.id == conn.id } ?: continue
+            if (!SourceAddress.supportsLines(current.kind)) continue
+            if (attemptedBase[conn.id] != current.base) continue
+            if (current.base == active) continue
+            if (active !in current.allLines) continue
+            store.upsert(current.withActiveLine(active))
+            changed = true
+        }
+        if (changed) configs = store.load().sortedBy { it.name }
+    }
+
+    /**
+     * 重新取某个源各库的条目数（下拉刷新用）。
+     *
+     * 只覆盖这个源的库，别的源保持原值；某个库请求失败就保留旧数字。
+     */
+    suspend fun refreshCounts(sourceId: String) {
+        val h = ensureHub() ?: return
+        val libs = libraries.filter { it.sourceId == sourceId }
+        if (libs.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            counts = counts + loadCounts(h, libs, connections)
+        }
+    }
+
+    private fun loadCounts(
+        h: MediaHub,
+        libs: List<MediaLibrary>,
+        conns: Map<String, SourceConnection>,
+    ): Map<String, Long> {
+        val map = mutableMapOf<String, Long>()
+        for (lib in libs) {
+            if (conns[lib.sourceId]?.ok != true) continue
+            runCatching { h.items(lib.id, page = 1, pageSize = 1).total }
+                .onSuccess { map[lib.id] = it }
+        }
+        return map
+    }
+
+    private suspend fun ensureHub(): MediaHub? = hubLock.withLock {
+        if (hubDirty) {
+            hubHandle?.close()
+            hubHandle = null
+            hubDirty = false
+        }
+        hubHandle?.let { return it }
+        withContext(Dispatchers.IO) { MediaHub.open() }?.also { hubHandle = it }
+    }
+
+    // ---------------------------------------------------------------- 配置
+
+    fun addSource(config: SourceConfig) {
+        store.upsert(config)
+        configs = store.load().sortedBy { it.name }
+    }
+
+    /**
+     * 换一条当前线路：选中的放进 `base`，其余按原顺序留作备用。
+     *
+     * 只改设置，重连由调用方发起（页面要显示「正在切换线路…」）。返回 false
+     * 表示这条线路不可切（不在候选里 / 和当前一样 / 不是 HTTP 源）。
+     */
+    fun switchLine(id: String, line: String): Boolean {
+        val config = configs.firstOrNull { it.id == id } ?: return false
+        if (!SourceAddress.supportsLines(config.kind)) return false
+        if (line.trim() == config.base || line.trim() !in config.allLines) return false
+        store.upsert(config.withActiveLine(line))
+        configs = store.load().sortedBy { it.name }
+        return true
+    }
+
+    fun removeSource(id: String) {
+        store.remove(id)
+        configs = store.load().sortedBy { it.name }
+        connections.remove(id)
+        libraries = libraries.filterNot { it.sourceId == id }
+        counts = counts.filterKeys { key -> libraries.any { it.id == key } }
+        // MediaHub 没有「移除源」的接口，旧句柄里被删的源还会在 libraries() 里复活；
+        // 标记一下，下次 ensureHub 丢掉句柄重建（删完紧接着 connect()）。
+        hubDirty = true
+    }
+
+    fun libraryOf(sourceId: String): List<MediaLibrary> =
+        libraries.filter { it.sourceId == sourceId }
+
+    fun totalOf(sourceId: String): Long =
+        libraryOf(sourceId).sumOf { counts[it.id] ?: 0L }
+
+    fun connectedCount(): Int = connections.count { it.value.ok }
+
+    // ---------------------------------------------------------------- 浏览
+
+    suspend fun items(
+        libraryId: String,
+        page: Int = 1,
+        pageSize: Int = 60,
+        query: ListQuery? = null,
+    ): Page<MediaItem> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.items(libraryId, page, pageSize, query)
+    }
+
+    suspend fun children(
+        parentId: String,
+        page: Int = 1,
+        pageSize: Int = 60,
+        query: ListQuery? = null,
+    ): Page<MediaItem> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.children(parentId, page, pageSize, query)
+    }
+
+    suspend fun detail(itemId: String): MediaDetail = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.detail(itemId)
+    }
+
+    suspend fun genres(scopeId: String): List<Genre> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        runCatching { h.genres(scopeId) }.getOrDefault(emptyList())
+    }
+
+    suspend fun people(itemId: String): List<Person> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: return@withContext emptyList()
+        runCatching { h.people(itemId) }
+            .onFailure { Log.w("DvRepo", "people($itemId) 失败：${it.message}") }
+            .getOrDefault(emptyList())
+    }
+
+    suspend fun mediaInfo(itemId: String): MediaInfo? = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: return@withContext null
+        runCatching { h.mediaInfo(itemId) }.getOrNull()
+    }
+
+    /** 播放直链 / 续播点；播放页起播用。核心没加载时直接抛，让播放页出错误层。 */
+    suspend fun playSource(itemId: String): PlaySource = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.playSource(itemId)
+    }
+
+    suspend fun search(query: String): SearchResult = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.search(query)
+    }
+
+    suspend fun records(): List<PlayRecord> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        runCatching { h.records() }.getOrDefault(emptyList())
+    }
+
+    suspend fun favorites(page: Int = 1, pageSize: Int = 60): Page<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val h = ensureHub() ?: throw CoreException("核心未加载")
+            h.favorites(page, pageSize)
+        }
+
+    suspend fun setFavorite(itemId: String, favorite: Boolean) = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.setFavorite(itemId, favorite)
+    }
+
+    suspend fun setWatched(itemId: String, watched: Boolean) = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.setWatched(itemId, watched)
+    }
+
+    /**
+     * 上报播放进度。失败只记日志：网络抖动不该影响播放，也不该弹错。
+     *
+     * 桌面端每 10 秒上报一次、关窗时再报 stopped。服务端 `records()` /
+     * `play_source()` 的 `ts` 就是靠这个更新的——换线路后本地记录按 URL
+     * 对不上，续播点只能从服务端拿。
+     */
+    suspend fun reportProgress(itemId: String, positionSeconds: Long, durationSeconds: Long) =
+        withContext(Dispatchers.IO) {
+            val h = ensureHub() ?: return@withContext
+            runCatching { h.reportProgress(itemId, positionSeconds, durationSeconds) }
+                .onFailure { Log.w("DvRepo", "上报播放进度失败：${it.message}") }
+        }
+
+    suspend fun reportStopped(itemId: String, positionSeconds: Long, durationSeconds: Long) =
+        withContext(Dispatchers.IO) {
+            val h = ensureHub() ?: return@withContext
+            runCatching { h.reportStopped(itemId, positionSeconds, durationSeconds) }
+                .onFailure { Log.w("DvRepo", "上报播放停止失败：${it.message}") }
+        }
+
+    // ---------------------------------------------------------------- 图片
+
+    /**
+     * 图片按 URL 缓存：Emby 的海报 URL 里带 token，同一个条目的 URL 是稳定的，
+     * 所以 URL 当 key 比自己拼 `sourceId:itemId` 更省事。
+     */
+    /**
+     * 取图片位图。[targetWidth] 是显示宽度（像素）：会按它做 2 的幂降采样，
+     * 别为了 104dp 的海报解码一张 2000px 的原图——内存、GC、纹理上传都吃不消。
+     * 传 0 表示不降采样（播放页的剧照这类单张大图）。
+     *
+     * 缓存键带上目标宽度：同一张图在 hero（大）和卡片（小）各留一份，
+     * 避免小图被大图挤掉。
+     */
+    suspend fun bitmap(path: String?, targetWidth: Int = 0): Bitmap? {
+        val trimmed = path?.takeIf { it.isNotBlank() } ?: return null
+        val key = imageCacheKey(trimmed, targetWidth)
+        images.get(key)?.let { return it }
+        return imageLock.withLock {
+            images.get(key)?.let { return@withLock it }
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val src = resolveImage(trimmed) ?: return@runCatching null
+                    val bytes = fetch(src) ?: return@runCatching null
+                    decodeSampled(bytes, targetWidth)?.also { images.put(key, it) }
+                }.getOrNull()
+            }
+        }
+    }
+
+    /** 先读尺寸算 `inSampleSize`，再真正解码；目标宽度为 0 时按原图解码。 */
+    private fun decodeSampled(bytes: ByteArray, targetWidth: Int): Bitmap? {
+        if (targetWidth <= 0) return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        // 读不出尺寸（坏图 / 不认识的格式）就别再解一遍原图了。
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = imageSampleSize(bounds.outWidth, targetWidth)
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    private fun resolveImage(path: String): ImageSource? {
+        val h = hubHandle ?: return null
+        return runCatching { h.imageSource(path) }.getOrNull()
+    }
+
+    private fun fetch(src: ImageSource): ByteArray? {
+        // 本地源给的是 file://，Emby / FnOS 给的是带鉴权头的 http(s)。
+        if (src.url.startsWith("file:")) {
+            return runCatching { File(URI(src.url)).readBytes() }.getOrNull()
+        }
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL(src.url)
+            // 源设了代理就整条图片请求都走它；拿不到合法代理时和核心一样退回直连。
+            val proxy = proxyFor(src.proxy)
+            val opened = if (proxy == null) url.openConnection() else url.openConnection(proxy)
+            conn = (opened as HttpURLConnection).apply {
+                connectTimeout = 8_000
+                readTimeout = 12_000
+                instanceFollowRedirects = true
+                src.headers.forEach { addRequestProperty(it.name, it.value) }
+            }
+            if (conn.responseCode !in 200..299) null
+            else conn.inputStream.use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun clearImages() = images.evictAll()
+
+    /**
+     * 源的代理地址 → [Proxy]。
+     *
+     * 规则和核心的 `normalize_proxy` 一致：允许只写 `127.0.0.1:7890`（补成
+     * `http://`），支持 http / https / socks5；解析不出来就返回 null，直连。
+     * `http-proxy` 管不到核心 / mpv，这里只负责 App 自己拉的图片。
+     */
+    private fun proxyFor(raw: String): Proxy? {
+        val value = raw.trim()
+        if (value.isEmpty()) return null
+        val uri = runCatching {
+            URI(if (value.contains("://")) value else "http://$value")
+        }.getOrNull() ?: return null
+        val host = uri.host ?: return null
+        val scheme = uri.scheme.orEmpty().lowercase()
+        val port = when {
+            uri.port > 0 -> uri.port
+            scheme == "https" -> 443
+            scheme.startsWith("socks") -> 1080
+            else -> 80
+        }
+        val type = if (scheme.startsWith("socks")) Proxy.Type.SOCKS else Proxy.Type.HTTP
+        return runCatching { Proxy(type, InetSocketAddress(host, port)) }.getOrNull()
+    }
+}
+
+/**
+ * 进程里唯一那个 [DvRepository]。
+ *
+ * 播放页是另一个 Activity，但剧照还是要走这里的位图缓存（`imageSource` 的鉴权
+ * 只有核心知道怎么拼）；由 [com.dvplayer.ui.phone.PhoneApp] 在启动时填进来。
+ */
+object DvRepoHolder {
+    @Volatile
+    var repo: DvRepository? = null
+}
+
+/**
+ * 目标显示宽度 → `BitmapFactory.Options.inSampleSize`（2 的幂）。
+ *
+ * 保证结果是「解码宽度仍 ≥ 目标宽度」的最小采样：1000 px 的图给 166 px 的卡
+ * 返回 4（250 px），给 720 px 的 hero 返回 1。宽度无效时退回 1（不采样）。
+ */
+internal fun imageSampleSize(sourceWidth: Int, targetWidth: Int): Int {
+    if (sourceWidth <= 0 || targetWidth <= 0) return 1
+    var sample = 1
+    while (sourceWidth / (sample * 2) >= targetWidth) sample *= 2
+    return sample
+}
+
+/** 图片缓存键：目标宽度不同要分开存，hero 的大图和卡片的小图互不挤占。 */
+internal fun imageCacheKey(path: String, targetWidth: Int): String =
+    if (targetWidth > 0) "$path@$targetWidth" else path
+

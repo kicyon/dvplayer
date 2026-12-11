@@ -566,7 +566,7 @@ private fun EpisodeCard(
     onClick: () -> Unit,
 ) {
     val current = episode.current
-    // 剧照要现取：路径交给播放 Activity 提供的加载器（复用 PhoneRepository 的缓存）。
+    // 剧照要现取：路径交给播放 Activity 提供的加载器（复用 DvRepository 的缓存）。
     val loader = LocalStillLoader.current
     var still by remember(episode.stillPath) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(episode.stillPath, loader) {

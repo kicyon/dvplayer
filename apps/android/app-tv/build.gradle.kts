@@ -17,9 +17,20 @@ android {
 
 dependencies {
     implementation(project(":ui-tv"))
+    implementation(project(":data"))
+    implementation(project(":design"))
+    implementation(project(":core"))
+    // 播放页：引擎契约 + 两个内核（默认 mpv，HDR10+ 路由到 Media3）。
+    implementation(project(":player"))
+    implementation(project(":player-mpv"))
+    implementation(project(":player-media3"))
+    // 沉浸式全屏：WindowCompat / WindowInsetsControllerCompat。
+    implementation(libs.androidx.core.ktx)
 
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
+    implementation(libs.compose.foundation)
+    implementation(libs.compose.material3)
     implementation(libs.androidx.activity.compose)
     debugImplementation(libs.compose.ui.tooling)
 }

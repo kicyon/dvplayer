@@ -43,8 +43,8 @@ import com.dvplayer.design.DvType
 import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
 import com.dvplayer.design.clickableNoRipple
-import com.dvplayer.ui.phone.data.PhoneRepository
-import com.dvplayer.ui.phone.data.SearchPrefs
+import com.dvplayer.data.DvRepository
+import com.dvplayer.data.SearchPrefs
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.PosterCard
 import kotlinx.coroutines.delay
@@ -52,7 +52,7 @@ import kotlinx.coroutines.delay
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
-    repo: PhoneRepository,
+    repo: DvRepository,
     search: SearchPrefs,
     onOpenDetail: (String) -> Unit,
 ) {

@@ -42,7 +42,7 @@ import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
-import com.dvplayer.ui.phone.data.PhoneRepository
+import com.dvplayer.data.DvRepository
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.EmptyHint
 import com.dvplayer.ui.phone.ui.PosterCard
@@ -60,7 +60,7 @@ import com.dvplayer.ui.phone.ui.WideCard
  */
 @Composable
 fun WatchScreen(
-    repo: PhoneRepository,
+    repo: DvRepository,
     onPlay: (String, String?) -> Unit,
     onOpenDetail: (String) -> Unit,
     revision: Int = 0,

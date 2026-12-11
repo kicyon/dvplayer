@@ -124,7 +124,7 @@ data class PlayerEpisode(
     val subtitle: String? = null,
     /**
      * 剧照路径（核心路径，不是 URL）。播放 Activity 用
-     * `PhoneRepository.bitmap()` 换成位图；为空时卡片画一个深色占位。
+     * `DvRepository.bitmap()` 换成位图；为空时卡片画一个深色占位。
      */
     val stillPath: String? = null,
 )

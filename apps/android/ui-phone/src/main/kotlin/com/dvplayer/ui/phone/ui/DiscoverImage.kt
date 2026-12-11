@@ -18,9 +18,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
-import com.dvplayer.ui.phone.data.DiscoverPrefs
-import com.dvplayer.ui.phone.data.discover.DiscoverApi
-import com.dvplayer.ui.phone.data.discover.DiscoverItem
+import com.dvplayer.data.DiscoverPrefs
+import com.dvplayer.data.discover.DiscoverApi
+import com.dvplayer.data.discover.DiscoverItem
 
 /**
  * 发现页专用的图片加载器。

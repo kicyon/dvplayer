@@ -18,6 +18,10 @@ EGL + mpv render API 画出来——HBY 5502（Android 9）与 OnePlus 10 Pro
 （`hdr10-plus-info`）。DV P5 用 gpu-next + libplacebo DOVI 整形，颜色与 Mac
 参考帧一致。
 
+TV 端已开工（2026-12-07，M2-B / B1）：`:data` 共享层抽出、顶栏与焦点骨架、
+首页跨源聚合（`HomeFeed`）与源列表落地，真机用 TV 画布模拟验证；
+进展与未落地项见 [docs/M2-ANDROID.md](../../docs/M2-ANDROID.md) §10.1。
+
 这一轮补的工程化项：
 
 - **TLS**：FFmpeg 静态链 mbedTLS 3.6.4，https 可播；mpv 默认
@@ -62,21 +66,23 @@ HDR10+ SEI 注入见
 
 ## 模块
 
-已经建好的八个模块（其余按 A3+ 补）：
+已经建好的模块（其余按 A3+ 补）：
 
 ```
 app-phone/      手机入口、权限、PiP        applicationId com.dvplayer.app
 app-tv/         TV 入口、LEANBACK_LAUNCHER applicationId com.dvplayer.app.tv
 ui-phone/       手机屏幕（Material3）
 ui-tv/          TV 屏幕（tv-material）
+data/           仓库层：源配置、媒体库、发现、偏好（手机 / TV 共享）
 design/         色板 / 圆角 / Theme（两个壳共用）
 core/           设备能力采集 + JNI 声明（version() 自检）
+player/         引擎契约、路由、续播、前台服务
 player-mpv/     libmpv 渲染层（C++ / CMake / EGL）
 player-media3/  Media3 内核（ExoPlayer + HDR10+ 探针）
 build-logic/    约定插件：compileSdk / minSdk / JDK 17 / Compose / ABI 过滤
 ```
 
-后续：`feature/`、`player/`、`player-disc/`、`data/`。
+后续：`feature/`、`player-disc/`。
 
 ## 构建
 

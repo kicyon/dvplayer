@@ -79,10 +79,10 @@ import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.pressScale
-import com.dvplayer.ui.phone.data.PhoneRepository
-import com.dvplayer.ui.phone.data.PlaybackEvents
-import com.dvplayer.ui.phone.data.TrackLabels
-import com.dvplayer.ui.phone.data.TrackPrefs
+import com.dvplayer.data.DvRepository
+import com.dvplayer.data.PlaybackEvents
+import com.dvplayer.data.TrackLabels
+import com.dvplayer.data.TrackPrefs
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.HeroBackdrop
 import com.dvplayer.ui.phone.ui.runtimeLabel
@@ -99,7 +99,7 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun DetailScreen(
-    repo: PhoneRepository,
+    repo: DvRepository,
     itemId: String,
     onBack: () -> Unit,
     onPlay: (String, String?) -> Unit,
@@ -112,7 +112,7 @@ fun DetailScreen(
 
 @Composable
 private fun DetailBody(
-    repo: PhoneRepository,
+    repo: DvRepository,
     itemId: String,
     onBack: () -> Unit,
     onPlay: (String, String?) -> Unit,
@@ -1497,7 +1497,7 @@ private fun linkButtons(d: MediaDetail): List<Pair<String, String>> {
  * 电影 / 剧集本身返回 null，不用上溯。
  */
 private suspend fun resolveSeries(
-    repo: PhoneRepository,
+    repo: DvRepository,
     detail: MediaDetail?,
     requestedId: String,
 ): Pair<String, String?>? {

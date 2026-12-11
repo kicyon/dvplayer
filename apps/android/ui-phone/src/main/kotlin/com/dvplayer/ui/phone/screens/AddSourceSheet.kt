@@ -65,8 +65,8 @@ import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.pressScale
-import com.dvplayer.ui.phone.data.SourceAddress
-import com.dvplayer.ui.phone.data.sourceKindLabel
+import com.dvplayer.data.SourceAddress
+import com.dvplayer.data.sourceKindLabel
 import com.dvplayer.ui.phone.ui.DvPill
 import kotlinx.coroutines.launch
 import java.util.UUID

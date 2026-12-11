@@ -66,21 +66,21 @@ import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.pressScale
-import com.dvplayer.ui.phone.data.LibraryPrefs
-import com.dvplayer.ui.phone.data.LibrarySort
-import com.dvplayer.ui.phone.data.LibraryView
-import com.dvplayer.ui.phone.data.PhoneRepository
-import com.dvplayer.ui.phone.data.SourceAddress
-import com.dvplayer.ui.phone.data.SourceMetrics
-import com.dvplayer.ui.phone.data.SourceState
-import com.dvplayer.ui.phone.data.friendlyError
-import com.dvplayer.ui.phone.data.relativeTime
-import com.dvplayer.ui.phone.data.sourceBrandColor
-import com.dvplayer.ui.phone.data.sourceMetrics
-import com.dvplayer.ui.phone.data.sourceSubtitle
-import com.dvplayer.ui.phone.data.sourceState
+import com.dvplayer.data.LibraryPrefs
+import com.dvplayer.data.LibrarySort
+import com.dvplayer.data.LibraryView
+import com.dvplayer.data.DvRepository
+import com.dvplayer.data.SourceAddress
+import com.dvplayer.data.SourceMetrics
+import com.dvplayer.data.SourceState
+import com.dvplayer.data.friendlyError
+import com.dvplayer.data.relativeTime
+import com.dvplayer.data.sourceBrandColor
+import com.dvplayer.data.sourceMetrics
+import com.dvplayer.data.sourceSubtitle
+import com.dvplayer.data.sourceState
 import com.dvplayer.ui.phone.ui.PrimaryButton
-import com.dvplayer.ui.phone.ui.SourceIcon
+import com.dvplayer.design.SourceIcon
 
 /**
  * 媒体库首页 = 源列表。
@@ -93,7 +93,7 @@ import com.dvplayer.ui.phone.ui.SourceIcon
  */
 @Composable
 fun SourceListScreen(
-    repo: PhoneRepository,
+    repo: DvRepository,
     prefs: LibraryPrefs,
     onOpenSource: (String) -> Unit,
     onReconnect: (String) -> Unit,
@@ -377,7 +377,7 @@ private fun MenuDivider() {
 @Composable
 private fun LibraryGrid(
     configs: List<SourceConfig>,
-    repo: PhoneRepository,
+    repo: DvRepository,
     prefs: LibraryPrefs,
     onOpenSource: (String) -> Unit,
     onReconnect: (String) -> Unit,
@@ -431,7 +431,7 @@ private fun LibraryGrid(
 @Composable
 private fun LibraryList(
     configs: List<SourceConfig>,
-    repo: PhoneRepository,
+    repo: DvRepository,
     prefs: LibraryPrefs,
     onOpenSource: (String) -> Unit,
     onReconnect: (String) -> Unit,
@@ -473,7 +473,7 @@ private fun LibraryList(
     }
 }
 
-internal fun busyOf(repo: PhoneRepository, id: String, conn: SourceConnection?): Boolean =
+internal fun busyOf(repo: DvRepository, id: String, conn: SourceConnection?): Boolean =
     (repo.connecting && conn == null) || id in repo.reconnecting
 
 // ------------------------------------------------------------------ 卡片

@@ -38,7 +38,7 @@ import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
-import com.dvplayer.ui.phone.data.UpdateChecker
+import com.dvplayer.data.UpdateChecker
 import kotlin.math.roundToInt
 
 /** 设置页「关于」里更新检查的界面状态。 */

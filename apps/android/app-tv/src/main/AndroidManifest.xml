@@ -23,13 +23,31 @@
 
         <activity
             android:name=".MainActivity"
+            android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:exported="true"
             android:theme="@style/Theme.DvPlayer">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
+                <!-- 真 TV 的 leanback 启动器认 LEANBACK_LAUNCHER；手机桌面只认 LAUNCHER，
+                     两个都挂上，手机模拟验证时应用抽屉里也能看到。 -->
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".TvDetailActivity"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="false"
+            android:theme="@style/Theme.DvPlayer" />
+
+        <activity
+            android:name=".TvPlaybackActivity"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:exported="false"
+            android:theme="@style/Theme.DvPlayer" />
     </application>
 </manifest>

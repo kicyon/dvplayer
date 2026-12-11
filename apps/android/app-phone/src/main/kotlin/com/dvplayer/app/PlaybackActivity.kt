@@ -46,9 +46,9 @@ import com.dvplayer.player.EngineId
 import com.dvplayer.player.EngineRouter
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.TrackKind
-import com.dvplayer.ui.phone.data.AppearancePrefs
-import com.dvplayer.ui.phone.data.PhoneRepoHolder
-import com.dvplayer.ui.phone.data.PlaybackPrefs
+import com.dvplayer.data.AppearancePrefs
+import com.dvplayer.data.DvRepoHolder
+import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.ui.phone.cast.CastController
 import com.dvplayer.ui.phone.cast.CastSheet
 import com.dvplayer.ui.phone.cast.CastUiState
@@ -173,7 +173,7 @@ class PlaybackActivity : ComponentActivity() {
             DvTheme(darkTheme = true, accent = AppearancePrefs.accentOf(this@PlaybackActivity)) {
                 // 剧照走主界面那个仓库的位图缓存；拿不到就退回占位色块。
                 CompositionLocalProvider(
-                    LocalStillLoader provides { path -> PhoneRepoHolder.repo?.bitmap(path) },
+                    LocalStillLoader provides { path -> DvRepoHolder.repo?.bitmap(path) },
                 ) {
                     if (itemId == null) {
                         PlayerScreen(

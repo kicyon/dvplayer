@@ -56,15 +56,15 @@ import com.dvplayer.design.DvType
 import com.dvplayer.design.TabReserve
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.core.SourceConfig
-import com.dvplayer.ui.phone.data.ApkUpdater
-import com.dvplayer.ui.phone.data.AppearanceMode
-import com.dvplayer.ui.phone.data.AppearancePrefs
-import com.dvplayer.ui.phone.data.DiscoverPrefs
-import com.dvplayer.ui.phone.data.PhoneRepository
-import com.dvplayer.ui.phone.data.PlaybackPrefs
-import com.dvplayer.ui.phone.data.UpdateChecker
-import com.dvplayer.ui.phone.data.sourceSubtitle
-import com.dvplayer.ui.phone.ui.SourceIcon
+import com.dvplayer.data.ApkUpdater
+import com.dvplayer.data.AppearanceMode
+import com.dvplayer.data.AppearancePrefs
+import com.dvplayer.data.DiscoverPrefs
+import com.dvplayer.data.DvRepository
+import com.dvplayer.data.PlaybackPrefs
+import com.dvplayer.data.UpdateChecker
+import com.dvplayer.data.sourceSubtitle
+import com.dvplayer.design.SourceIcon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -74,7 +74,7 @@ import kotlin.math.roundToInt
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
-    repo: PhoneRepository,
+    repo: DvRepository,
     appearance: AppearancePrefs,
     playback: PlaybackPrefs,
     discover: DiscoverPrefs,

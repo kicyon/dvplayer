@@ -16,9 +16,9 @@ import com.dvplayer.player.TrackInfo
 import com.dvplayer.player.TrackKind
 import com.dvplayer.player.media3.Media3Player
 import com.dvplayer.player.mpv.MpvPlayer
-import com.dvplayer.ui.phone.data.PhoneRepoHolder
-import com.dvplayer.ui.phone.data.TrackLabels
-import com.dvplayer.ui.phone.data.TrackPrefs
+import com.dvplayer.data.DvRepoHolder
+import com.dvplayer.data.TrackLabels
+import com.dvplayer.data.TrackPrefs
 import com.dvplayer.ui.phone.danmaku.DanmakuAss
 import com.dvplayer.ui.phone.danmaku.DanmakuComment
 import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
@@ -511,7 +511,7 @@ class PlaybackSession(
         val duration = durationMs / 1000
         Log.i(TAG, "上报进度 $itemId pos=$position dur=$duration")
         reportScope.launch {
-            runCatching { PhoneRepoHolder.repo?.reportProgress(itemId, position, duration) }
+            runCatching { DvRepoHolder.repo?.reportProgress(itemId, position, duration) }
         }
     }
 
@@ -528,7 +528,7 @@ class PlaybackSession(
         val duration = durationMs / 1000
         Log.i(TAG, "上报停止 $itemId pos=$position dur=$duration")
         stopReportJob = CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            runCatching { PhoneRepoHolder.repo?.reportStopped(itemId, position, duration) }
+            runCatching { DvRepoHolder.repo?.reportStopped(itemId, position, duration) }
         }
     }
 

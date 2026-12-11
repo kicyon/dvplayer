@@ -23,8 +23,8 @@ import android.widget.Toast
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
-import com.dvplayer.ui.phone.data.DiscoverPrefs
-import com.dvplayer.ui.phone.data.discover.DiscoverApi
+import com.dvplayer.data.DiscoverPrefs
+import com.dvplayer.data.discover.DiscoverApi
 import com.dvplayer.ui.phone.ui.SoftButton
 import kotlinx.coroutines.launch
 

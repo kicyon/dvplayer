@@ -4,10 +4,9 @@ kotlin = "2.2.21"
 # 2026.11.01（Compose 1.13）要求 compileSdk 37 / AGP 9.1；基线是 36 / 8.13.2。
 # 2026.06.01 是最后一条 ui 1.11.x（minCompileSdk 35）的 BOM。
 composeBom = "2026.06.01"
-coreKtx = "1.19.1"
+coreKtx = "1.18.0" # 1.19.x 要求 compileSdk 37 / AGP 9.1，基线是 36 / 8.13.2；1.18.0 是传递依赖里已验证兼容的最高版。
 activityCompose = "1.13.0"
 lifecycle = "2.11.1"
-tvMaterial = "1.1.0"
 # kotlinx.serialization 1.13 起用 Kotlin 2.4 编译（metadata 2.4，2.2 的编译器读不了）；
 # 1.9.0 是对应 Kotlin 2.2 的最后一条兼容线。
 serialization = "1.9.0"
@@ -24,7 +23,6 @@ androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx"
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
 androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
 androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
-androidx-tv-material = { module = "androidx.tv:tv-material", version.ref = "tvMaterial" }
 
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
 compose-ui = { module = "androidx.compose.ui:ui" }

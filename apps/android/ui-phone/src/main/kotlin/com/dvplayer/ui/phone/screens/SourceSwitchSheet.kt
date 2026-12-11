@@ -59,11 +59,11 @@ import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.pressScale
-import com.dvplayer.ui.phone.data.SourceState
-import com.dvplayer.ui.phone.data.sourceBrandColor
-import com.dvplayer.ui.phone.data.sourceState
-import com.dvplayer.ui.phone.data.sourceSubtitle
-import com.dvplayer.ui.phone.ui.SourceIcon
+import com.dvplayer.data.SourceState
+import com.dvplayer.data.sourceBrandColor
+import com.dvplayer.data.sourceState
+import com.dvplayer.data.sourceSubtitle
+import com.dvplayer.design.SourceIcon
 import kotlinx.coroutines.launch
 
 /**

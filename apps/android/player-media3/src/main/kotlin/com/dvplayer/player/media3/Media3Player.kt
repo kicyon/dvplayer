@@ -242,6 +242,16 @@ class Media3Player(
         httpDataSource.setDefaultRequestProperties(mapOf("Authorization" to "Basic $token"))
     }
 
+    /**
+     * 源鉴权头（和播放链路同一套，必须在 [load] 之前调用）：
+     * [DefaultHttpDataSource] 每次请求统一带上。缺了头源站会回一页 JSON 错误，
+     * ExoPlayer 会报 PARSING_CONTAINER_UNSUPPORTED。
+     */
+    fun setHttpHeaders(headers: List<Pair<String, String>>) {
+        if (headers.isEmpty()) return
+        httpDataSource.setDefaultRequestProperties(headers.toMap())
+    }
+
     override fun attach(surface: Surface, width: Int, height: Int) {
         // ExoPlayer 需要 View 才能正确处理屏幕旋转 / 尺寸变化；这里由
         // [attachView] 传入 SurfaceView，保持与 mpv 的 attach 语义一致。

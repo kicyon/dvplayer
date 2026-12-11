@@ -46,6 +46,10 @@ android {
     defaultConfig {
         applicationId = "com.dvplayer.app"
 
+        // 手机端装机底线保持 26：通知渠道 / MediaSession 等行为都按 26+ 验证过，
+        // 不跟 TV 的 23（AndroidX 基线）一起降。库模块的 23 不影响这里。
+        minSdk = 26
+
         // 手机端自己的版本线，和桌面端、TV 端都无关（见 gradle.properties）。
         versionName = providers.gradleProperty("dvplayer.phone.versionName").getOrElse("0.1.0")
         versionCode = providers.gradleProperty("dvplayer.phone.versionCode").orNull?.toIntOrNull() ?: 100
@@ -58,6 +62,7 @@ android {
 
 dependencies {
     implementation(project(":ui-phone"))
+    implementation(project(":data"))
     // 播放页 Activity 要自己套一层 DvTheme（ui-phone 的 design 是 implementation，不传递）。
     implementation(project(":design"))
     implementation(project(":core"))

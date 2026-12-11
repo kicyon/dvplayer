@@ -34,15 +34,15 @@ import com.dvplayer.design.DvScaffold
 import com.dvplayer.design.DvTab
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
-import com.dvplayer.ui.phone.data.AppearanceMode
-import com.dvplayer.ui.phone.data.AppearancePrefs
-import com.dvplayer.ui.phone.data.DiscoverPrefs
-import com.dvplayer.ui.phone.data.LibraryPrefs
-import com.dvplayer.ui.phone.data.PlaybackPrefs
-import com.dvplayer.ui.phone.data.SearchPrefs
-import com.dvplayer.ui.phone.data.PhoneRepoHolder
-import com.dvplayer.ui.phone.data.PhoneRepository
-import com.dvplayer.ui.phone.data.discover.DiscoverStore
+import com.dvplayer.data.AppearanceMode
+import com.dvplayer.data.AppearancePrefs
+import com.dvplayer.data.DiscoverPrefs
+import com.dvplayer.data.LibraryPrefs
+import com.dvplayer.data.PlaybackPrefs
+import com.dvplayer.data.SearchPrefs
+import com.dvplayer.data.DvRepoHolder
+import com.dvplayer.data.DvRepository
+import com.dvplayer.data.discover.DiscoverStore
 import com.dvplayer.ui.phone.screens.AddSourceSheet
 import com.dvplayer.ui.phone.screens.SourceSwitchSheet
 import com.dvplayer.ui.phone.screens.busyOf
@@ -88,7 +88,7 @@ private val PhoneTabs = listOf(
  */
 fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
     val context = LocalContext.current
-    val repo = remember { PhoneRepository(context) }
+    val repo = remember { DvRepository(context) }
     // 外观偏好：设置页改、这里读，Compose 状态一变整页立刻跟着换色。
     val appearance = remember { AppearancePrefs(context) }
     // 媒体库页面的版式 / 排序 / 最近打开，和源配置分开存。
@@ -103,7 +103,7 @@ fun PhoneApp(onPlay: (String, String?) -> Unit = { _, _ -> }) {
         AppearanceMode.Light -> false
     }
     // 播放页（另一个 Activity）取剧照要复用这个仓库的位图缓存。
-    LaunchedEffect(repo) { PhoneRepoHolder.repo = repo }
+    LaunchedEffect(repo) { DvRepoHolder.repo = repo }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) { repo.connect() }
@@ -315,7 +315,7 @@ private fun SystemBarIcons(dark: Boolean) {
 
 @Composable
 private fun MediaHost(
-    repo: PhoneRepository,
+    repo: DvRepository,
     prefs: LibraryPrefs,
     stack: MutableList<PhoneRoute>,
     onPlay: (String, String?) -> Unit,

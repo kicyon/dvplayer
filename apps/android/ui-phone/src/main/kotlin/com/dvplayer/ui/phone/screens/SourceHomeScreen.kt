@@ -82,14 +82,14 @@ import com.dvplayer.design.TabReserve
 import com.dvplayer.design.appearStagger
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.DvOnImage
-import com.dvplayer.ui.phone.data.PhoneRepository
+import com.dvplayer.data.DvRepository
 import com.dvplayer.ui.phone.ui.HeroBackdrop
 import com.dvplayer.ui.phone.ui.cleanTitle
 import com.dvplayer.ui.phone.ui.RemoteImage
 import com.dvplayer.ui.phone.ui.PosterCard
 import com.dvplayer.ui.phone.ui.ScreenHeader
 import com.dvplayer.ui.phone.ui.SectionHeader
-import com.dvplayer.ui.phone.ui.SourceIcon
+import com.dvplayer.design.SourceIcon
 import com.dvplayer.ui.phone.ui.WideCard
 
 /**
@@ -101,7 +101,7 @@ import com.dvplayer.ui.phone.ui.WideCard
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SourceHomeScreen(
-    repo: PhoneRepository,
+    repo: DvRepository,
     sourceId: String,
     // 顶部不放返回键了：返回走系统手势 / 返回键，或点「源名 ⌄」弹出的面板里
     // 那一行「返回媒体库列表」。
@@ -826,7 +826,7 @@ private fun heroOf(item: MediaItem, d: MediaDetail? = null): HeroCard {
  * 页面会重建一次，不需要重新请求。
  */
 private suspend fun loadSourceHome(
-    repo: PhoneRepository,
+    repo: DvRepository,
     state: SourceHomeState,
     sourceId: String,
     libs: List<MediaLibrary>,
@@ -895,7 +895,7 @@ private suspend fun loadSourceHome(
 }
 
 /** 继续观看取本地播放记录，很便宜；每次进页面都刷，播放进度不会停在旧值。 */
-private suspend fun refreshWatches(repo: PhoneRepository, state: SourceHomeState, sourceId: String) {
+private suspend fun refreshWatches(repo: DvRepository, state: SourceHomeState, sourceId: String) {
     // 读失败（核心正忙 / 刚断网）就保留上一次的列表：下拉刷新失败时
     // 「继续观看」不该整段消失。
     val records = runCatching { repo.records() }.getOrNull() ?: return
@@ -904,7 +904,7 @@ private suspend fun refreshWatches(repo: PhoneRepository, state: SourceHomeState
 
 /** 照 macOS 的 `upgradeHeroes`：分批拉详情，补横版图 / 简介 / 评分。 */
 private suspend fun upgradeHeroes(
-    repo: PhoneRepository,
+    repo: DvRepository,
     state: SourceHomeState,
     libs: List<MediaLibrary>,
     /** 调用时的世代号；中途有更新的刷新就作废，旧结果不再写回。 */

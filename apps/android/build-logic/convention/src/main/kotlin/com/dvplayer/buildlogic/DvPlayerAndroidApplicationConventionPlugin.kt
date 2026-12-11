@@ -57,6 +57,8 @@ class DvPlayerAndroidApplicationConventionPlugin : Plugin<Project> {
                         isEnable = true
                         reset()
                         include("arm64-v8a")
+                        // TV 发版多出一份 32 位 ARM 包（老盒子）；手机端暂不加。
+                        if (target.name == "app-tv") include("armeabi-v7a")
                         if (target.providers.gradleProperty("dvplayer.debugAbi").orNull == "x86_64") {
                             include("x86_64")
                         }

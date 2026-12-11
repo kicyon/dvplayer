@@ -6,7 +6,7 @@ import com.dvplayer.core.PlaySource
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.MediaSessionController
 import com.dvplayer.player.PlaybackForegroundService
-import com.dvplayer.ui.phone.data.PlaybackEvents
+import com.dvplayer.data.PlaybackEvents
 import com.dvplayer.ui.phone.player.PlayerPlaybackState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -133,10 +133,10 @@ object PlaybackHolder {
             engineId,
             dvProfile,
             startPositionMs,
-            preferredAudioIndex = com.dvplayer.ui.phone.data.TrackPrefs.audioIndex(appContext),
-            preferredSubtitleIndex = com.dvplayer.ui.phone.data.TrackPrefs.subtitleIndex(appContext),
+            preferredAudioIndex = com.dvplayer.data.TrackPrefs.audioIndex(appContext),
+            preferredSubtitleIndex = com.dvplayer.data.TrackPrefs.subtitleIndex(appContext),
             proxy = proxyValue,
-            bufferSizeMb = com.dvplayer.ui.phone.data.PlaybackPrefs(appContext).bufferSizeMb,
+            bufferSizeMb = com.dvplayer.data.PlaybackPrefs(appContext).bufferSizeMb,
             serverInfo = mediaInfo,
             allowSelfSigned = allowSelfSigned,
             danmakuTitle = danmakuTitle,

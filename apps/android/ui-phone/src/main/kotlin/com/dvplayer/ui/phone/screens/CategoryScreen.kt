@@ -43,7 +43,7 @@ import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
 import com.dvplayer.design.appearStagger
 import com.dvplayer.design.clickableNoRipple
-import com.dvplayer.ui.phone.data.PhoneRepository
+import com.dvplayer.data.DvRepository
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.ScreenHeader
 import com.dvplayer.ui.phone.ui.cleanTitle
@@ -109,7 +109,7 @@ internal fun genreLabel(title: String): String = when (title) {
  */
 @Composable
 fun CategoryScreen(
-    repo: PhoneRepository,
+    repo: DvRepository,
     sourceId: String,
     libraryId: String,
     title: String,

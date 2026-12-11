@@ -10,6 +10,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":data"))
     implementation(project(":design"))
     implementation(project(":core"))
     implementation(libs.androidx.activity.compose)

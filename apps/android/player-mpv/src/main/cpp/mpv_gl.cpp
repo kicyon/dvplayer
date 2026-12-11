@@ -24,7 +24,14 @@
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
 
+// JNI_OnLoad 里把 JavaVM 交给 ffmpeg（libavcodec/jni.h 的 av_jni_set_java_vm）。
+// ffmpeg 头没有 extern "C" 守卫，C++ 里包含必须自己包，否则链接找 mangled 符号。
+extern "C" {
+#include <libavcodec/jni.h>
+}
+
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
@@ -36,6 +43,20 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+
+// ffmpeg 的 mediacodec wrapper 靠 av_jni_get_java_vm() 拿 JVM：没人注册就报
+// "No Java virtual machine has been registered"，硬解整条失败，4K 片回软解扛不住
+// （有声无画）。System.loadLibrary("dvplayer_mpv") 会触发 JNI_OnLoad，在这里把 VM
+// 一次性交给 ffmpeg；注册过后再设别的 VM 会报错，所以只调这一次。
+extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void * /*reserved*/) {
+    const int err = av_jni_set_java_vm(vm, nullptr);
+    if (err < 0) {
+        LOGE("av_jni_set_java_vm 失败（%d），硬解不可用", err);
+    } else {
+        LOGI("JavaVM 已注册给 ffmpeg，mediacodec 硬解可用");
+    }
+    return JNI_VERSION_1_6;
+}
 
 namespace {
 
@@ -86,6 +107,10 @@ struct Player {
 
     std::thread render_thread;
     std::thread event_thread;
+    // 线程退出标志：destroy 有界等它们收尾用。内核活锁时线程可能永远卡在 mpv
+    // 调用里，标志置不上——destroy 等不到就 detach 并泄漏，不陪葬调用线程。
+    std::atomic<bool> render_done{false};
+    std::atomic<bool> event_done{false};
 
     // attach / detach 与渲染线程之间的交接口
     std::mutex mu;
@@ -603,6 +628,8 @@ void render_loop(Player *p) {
         mpv_render_context_free(p->render);
         p->render = nullptr;
     }
+    p->render_done.store(true);
+    p->cv.notify_all();
 }
 
 int32_t pick_dataspace(const std::string &primaries, const std::string &gamma) {
@@ -723,6 +750,8 @@ void event_loop(Player *p) {
             break;
         }
     }
+    p->event_done.store(true);
+    p->cv.notify_all();
 }
 
 void set_option(mpv_handle *mpv, const char *name, const char *value) {
@@ -730,6 +759,13 @@ void set_option(mpv_handle *mpv, const char *name, const char *value) {
     if (err < 0) {
         LOGW("option %s=%s 失败: %s", name, value, mpv_error_string(err));
     }
+}
+
+/** 等线程的退出标志，最多 ms 毫秒；超时返回 false（调用方 detach 并泄漏）。 */
+bool wait_thread_done(Player *p, const std::atomic<bool> &done, int ms) {
+    std::unique_lock<std::mutex> lock(p->mu);
+    return p->cv.wait_for(lock, std::chrono::milliseconds(ms),
+                          [&done] { return done.load(std::memory_order_acquire); });
 }
 
 }  // namespace
@@ -1039,6 +1075,17 @@ Java_com_dvplayer_player_mpv_MpvNative_destroy(JNIEnv *, jobject, jlong handle) 
     p->cv.notify_all();
     LOGI("destroy: 等渲染线程");
     if (p->render_thread.joinable()) {
+        if (!wait_thread_done(p, p->render_done, 3000)) {
+            // 内核活锁（mediacodec 冻住 + 线程空转，见 docs §10.1）时渲染线程
+            // 可能永远卡在 mpv 调用里：join 会把调用线程（常是主线程）一起吊死
+            // （2026-12 实测 ANR + 杀进程）。等 3s 放弃：detach 并泄漏这个
+            // Player——泄漏一条线程好过拖死 UI。
+            LOGW("destroy: 渲染线程 3s 未退出（内核活锁？），放弃 join，泄漏此播放器");
+            p->render_thread.detach();
+            return;
+        }
+        // 标志置位后线程已到函数尾巴，join 立刻返回；不 join 就 delete 的话
+        // joinable 的 std::thread 析构直接 std::terminate（实测 SIGABRT）。
         p->render_thread.join();
     }
     LOGI("destroy: 渲染线程已退出");
@@ -1059,6 +1106,11 @@ Java_com_dvplayer_player_mpv_MpvNative_destroy(JNIEnv *, jobject, jlong handle) 
     // 先让 wait_event 立刻返回，再 join；事件线程退出后才真正销毁 mpv 句柄。
     mpv_wakeup(p->mpv);
     if (p->event_thread.joinable()) {
+        if (!wait_thread_done(p, p->event_done, 3000)) {
+            LOGW("destroy: 事件线程 3s 未退出（内核活锁？），放弃 join，泄漏此播放器");
+            p->event_thread.detach();
+            return;
+        }
         p->event_thread.join();
     }
     LOGI("destroy: 释放 mpv");

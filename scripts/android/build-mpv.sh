@@ -29,7 +29,8 @@ source "$ROOT/scripts/android/env.sh"
 WORK=${WORK:-$ROOT/build/android-mpv}
 SRC=$WORK/src
 DL=$WORK/dl
-API=${API:-26}
+# 平台 21 ≤ TV 装机底线（23）：.so 链的符号不能比底线新即可，不必同步改。
+API=${API:-21}
 ARCHES=${ARCHES:-arm64}
 JOBS=${JOBS:-$( (sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4) )}
 # NDK 的 prebuilt 目录按宿主分：开发机是 darwin-x86_64，CI 是 linux-x86_64。
@@ -178,6 +179,8 @@ done
 # ---------------------------------------------------------------- 工具函数
 ARCH=
 ARCH_TRIPLE=
+CLANG_TRIPLE=
+RUST_TRIPLE=
 PREFIX=
 BUILD=
 CROSS=
@@ -195,14 +198,31 @@ arch_setup() {
     case "$ARCH" in
         arm64)
             ARCH_TRIPLE=aarch64-linux-android
+            CLANG_TRIPLE=aarch64-linux-android
+            RUST_TRIPLE=aarch64-linux-android
             ARCH_FAMILY=aarch64
             ARCH_CPU=aarch64
             CLANG_RT_ARCH=aarch64
             FFMPEG_ARCH=aarch64
             FFMPEG_CPU=armv8-a
             ;;
+        armeabi-v7a)
+            # 32 位 ARM 老盒子：armeabi-v7a 基线带 NEON，FFmpeg cpu 钉 cortex-a9。
+            # 三套命名并存：clang wrapper 叫 armv7a-…（NDK r23+），sysroot 的 lib
+            # 目录和 Rust target 各用各的（arm-… / armv7-…），分开记别混用。
+            ARCH_TRIPLE=arm-linux-androideabi
+            CLANG_TRIPLE=armv7a-linux-androideabi
+            RUST_TRIPLE=armv7-linux-androideabi
+            ARCH_FAMILY=arm
+            ARCH_CPU=armv7a
+            CLANG_RT_ARCH=arm
+            FFMPEG_ARCH=arm
+            FFMPEG_CPU=cortex-a9
+            ;;
         x86_64)
             ARCH_TRIPLE=x86_64-linux-android
+            CLANG_TRIPLE=x86_64-linux-android
+            RUST_TRIPLE=x86_64-linux-android
             ARCH_FAMILY=x86_64
             ARCH_CPU=x86_64
             CLANG_RT_ARCH=x86_64
@@ -210,7 +230,7 @@ arch_setup() {
             FFMPEG_CPU=generic
             ;;
         *)
-            die "不支持的 arch：${ARCH}（只做 arm64 / x86_64）"
+            die "不支持的 arch：${ARCH}（只做 arm64 / armeabi-v7a / x86_64）"
             ;;
     esac
 
@@ -220,8 +240,8 @@ arch_setup() {
     CROSS_MPV=$WORK/$ARCH/crossfile-mpv.txt
     mkdir -p "$PREFIX" "$BUILD"
 
-    CC="$TOOLCHAIN/bin/${ARCH_TRIPLE}${API}-clang"
-    CXX="$TOOLCHAIN/bin/${ARCH_TRIPLE}${API}-clang++"
+    CC="$TOOLCHAIN/bin/${CLANG_TRIPLE}${API}-clang"
+    CXX="$TOOLCHAIN/bin/${CLANG_TRIPLE}${API}-clang++"
     AR="$TOOLCHAIN/bin/llvm-ar"
     RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
     NM="$TOOLCHAIN/bin/llvm-nm"
@@ -279,18 +299,16 @@ is_done() { # name [recipe...]
     case ",${FORCE:-}," in *",$name,"*) return 1 ;; esac
     shift
     [ -f "$m" ] || return 1
-    [ $# -eq 0 ] && return 0
-    [ "$(cat "$m")" = "$*" ]
+    # 配方带 API：平台底线变了旧标记必须失效重建。无配方的组件（mbedtls /
+    # ffmpeg / libdovi）标记里只有 API，同样要比——别留「标记在就算完成」的
+    # 短路，否则平台换了旧产物照旧复用（x86_64 的 https 缺失就是这么漏的）。
+    [ "$(cat "$m")" = "$API $*" ]
 }
 mark_done() { # name [recipe...]
     local m=$PREFIX/.done/$1
     shift
     mkdir -p "$PREFIX/.done"
-    if [ $# -eq 0 ]; then
-        : >"$m"
-    else
-        printf '%s' "$*" >"$m"
-    fi
+    printf '%s' "$API $*" >"$m"
 }
 
 meson_dep() { # name src extra...
@@ -375,7 +393,9 @@ PYEOF
           --output include/libdovi/rpu_parser.h >/dev/null 2>&1 ) ||
         die "cbindgen 生成 libdovi 头文件失败"
 
-    local env_triple=${ARCH_TRIPLE//-/_}
+    # Rust 的 target 名和 clang/sysroot 的 triple 不是一套（v7a：armv7- vs arm-），
+    # CC_/AR_/CARGO_TARGET_ 环境变量和 --target 都跟 Rust 名走。
+    local env_triple=${RUST_TRIPLE//-/_}
     local env_upper
     env_upper=$(printf '%s' "$env_triple" | tr 'a-z' 'A-Z')
     (
@@ -383,11 +403,11 @@ PYEOF
         export "CC_$env_triple=$CC"
         export "AR_$env_triple=$AR"
         export "CARGO_TARGET_${env_upper}_LINKER=$CC"
-        cargo build --release --target "$ARCH_TRIPLE" --features capi
+        cargo build --release --target "$RUST_TRIPLE" --features capi
     )
 
     mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include/libdovi"
-    cp "$LIBDOVI_SRC/target/$ARCH_TRIPLE/release/libdolby_vision.a" "$PREFIX/lib/libdovi.a"
+    cp "$LIBDOVI_SRC/target/$RUST_TRIPLE/release/libdolby_vision.a" "$PREFIX/lib/libdovi.a"
     cp "$LIBDOVI_SRC/include/libdovi/rpu_parser.h" "$PREFIX/include/libdovi/rpu_parser.h"
     cat >"$PREFIX/lib/pkgconfig/dovi.pc" <<EOF
 prefix=$PREFIX
@@ -417,6 +437,7 @@ build_mbedtls() {
     local abi
     case "$ARCH" in
         arm64) abi=arm64-v8a ;;
+        armeabi-v7a) abi=armeabi-v7a ;;
         x86_64) abi=x86_64 ;;
         *) die "不支持的 arch：$ARCH" ;;
     esac
@@ -520,7 +541,12 @@ build_mpv() {
         -Dtests=false
     )
     # 配方里带上 commit：换了 MPV_COMMIT 会重建（ensure_tar 同名包也会重解）。
-    local recipe="mpv $MPV_COMMIT ${opts[*]}"
+    # 还要带 ffmpeg 产物 stamp：libmpv 静态链 libavformat.a，ffmpeg 重建后
+    # mpv 不重链就会把旧 ffmpeg（可能平台/配置都不同）冻进 libmpv.so——
+    # x86_64 的 https 缺失就是这条漏的（mpv 标记在 API 21 格式后判完成跳过）。
+    local ff_stamp
+    ff_stamp="$(cat "$PREFIX/.done/ffmpeg" 2>/dev/null) $(stat -f '%m' "$PREFIX/lib/libavformat.a" 2>/dev/null)"
+    local recipe="mpv $MPV_COMMIT $ff_stamp ${opts[*]}"
     if is_done mpv "$recipe"; then
         log "[$ARCH] mpv 已构建"
         return 0
@@ -572,7 +598,11 @@ verify() {
         v=$((16#${a#0x}))
         [ "$v" -lt "$min_align" ] && min_align=$v
     done < <("$TOOLCHAIN/bin/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
-    [ "$min_align" -ge 16384 ] || die "[$ARCH] LOAD 对齐 $(printf 0x%x "$min_align") < 0x4000"
+    # 16KB 页只出现在 64 位 API 35+ 设备；32 位 ARM 永远 4KB 页，v7a 只校 4KB。
+    local want=16384
+    [ "$ARCH" = "armeabi-v7a" ] && want=4096
+    [ "$min_align" -ge "$want" ] ||
+        die "[$ARCH] LOAD 对齐 $(printf 0x%x "$min_align") < $(printf 0x%x "$want")"
     printf '  LOAD align >= 0x4000\n'
     ls -lh "$so"
 }
@@ -633,6 +663,7 @@ for arch in $ARCHES; do
     if [ "$stage" -eq 1 ]; then
         case "$ARCH" in
             arm64) ABI=arm64-v8a ;;
+            armeabi-v7a) ABI=armeabi-v7a ;;
             x86_64) ABI=x86_64 ;;
         esac
         DEST=$ROOT/apps/android/core/src/main/jniLibs/$ABI

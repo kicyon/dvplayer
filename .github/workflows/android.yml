@@ -79,6 +79,7 @@ jobs:
             :player:testDebugUnitTest \
             :core:testDebugUnitTest \
             :player-media3:testDebugUnitTest \
+            :data:testDebugUnitTest \
             :ui-phone:testDebugUnitTest \
             --console=plain
 

@@ -12,7 +12,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 # shellcheck source=env.sh
 source "$ROOT/scripts/android/env.sh"
 
-ABIS=${ABIS:-arm64-v8a}
+ABIS=${ABIS:-arm64-v8a armeabi-v7a}
 PROFILE=${PROFILE:-release}
 CRATE=${CRATE:-dvplayer-media-jni}
 OUT="$ROOT/apps/android/core/src/main/jniLibs"
@@ -20,9 +20,9 @@ OUT="$ROOT/apps/android/core/src/main/jniLibs"
 ndk_targets=()
 for abi in $ABIS; do
     case "$abi" in
-        arm64-v8a | x86_64) ndk_targets+=(-t "$abi") ;;
+        arm64-v8a | armeabi-v7a| x86_64) ndk_targets+=(-t "$abi") ;;
         *)
-            echo "不支持的 ABI：$abi（只做 arm64-v8a，x86_64 仅本机模拟器调试）" >&2
+            echo "不支持的 ABI：$abi（只做 arm64 / armeabi-v7a / x86_64）" >&2
             exit 2
             ;;
     esac
@@ -35,7 +35,10 @@ fi
 
 echo "==> cargo ndk ${ndk_targets[*]} build -p $CRATE ($PROFILE)"
 cd "$ROOT/core"
-cargo ndk --platform 26 "${ndk_targets[@]}" -o "$OUT" build -p "$CRATE" "${cargo_flags[@]}"
+# 平台 21 ≤ TV 装机底线（23）：native 库链的符号不能比底线新，否则低版本
+# 设备上 dlopen 缺符号直接死；21 已构建过，跟底线同步改反而全量重建。
+# 手机端底线更高，不受影响。
+cargo ndk --platform 21 "${ndk_targets[@]}" -o "$OUT" build -p "$CRATE" "${cargo_flags[@]}"
 
 # dvplayer-media 自己是 cdylib（桌面端 C ABI 需要），cargo ndk 会把它一起复制出来。
 # Android 侧只通过 _jni.so 用核心（静态链接进去了），再打一份 libdvplayer_media.so
@@ -55,7 +58,10 @@ if [ -z "$READELF" ] || [ ! -x "$READELF" ]; then
 fi
 
 fail=0
+# 16KB 页只出现在 64 位 API 35+ 设备上；32 位 ARM（armeabi-v7a）永远 4KB 页，
+# 不参与 16KB 校验（否则 v7a 的 .so 必然误报）。
 while IFS= read -r so; do
+    case "$so" in */armeabi-v7a/*) continue ;; esac
     [ -n "$so" ] || continue
     min_align=999999999
     while IFS= read -r align_hex; do
