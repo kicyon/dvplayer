@@ -298,7 +298,7 @@ fun AddSourceSheet(
     fun submit() {
         if (!canSubmit) return
         // 编辑已有源时类型锁定：沿用原类型（含 feiniu 旧别名），只有新增才用
-        // 弹框里选的类型。#26 的规则，和 PhoneRepository 保存前的兜底同一份。
+        // 弹框里选的类型。#26 的规则，和 DvRepository 保存前的兜底同一份。
         val savedKind = lockedSourceKind(initial, kind)
         val savedLocal = savedKind == "local"
         val savedPlex = savedKind == "plex"

@@ -46,6 +46,19 @@ CLANG_VERSION=$(ls "$TOOLCHAIN/lib/clang" | sort -V | tail -1)
 log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 die() { echo "!! $*" >&2; exit 1; }
 
+# 取文件 mtime（可移植）：先试 BSD 的 stat -f '%m'，失败或输出非数字
+# （GNU stat 的 -f 是文件系统模式，%m 不是 mtime）再回退 GNU 的 stat -c '%Y'。
+file_mtime() { # path
+    local m
+    m=$(stat -f '%m' "$1" 2>/dev/null) || m=''
+    case $m in
+        '' | *[!0-9]*)
+            m=$(stat -c '%Y' "$1" 2>/dev/null) || return $?
+            ;;
+    esac
+    printf '%s' "$m"
+}
+
 clean=0
 stage=0
 while [ $# -gt 0 ]; do
@@ -545,7 +558,7 @@ build_mpv() {
     # mpv 不重链就会把旧 ffmpeg（可能平台/配置都不同）冻进 libmpv.so——
     # x86_64 的 https 缺失就是这条漏的（mpv 标记在 API 21 格式后判完成跳过）。
     local ff_stamp
-    ff_stamp="$(cat "$PREFIX/.done/ffmpeg" 2>/dev/null) $(stat -f '%m' "$PREFIX/lib/libavformat.a" 2>/dev/null)"
+    ff_stamp="$(cat "$PREFIX/.done/ffmpeg" 2>/dev/null) $(file_mtime "$PREFIX/lib/libavformat.a")"
     local recipe="mpv $MPV_COMMIT $ff_stamp ${opts[*]}"
     if is_done mpv "$recipe"; then
         log "[$ARCH] mpv 已构建"
@@ -603,7 +616,7 @@ verify() {
     [ "$ARCH" = "armeabi-v7a" ] && want=4096
     [ "$min_align" -ge "$want" ] ||
         die "[$ARCH] LOAD 对齐 $(printf 0x%x "$min_align") < $(printf 0x%x "$want")"
-    printf '  LOAD align >= 0x4000\n'
+    printf '  LOAD align >= 0x%x\n' "$want"
     ls -lh "$so"
 }
 

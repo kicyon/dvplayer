@@ -6,7 +6,7 @@ import java.util.concurrent.ConcurrentHashMap
  * 「播放完成」翻转计数器（T5 回归补充：播放看完后首页行角标自动刷新）。
  *
  * 进度每 10 秒保存一次，越过 95% 之后每次保存都满足「看完」；不去重的话
- * `PhoneRepository.watchedRevision` 会被反复加一，首页每次返回都白白重拉
+ * `DvRepository.watchedRevision` 会被反复加一，首页每次返回都白白重拉
  * 一遍首屏。这里按条目记住最近一次的「看完」状态，只在「未看完 → 看完」
  * 的翻转那一次回报 true；取消标记后重新看到 ≥95% 会再次翻转，能再计。
  *

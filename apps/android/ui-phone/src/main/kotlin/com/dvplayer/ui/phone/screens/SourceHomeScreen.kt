@@ -1604,7 +1604,7 @@ private suspend fun upgradeHeroes(
  */
 private class SourceHomeState {
     var contentRevision: Int = -1
-    /** 上一次首屏加载时的 `PhoneRepository.watchedRevision`；从详情返回发现变了就重拉（D7）。 */
+    /** 上一次首屏加载时的 `DvRepository.watchedRevision`；从详情返回发现变了就重拉（D7）。 */
     var watchedRevision: Int = -1
     /** 上一次首屏是按哪些库拉的；隐藏 / 取消隐藏后和当前列表对不上就重拉。 */
     var loadedLibIds by mutableStateOf<Set<String>>(emptySet())

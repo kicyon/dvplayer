@@ -91,7 +91,7 @@ class TvPlaybackSession(
     @Volatile private var lastDurationMs = 0L
     @Volatile private var lastPositionMs = startPositionMs
     /** 起播位置：mpv 打开文件前 seek 会丢，等第一次拿到时长再 seek。 */
-    private var pendingSeekMs = startPositionMs
+    @Volatile private var pendingSeekMs = startPositionMs
 
     /** Media3 出过视频尺寸 = 解码器出过帧；黑屏看门狗靠它判断。 */
     @Volatile private var videoSizeSeen = false
