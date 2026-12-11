@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -46,6 +47,9 @@ public partial class SourcesPage : Page
     private string? _lineProbingId;
     /// <summary>探测代际：每次打开选择器 / 关闭弹窗都 +1，旧探测回来对不上号就丢弃。</summary>
     private int _lineProbeGeneration;
+
+    /// <summary>每张卡片最近一次刮削的就地反馈；卡片重建（刷新统计/连接）后仍然保留。</summary>
+    private readonly Dictionary<string, (string Text, bool Error, bool Busy)> _scrapeStates = new();
 
     /// <summary>每个源当前线路的显示名（来自核心 `LineInfo.name`）。</summary>
     private Dictionary<string, string> _lineNames = new(StringComparer.Ordinal);
@@ -907,6 +911,8 @@ public partial class SourcesPage : Page
             hint = "连接失败：" + (connection.Error ?? "未知错误");
         }
 
+        var scrape = _scrapeStates.GetValueOrDefault(source.Id);
+        var scrapeText = scrape.Busy ? "刮削中…" : scrape.Text;
         return new SourceCard
         {
             Id = source.Id,
@@ -924,6 +930,12 @@ public partial class SourcesPage : Page
             CountsVisibility = countsText is null ? Visibility.Collapsed : Visibility.Visible,
             HintText = hint ?? "",
             HintVisibility = hint is null ? Visibility.Collapsed : Visibility.Visible,
+            ScrapeStatusText = scrapeText,
+            ScrapeStatusVisibility = string.IsNullOrEmpty(scrapeText)
+                ? Visibility.Collapsed : Visibility.Visible,
+            ScrapeStatusBrush = (Brush)Application.Current.Resources[
+                scrape.Error ? "DangerBrush" : "FaintBrush"]!,
+            ScrapeEnabled = !scrape.Busy,
             DotBrush = (Brush)Application.Current.Resources[connected ? "SuccessBrush" : "FaintBrush"]!,
             DotTip = connected ? "在线" : "未连接",
         };
@@ -1425,20 +1437,40 @@ public partial class SourcesPage : Page
             language = "zh-CN",
             proxy = settings.TmdbProxy ?? "",
         }, CoreJson);
-        var raw = await Task.Run(() => MediaCore.ScrapeSource(payload));
+        var card = SourceGrid.Items.OfType<SourceCard>().FirstOrDefault(item => item.Id == id);
+        SetScrapeState(card, "刮削中…", error: false, busy: true);
+        var message = "刮削失败：未知错误";
+        var failed = true;
         try
         {
-            var root = JsonNode.Parse(raw);
-            var ok = root?["ok"]?.GetValue<bool>() == true;
-            var message = ok
-                ? "已刮削 " + (root?["data"]?["scraped"]?.GetValue<int>() ?? 0) + " 条"
-                : (root?["error"]?.GetValue<string>() ?? "刮削失败");
-            AddStatus.Text = message;
+            var raw = await Task.Run(() => MediaCore.ScrapeSource(payload));
+            try
+            {
+                var root = JsonNode.Parse(raw);
+                var ok = root?["ok"]?.GetValue<bool>() == true;
+                message = ok
+                    ? "已刮削 " + (root?["data"]?["scraped"]?.GetValue<int>() ?? 0) + " 条"
+                    : "刮削失败：" + (root?["error"]?.GetValue<string>() ?? "未知错误");
+                failed = !ok;
+            }
+            catch (Exception)
+            {
+                message = "刮削失败：核心返回不是 JSON";
+                failed = true;
+            }
         }
-        catch (Exception)
+        finally
         {
-            AddStatus.Text = "刮削失败：核心返回不是 JSON";
+            SetScrapeState(card, message, failed, busy: false);
         }
+    }
+
+    /// <summary>更新卡片就地反馈，并记住状态供卡片重建后恢复。</summary>
+    private void SetScrapeState(SourceCard? card, string text, bool error, bool busy)
+    {
+        if (card is null) return;
+        _scrapeStates[card.Id] = (text, error, busy);
+        card.SetScrapeState(busy ? "刮削中…" : text, error, busy);
     }
 
     private void OnEditClick(object sender, RoutedEventArgs e)
@@ -2145,8 +2177,53 @@ public partial class SourcesPage : Page
         public Brush LatencyBrush { get; init; } = Brushes.Transparent;
     }
 
-    private sealed class SourceCard
+    private sealed class SourceCard : INotifyPropertyChanged
     {
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        private void Raise(string name) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
+        private string _scrapeStatusText = "";
+        private Visibility _scrapeStatusVisibility = Visibility.Collapsed;
+        private Brush _scrapeStatusBrush = Brushes.Transparent;
+        private bool _scrapeEnabled = true;
+
+        /// <summary>刮削就地状态；卡片重建前后都能显示。</summary>
+        public string ScrapeStatusText
+        {
+            get => _scrapeStatusText;
+            internal set { _scrapeStatusText = value; Raise(nameof(ScrapeStatusText)); }
+        }
+
+        public Visibility ScrapeStatusVisibility
+        {
+            get => _scrapeStatusVisibility;
+            internal set { _scrapeStatusVisibility = value; Raise(nameof(ScrapeStatusVisibility)); }
+        }
+
+        public Brush ScrapeStatusBrush
+        {
+            get => _scrapeStatusBrush;
+            internal set { _scrapeStatusBrush = value; Raise(nameof(ScrapeStatusBrush)); }
+        }
+
+        public bool ScrapeEnabled
+        {
+            get => _scrapeEnabled;
+            internal set { _scrapeEnabled = value; Raise(nameof(ScrapeEnabled)); }
+        }
+
+        public void SetScrapeState(string text, bool error, bool busy)
+        {
+            ScrapeStatusText = text;
+            ScrapeStatusVisibility = string.IsNullOrEmpty(text)
+                ? Visibility.Collapsed : Visibility.Visible;
+            ScrapeStatusBrush = (Brush)Application.Current.Resources[
+                error ? "DangerBrush" : "FaintBrush"]!;
+            ScrapeEnabled = !busy;
+        }
+
         public string Id { get; init; } = "";
         public string Name { get; init; } = "";
         public string IconPath { get; init; } = "";
