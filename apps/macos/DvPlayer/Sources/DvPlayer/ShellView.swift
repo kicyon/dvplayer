@@ -675,7 +675,7 @@ private struct TopBar: View {
         }
         .padding(6)
         .frame(width: 248, alignment: .leading)
-        .background(Theme.onImagePanelBg, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+        .background(Theme.menuPanel, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.radiusControl)
                 .stroke(Theme.hairline, lineWidth: 1)
