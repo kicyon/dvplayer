@@ -965,6 +965,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
             NSApp.presentationOptions = []
         }
 
+        // 刚播的那一集：详情页收到关闭通知后让选中集 / 媒体信息跟着它——
+        // 续播挑选会跳过 ≥99.5% 的集，不带上的话详情页会落回更旧的集。
+        let lastItemId = session.itemId
         let reporting = session.stop()
         onClosed()
 
@@ -976,16 +979,19 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         if let reporting {
             Task { @MainActor in
                 await reporting.value
-                NotificationCenter.default.post(name: .dvPlayerPlaybackClosed, object: nil)
+                NotificationCenter.default.post(name: .dvPlayerPlaybackClosed,
+                                                object: lastItemId)
             }
         } else {
-            NotificationCenter.default.post(name: .dvPlayerPlaybackClosed, object: nil)
+            NotificationCenter.default.post(name: .dvPlayerPlaybackClosed,
+                                            object: lastItemId)
         }
     }
 }
 
 extension Notification.Name {
-    /// 播放窗关闭（进度已回写）。详情页收到后清缓存重取。
+    /// 播放窗关闭（进度已回写；object = 刚播的那一集 id，详情页让选中集 /
+    /// 媒体信息跟着它）。详情页收到后清缓存重取。
     static let dvPlayerPlaybackClosed = Notification.Name("dvPlayerPlaybackClosed")
 }
 

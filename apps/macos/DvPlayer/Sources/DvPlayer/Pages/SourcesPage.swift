@@ -1093,9 +1093,12 @@ struct SourcesPage: View {
         saving = true
         let savedCollage = collage
         Task {
-            await state.saveSource(config, collage: savedCollage)
+            let ok = await state.saveSource(config, collage: savedCollage)
             // 连接在后台继续（可能被慢源拖很久），这里只负责把表单收起来。
             saving = false
+            // Keychain 写失败时表单留在原处，AppState 已弹了原因；
+            // 只有真存进去才关表单报「已保存」。
+            guard ok else { return }
             closeForm()
             state.showToast("已保存")
         }

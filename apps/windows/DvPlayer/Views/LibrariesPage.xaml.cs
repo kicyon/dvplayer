@@ -187,6 +187,10 @@ public partial class LibrariesPage : Page
         // 库网格的分类 / 排序 / 风格 / 分页和滚动位置都还在，不用重新选一遍。
         KeepAlive = true;
         InitializeComponent();
+        // OverviewRoot 叠在 Hero 上（滚动时内容往上盖 Hero），而 ScrollViewer 按设计
+        // 边界内永远自命中，Hero 露出区域的悬停/点击会被它截走（2026-12-11 实测：
+        // Hero 中心最上层命中就是 OverviewRoot）。这个区域让命中透给下层 Hero。
+        OverviewRoot.ShouldPassThrough = p => p.Y < HeroPlaceholder.ActualHeight - OverviewRoot.VerticalOffset;
         ContinueRow.ItemsSource = _continueCards;
         SortBox.SelectedIndex = 0;
         UpdateSortIcon();
@@ -1542,23 +1546,54 @@ public partial class LibrariesPage : Page
         !string.IsNullOrWhiteSpace(detail.BackdropPath);
 
     /// <summary>
+    /// Hero 取样只认顶层内容：电影 + 剧集（并集词汇同 mac 的 `heroKindsQuery`；
+    /// "series" 是 Emby 对剧集的别名，其余源忽略不认识的类型）。
+    /// </summary>
+    private static ListQuery HeroKindsQuery => new()
+    {
+        Kinds = new List<string> { "movie", "tv", "series" },
+    };
+
+    /// <summary>
     /// 每库随机翻一页，挑几条有海报的非目录条目取详情，凑成 Hero 候选。
     /// 只挑有海报的：详情页没刮削的条目就算取回来也撑不起横幅。
+    ///
+    /// 飞牛等的祖先列表绝大多数是单集 / 季（本库 10 万+ 条里顶层电影 / 剧集
+    /// 才一千多）：无过滤的随机页号几乎碰不到顶层内容，而单集详情是空对象、
+    /// 没有横版图，Hero 会全落进虚化分支（2026-12-11 复现；mac 已在 3975c1a
+    /// 修掉，这里是同款修复）。所以先带类型过滤探第 1 页拿过滤后的 total，
+    /// 再在过滤范围内随机翻页；随机页恰好是第 1 页就复用探页结果，不多打请求。
     /// </summary>
     private static async Task<List<MediaDetailDto>> SampleHeroDetailsAsync(
         MediaCore core, IReadOnlyList<LibrarySnapshot> pages)
     {
         var picked = await Task.WhenAll(pages.Select(async page =>
         {
-            var result = await Task.Run(() =>
-                core.Items(page.Library.Id, RandomPageOf(page.Total), SamplePageSize))
+            // 先带类型过滤探第 1 页拿过滤后的 total；探页失败该库就没有候选。
+            var first = await Task.Run(() =>
+                core.Items(page.Library.Id, 1, SamplePageSize, HeroKindsQuery))
                 .ConfigureAwait(false);
-            if (!result.Ok || result.Data is null)
+            if (!first.Ok || first.Data is null)
             {
                 return new List<string>();
             }
 
-            return result.Data.Items
+            // 在过滤范围内随机翻页；随机页是第 1 页时直接复用探页结果。
+            // 随机页请求失败就回退探页结果，不为它放弃这个库。
+            var pageNumber = RandomPageOf(first.Data.Total);
+            var paged = first.Data;
+            if (pageNumber != 1)
+            {
+                var random = await Task.Run(() =>
+                    core.Items(page.Library.Id, pageNumber, SamplePageSize, HeroKindsQuery))
+                    .ConfigureAwait(false);
+                if (random.Ok && random.Data is not null)
+                {
+                    paged = random.Data;
+                }
+            }
+
+            return paged.Items
                 .Where(item => !string.Equals(item.Kind, "folder", StringComparison.OrdinalIgnoreCase))
                 .Where(item => !string.IsNullOrWhiteSpace(item.PosterPath))
                 .OrderBy(_ => Random.Shared.Next())
@@ -1891,7 +1926,11 @@ public partial class LibrariesPage : Page
     /// </summary>
     private void OnHeroWheel(object sender, MouseWheelEventArgs e)
     {
-        OverviewRoot.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta));
+        // 滚轮落在 Hero 上（命中透传后）时转给滚动流。不能简单 RaiseEvent 一个
+        // 等价 MouseWheelEventArgs：其公开构造不填 RoutedEvent，2026-12-11 真机
+        // 实测直接崩进程（见 ForwardWheel 注释）。ForwardWheel 补好 RoutedEvent
+        // 后走 ScrollViewer 自己的 OnMouseWheel 算法，步长与内容区滚轮一致。
+        OverviewRoot.ForwardWheel(e.MouseDevice, e.Delta);
         e.Handled = true;
     }
 
@@ -2208,8 +2247,9 @@ public partial class LibrariesPage : Page
     }
 
     /// <summary>
-    /// 顶栏一直浮在内容上：Hero 页顶部不铺蒙层，滚动后渐变才淡入并加深，但不做实底。
-    /// 收藏 / 搜索面板和库内网格不需要这层。
+    /// 顶栏一直浮在内容上，Hero 顶上不垫任何压暗层（§3 顶栏契约：不做实底
+    /// 也不垫渐变；可读性靠各控件自己的玻璃底）。收藏 / 搜索面板和库内网格
+    /// 不需要顶栏。
     /// </summary>
     private void UpdateTopBar()
     {
@@ -2217,28 +2257,11 @@ public partial class LibrariesPage : Page
             MyMediaRoot.Visibility == Visibility.Visible)
         {
             TopBar.Visibility = Visibility.Collapsed;
-            TopBarScrim.Visibility = Visibility.Collapsed;
-            TopBarScrimStrong.Visibility = Visibility.Collapsed;
             return;
         }
 
         TopBar.Visibility = Visibility.Visible;
         TopBar.Background = Brushes.Transparent;
-
-        // 去掉分段之后首页只剩一种视图：顶栏蒙层只看有没有库内网格在盖着。
-        var overview = BrowseRoot.Visibility != Visibility.Visible;
-
-        TopBarScrim.Visibility = overview ? Visibility.Visible : Visibility.Collapsed;
-        TopBarScrimStrong.Visibility = overview ? Visibility.Visible : Visibility.Collapsed;
-
-        if (overview)
-        {
-            // 停在顶部时不铺任何蒙层，Hero 直接透到窗口最上面；
-            // 往下滚才开始淡入，先浅后浓，保证顶栏文字可读。
-            var offset = OverviewRoot.VerticalOffset;
-            TopBarScrim.Opacity = Math.Clamp(offset / 48, 0, 1);
-            TopBarScrimStrong.Opacity = Math.Clamp((offset - 24) / 96, 0, 1);
-        }
     }
 
     private void OnOverviewScroll(object sender, ScrollChangedEventArgs e)
@@ -2833,6 +2856,45 @@ public partial class LibrariesPage : Page
         }
     }
 
+    /// <summary>进入一个目录层：压栈（栈顶 = 当前层）并加载它的子项。</summary>
+    private async Task EnterFolderAsync(string id, string title)
+    {
+        _stack.Add((id, title));
+        await LoadAsync(id, title, children: true).ConfigureAwait(true);
+    }
+
+    /// <summary>截图巡检用：进第一个库的第一个目录、再进一层子目录，返回面包屑文本（M-8 回归）。</summary>
+    public async Task<string?> EnterTwoFoldersForShotAsync()
+    {
+        if (!AppServices.Instance.IsConnected)
+        {
+            return null;
+        }
+        var library = _libraries.FirstOrDefault();
+        if (library is null)
+        {
+            return null;
+        }
+        await ShowLibraryAsync(library.Id);
+        await Task.Delay(1500);
+        var first = _allCards.FirstOrDefault(
+            item => item.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase));
+        if (first is null)
+        {
+            return null;
+        }
+        await EnterFolderAsync(first.Id, first.Title);
+        await Task.Delay(1500);
+        var second = _allCards.FirstOrDefault(
+            item => item.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase));
+        if (second is not null)
+        {
+            await EnterFolderAsync(second.Id, second.Title);
+            await Task.Delay(800);
+        }
+        return BreadcrumbText.Text;
+    }
+
     private async void OnCardClick(object sender, MouseButtonEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string id } || string.IsNullOrEmpty(id))
@@ -2841,18 +2903,25 @@ public partial class LibrariesPage : Page
         }
 
         // 网盘 / 文件浏览器：目录卡片进下一层，视频卡片直接起播。
-        var entryCard = _allCards.FirstOrDefault(item => item.Id == id);
-        if (entryCard?.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase) == true)
+        // 只在浏览视图里生效：首页 / 搜索的卡片共用这个处理器，而 _allCards
+        // 是上一次浏览留下的旧表——不加守卫，首页点卡片可能被旧条目
+        // 引进错误的层。
+        if (BrowseRoot.Visibility == Visibility.Visible)
         {
-            _stack.Add((_parentId ?? _libraryId ?? "", BrowseTitle.Text));
-            await LoadAsync(id, entryCard.Title, children: true).ConfigureAwait(true);
-            return;
-        }
-        if (entryCard?.Kind.Equals("video", StringComparison.OrdinalIgnoreCase) == true
-            && IsCloudItem(id))
-        {
-            await PlayWindow.OpenAsync(Window.GetWindow(this), id).ConfigureAwait(true);
-            return;
+            var entryCard = _allCards.FirstOrDefault(item => item.Id == id);
+            if (entryCard?.Kind.Equals("folder", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                // 压入「进入的」这一层（栈顶 = 当前层）：返回时弹掉当前层，
+                // 回到下面一层。压「离开的层」会让返回跳层。
+                await EnterFolderAsync(id, entryCard.Title);
+                return;
+            }
+            if (entryCard?.Kind.Equals("video", StringComparison.OrdinalIgnoreCase) == true
+                && IsCloudItem(id))
+            {
+                await PlayWindow.OpenAsync(Window.GetWindow(this), id).ConfigureAwait(true);
+                return;
+            }
         }
 
         // 网格卡片、库分组海报、搜索结果、继续观看卡片共用这个处理器。
@@ -3084,6 +3153,9 @@ public partial class LibrariesPage : Page
 
         _parentId = parentId;
         _childrenMode = children;
+        // 标题跟随当前层：进目录 / 返回 / 切库都靠这一行刷新顶栏与面包屑，
+        // 以前 title 参数收而不发，面包屑停在库名、文件夹名永远不出现。
+        BrowseTitle.Text = title;
         UpdateBreadcrumb();
 
         if (CategoryKey == "genre")
@@ -3693,9 +3765,9 @@ public partial class LibrariesPage : Page
 
         if (inFolder)
         {
-            // 父链从库根之后开始；再把当前这一层接上，用户能看到完整路径。
-            var trail = string.Join("  ›  ", _stack.Skip(1).Select(s => s.Title)
-                .Append(BrowseTitle.Text));
+            // _stack 就是进入的路径（栈顶 = 当前层，LoadAsync 已把 BrowseTitle
+            // 同步成栈顶标题）：整链接在库名后面就是完整路径。
+            var trail = string.Join("  ›  ", _stack.Select(s => s.Title));
             BreadcrumbText.Text = string.IsNullOrEmpty(trail)
                 ? $"{_libraryTitle}"
                 : $"{_libraryTitle}  ›  {trail}";

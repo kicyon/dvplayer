@@ -113,6 +113,11 @@ data class TvEpisode(
     val name: String? = null,
     val image: String?,
     val current: Boolean,
+    /**
+     * 已看进度 0..1（核心 records()，与手机端选集面板、观看页同源）。
+     * 0 = 没看过 / 记录没取到；卡上不画进度。
+     */
+    val progress: Float = 0f,
 )
 
 /** 选集抽屉里的一个季；单季 / 电影时列表为空，抽屉不显示季胶囊。 */
@@ -635,6 +640,14 @@ private fun TvEpisodeDrawer(
     }
 }
 
+/**
+ * 选集卡进度条 / 「已看完」的阈值，和手机端选集面板（`PlayerEpisodeRecord`）、
+ * 观看页继续观看卡同一条规则：不到 1% 当没看过不画；≥ 98% 算看完，
+ * 不画满格条（会让人以为没看完），改标「已看完」。
+ */
+private const val TvEpisodeProgressMin = 0.01f
+private const val TvEpisodeFinishedAt = 0.98f
+
 /** 剧集卡：148dp 宽剧照 + 集号标签；当前集强调色描边 + 「正在播」角标。 */
 @Composable
 private fun TvEpisodeCard(
@@ -665,9 +678,43 @@ private fun TvEpisodeCard(
                 shape = shape,
                 widthPx = 320,
             )
+            // 播放记录（和手机端选集面板、观看页同源）：看图底部一条细进度条；
+            // 已看完不画条（阈值见 TvEpisodeProgressMin / TvEpisodeFinishedAt）。
+            if (ep.progress > TvEpisodeProgressMin && ep.progress < TvEpisodeFinishedAt) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.4f)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(ep.progress.coerceIn(0f, 1f))
+                            .fillMaxHeight()
+                            .background(palette.accent),
+                    )
+                }
+            }
             // 当前集或聚焦：强调色描边；当前集再压一个角标。
             if (ep.current || focused) {
                 Box(Modifier.fillMaxSize().border(2.dp, palette.accent, shape))
+            }
+            if (ep.progress >= TvEpisodeFinishedAt) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        "已看完",
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
             if (ep.current) {
                 Box(

@@ -274,6 +274,13 @@ pub struct PlaySource {
     /// 是否 Dolby Vision（飞牛给 dv_profile > 0）。
     #[serde(default)]
     pub dolby_vision: bool,
+    /// Dolby Vision 的 profile（5 / 7 / 8）；None = 源没给。
+    ///
+    /// 给播放端做**起播前**的 DV 决策（P5 软解、P7 / P8 的 SDR 呈现）：
+    /// 网络源起播前不读码流，拿不到时播放端退回内核起播后的补判。
+    /// 只认 > 0 的值：0 / 缺省视为「不是 DV」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dv_profile: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_codec: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

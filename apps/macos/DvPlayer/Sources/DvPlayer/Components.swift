@@ -89,13 +89,33 @@ struct PosterCard: View {
     var showsWatchedBadge: Bool = false
     var onTap: () -> Void
 
-    // v3：分辨率角标撤了——海报墙的主角是画面，参数留给详情页。
+    /// 分辨率角标（右上）：「显示分辨率」设置开 + 条目带分辨率才显示。
+    /// 已看时让位给「已看」角标——右上角同一时刻只显示一个（对齐 Windows，方案 D5）；
+    /// 没开「已看」角标的调用点（搜索 / 记录 / 相关推荐）不存在让位，照常显示。
+    /// 2026-12-11 Owner 决定恢复：v3 P0（afd26ff）曾撤掉，但 Windows 一直保留。
+    private var badge: String? {
+        guard state.settings.showResolution,
+              let resolution = item.resolution, !resolution.isEmpty,
+              !(showsWatchedBadge && item.isWatched == true) else { return nil }
+        return resolution
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onTap) {
                 ZStack(alignment: .topTrailing) {
                     PosterImage(path: item.posterPath, title: item.title)
+
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color.white.opacity(0.8))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.35),
+                                        in: RoundedRectangle(cornerRadius: 5))
+                            .padding(8)
+                    }
                 }
                 .frame(width: width, height: (width * 1.5).rounded())
                 .overlay(alignment: .bottom) {

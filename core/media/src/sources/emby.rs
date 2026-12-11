@@ -699,6 +699,13 @@ impl EmbySource {
                     || v.dolby_vision_profile.unwrap_or(0) > 0
             })
             .unwrap_or(false);
+        // 流里带 profile 数字时带出去：播放端起播前就能定 P5 软解 / P7·P8 的
+        // SDR 呈现。只有 video_range_type=DOVI、数字缺失时留 None，由播放端
+        // 起播后的补判兜住。
+        let dv_profile = video
+            .as_ref()
+            .and_then(|v| v.dolby_vision_profile)
+            .filter(|p| *p > 0);
 
         let audio_streams: Vec<AudioTrack> = streams
             .iter()
@@ -783,6 +790,7 @@ impl EmbySource {
             resolution,
             color_range,
             dolby_vision,
+            dv_profile,
             video_codec: video.as_ref().and_then(|v| v.codec.clone()),
             audio_codec: audio_streams.first().and_then(|a| a.codec.clone()),
             audio_streams,

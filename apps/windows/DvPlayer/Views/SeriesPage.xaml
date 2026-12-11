@@ -275,7 +275,9 @@
               <ItemsControl.ItemTemplate>
                 <DataTemplate>
                   <StackPanel Width="296" Margin="0,0,18,6" Cursor="Hand"
-                              Tag="{Binding Id}" MouseLeftButtonUp="OnEpisodeClick">
+                              Tag="{Binding Id}"
+                              MouseLeftButtonDown="OnEpisodeDown"
+                              MouseLeftButtonUp="OnEpisodeClick">
                     <Border x:Name="Thumb" Height="166" CornerRadius="10"
                             BorderThickness="2" BorderBrush="Transparent"
                             Background="{Binding Background}" SnapsToDevicePixels="True">

@@ -106,9 +106,27 @@ struct DetailPage: View {
     @State private var episodes: [EpisodeRow] = []
     @State private var people: [Person] = []
     @State private var mediaInfo: MediaInfo?
-    /// 当前播放目标的续播位置（秒）。和 Windows 一样靠它决定
-    /// 「重头看」要不要出现、播放键上要不要带「上次看到 01:23」。
+    /// 选中的集：单击集卡选中（高亮），媒体信息 / 时长 / 音轨字幕偏好都跟着它；
+    /// 双击才播放该集。初始 = 续播集（有则）否则第 1 集。
+    @State private var selectedEpisodeId: String?
+    /// 当前 `mediaInfo` 对应的集 id：去重用，选集没真变就不再取一遍。
+    @State private var infoEpisodeId: String?
+    /// 选集取数的世代号：`loadVersion` 只在 load() 时递增，连选多集时
+    /// 旧请求晚到要靠自己作废，别用旧集的轨道表覆盖新选中集。
+    @State private var infoVersion = 0
+    /// 双击判定：同一集在系统双击间隔内再点一次才算双击（播放）；
+    /// 单击立即选中，不等双击窗口。
+    @State private var lastTapEpisodeId: String?
+    @State private var lastTapAt: Date?
+    /// 当前播放目标（续播集）的续播位置（秒）：跨源合并起播点以它为基准；
+    /// 电影 / 单集没有集列表，它也是整部作品的续播位置（`pillResumeSeconds`
+    /// 的退路）。播放键时间后缀和「重头看」的显示条件都不走这里——那两个
+    /// 跟选中集，时间取 `resumeCache` 里选中集自己的续播点。
     @State private var resumeSeconds: Int = 0
+    /// 各集自己的续播位置（秒）：取到某一集的 bundle（首进详情 / 换选 /
+    /// 播放结束回来）就写入它的播放源位置。顶部播放按钮的时间后缀按
+    /// 选中集从这里取——和 Windows 的 `_resumeCache` 同源同口径。
+    @State private var resumeCache: [String: Int] = [:]
     /// 当前播放源自己的续播位置与片长；跨源合并时以它为基准。
     @State private var ownResumeSeconds: Int = 0
     @State private var resumeDuration: Int = 0
@@ -340,8 +358,16 @@ struct DetailPage: View {
         // 播放窗关了：服务端已经改了续播点 / 已观看，本地快照是播放前的。
         // 不清就重取，「继续观看」还指着播放前那一集（Windows 的
         // `RefreshAfterPlaybackAsync` 做的是同一件事）。
-        .onReceive(NotificationCenter.default.publisher(for: .dvPlayerPlaybackClosed)) { _ in
+        // 选中集跟「刚播的那集」走：续播挑选会跳过 ≥99.5% 的集，不跟着刚播
+        // 的集，媒体信息会落回更旧的集（调查报告 §3 场景 A 的残留不一致）。
+        .onReceive(NotificationCenter.default.publisher(for: .dvPlayerPlaybackClosed)) { note in
             DetailCache.shared.drop(effectiveId)
+            if let played = note.object as? String,
+               episodes.contains(where: { $0.id == played }) {
+                selectedEpisodeId = played
+            }
+            NSLog("[Detail] 播放关闭 跟随选中=%@ played=%@",
+                  selectedEpisodeId ?? "-", (note.object as? String) ?? "-")
             Task { await load() }
         }
         // 自检：`DVPLAYER_DETAIL_PLAY=<秒>` 详情读完后真的点一次「播放」，
@@ -349,17 +375,30 @@ struct DetailPage: View {
         .task {
             guard let raw = ProcessInfo.processInfo.environment["DVPLAYER_DETAIL_PLAY"],
                   let seconds = Double(raw), seconds > 0 else { return }
-            // 等详情和续播点都到位，否则 playTargetId 还是 nil。
-            for _ in 0..<120 where detail == nil {
+            // 等详情和续播点都到位，否则 playTargetId 还是 nil；集列表也要等：
+            // 不然 `DVPLAYER_SELECT_EP` 的选中会落在播放关窗之后，验不了
+            // 「关窗后选中跟刚播的那集走」。
+            for _ in 0..<120 where detail == nil || episodes.isEmpty {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
-            guard let target = playTargetId else {
+            // 播放按钮跟随选中集（item 177 后续）：自检也点按钮的同一目标。
+            // `DVPLAYER_SELECT_EP` 在集列表到位后 ~250ms 内点集卡，多等一拍
+            // 让选中落定再取目标，不然会抢在选中之前按兜底集起播。
+            for _ in 0..<40 where selectedEpisodeId == nil {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let target = pillEpisode?.id ?? playTargetId ?? detail?.id
+            guard let target else {
                 NSLog("[Detail] play shot skipped: 没有可播条目")
                 return
             }
+            // 和按钮点击同一套起播参数：跨源合并点只在目标就是续播集时透传。
+            let start: Double? = target == playTargetId
+                ? mergedStart.map(Double.init) : nil
 
             NSLog("[Detail] play shot start target=\(target) resume=\(resumeSeconds)")
-            play(target, startSeconds: mergedStart.map(Double.init))
+            play(target, startSeconds: start)
 
             // 等播放窗真的起来再计时，别把起播那几秒算进去。
             for _ in 0..<80 where PlayerLauncher.shared.current == nil {
@@ -368,6 +407,56 @@ struct DetailPage: View {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             NSLog("[Detail] play shot closing")
             PlayerLauncher.shared.current?.requestClose()
+        }
+        // 自检：`DVPLAYER_SELECT_EP=<集号>` 详情读完后走集卡单击的同一条路选中
+        // 那一集，验证「单击选中 + 高亮 + 媒体信息按选中集重取」。
+        .task {
+            guard let raw = ProcessInfo.processInfo.environment["DVPLAYER_SELECT_EP"],
+                  let number = Int(raw) else { return }
+            guard let row = await waitForEpisode(number: number) else { return }
+            NSLog("[Detail] select shot E\(number)")
+            tapEpisode(row)
+            // 等重取的媒体信息落屏再截。
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        }
+        // 自检：`DVPLAYER_SELECT_SEQ=<集,集,集>` 间隔 150ms 依次点集卡，验证
+        // 快速连选多集时旧响应不会盖掉新选中（最终媒体信息应停在最后一集）。
+        .task {
+            guard let raw = ProcessInfo.processInfo.environment["DVPLAYER_SELECT_SEQ"] else { return }
+            let numbers = raw.split(separator: ",").compactMap { Int($0) }
+            for number in numbers {
+                guard let row = await waitForEpisode(number: number) else { continue }
+                NSLog("[Detail] seq tap E\(number)")
+                tapEpisode(row)
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+        // 自检：`DVPLAYER_DOUBLE_TAP_EP=<集号>` 模拟双击集卡（双击间隔内点两次），
+        // 验证「双击播放选中集」。配 `DVPLAYER_SHOT_PLAYER=1` 截播放窗。
+        .task {
+            guard let raw = ProcessInfo.processInfo.environment["DVPLAYER_DOUBLE_TAP_EP"],
+                  let number = Int(raw) else { return }
+            guard let row = await waitForEpisode(number: number) else { return }
+            NSLog("[Detail] double-tap shot E\(number)")
+            tapEpisode(row)
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            tapEpisode(row)
+        }
+        // 自检：`DVPLAYER_RESTART=<集号>` 等集列表就绪后选中那一集，再按
+        // 「重头看」（和按钮同一入口 restartSelectedEpisode），验证「点击目标 =
+        // 选中集、从 0 起播」。日志应出现 `[Detail] 重头看 target=<该集>` 与
+        // `[Play] open … start=0.0`。选中走 selectEpisode（集卡单击的落点），
+        // 不走 tapEpisode——两个自检钩子（SELECT_EP / RESTART）同开会在一闪间
+        // 点同一集两次，被双击检测当成双击直接起播，污染重头看的起播参数。
+        .task {
+            guard let raw = ProcessInfo.processInfo.environment["DVPLAYER_RESTART"],
+                  let number = Int(raw) else { return }
+            guard let row = await waitForEpisode(number: number) else { return }
+            NSLog("[Detail] restart shot E\(number)")
+            selectEpisode(row.id)
+            // 等选中落定再按按钮（和 DVPLAYER_DETAIL_PLAY 同一理由）。
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            restartSelectedEpisode()
         }
         // 自检：`DVPLAYER_PICK_TRACK="subtitle:1"`，等详情读完按卡片点击的同一条路切轨，
         // 验证卡片打勾与顶部按钮联动（合成点击在手动滚动的 ScrollView 里不可靠）。
@@ -460,43 +549,54 @@ struct DetailPage: View {
         HStack(spacing: 10) {
             Button {
                 guard let detail else { return }
-                play(playTargetId ?? detail.id,
-                     startSeconds: mergedStart.map(Double.init))
+                // 播放按钮跟随选中集（item 177 后续，Owner 真机反馈）：点击
+                // 目标和文案 / 时间后缀同一口径，都取 `pillEpisode`；电影 /
+                // 单集没有集列表时退回原口径（续播集 / 条目 id）。
+                let target = pillEpisode?.id ?? playTargetId ?? detail.id
+                // 跨源续播位置是按续播集合并的：点的就是续播集才透传它；
+                // 换选了别的集就交给播放器自己解析那一集的续播位置
+                // （和双击集卡起播同语义）。
+                let start: Double? = target == playTargetId
+                    ? mergedStart.map(Double.init) : nil
+                play(target, startSeconds: start)
             } label: {
-                // 看过但没看完：剧集带上正在看的那一集，再加上次看到哪，
-                // 对齐 Windows 的 `播放 第 20 集 01:53`（SeriesPage.UpdatePlayButton）。
+                // 剧集带上选中集的集号和它自己的续播位置，对齐 Windows 的
+                // `播放 第 20 集 01:53`（SeriesPage.UpdatePlayButton）和
+                // Android 的播放按钮（集号 + playRecords 位置，都按选中集派生）。
                 HStack(spacing: 8) {
                     Image(systemName: "play.fill")
                     Text("播放")
-                    if let episode = resumeEpisode {
+                    if let episode = pillEpisode {
                         Text("第 \(episode.number) 集")
                             .monospacedDigit()
                             .opacity(0.85)
                     }
-                    if resumeSeconds >= 5 {
-                        Text(MediaText.duration(Double(resumeSeconds)))
+                    if pillResumeSeconds >= 5 {
+                        Text(MediaText.duration(Double(pillResumeSeconds)))
                             .monospacedDigit()
                             .opacity(0.85)
                     }
                 }
             }
             .buttonStyle(PrimaryButtonStyle())
-            .help(resumeSeconds >= 5
-                  ? "从 \(MediaText.duration(Double(resumeSeconds))) 继续播放"
+            .help(pillResumeSeconds >= 5
+                  ? "从 \(MediaText.duration(Double(pillResumeSeconds))) 继续播放"
                   : "播放")
 
-            // 「重头看」只在看过之后才有意义（Windows 同样按
-            // playSource 的续播位置 >= 5 秒判断）。没看过的片子
-            // 这个按钮点了等于「播放」，纯属噪音。
-            if resumeSeconds >= 5 {
+            // 「重头看」只在选中集有续播记录（>= 5 秒，和 pill 显示时间同口径）
+            // 时才显示——没看过的集这个按钮点了等于「播放」，纯属噪音。判断依据
+            // 和点击目标都跟**选中集**（pillResumeSeconds / pillEpisode），不跟
+            // 续播集；电影 / 单集没有集列表时 pillResumeSeconds 即条目自己的
+            // 续播位置，口径自然成立。点击：播选中集从 0 起播（Windows 的
+            // OnRestartClick 是 PlayAndWaitAsync(_playTargetId, 0)）。
+            if pillResumeSeconds >= 5 {
                 Button {
-                    guard let detail else { return }
-                    play(playTargetId ?? detail.id, startSeconds: 0)
+                    restartSelectedEpisode()
                 } label: {
                     Text("重头看")
                 }
                 .buttonStyle(SecondaryButtonStyle())
-                .help("重头看（上次看到 \(MediaText.duration(Double(resumeSeconds)))）")
+                .help("重头看（上次看到 \(MediaText.duration(Double(pillResumeSeconds))))")
             }
 
             Button {
@@ -603,11 +703,93 @@ struct DetailPage: View {
 
             HorizontalRow(items: episodes, itemWidth: 314, spacing: 18,
                           jumpID: jumpEpisodeID, jumpToken: jumpToken) { row in
-                EpisodeCard(episode: row, active: row.id == resumeEpisode?.id) {
-                    play(row.id, startSeconds: nil)
+                EpisodeCard(episode: row, active: row.id == selectedEpisodeId) {
+                    tapEpisode(row)
                 }
             }
         }
+    }
+
+    // MARK: - 选中集（单击选中 / 双击播放）
+
+    /// 双击判定窗口：同一集在这个间隔内被点第二次才算双击。
+    /// 0.45s 略宽于 macOS 默认双击间隔，保证正常双击都能命中；
+    /// 太长会让「快速连点两下想选中」误触发播放。
+    private static let doubleClickWindow: TimeInterval = 0.45
+
+    /// 集卡交互：单击 = 选中（高亮 + 媒体信息跟着重取），双击 = 播放该集。
+    ///
+    /// 第一次点击立即生效——选中不等双击窗口，高亮和取数不拖泥带水；
+    /// 已选中的集在系统双击间隔内再点一次才算双击、才起播。
+    /// （反过来「等一等再决定单双击」会让每次选中都慢半拍。）
+    private func tapEpisode(_ row: EpisodeRow) {
+        let now = Date()
+        let withinWindow = lastTapEpisodeId == row.id
+            && (lastTapAt.map { now.timeIntervalSince($0) } ?? .infinity)
+                < Self.doubleClickWindow
+
+        if withinWindow, selectedEpisodeId == row.id {
+            // 双击：播这一集。清掉点击记录，三连击也只播一次。
+            lastTapEpisodeId = nil
+            lastTapAt = nil
+            play(row.id, startSeconds: nil)
+            return
+        }
+
+        lastTapEpisodeId = row.id
+        lastTapAt = now
+        selectEpisode(row.id)
+    }
+
+    /// 选中一集：高亮移过去，媒体信息 / 时长 / 音轨字幕偏好跟着它重取。
+    /// 已选中的不重复取。
+    private func selectEpisode(_ id: String) {
+        guard selectedEpisodeId != id else { return }
+        selectedEpisodeId = id
+        infoVersion &+= 1
+        let version = infoVersion
+        Task { await loadSelectedMediaInfo(version: version) }
+    }
+
+    /// 选中集的媒体信息（轨道清单）重取。世代号 + 选中 id 双闸门：
+    /// 快速连选多集时旧请求晚到直接丢掉，不会用旧集的轨道表盖掉新选中集。
+    private func loadSelectedMediaInfo(version: Int) async {
+        guard let core = state.core,
+              let target = selectedEpisodeId,
+              target != infoEpisodeId else { return }
+
+        // 一次取全（info + 播放源）：播放按钮的时间后缀跟随选中集，
+        // 选中集自己的续播位置也要顺手取回来记进 `resumeCache`。
+        let bundle = try? await core.mediaBundle(target)
+        guard version == infoVersion, selectedEpisodeId == target else { return }
+        infoEpisodeId = target
+        mediaInfo = bundle?.info
+        if let play = bundle?.play {
+            resumeCache[target] = max(0, play.positionSeconds)
+        }
+        NSLog("[Detail] 选中集 E? 媒体信息 target=\(target) info=\(mediaInfo != nil)")
+    }
+
+    /// 选中集的初始口径：续播集（有则）否则第 1 集——和引入「选中集」之前
+    /// 媒体信息固定的目标一致，只是从此可被点击切换。选中集不在当前
+    /// 集列表里（换季 / 换条目）时按这个口径重挑。
+    private func ensureSelectedEpisode() {
+        guard !episodes.isEmpty else { return }
+        if let current = selectedEpisodeId,
+           episodes.contains(where: { $0.id == current }) {
+            return
+        }
+        selectedEpisodeId = (resumeEpisode ?? episodes.first)?.id
+    }
+
+    /// 等集列表到位并找到指定集号的那一集；等不到（自检用）返回 nil。
+    private func waitForEpisode(number: Int) async -> EpisodeRow? {
+        for _ in 0..<120 {
+            if let row = episodes.first(where: { $0.number == number }) { return row }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        NSLog("[Detail] shot skipped: 没有 E\(number)")
+        return nil
     }
 
     // MARK: - 快捷选集
@@ -903,6 +1085,31 @@ struct DetailPage: View {
         return detail?.playItemId ?? (detail != nil ? effectiveId : nil)
     }
 
+    /// 媒体信息取数目标：选中集优先。首次进入 / 常规加载时选中集 =
+    /// 续播集或第 1 集，和 `playTargetId` 一致；点击换选、或播放结束回
+    /// 详情后，它跟着选中集 / 刚播的那集走（续播挑选会跳过已看完的集）。
+    private var infoTargetId: String? { selectedEpisodeId ?? playTargetId }
+
+    /// 播放按钮指向的那一集：选中集优先；未选中 / 失效（不在集列表里，
+    /// 比如换季 / 换条目的空档）退回续播集 ?: 第 1 集——和
+    /// `ensureSelectedEpisode` 同一兜底口径。电影 / 单集没有集列表，
+    /// 返回 nil，由调用方退回 `playTargetId`。
+    private var pillEpisode: EpisodeRow? {
+        if let id = selectedEpisodeId,
+           let row = episodes.first(where: { $0.id == id }) {
+            return row
+        }
+        return resumeEpisode ?? episodes.first
+    }
+
+    /// 播放按钮的时间后缀（秒）：选中集自己的续播位置——取 bundle 时写进
+    /// `resumeCache`，有记录才有值，没有就是 0、不显示时间（和 Windows /
+    /// Android 一样按 ≥5 秒才显示）。电影 / 单集没有集列表，退回整体续播位置。
+    private var pillResumeSeconds: Int {
+        guard !episodes.isEmpty else { return resumeSeconds }
+        return pillEpisode.flatMap { resumeCache[$0.id] } ?? 0
+    }
+
     /// 当前季的季号：选集面板里补成 `S01E03` 这种。
     private var currentSeasonNumber: Int? {
         let number = seasons.first { $0.id == seasonId }?.seasonNumber
@@ -926,16 +1133,41 @@ struct DetailPage: View {
             hintTitle: detail.map { MediaText.clean($0.title) })
     }
 
+    /// 「重头看」：播按钮指向的那一集从 0 起播。Windows 的 OnRestartClick 是
+    /// `PlayAndWaitAsync(_playTargetId, 0)`，_playTargetId 即选中集——mac 同口径：
+    /// 选中集（pillEpisode）优先、兜底续播集 ?: 第 1 集；电影 / 单集没有集列表
+    /// 时退回 `playTargetId` / 条目 id。按钮和自检钩子走这一个入口。
+    private func restartSelectedEpisode() {
+        guard let detail else { return }
+        let target = pillEpisode?.id ?? playTargetId ?? detail.id
+        NSLog("[Detail] 重头看 target=\(target)")
+        play(target, startSeconds: 0)
+    }
+
     private var metaLine: String? {
         guard let detail else { return nil }
         var parts: [String] = []
         if let year = detail.releaseDate?.prefix(4) { parts.append(String(year)) }
-        if let runtime = MediaText.runtime(detail.runtimeSeconds) { parts.append(runtime) }
+        // 时长跟选中集走：children 里每集自带 runtimeSeconds，和播放器同一口径；
+        // 选中集没给（个别源缺）再退回系列级值。
+        let runtime = displayRuntimeSeconds ?? detail.runtimeSeconds
+        if let runtime = MediaText.runtime(runtime) { parts.append(runtime) }
         if let status = detail.status, !status.isEmpty { parts.append(status) }
         if let rating = detail.rating, rating > 0 {
             parts.append(String(format: "%.1f 分", rating))
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// 详情页时长口径：优先选中 / 目标集自己的 `runtimeSeconds`（每集实际时长，
+    /// 飞牛短剧 TMDB 45 分钟、实际 24 分钟这类分叉在这里消掉）；
+    /// 电影 / 单集这类没有选集列表的，退回条目级。
+    private var displayRuntimeSeconds: Int? {
+        guard let target = infoTargetId,
+              let runtime = episodes.first(where: { $0.id == target })?
+                  .item.runtimeSeconds,
+              runtime > 0 else { return nil }
+        return runtime
     }
 
     /// 视频存放位置：电影 / 单集给文件路径，剧集 / 季给所在目录。
@@ -1023,7 +1255,10 @@ struct DetailPage: View {
 
     // MARK: - 音轨 / 字幕
 
-    private var trackKey: String { playTargetId ?? effectiveId }
+    /// 音轨 / 字幕偏好跟选中集走：详情页里选的轨按这个 key 存（TrackPrefs
+    /// 按条目 id 存），双击播的就是这一集，播放器用同一 key 套用，
+    /// 不会出现「按续播集的轨道表下标套到别的集上」。
+    private var trackKey: String { infoTargetId ?? effectiveId }
 
     /// 没选过就用服务器给的默认轨。
     private func effectiveAudioIndex(_ info: MediaInfo) -> Int {
@@ -1256,10 +1491,15 @@ struct DetailPage: View {
             episodeTotal = 0
             people = []
             mediaInfo = nil
+            selectedEpisodeId = nil
+            infoEpisodeId = nil
+            lastTapEpisodeId = nil
+            lastTapAt = nil
             sources = []
             resumeSeconds = 0
             ownResumeSeconds = 0
             resumeDuration = 0
+            resumeCache = [:]
             mergedStart = nil
             traktProgress = nil
             crossEpisodeProgress = nil
@@ -1713,21 +1953,50 @@ struct DetailPage: View {
     }
 
     private func loadMediaInfo(version: Int) async {
-        guard let core = state.core, let target = playTargetId else { return }
+        guard let core = state.core else { return }
+        // 集刚到位 / 换了季：先把选中集定下来（续播集 ?: 第 1 集），再按它取。
+        ensureSelectedEpisode()
 
-        // 媒体信息（轨道清单）和播放源（续播位置）一次取全：核心里两者
-        // 读的是同一份数据（飞牛 `/play/info` + `/stream`），以前要取两遍。
-        // 续播位置决定「重头看」出不出现：没看过的片子不该有这一项。
-        let bundle = try? await core.mediaBundle(target)
+        guard let infoTarget = infoTargetId else { return }
+        let resumeTarget = playTargetId
+
+        // 媒体信息（轨道清单）和播放源一次取全：核心里两者读的是同一份数据
+        // （飞牛 `/play/info` + `/stream`），以前要取两遍。
+        // 媒体信息跟着选中集走；`resumeSeconds` 始终跟续播集 / 第 1 集——
+        // 跨源合并的起播点承诺的是那一集。首次进入两者是同一集，一次取全
+        // 兼顾两样；选中集换到别的集时 `loadSelectedMediaInfo` 会再取一次全量。
+        // 「重头看」出不出现和播放键时间都取选中集自己的续播点
+        // （`resumeCache` → `pillResumeSeconds`），不看这里取的 `resumeSeconds`。
+        var bundle = try? await core.mediaBundle(infoTarget)
         guard version == loadVersion else { return }
-        let info = bundle?.info
-        let play = bundle?.play
 
-        mediaInfo = info
+        // 选中集自己的续播点记进 `resumeCache`：播放按钮的时间后缀从这里取
+        // （和 Windows 的 `_resumeCache` 同源）。取数失败不写，别把旧值清成 0。
+        if let play = bundle?.play {
+            resumeCache[infoTarget] = max(0, play.positionSeconds)
+        }
+
+        // 取数期间用户可能又点了别的集：媒体信息只在选中没变时才采纳，
+        // 晚到的旧集轨道表不覆盖新选中集；续播位置不受影响（始终按续播集）。
+        if infoTargetId == infoTarget {
+            mediaInfo = bundle?.info
+            infoEpisodeId = infoTarget
+        }
+
+        if let resumeTarget, resumeTarget != infoTarget {
+            bundle = try? await core.mediaBundle(resumeTarget)
+            guard version == loadVersion else { return }
+            if let play = bundle?.play {
+                resumeCache[resumeTarget] = max(0, play.positionSeconds)
+            }
+        }
+
+        let play = bundle?.play
         ownResumeSeconds = max(0, play?.positionSeconds ?? 0)
         resumeDuration = max(0, play?.durationSeconds ?? 0)
         applyMergedResume()
-        NSLog("[Detail] \(target) resume=\(resumeSeconds) duration=\(resumeDuration) info=\(info != nil)")
+        NSLog("[Detail] \(infoTarget) resumeTarget=\(resumeTarget ?? "-") "
+              + "resume=\(resumeSeconds) duration=\(resumeDuration) info=\(mediaInfo != nil)")
 
         // 截图巡检：直接展开音轨 / 字幕菜单（等界面铺好再弹）。
         if let menu = ProcessInfo.processInfo.environment["DVPLAYER_MENU"] {
@@ -1778,7 +2047,7 @@ struct DetailPage: View {
 
 private struct EpisodeCard: View {
     let episode: EpisodeRow
-    /// 看到一半的那一集：描边 + 集号用强调色，进详情一眼能找到。
+    /// 选中的集：描边 + 集号用强调色。初始是续播集，单击集卡可切换。
     var active: Bool = false
     let onTap: () -> Void
 

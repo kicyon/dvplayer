@@ -24,7 +24,8 @@ struct ShellView: View {
                 VStack(spacing: 0) {
                     // 顶栏是浮层：正文先让出它的高度（详情页没有顶栏，满高）。
                     // 首页例外：hero 要一直铺到窗口顶（参考图的沉浸感），
-                    // 顶栏自带 scrim，压在大图上照样读得清。
+                    // 顶栏不垫 scrim（Owner 2026-12-11：Hero 顶部要清晰），
+                    // 控件可读性靠各自的玻璃底。
                     if topBarVisible && state.page != .home {
                         Spacer(minLength: Theme.topBarHeight)
                             .frame(height: Theme.topBarHeight)
@@ -544,7 +545,8 @@ private struct SidebarItem: View {
 // MARK: - 顶栏（源胶囊 + 全局搜索）
 
 /// 浮在内容顶上的 52px 顶栏：左 = 源胶囊，右 = 全局搜索。
-/// 不做实底（§3 顶栏规则）：只有一条可淡入的顶部渐变。
+/// 不做实底也不垫渐变（§3 顶栏规则，Owner 2026-12-11）：Hero 顶部保持清晰，
+/// 控件可读性靠各自的玻璃底。
 private struct TopBar: View {
     @EnvironmentObject private var state: AppState
     @State private var showSources = false
@@ -583,13 +585,9 @@ private struct TopBar: View {
         .padding(.leading, state.contentLeadingTop)
         .padding(.trailing, 28)
         .frame(height: Theme.topBarHeight)
-        // 顶栏浮层自己垫一条顶部渐变，滚动内容从下面穿过时字还读得清。
-        .background(alignment: .top) {
-            LinearGradient(colors: [Theme.scrimTop.opacity(0.72), .clear],
-                           startPoint: .top, endPoint: .bottom)
-                .frame(height: Theme.topBarHeight + 24)
-                .allowsHitTesting(false)
-        }
+        // 顶栏不垫渐变也不做实底（§3 顶栏规则，Owner 2026-12-11：Hero 顶部
+        // 要清晰，旧那条 76px 压暗带在 Hero 头上切出一条黑带）。滚动内容从
+        // 下面穿过时，控件靠自己的玻璃底（glassPanel 胶囊 / 圆钮）读得清。
         .overlay(alignment: .topLeading) {
             if showSources {
                 sourcePanel
@@ -677,7 +675,7 @@ private struct TopBar: View {
         }
         .padding(6)
         .frame(width: 248, alignment: .leading)
-        .background(Theme.onImagePanelBg, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+        .background(Theme.menuPanel, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.radiusControl)
                 .stroke(Theme.hairline, lineWidth: 1)

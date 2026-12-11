@@ -43,6 +43,13 @@ object PlaybackHolder {
     /** 当前会话的标识，用来判断 Activity 重进时是不是同一部片。 */
     private var currentUrl: String? = null
 
+    /**
+     * 当前会话的条目 id：退出播放时告诉详情页「刚播的是哪一集」（item 177）。
+     * 详情页的媒体信息要跟着刚播的那集走——续播集挑选会跳过已看完的集，
+     * 只按续播集挑会停在不一致的旧集上。
+     */
+    private var currentItemId: String? = null
+
     /** 当前会话走的代理；同一个 URL 换了代理也要重建内核。 */
     private var currentProxy: String? = null
 
@@ -110,6 +117,10 @@ object PlaybackHolder {
         danmakuYear: Int? = null,
         /** 播放地址里已知的时长（毫秒）：短视频不自动加载弹幕。 */
         mediaDurationMs: Long = 0,
+        /**
+         * 通知栏 / 锁屏标题：调用方传播放页顶栏的规整结果（同源），缺省用源标题。
+         */
+        notificationTitle: String = source.title,
     ): PlaybackSession {
         val appContext = context.applicationContext
         val proxyValue = proxy.trim()
@@ -132,6 +143,9 @@ object PlaybackHolder {
         }
 
         Log.i(TAG, "新建会话：${source.url} · $engineId")
+        // 播放缓冲 / 缓存时长在 open() 时读设置：改动从下一次新建会话生效，
+        // 播放中不热切换（播放页也进不了设置）。
+        val playbackPrefs = com.dvplayer.data.PlaybackPrefs(appContext)
         val created = PlaybackSession(
             appContext,
             source,
@@ -141,18 +155,21 @@ object PlaybackHolder {
             preferredAudioIndex = com.dvplayer.data.TrackPrefs.audioIndex(appContext),
             preferredSubtitleIndex = com.dvplayer.data.TrackPrefs.subtitleIndex(appContext),
             proxy = proxyValue,
-            bufferSizeMb = com.dvplayer.data.PlaybackPrefs(appContext).bufferSizeMb,
+            bufferSizeMb = playbackPrefs.bufferSizeMb,
+            cacheMinutes = playbackPrefs.cacheMinutes,
             serverInfo = mediaInfo,
             allowSelfSigned = allowSelfSigned,
             danmakuTitle = danmakuTitle,
             danmakuEpisode = danmakuEpisode,
             danmakuYear = danmakuYear,
             mediaDurationMs = mediaDurationMs,
+            notificationTitle = notificationTitle,
         )
         session = created
         closed = false
         currentUrl = source.url
         currentProxy = proxyValue
+        currentItemId = source.itemId
 
         // 起播对账（T6-O1）：新会话意味着条目进入播放，按核心当前的已看状态
         // 重置它的「播放完成」翻转计数。PlaySource 上的进度是核心 play_source
@@ -165,10 +182,10 @@ object PlaybackHolder {
             source.itemId, source.positionSeconds, source.durationSeconds,
         )
 
-        // 通知栏 / 锁屏控制 + 前台服务。
+        // 通知栏 / 锁屏控制 + 前台服务。标题与顶栏同源（规整后的），不再是裸 source.title。
         runCatching {
             val controller = MediaSessionController(
-                appContext, created.engine, source.title,
+                appContext, created.engine, created.notificationTitle,
                 positionMs = { created.state.value.positionMs },
                 onSeekTo = created::seekTo,
             )
@@ -264,7 +281,7 @@ object PlaybackHolder {
             val controller = MediaSessionController(
                 AppContextHolder.get(),
                 old.engine,
-                old.sourceTitle,
+                old.notificationTitle,
                 positionMs = { old.state.value.positionMs },
                 onSeekTo = old::seekTo,
             )
@@ -302,15 +319,19 @@ object PlaybackHolder {
             runCatching { s.close() }
             s.stopReportJob
         }
+        // 刚播完的条目 id 要在 session 清空前拿走：详情页刷新时靠它把选中集
+        // 切到这一集（item 177）。
+        val playedItemId = currentItemId
         session = null
         suspended?.let { runCatching { it.close() } }
         suspended = null
         suspendedWasPlaying = false
         currentUrl = null
         currentProxy = null
+        currentItemId = null
         lastState = null
         runCatching { PlaybackForegroundService.stop(AppContextHolder.get()) }
-        notifyPlaybackClosed(stopReport)
+        notifyPlaybackClosed(stopReport, playedItemId)
     }
 
     /**
@@ -318,14 +339,14 @@ object PlaybackHolder {
      *
      * 没有上报（位置 / 时长还是 0）就直接发：那种情况下服务端本来就没变化。
      */
-    private fun notifyPlaybackClosed(stopReport: Job?) {
+    private fun notifyPlaybackClosed(stopReport: Job?, itemId: String?) {
         if (stopReport == null) {
-            PlaybackEvents.notifyPlaybackClosed()
+            PlaybackEvents.notifyPlaybackClosed(itemId)
             return
         }
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { stopReport.join() }
-            PlaybackEvents.notifyPlaybackClosed()
+            PlaybackEvents.notifyPlaybackClosed(itemId)
         }
     }
 }

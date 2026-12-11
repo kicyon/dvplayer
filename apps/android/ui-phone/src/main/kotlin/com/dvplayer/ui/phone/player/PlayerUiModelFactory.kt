@@ -3,6 +3,7 @@ package com.dvplayer.ui.phone.player
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaInfo
 import com.dvplayer.core.PlaySource
+import com.dvplayer.data.PlayerTitles
 import com.dvplayer.data.TrackLabels
 
 /**
@@ -28,6 +29,13 @@ object PlayerUiModelFactory {
         engineNote: String? = null,
         episodes: List<PlayerEpisode> = emptyList(),
         hasNext: Boolean = false,
+        /**
+         * 剧名（剧集才有）：顶栏标题用它和当前集号拼「剧名 + 第 N 集」。
+         * 电影 / 单集为 null。多季时调用方应传整部剧名（rootSeriesTitle）。
+         */
+        seriesTitle: String? = null,
+        /** 当前集号（选集列表没标记当前集时的兜底来源）。 */
+        currentEpisodeNumber: Int? = null,
     ): PlayerUiModel {
         val video = info?.video
         val overview = play.overview?.ifBlank { null } ?: detail?.overview?.ifBlank { null }
@@ -37,7 +45,7 @@ object PlayerUiModelFactory {
         val positionMs = play.positionSeconds.coerceAtLeast(0) * 1000
 
         return PlayerUiModel(
-            title = play.title.ifBlank { detail?.title.orEmpty().ifBlank { "未命名" } },
+            title = displayTitle(play, detail, seriesTitle, episodes, currentEpisodeNumber),
             subtitle = subtitle,
             overview = overview,
             chips = chips(engine, play, video),
@@ -74,6 +82,40 @@ object PlayerUiModelFactory {
                 resumeAtMs = positionMs.takeIf { it > 5_000 },
             ),
         )
+    }
+
+    // —— 标题 ——
+
+    /**
+     * 顶栏 / 通知栏标题。对齐桌面端（Windows `PlayWindow.DisplayTitle` /
+     * macOS `PlayerSession.displayTitle`，约定见 `docs/UI-DESIGN.md`）：
+     *
+     * 1. 剧集且有剧名：拼「剧名 + 第 N 集」。桌面端只要有剧名就拼，这里照做——
+     *    单集自己的「（未命名）」占位标题因此不会顶上来；
+     * 2. 真标题按 `play.title → detail.title`，经 [PlayerTitles] 过滤
+     *    「（未命名）」「(未命名)」「未知」这类刮削占位；
+     * 3. 最终兜底「正在播放」（桌面端同一文案）。
+     */
+    private fun displayTitle(
+        play: PlaySource,
+        detail: MediaDetail?,
+        seriesTitle: String?,
+        episodes: List<PlayerEpisode>,
+        currentEpisodeNumber: Int?,
+    ): String {
+        val series = PlayerTitles.realTitle(seriesTitle)
+        // 集标签：选集里当前那条的「第 N 集」；列表没标记时退回集号拼。
+        val episodeLabel = episodes.firstOrNull { it.current }?.title?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: currentEpisodeNumber?.let { "第 $it 集" }
+        if (series != null && episodeLabel != null) {
+            // 与桌面端同款两空格分隔（「漫长的季节  第 3 集」）。
+            return "$series  $episodeLabel"
+        }
+        PlayerTitles.realTitle(play.title)?.let { return it }
+        PlayerTitles.realTitle(detail?.title)?.let { return it }
+        episodeLabel?.let { return it }
+        return "正在播放"
     }
 
     // —— 规格行 ——

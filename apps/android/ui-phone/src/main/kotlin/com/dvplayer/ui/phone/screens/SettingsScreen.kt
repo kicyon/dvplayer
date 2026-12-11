@@ -215,6 +215,7 @@ fun SettingsScreen(
         item {
             CardBox {
                 SettingRow(DvGlyph.Media, "默认内核", "自动", showDivider = true)
+                CacheDurationRow(playback, showDivider = true)
                 BufferSizeRow(playback, showDivider = true)
                 SettingRow(DvGlyph.CheckCircle, "HDR10+ 切 Media3", null, showDivider = true) {
                     DvToggle(playback.hdr10PlusToMedia3) { playback.chooseHdr10PlusToMedia3(it) }
@@ -336,10 +337,88 @@ fun SettingsScreen(
 }
 
 /**
- * 播放缓冲：点开选 256 MB ～ 4 GB。
+ * 缓存时长（item 164）：点开选 2 / 5 / 10 / 30 分钟或「无限制」。
  *
- * 和桌面端同一套语义（mpv 的 `demuxer-max-bytes`）：网络源预读更多、拖回去
- * 不用重新下载；本地文件给多了只是白占内存。改完下一次播放生效。
+ * 预读按「分钟数」约束：预算 = min(「播放缓冲」MB 硬上限, 估算码率 × 分钟数)，
+ * 几百兆的小片不再被一次性整文件拉满。默认 10 分钟；「无限制」= 旧行为
+ * （只受 MB 上限）。改完下一次播放生效。
+ */
+@Composable
+private fun CacheDurationRow(prefs: PlaybackPrefs, showDivider: Boolean) {
+    val p = DvTheme.palette
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickableNoRipple { menu = true }
+                .padding(horizontal = 10.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconBox(DvGlyph.Clock)
+            Spacer(Modifier.width(9.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "缓存时长",
+                    style = DvType.Caption,
+                    fontSize = DvType.CardTitle.fontSize,
+                    color = p.text,
+                )
+                Text(
+                    "只预读这些分钟，小片不拉满",
+                    style = DvType.Micro,
+                    color = p.faint,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                PlaybackPrefs.cacheLabel(prefs.cacheMinutes),
+                style = DvType.Caption,
+                color = p.accentInk,
+            )
+        }
+        DropdownMenu(
+            expanded = menu,
+            onDismissRequest = { menu = false },
+            containerColor = p.surface,
+        ) {
+            // 「无限制」（0）排在最后：日常用分钟档，它只是逃生门。
+            (PlaybackPrefs.CacheMinuteOptions + 0).forEach { minutes ->
+                DropdownMenuItem(
+                    text = {
+                        Text(PlaybackPrefs.cacheLabel(minutes), fontSize = 13.sp, color = p.text)
+                    },
+                    trailingIcon = if (minutes == prefs.cacheMinutes) {
+                        { DvGlyph(DvGlyph.Check, tint = p.accentInk, sizeDp = 14) }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        prefs.chooseCacheMinutes(minutes)
+                        menu = false
+                    },
+                )
+            }
+        }
+    }
+    if (showDivider) {
+        Box(
+            Modifier
+                .padding(start = 41.dp)
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(p.divider),
+        )
+    }
+}
+
+/**
+ * 播放缓冲（单文件缓存的 MB 硬上限）：点开选 256 MB ～ 4 GB。
+ *
+ * 预读预算 = min(本上限, 估算码率 × 「缓存时长」)，见 [CacheDurationRow]。
+ * 高档码率片仍被这里兜住（原盘调大）；小体积片由分钟档约束，不再整文件拉满。
+ * 改完下一次播放生效。
  */
 @Composable
 private fun BufferSizeRow(prefs: PlaybackPrefs, showDivider: Boolean) {
@@ -363,7 +442,7 @@ private fun BufferSizeRow(prefs: PlaybackPrefs, showDivider: Boolean) {
                     color = p.text,
                 )
                 Text(
-                    "mpv 预读上限，原盘调大",
+                    "单文件缓存上限，原盘调大",
                     style = DvType.Micro,
                     color = p.faint,
                     modifier = Modifier.padding(top = 2.dp),

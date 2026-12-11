@@ -2194,6 +2194,59 @@ public partial class MainWindow : FluentWindow
                     }
                 }
 
+                // --select-episode S:EE：模拟单击选中某一集，验证选中高亮 /
+                // 媒体信息跟随选中集 / 播放按钮文案。截图存 series-selected.png。
+                if (ArgumentAfter("--select-episode") is { Length: > 0 } selectArg &&
+                    ContentFrame.Content is SeriesPage selectPage)
+                {
+                    var pair = selectArg.Split(':');
+                    if (pair.Length == 2 &&
+                        int.TryParse(pair[0], out var selSeason) &&
+                        int.TryParse(pair[1], out var selEpisode))
+                    {
+                        // 集可能还没补页补到：找不到就重试几轮。
+                        for (var attempt = 0; attempt < 12 &&
+                             !selectPage.ClickEpisodeForShot(selSeason, selEpisode);
+                             attempt++)
+                        {
+                            await Task.Delay(1000);
+                        }
+
+                        // 给选中集的媒体信息留取数 / 渲染时间。
+                        await Task.Delay(2500);
+                        UiCapture.Save(this, Path.Combine(dir, "series-selected.png"));
+                    }
+                }
+
+                // --double-click-episode S:EE：模拟双击起播（真实双击同一条路径），
+                // 播几秒自动关窗（--double-click-close 可调）后回详情截图：
+                // 验证「双击才播放」和「播完刷新跟随刚播的那集」。
+                if (ArgumentAfter("--double-click-episode") is { Length: > 0 } doubleArg &&
+                    ContentFrame.Content is SeriesPage doublePage)
+                {
+                    var pair = doubleArg.Split(':');
+                    if (pair.Length == 2 &&
+                        int.TryParse(pair[0], out var ddSeason) &&
+                        int.TryParse(pair[1], out var ddEpisode))
+                    {
+                        var closeAfter = double.TryParse(ArgumentAfter("--double-click-close"),
+                            out var ddSeconds) ? ddSeconds : 8;
+                        for (var attempt = 0; attempt < 12; attempt++)
+                        {
+                            if (await doublePage.DoubleClickEpisodeForShotAsync(
+                                    ddSeason, ddEpisode, closeAfter))
+                            {
+                                break;
+                            }
+
+                            await Task.Delay(1000);
+                        }
+
+                        await Task.Delay(1500);
+                        UiCapture.Save(this, Path.Combine(dir, "series-after-double-play.png"));
+                    }
+                }
+
                 // --series-play [秒]：从详情页真的点一次「播放」，播几秒后关窗，
                 // 再等页面刷新完截图。验证「看完一集回详情，续播点/继续观看已更新」。
                 if (ArgumentAfter("--series-play") is { Length: > 0 } playArg &&
@@ -2289,6 +2342,25 @@ public partial class MainWindow : FluentWindow
             {
                 plexPage.ShowPlexAddFormForShot();
                 await Task.Delay(500);
+            }
+
+            // --cloud-form p115|quark：服务器页打开对应的网盘添加表单，
+            // 验证选中网盘类型后登录区接上类型并开始出码（回归 H-W1：
+            // 出二维码或网络错误都算接线成功，空面板才是坏了）。
+            if (ArgumentAfter("--cloud-form") is { Length: > 0 } cloudForm &&
+                ContentFrame.Content is SourcesPage cloudPage)
+            {
+                cloudPage.ShowCloudAddFormForShot(cloudForm.Trim().ToLowerInvariant());
+                await Task.Delay(3000);
+            }
+
+            // --cookie-panel：网盘添加表单的 Cookie 粘贴区展开并填一段示例凭据，
+            // 核对掩码显示（M-6 回归：以前 Cookie 明文摆在输入框里）。
+            if (Environment.GetCommandLineArgs().Contains("--cookie-panel") &&
+                ContentFrame.Content is SourcesPage cookiePage)
+            {
+                cookiePage.CloudLoginPanel.ShowMaskedCookieForShot();
+                await Task.Delay(400);
             }
 
             // --edit-source：服务器页打开第一个源的编辑表单。
@@ -2408,6 +2480,16 @@ public partial class MainWindow : FluentWindow
                     await Task.Delay(600);
                     UiCapture.Save(this, Path.Combine(dir, $"libraries-hero{step}.png"));
                 }
+            }
+
+            // --browse-folder：媒体库页进第一个库的第一个目录、再进一层，
+            // 核对栈与面包屑跟着层走（M-8 回归：以前面包屑停在库名）。
+            if (Environment.GetCommandLineArgs().Contains("--browse-folder") &&
+                tag == "libraries" && ContentFrame.Content is LibrariesPage folderPage)
+            {
+                var trail = await folderPage.EnterTwoFoldersForShotAsync();
+                Trace.Write("browse-folder trail " + (trail ?? "(none)"));
+                await Task.Delay(600);
             }
 
             // --scroll <像素>：把服务器首页往下滚，检查横幅下面的分组行。
@@ -3581,8 +3663,8 @@ public partial class MainWindow : FluentWindow
         // 先把推挤动画的 hold 释放掉，不然 SetValue 会被动画值盖住。
         ReleaseInsetAnimations();
         // 上边距按页走（沉浸式顶栏，对齐 macOS ShellView）：首页正文从窗口顶
-        // 开始，Hero 一直铺到顶栏底下，顶栏浮层压在图上（底下垫 TopBarScrim
-        // 渐变）；其余页照旧让出顶栏带 52——macOS 非首页同样垫一条。
+        // 开始，Hero 一直铺到顶栏底下，顶栏浮层压在图上（底下不垫任何压暗层，
+        // §3 顶栏契约）；其余页照旧让出顶栏带 52——macOS 非首页同样垫一条。
         var immersiveTop = ContentFrame.Content is LibrariesPage;
         ContentFrame.Margin = new Thickness(_railExpanded ? 224 : 0, immersiveTop ? 0 : 52, 0, 0);
         // 顶栏 68 = 躲左上 ☰（12+32+余量），与正文左缘不再对齐（正文 0+页面 padding 28）。

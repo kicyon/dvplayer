@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,6 +34,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.dvplayer.core.CloudAccount
 import com.dvplayer.core.CloudLogin
@@ -65,6 +67,8 @@ fun CloudLoginPanel(
     val p = DvTheme.palette
     val scope = rememberCoroutineScope()
     val isP115 = kind.equals("p115", true)
+    // 当前类型的最新值：begin 的在途请求回包时用它判断用户是否已切类型。
+    val currentKind by rememberUpdatedState(kind)
 
     var app by remember(kind) { mutableStateOf("alipaymini") }
     var apps by remember(kind) { mutableStateOf<List<CloudLoginApp>>(emptyList()) }
@@ -91,14 +95,26 @@ fun CloudLoginPanel(
         busy = true
         status = null
         statusIsError = false
+        // 记下发起时的类型 / 扫码端：回包时若用户已切了网盘类型，
+        // 这次启动创建的会话和结果都作废（见 onSuccess 里的守卫）。
+        val startKind = kind
+        val startApp = app
         scope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
-                    CloudLogin.start(kind = kind, app = app, cookie = useCookie.orEmpty(), proxy = proxy)
+                    CloudLogin.start(kind = startKind, app = startApp, cookie = useCookie.orEmpty(), proxy = proxy)
                 }
             }
             busy = false
             result.onSuccess { start ->
+                // 请求期间切了网盘类型：撤掉为旧类型建的会话，状态和
+                // onAuthenticated 都不写——否则旧类型的凭据会贴到新类型表单上。
+                if (currentKind != startKind) {
+                    if (start.session.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) { CloudLogin.cancel(start.session) }
+                    }
+                    return@onSuccess
+                }
                 apps = start.apps
                 if (start.app.isNotBlank()) app = start.app
                 if (start.isAuthorized) {
@@ -107,6 +123,8 @@ fun CloudLoginPanel(
                         credential = token
                         account = start.account?.display() ?: account
                         onAuthenticated(token, account)
+                        // 登录成功：粘贴框里的 Cookie 是凭据，立刻清掉。
+                        cookieText = ""
                         qr = null
                         session = null
                         status = "已登录" + if (account.isBlank()) "" else "：$account"
@@ -143,6 +161,9 @@ fun CloudLoginPanel(
 
     LaunchedEffect(session) {
         val current = session ?: return@LaunchedEffect
+        // 发起轮询时的网盘类型：轮询在途时用户切了类型，回包作废——
+        // 否则取消之后还会被旧类型的结果盖成「已登录」。
+        val startKind = currentKind
         var wait = 1500
         while (session == current) {
             delay(wait.toLong())
@@ -165,12 +186,16 @@ fun CloudLoginPanel(
                 continue
             }
             val value = poll.getOrThrow()
+            // 轮询在途时切了类型：这次回包属于旧会话，丢弃。
+            if (currentKind != startKind) return@LaunchedEffect
             if (value.isAuthorized) {
                 val token = value.credential.orEmpty()
                 if (token.isNotEmpty()) {
                     credential = token
                     account = value.account?.display() ?: account
                     onAuthenticated(token, account)
+                    // 登录成功：粘贴框里的 Cookie 是凭据，立刻清掉。
+                    cookieText = ""
                     qr = null
                     session = null
                     status = "已登录" + if (account.isBlank()) "" else "：$account"
@@ -318,6 +343,8 @@ fun CloudLoginPanel(
             OutlinedTextField(
                 value = cookieText,
                 onValueChange = { cookieText = it },
+                // Cookie 是凭据：输入按密文显示，登录成功后清空。
+                visualTransformation = PasswordVisualTransformation(),
                 label = { Text("Cookie", style = DvType.Micro) },
                 placeholder = {
                     Text(

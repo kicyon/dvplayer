@@ -1,6 +1,7 @@
 package com.dvplayer.ui.phone
 
 import android.app.Activity
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -303,10 +304,21 @@ fun PhoneApp(
                         },
                         onConfirm = { config, collage ->
                             val wasEditing = initial != null
+                            // 先落盘再收弹框：Keystore 写失败时弹框留在原处、
+                            // 提示原因，用户填的内容不丢。
+                            val failure = runCatching { repo.addSource(config, collage) }
+                                .exceptionOrNull()
+                            if (failure != null) {
+                                Toast.makeText(
+                                    context,
+                                    failure.message ?: "保存源失败",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                return@AddSourceSheet
+                            }
                             addingSource = false
                             addingKind = null
                             editingSource = null
-                            repo.addSource(config, collage)
                             // 编辑就只重连这一条（顺带把新密码 / 新地址用上），
                             // 新增才整体重连——都是一次登录，差别只是别把别的源也重来一遍。
                             scope.launch {

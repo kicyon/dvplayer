@@ -1207,6 +1207,8 @@ impl FnOsSource {
             resolution,
             color_range,
             dolby_vision: video.dv_profile > 0,
+            // 飞牛的 /stream 给得出 profile：起播前就能定 P5 软解 / P7·P8 的 SDR 呈现。
+            dv_profile: (video.dv_profile > 0).then_some(video.dv_profile),
             video_codec: if video.codec_name.is_empty() {
                 None
             } else {

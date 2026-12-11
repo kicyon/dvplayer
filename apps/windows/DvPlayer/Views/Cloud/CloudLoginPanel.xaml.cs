@@ -22,6 +22,9 @@ public partial class CloudLoginPanel : UserControl
     private CancellationTokenSource? _polling;
     private bool _busy;
     private bool _fillingApps;
+    /// <summary>启动代际：SetSource / BeginAsync 都加一。回包时代际对不上
+    /// （期间换过类型 / 重新登录过）的结果整个作废，不留到面板上。</summary>
+    private int _startGeneration;
 
     public string Credential => _credential;
     public string Account => _account;
@@ -34,6 +37,8 @@ public partial class CloudLoginPanel : UserControl
     /// <summary>切类型 / 编辑源时调用。凭据为空时自动开始扫码。</summary>
     public void SetSource(string kind, string? credential, string? account, string? proxy = null)
     {
+        // 换源 / 换类型：作废还在路上的启动结果，别画到这次的面板上。
+        _startGeneration++;
         _kind = kind;
         _proxy = proxy ?? "";
         _credential = credential ?? "";
@@ -69,7 +74,7 @@ public partial class CloudLoginPanel : UserControl
         HintText.Visibility = Visibility.Collapsed;
         StatusText.Visibility = Visibility.Collapsed;
         CookiePanel.Visibility = Visibility.Collapsed;
-        CookieBox.Text = string.Empty;
+        CookieBox.Password = string.Empty;
         ReloginButton.Visibility = Visibility.Collapsed;
         CancelButton.Visibility = Visibility.Collapsed;
     }
@@ -94,14 +99,29 @@ public partial class CloudLoginPanel : UserControl
         }
         EndSession();
         _busy = true;
+        // 本次启动的批次号：回包时对不上（期间换过类型 / 重新登录 / 换过源）
+        // 就整个作废，并把它创建的会话撤掉，不留孤儿。
+        var generation = ++_startGeneration;
         SetStatus(string.Empty);
         QrBox.Visibility = Visibility.Collapsed;
         var kind = _kind;
         var app = (AppBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "alipaymini";
         var result = await Task.Run(() => MediaCore.CloudLoginStart(kind, app, cookie, _proxy));
         _busy = false;
-        if (!string.Equals(kind, _kind, StringComparison.Ordinal))
+        if (generation != _startGeneration || !string.Equals(kind, _kind, StringComparison.Ordinal))
         {
+            if (result.Ok && result.Data is not null && !string.IsNullOrEmpty(result.Data.Session))
+            {
+                MediaCore.CloudLoginCancel(result.Data.Session);
+            }
+            // 请求期间换过类型 / 重开过表单：新类型的启动当时被 _busy 挡掉
+            // 没跑起来（SetSource 里的 BeginAsync 早退），这里补一发，
+            // 否则切完类型面板空空如也。已带凭据（编辑路径）或已离开网盘
+            // 类型时不补。
+            if (_credential.Length == 0 && !string.IsNullOrEmpty(_kind))
+            {
+                _ = BeginAsync();
+            }
             return;
         }
         if (!result.Ok || result.Data is null)
@@ -228,6 +248,8 @@ public partial class CloudLoginPanel : UserControl
                 _account = display;
             }
         }
+        // 登录成功：粘贴框里的 Cookie 是凭据，立刻从输入框清掉。
+        CookieBox.Password = string.Empty;
         EndSession();
         QrBox.Visibility = Visibility.Collapsed;
         HintText.Visibility = Visibility.Collapsed;
@@ -314,9 +336,16 @@ public partial class CloudLoginPanel : UserControl
             ? Visibility.Collapsed : Visibility.Visible;
     }
 
+    /// <summary>截图巡检用：展开 Cookie 粘贴区并填一段示例凭据，核对掩码显示（M-6 回归）。</summary>
+    public void ShowMaskedCookieForShot()
+    {
+        CookiePanel.Visibility = Visibility.Visible;
+        CookieBox.Password = "UID=demo; CID=demo; SEID=demo-not-a-real-cookie";
+    }
+
     private async void OnCookieLogin(object sender, RoutedEventArgs e)
     {
-        var cookie = CookieBox.Text.Trim();
+        var cookie = CookieBox.Password.Trim();
         if (cookie.Length == 0)
         {
             return;

@@ -156,20 +156,9 @@
   </LinearGradientBrush>
 
   <!-- v3：Hero 改悬浮圆角卡后，「淡到页面底色」的 OverviewFadeBrush 已删
-       （压暗改用固定色 BannerScrim 两层，写在 LibrariesPage Hero 里）。 -->
-
-  <!-- 顶栏浮在大图上时压暗，滚动后叠一层更浓的 -->
-  <LinearGradientBrush x:Key="TopBarScrimBrush" StartPoint="0,0" EndPoint="0,1">
-    <GradientStop Color="#8C000000" Offset="0" />
-    <GradientStop Color="#40000000" Offset="0.55" />
-    <GradientStop Color="#00000000" Offset="1" />
-  </LinearGradientBrush>
-
-  <LinearGradientBrush x:Key="TopBarScrimStrongBrush" StartPoint="0,0" EndPoint="0,1">
-    <GradientStop Color="#D9000000" Offset="0" />
-    <GradientStop Color="#8C000000" Offset="0.5" />
-    <GradientStop Color="#00000000" Offset="1" />
-  </LinearGradientBrush>
+       （压暗改用固定色 BannerScrim 两层，写在 LibrariesPage Hero 里）。
+       顶栏压暗渐变也一并移除（2026-12-11，§3 顶栏契约：不做实底也不垫
+       渐变，顶栏可读性靠各控件玻璃底）。 -->
 
   <!--
     ===== v2（2026-11-30 UI 重设计）：OnImage 一族 =====

@@ -411,7 +411,8 @@ class DvRepository(context: Context) {
         if (from < 0 || to < 0) return
         val item = list.removeAt(from)
         list.add(to, item)
-        store.save(list)
+        // 排序只动顺序：凭据没变，别重写 Keystore（save 失败会连累排序）。
+        store.saveInPlace(list)
         configs = list
     }
 
@@ -603,6 +604,16 @@ class DvRepository(context: Context) {
     }
 
     // ---------------------------------------------------------------- 图片
+
+    /**
+     * 同步查图片缓存（不取图、不解码）：给 `RemoteImage` 这类「滚回来重新组合」
+     * 的卡片在组合时先查一次，命中就直接画出已有位图，不闪一帧占位。
+     * [LruCache.get] 自带同步，开销可忽略。
+     */
+    fun cachedBitmap(path: String?, targetWidth: Int = 0): Bitmap? {
+        val trimmed = path?.takeIf { it.isNotBlank() } ?: return null
+        return images.get(imageCacheKey(trimmed, targetWidth))
+    }
 
     /**
      * 图片按 URL 缓存：Emby 的海报 URL 里带 token，同一个条目的 URL 是稳定的，

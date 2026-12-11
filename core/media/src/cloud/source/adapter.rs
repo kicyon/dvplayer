@@ -131,8 +131,14 @@ impl CloudSource {
         query: &ListQuery,
     ) -> Result<Paged<MediaItem>> {
         let page = page.max(1);
-        let page_size = page_size.clamp(1, 500);
         let client = self.client()?;
+        // 夸克服务端每页硬上限 100（client.list_dir 内部会夹），适配器必须按
+        // 同一个值夹取，否则 Paged.page_size 回报的是比实际生效更大的请求值，
+        // UI 按它算页数会少算。115 的上限是 500，保持不变。
+        let page_size = match client {
+            Client::P115(_) => page_size.clamp(1, 500),
+            Client::Quark(_) => page_size.clamp(1, quark::MAX_PAGE_SIZE as i32),
+        };
         let parent = encode_dir(dir_id, dir_name);
         struct RawEntry {
             id: String,
@@ -357,6 +363,7 @@ impl CloudSource {
             resolution: resolution_label(name),
             color_range: None,
             dolby_vision: false,
+            dv_profile: None,
             video_codec: None,
             audio_codec: None,
             audio_streams: Vec::new(),
@@ -868,5 +875,51 @@ mod tests {
         assert_eq!(clean_title("流浪地球2.2023.2160p.mkv"), "流浪地球2 2023");
         assert_eq!(year_of("流浪地球2.2023.2160p.mkv"), Some(2023));
         assert_eq!(resolution_label("a.2160p.mkv").as_deref(), Some("4K"));
+    }
+
+    /// M-3 回归：夸克每页硬上限 100，Paged.page_size 必须回报实际生效值，
+    /// 否则 UI 按请求值算页数会少算。
+    #[test]
+    fn quark_page_size_is_clamped_to_the_effective_limit() {
+        use crate::cloud::quark::{Credential, Quark, QuarkEndpoints, QuarkOptions};
+        use crate::cloud::test_http::{MockServer, Reply};
+
+        let dir = std::env::temp_dir().join(format!(
+            "dvplayer-cloud-pagesize-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let list = r#"{"status":200,"code":0,"message":"ok","data":{"list":[]},"metadata":{"_total":0,"_page":1,"_size":100}}"#;
+        let server = MockServer::start(vec![Reply::json(200, list), Reply::json(200, list)]);
+        let options = QuarkOptions {
+            endpoints: QuarkEndpoints {
+                uop: server.base().to_owned(),
+                pan: server.base().to_owned(),
+                drive: server.base().to_owned(),
+            },
+            ..QuarkOptions::default()
+        };
+        let quark =
+            Quark::with_credential(Credential::parse("__puus=old").unwrap(), options).unwrap();
+        let source =
+            CloudSource::test_new(CloudKind::Quark, Client::Quark(quark), dir.to_str().unwrap());
+
+        // 请求 500：夸克实际每页最多 100，page_size 与真实请求都要夹到 100。
+        let page = source.items("root", 1, 500, &ListQuery::default()).unwrap();
+        assert_eq!(page.page_size, 100);
+        assert!(
+            server.requests()[0].path.contains("_size=100"),
+            "{}",
+            server.requests()[0].path
+        );
+
+        // 请求小于上限时原样生效。
+        let page = source.items("root", 1, 60, &ListQuery::default()).unwrap();
+        assert_eq!(page.page_size, 60);
+        assert!(server.requests()[1].path.contains("_size=60"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

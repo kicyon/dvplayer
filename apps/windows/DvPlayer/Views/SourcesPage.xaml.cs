@@ -130,7 +130,17 @@ public partial class SourcesPage : Page
         if (CloudLoginPanel is not null)
         {
             CloudLoginPanel.Visibility = cloud ? Visibility.Visible : Visibility.Collapsed;
-            if (!cloud)
+            if (cloud)
+            {
+                // 添加路径：切到网盘类型就把登录区接到当前类型并开始扫码；
+                // 编辑路径（StartEdit）随后会带着已存凭据再 SetSource 一次，
+                // 这里不抢，免得把「已登录」盖成一次扫码会话。
+                if (_editingId is null)
+                {
+                    CloudLoginPanel.SetSource(kind, null, null, ProxyBox.Text);
+                }
+            }
+            else
             {
                 CloudLoginPanel.Reset();
             }
@@ -1074,6 +1084,9 @@ public partial class SourcesPage : Page
     /// <summary>按弹框选定的类型展开添加表单（切页过来时也走这里）。</summary>
     public void ShowAddForm(string kind)
     {
+        // 这一定是「添加」路径：把可能残留的编辑态清掉，
+        // UpdateKindUi 里的网盘登录接线才认得出该走添加分支。
+        _editingId = null;
         ResetAddPanel();
         SelectKind(kind);
         if (SelectedKind() == "local" && string.IsNullOrWhiteSpace(NameBox.Text))
@@ -1409,6 +1422,9 @@ public partial class SourcesPage : Page
 
     /// <summary>截图巡检用：打开「添加服务器」并选中 Plex（只有登录按钮的表单）。</summary>
     public void ShowPlexAddFormForShot() => ShowAddForm("plex");
+
+    /// <summary>截图巡检用：打开 115 / 夸克「添加网盘源」表单（自动出二维码）。</summary>
+    public void ShowCloudAddFormForShot(string kind) => ShowAddForm(kind);
 
     /// <summary>截图巡检用：打开第一个源的编辑表单。</summary>
     public void EditFirstSourceForShot()

@@ -141,19 +141,8 @@
     <GradientStop Color="#00000000" Offset="0.70" />
   </LinearGradientBrush>
 
-  <!-- v3：OverviewFadeBrush 已删（见 Palette.Dark 同位置说明）。 -->
-
-  <LinearGradientBrush x:Key="TopBarScrimBrush" StartPoint="0,0" EndPoint="0,1">
-    <GradientStop Color="#B8F4F5F7" Offset="0" />
-    <GradientStop Color="#4DF4F5F7" Offset="0.55" />
-    <GradientStop Color="#00F4F5F7" Offset="1" />
-  </LinearGradientBrush>
-
-  <LinearGradientBrush x:Key="TopBarScrimStrongBrush" StartPoint="0,0" EndPoint="0,1">
-    <GradientStop Color="#E6F4F5F7" Offset="0" />
-    <GradientStop Color="#99F4F5F7" Offset="0.5" />
-    <GradientStop Color="#00F4F5F7" Offset="1" />
-  </LinearGradientBrush>
+  <!-- v3：OverviewFadeBrush 已删（见 Palette.Dark 同位置说明）。
+       顶栏压暗渐变也一并移除（2026-12-11，§3 顶栏契约：不做实底也不垫渐变）。 -->
 
   <!--
     ===== v2：OnImage 一族（key 与深色一致，整本替换） =====
