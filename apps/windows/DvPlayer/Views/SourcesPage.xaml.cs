@@ -19,6 +19,12 @@ namespace DvPlayer.Views;
 /// </summary>
 public partial class SourcesPage : Page
 {
+    /// <summary>核心按 camelCase 解析；直接 Serialize 匿名对象会是 PascalCase。</summary>
+    private static readonly JsonSerializerOptions CoreJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
     public SourcesPage()
     {
         InitializeComponent();
@@ -1418,7 +1424,7 @@ public partial class SourcesPage : Page
             tmdbApiKey = settings.TmdbApiKey ?? "",
             language = "zh-CN",
             proxy = settings.TmdbProxy ?? "",
-        });
+        }, CoreJson);
         var raw = await Task.Run(() => MediaCore.ScrapeSource(payload));
         try
         {
