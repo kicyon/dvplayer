@@ -32,7 +32,7 @@
                        VerticalAlignment="Center" Margin="0,7,8,0"
                        ToolTip="{Binding DotTip}" />
               <Button Style="{StaticResource ToolButton}" Tag="{Binding Id}"
-                      Visibility="{Binding ScrapeVisibility}"
+                      Visibility="{Binding ScrapeVisibility}" IsEnabled="{Binding ScrapeEnabled}"
                       Click="OnScrapeClick" ToolTip="刮削并缓存（只读已扫描文件名与同目录 NFO/海报）">
                 <TextBlock Text="&#xE7C3;" FontFamily="{StaticResource IconFont}"
                            FontSize="13" />
@@ -95,6 +95,13 @@
           <TextBlock Text="{Binding CountsText}" FontSize="12.5"
                      Foreground="{DynamicResource MutedBrush}" Margin="0,7,0,0"
                      Visibility="{Binding CountsVisibility}" />
+
+          <!-- 手动刮削的就地反馈：进行中 / 成功条数 / 失败原因。 -->
+          <TextBlock Text="{Binding ScrapeStatusText}" FontSize="11.5"
+                     Foreground="{Binding ScrapeStatusBrush}" Margin="0,6,0,0"
+                     TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="34"
+                     ToolTip="{Binding ScrapeStatusText}"
+                     Visibility="{Binding ScrapeStatusVisibility}" />
 
           <!-- 只在不健康时给一句原因：正在连接 / 失败。 -->
           <TextBlock Text="{Binding HintText}" FontSize="11.5"
