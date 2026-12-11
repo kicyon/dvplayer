@@ -43,6 +43,13 @@ object PlaybackHolder {
     /** 当前会话的标识，用来判断 Activity 重进时是不是同一部片。 */
     private var currentUrl: String? = null
 
+    /**
+     * 当前会话的条目 id：退出播放时告诉详情页「刚播的是哪一集」（item 177）。
+     * 详情页的媒体信息要跟着刚播的那集走——续播集挑选会跳过已看完的集，
+     * 只按续播集挑会停在不一致的旧集上。
+     */
+    private var currentItemId: String? = null
+
     /** 当前会话走的代理；同一个 URL 换了代理也要重建内核。 */
     private var currentProxy: String? = null
 
@@ -162,6 +169,7 @@ object PlaybackHolder {
         closed = false
         currentUrl = source.url
         currentProxy = proxyValue
+        currentItemId = source.itemId
 
         // 起播对账（T6-O1）：新会话意味着条目进入播放，按核心当前的已看状态
         // 重置它的「播放完成」翻转计数。PlaySource 上的进度是核心 play_source
@@ -311,15 +319,19 @@ object PlaybackHolder {
             runCatching { s.close() }
             s.stopReportJob
         }
+        // 刚播完的条目 id 要在 session 清空前拿走：详情页刷新时靠它把选中集
+        // 切到这一集（item 177）。
+        val playedItemId = currentItemId
         session = null
         suspended?.let { runCatching { it.close() } }
         suspended = null
         suspendedWasPlaying = false
         currentUrl = null
         currentProxy = null
+        currentItemId = null
         lastState = null
         runCatching { PlaybackForegroundService.stop(AppContextHolder.get()) }
-        notifyPlaybackClosed(stopReport)
+        notifyPlaybackClosed(stopReport, playedItemId)
     }
 
     /**
@@ -327,14 +339,14 @@ object PlaybackHolder {
      *
      * 没有上报（位置 / 时长还是 0）就直接发：那种情况下服务端本来就没变化。
      */
-    private fun notifyPlaybackClosed(stopReport: Job?) {
+    private fun notifyPlaybackClosed(stopReport: Job?, itemId: String?) {
         if (stopReport == null) {
-            PlaybackEvents.notifyPlaybackClosed()
+            PlaybackEvents.notifyPlaybackClosed(itemId)
             return
         }
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { stopReport.join() }
-            PlaybackEvents.notifyPlaybackClosed()
+            PlaybackEvents.notifyPlaybackClosed(itemId)
         }
     }
 }

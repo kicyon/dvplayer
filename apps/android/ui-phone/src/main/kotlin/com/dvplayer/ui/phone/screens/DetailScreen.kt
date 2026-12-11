@@ -2,6 +2,7 @@ package com.dvplayer.ui.phone.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -135,7 +136,8 @@ private fun DetailBody(
     // 上溯时记下入口那一季，整部剧加载出来后默认选中它。
     var pendingSeasonId by remember(itemId) { mutableStateOf<String?>(null) }
     var resolvedId by remember(itemId) { mutableStateOf<String?>(null) }
-    // 用户点季切换时 +1：effect 重跑，详情 / 演职员 / 媒体信息都按当前季重取。
+    // 用户点季切换时 +1：effect 重跑，详情 / 演职员按当前季重取，选中集也
+    // 重新解析（媒体信息跟着新选中集重取）。
     var seasonTick by remember { mutableIntStateOf(0) }
     var people by remember(itemId) { mutableStateOf<List<Person>>(emptyList()) }
     var mediaInfo by remember(itemId) { mutableStateOf<MediaInfo?>(null) }
@@ -147,16 +149,28 @@ private fun DetailBody(
     // 选集：按季动态分出的快捷段要能把这一行滚过去。
     val episodeListState = rememberLazyListState()
     var selectedRangeFrom by remember(itemId) { mutableIntStateOf(0) }
-    // 上次看到的位置（秒）和那一集的集号，照桌面的「播放 第 20 集 01:53」。
-    var resumeSeconds by remember(itemId) { mutableIntStateOf(0) }
+    // 续播集的集号与 id：集号做分段高亮的兜底，id 用于首屏自动定位到
+    // 看到一半的那一集（macOS 的 autoJumpToResumeIfNeeded）。
     var resumeEpisode by remember(itemId) { mutableStateOf<Int?>(null) }
-    // 续播那一集的 id：集卡就靠它描边高亮（macOS 的 EpisodeCard.active）。
     var resumeEpisodeId by remember(itemId) { mutableStateOf<String?>(null) }
     var didAutoJumpEpisode by remember(itemId) { mutableStateOf(false) }
     // 播放结束的版本号：播放中进度只写到服务端 / 本地，详情页这份是播放前的
     // 快照。每 +1 就重取一次，让「播放 第 22 集 01:30」跟上真实进度
     // （对齐桌面版的 dvPlayerPlaybackClosed → DetailCache.drop + load()）。
     val playbackRevision by PlaybackEvents.revision.collectAsState()
+    // 上次解析选中集时见过的播放版本号：区分「第一次进页面」和「播放结束回来」
+    // ——后者要把选中集切到「刚播的那集」（见 [resolveSelectedEpisode]，item 177）。
+    var lastPlaybackRevision by remember(itemId) { mutableIntStateOf(playbackRevision) }
+    // 选中集（item 177）：单击选中并高亮，媒体信息 / 播放按钮 / 轨道选择都跟着它；
+    // 双击才起播。初始 = 续播集（有则）否则本季第 1 集，与原媒体信息目标同口径。
+    var selectedEpisodeId by remember(itemId) { mutableStateOf<String?>(null) }
+    // 播放记录表：播放按钮的集号与续播位置按 selectedEpisodeId + 这张表实时
+    // 派生（item 177）——单击换集后按钮文案要立刻跟，不能只在加载 effect 里
+    // 算一次，否则按钮停在旧集号上。
+    var playRecords by remember(itemId) { mutableStateOf<List<PlayRecord>>(emptyList()) }
+    // 双击判定用：上一击的集与时刻（SystemClock.uptimeMillis）。
+    var lastTapEpisodeId by remember(itemId) { mutableStateOf<String?>(null) }
+    var lastTapAt by remember(itemId) { mutableStateOf(0L) }
     // 上溯后的 id：从季 / 单集进来时收藏、播放、资源都按整部剧走。
     val effectiveId = resolvedId ?: itemId
 
@@ -210,35 +224,70 @@ private fun DetailBody(
                 .sortedBy { ep -> ep.episodeNumber ?: Int.MAX_VALUE }
 
             // 续播点：剧集看有进度的那一集，电影看自己的播放记录。
-            // 放在媒体信息之前，这样音轨 / 字幕也按当前季的播放目标取。
             // 选哪一集的顺序见 [pickResumeEpisode]（和桌面端一致）。
             val records = runCatching { repo.records() }.getOrDefault(emptyList())
+            playRecords = records
             val resumeEp = pickResumeEpisode(episodes, records, itemId)
-            val record = resumeEp?.let { ep -> records.firstOrNull { it.itemId == ep.id } }
-                ?: records.firstOrNull { it.itemId == effectiveId }
-                ?: records.firstOrNull { it.itemId == d.playItemId }
-            resumeSeconds = record?.positionSeconds?.toInt() ?: 0
             resumeEpisode = resumeEp?.episodeNumber
             resumeEpisodeId = resumeEp?.id
 
             // 演职人员：源不支持时返回空表，不弹错。
             people = repo.people(d.id)
 
-            // 媒体信息按当前季的播放目标取：切季后音轨 / 字幕要跟着当前季。
-            val info = repo.mediaInfo(resumeEpisodeId ?: episodes.firstOrNull()?.id ?: d.playItemId ?: d.id)
-            mediaInfo = info
+            // 选中集（item 177）：单击选中、双击播放，媒体信息跟着选中集走。
+            // 播放结束回来时优先「刚播的那集」——续播挑选会跳过已看完（≥99.5%）
+            // 的集，跟着它挑会让媒体信息停在不一致的旧集上。
+            val cameFromPlayback = playbackRevision > lastPlaybackRevision
+            lastPlaybackRevision = playbackRevision
+            selectedEpisodeId = resolveSelectedEpisode(
+                episodes = episodes,
+                resumeEpisodeId = resumeEp?.id,
+                fallbackId = d.playItemId ?: d.id,
+                keptSelectionId = selectedEpisodeId,
+                cameFromPlayback = cameFromPlayback,
+                lastPlayedItemId = PlaybackEvents.lastPlayedItemId.value,
+            )
+        }
+            .onFailure { error = it.message }
+    }
+
+    // 媒体信息跟随选中集（item 177）：选中变了就重取那一集的 mediaInfo，
+    // 音轨 / 字幕选择也按那一集的轨道表重新对齐。
+    //
+    // 成本：核心 hub 对 mediaInfo 有 30 分钟缓存，来回切已看过的集不打服务器；
+    // 重选同一集状态不变、不会触发重取（天然去重），不需要再加防抖。
+    // 竞态：LaunchedEffect 换 key 会取消旧协程，回包后仍要再确认一次选中
+    // 没变——快速连选多集时，旧回包不能盖掉新选中。
+    LaunchedEffect(itemId, selectedEpisodeId) {
+        val target = selectedEpisodeId ?: return@LaunchedEffect
+        val info = repo.mediaInfo(target)
+        if (selectedEpisodeId != target) return@LaunchedEffect
+        mediaInfo = info
+        if (info != null) {
             // 有字幕就默认选中文：没手动选过时按「简体 → 繁体 → 任意中文 →
             // 服务器默认」挑一条（和桌面版 TrackPrefs.resolveSubtitle 一致）。
             // 只改界面上的选中态，不写回 TrackPrefs——用户没表态，换一部片
             // 还要按同一规则重新挑，不能把这部片的下标粘到下一部片上。
-            if (info != null) {
-                subtitleChoice = TrackLabels.resolveSubtitle(
-                    saved = TrackPrefs.subtitleIndex(context),
-                    subtitles = info.subtitles,
-                )
+            // 存过的下标可能越出这一集的轨道表（各集轨道布局不同）：越界就当
+            // 「没选过」重新按默认规则挑，别指到别的轨上。
+            val savedSubtitle = TrackPrefs.subtitleIndex(context)
+            val subtitleSaved = if (savedSubtitle != -1 &&
+                savedSubtitle != TrackPrefs.SUBTITLE_OFF &&
+                savedSubtitle >= info.subtitles.size
+            ) {
+                -1
+            } else {
+                savedSubtitle
             }
+            subtitleChoice = TrackLabels.resolveSubtitle(
+                saved = subtitleSaved,
+                subtitles = info.subtitles,
+            )
+            // 音轨选择同样跟随这一集的轨道表：越界就退回「不指定」，交给播放器
+            // 自己挑；不写回 TrackPrefs——用户不是对这一集做的选择，其它集还要生效。
+            val savedAudio = TrackPrefs.audioIndex(context)
+            audioChoice = if (savedAudio in info.audios.indices) savedAudio else -1
         }
-            .onFailure { error = it.message }
     }
 
     // 一进详情就定位到看到一半的那一集：选集行滚过去（照 macOS 的
@@ -280,8 +329,25 @@ private fun DetailBody(
     val sheetTop = if (twoColumn) 0.dp else (textTopPadding - 8.dp - sheetOverlap).coerceAtLeast(0.dp)
 
     val d = detail
-    // 播放按钮要指当前季：切到 S02 后不能还去播入口记录那一集（d.playItemId）。
-    val playTarget = resumeEpisodeId
+    // 选中集的对象：meta 行时长、播放按钮、选集高亮都按它走。
+    val selectedEpisode = episodes.firstOrNull { it.id == selectedEpisodeId }
+    // 播放按钮的集号与续播位置按选中集实时派生（item 177）：单击换集后文案
+    // 立刻跟。位置取那一集的播放记录（没记录就从头发、不显示时间）；选中集
+    // 还没解析出来时按原优先级兜底，和播放按钮的目标同口径。
+    val playEpisodeNumber = selectedEpisode?.episodeNumber
+    val playTargetSeconds = if (selectedEpisodeId == null) {
+        val rec = playRecords.firstOrNull { it.itemId == resumeEpisodeId }
+            ?: playRecords.firstOrNull { it.itemId == effectiveId }
+            ?: d?.playItemId?.let { pid -> playRecords.firstOrNull { it.itemId == pid } }
+        rec?.positionSeconds?.toInt() ?: 0
+    } else {
+        playRecords.firstOrNull { it.itemId == selectedEpisodeId }?.positionSeconds?.toInt() ?: 0
+    }
+    // 播放按钮指「要播的那一集」= 选中集（item 177：单击选中、双击才播）。
+    // 选中集解析出来之前（首帧 / 详情失败）按原优先级兜底：切到 S02 后不能
+    // 还去播入口记录那一集（d.playItemId）。
+    val playTarget = selectedEpisodeId
+        ?: resumeEpisodeId
         ?: episodes.firstOrNull()?.id
         ?: d?.playItemId
         ?: d?.singleChildId
@@ -400,9 +466,12 @@ private fun DetailBody(
                                         overflow = TextOverflow.Ellipsis,
                                     )
 
+                                    // 时长口径（item 177）：优先选中集的实际时长（children 里就有），
+                                    // 缺了再退系列级——短剧的 TMDB 系列片长 45 分钟、每集实际
+                                    // 24 分钟，显示系列级值会和播放器对不上。
                                     val meta = listOfNotNull(
                                         d.releaseDate?.take(4),
-                                        runtimeLabel(d.runtimeSeconds),
+                                        runtimeLabel(selectedEpisode?.runtimeSeconds ?: d.runtimeSeconds),
                                         d.status?.takeIf { it.isNotBlank() },
                                         d.rating?.takeIf { it > 0 }?.let { "%.1f 分".format(it) },
                                     ).joinToString(" · ")
@@ -439,11 +508,12 @@ private fun DetailBody(
                                     }
 
                                     // 播放：白色整条胶囊，位置不变；看过的带「第 N 集 01:53」。
+                                    // 集号与位置跟着选中集（= 要播的那一集，item 177）。
                                     val playLabel = buildString {
                                         append("播放")
-                                        resumeEpisode?.let { append(" 第 $it 集") }
-                                        if (resumeSeconds >= 5) {
-                                            append(" ${formatDuration(resumeSeconds)}")
+                                        playEpisodeNumber?.let { append(" 第 $it 集") }
+                                        if (playTargetSeconds >= 5) {
+                                            append(" ${formatDuration(playTargetSeconds)}")
                                         }
                                     }
                                     PlayPill(
@@ -582,7 +652,10 @@ private fun DetailBody(
                                 if (ranges.isNotEmpty()) {
                                     val activeRange = ranges.firstOrNull {
                                         selectedRangeFrom > 0 && it.from == selectedRangeFrom
-                                    } ?: ranges.firstOrNull { (resumeEpisode ?: 1) in it.from..it.to }
+                                    } ?: ranges.firstOrNull {
+                                        // 高亮段跟着选中集走（item 177）；选中集没解析出来再退续播集。
+                                        (playEpisodeNumber ?: resumeEpisode ?: 1) in it.from..it.to
+                                    }
                                     ?: ranges.first()
                                     FlowRow(
                                         modifier = Modifier.padding(top = 10.dp),
@@ -617,8 +690,23 @@ private fun DetailBody(
                                     items(episodes, key = { it.id }) { ep ->
                                         EpisodeCard(
                                             ep = ep,
-                                            active = ep.id == resumeEpisodeId,
-                                            onClick = { onPlay(ep.id, selectedSeasonId ?: effectiveId) },
+                                            // 高亮跟选中集走（item 177）：单击选中，双击才播放。
+                                            active = ep.id == selectedEpisodeId,
+                                            onClick = {
+                                                val now = SystemClock.uptimeMillis()
+                                                if (isEpisodeDoubleTap(lastTapEpisodeId, lastTapAt, ep.id, now)) {
+                                                    // 双击：播放该集（第一击已把它选中）。
+                                                    // 清掉点击记录，第三击不会再被误判成一次双击。
+                                                    lastTapEpisodeId = null
+                                                    lastTapAt = 0L
+                                                    onPlay(ep.id, selectedSeasonId ?: effectiveId)
+                                                } else {
+                                                    // 单击：只选中（高亮 + 媒体信息切到该集），不再直接起播。
+                                                    lastTapEpisodeId = ep.id
+                                                    lastTapAt = now
+                                                    if (selectedEpisodeId != ep.id) selectedEpisodeId = ep.id
+                                                }
+                                            },
                                         )
                                     }
                                 }
@@ -674,7 +762,8 @@ private fun DetailBody(
                                 }
                             } else {
                                 // 源没给轨道（本地目录 / 老版本服务器）：退回详情里的摘要字段。
-                                val info = infoCards(d)
+                                // 时长口径同 meta 行：优先选中集的实际时长（item 177）。
+                                val info = infoCards(d, selectedEpisode?.runtimeSeconds)
                                 if (info.isNotEmpty()) {
                                     SectionTitle("媒体信息", modifier = Modifier.padding(top = 24.dp))
                                     Row(
@@ -1449,7 +1538,16 @@ private fun chipsOf(d: MediaDetail): List<String> {
     )
 }
 
-private fun infoCards(d: MediaDetail): List<Pair<String, List<Pair<String, String>>>> {
+/**
+ * 兜底信息卡：源没给轨道表（Plex / 本地 / 老版本服务器）时用详情里的摘要字段。
+ *
+ * [episodeRuntimeSeconds] 是选中集的实际时长（item 177）：有就按它显示「时长」，
+ * 没有再退系列级的 `d.runtimeSeconds`。
+ */
+private fun infoCards(
+    d: MediaDetail,
+    episodeRuntimeSeconds: Long?,
+): List<Pair<String, List<Pair<String, String>>>> {
     val cards = mutableListOf<Pair<String, List<Pair<String, String>>>>()
 
     val video = listOfNotNull(
@@ -1466,7 +1564,7 @@ private fun infoCards(d: MediaDetail): List<Pair<String, List<Pair<String, Strin
     val counts = listOfNotNull(
         d.seasonCount?.takeIf { it > 0 }?.let { "季" to "$it" },
         (d.localEpisodeCount ?: d.episodeCount)?.takeIf { it > 0 }?.let { "集" to "$it" },
-        runtimeLabel(d.runtimeSeconds)?.let { "时长" to it },
+        runtimeLabel(episodeRuntimeSeconds ?: d.runtimeSeconds)?.let { "时长" to it },
     )
     if (counts.isNotEmpty()) cards += "剧集" to counts
 
@@ -1547,6 +1645,56 @@ internal fun pickResumeEpisode(
     if (recent != null) byId[recent.itemId]?.let { return it }
     return episodes.firstOrNull { it.progress > 0.01 && it.progress < 0.995 }
 }
+
+/**
+ * 详情页的「选中集」解析（item 177：单击选中、双击播放，媒体信息跟随选中集）。
+ *
+ * 顺序：
+ * 1. 播放结束回来（[cameFromPlayback]）优先「刚播的那集」（[lastPlayedItemId]）——
+ *    续播集挑选会跳过已看完（≥99.5%）的集、回落到更旧的集，媒体信息若跟着它
+ *    挑会再次和播放器不一致；
+ * 2. 否则保留用户已选的（[keptSelectionId]，还在当前集列表里才有效——切季后
+ *    旧季的选中集自然失效）；
+ * 3. 否则续播集 → 本季第 1 集 → 播放条目兜底（与原媒体信息目标同口径）。
+ */
+internal fun resolveSelectedEpisode(
+    episodes: List<MediaItem>,
+    resumeEpisodeId: String?,
+    fallbackId: String?,
+    keptSelectionId: String?,
+    cameFromPlayback: Boolean,
+    lastPlayedItemId: String?,
+): String? {
+    if (cameFromPlayback &&
+        lastPlayedItemId != null &&
+        episodes.any { it.id == lastPlayedItemId }
+    ) {
+        return lastPlayedItemId
+    }
+    return keptSelectionId?.takeIf { id -> episodes.any { it.id == id } }
+        ?: resumeEpisodeId
+        ?: episodes.firstOrNull()?.id
+        ?: fallbackId
+}
+
+/** 双击窗口（毫秒）：和系统双击超时的量级一致。 */
+internal const val EpisodeDoubleTapWindowMillis = 300L
+
+/**
+ * 单击选中 / 双击播放的判定（item 177）：
+ * 同一集在 [EpisodeDoubleTapWindowMillis] 内被点第二下才算双击。
+ *
+ * 单击立即生效（不等双击超时），所以第一击先选中、第二击才起播；
+ * 点了别的集会重置记录，不会把两集连点误判成双击。
+ */
+internal fun isEpisodeDoubleTap(
+    lastTappedEpisodeId: String?,
+    lastTappedAtMillis: Long,
+    episodeId: String,
+    nowMillis: Long,
+    windowMillis: Long = EpisodeDoubleTapWindowMillis,
+): Boolean =
+    lastTappedEpisodeId == episodeId && nowMillis - lastTappedAtMillis in 0..windowMillis
 
 /** 季切换条的标签：有季号就按两位补零显示，没有就用标题 / 序号。 */
 private fun seasonLabel(season: MediaItem, index: Int): String {
