@@ -30,6 +30,7 @@ import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.TabReserve
+import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.DvRepository
 import com.dvplayer.ui.phone.ui.PosterCard
 import com.dvplayer.ui.phone.ui.ScreenHeader
@@ -65,6 +66,8 @@ fun CloudFolderScreen(
     val current = stack.last()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // 手动刮削的联网参数和「发现」页共用同一份 TMDB Key / 代理设置。
+    val discoverPrefs = remember { DiscoverPrefs(context) }
 
     BackHandler {
         if (stack.size > 1) stack = stack.dropLast(1) else onBack()
@@ -118,6 +121,8 @@ fun CloudFolderScreen(
                                         put("dataDir", context.filesDir.absolutePath)
                                         put("sourceId", sourceId)
                                         put("online", online)
+                                        put("tmdbApiKey", discoverPrefs.tmdbApiKey)
+                                        put("proxy", discoverPrefs.tmdbProxy)
                                         putJsonArray("items") {
                                             snapshot.take(200).forEach { item ->
                                                 add(buildJsonObject {

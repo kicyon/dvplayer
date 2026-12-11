@@ -166,7 +166,7 @@ impl TmdbClient {
     }
 }
 
-fn read_limited<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, String> {
+fn read_limited<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     reader
         .take(limit as u64 + 1)

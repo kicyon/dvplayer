@@ -157,7 +157,9 @@ fn strip_year_token(text: &str) -> String {
 fn strip_episode_tokens(text: &str) -> String {
     let mut out = text.to_string();
     for _ in 0..8 {
-        let lower = out.to_lowercase();
+        // 集号标记匹配只看 ASCII：用 to_ascii_lowercase 保持字节长度不变，
+        // 全 Unicode lowercase 可能改变长度，让 replace_range 的偏移错位 panic。
+        let lower = out.to_ascii_lowercase();
         let Some((start, end)) = find_episode_token(&lower) else {
             break;
         };

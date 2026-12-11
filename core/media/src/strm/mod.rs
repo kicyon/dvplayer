@@ -348,11 +348,15 @@ fn percent_decode(text: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = &text[index + 1..index + 3];
-            if let Ok(value) = u8::from_str_radix(hex, 16) {
-                out.push(value);
-                index += 3;
-                continue;
+            // % 后可能紧跟多字节 UTF-8 字符（如 /media/电影100%中.mkv 的字面 %），
+            // 按字节切片再转 str，避免 str 切片落在字符内部 panic。
+            let hex = &bytes[index + 1..index + 3];
+            if let Ok(hex) = std::str::from_utf8(hex) {
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    out.push(value);
+                    index += 3;
+                    continue;
+                }
             }
         }
         out.push(bytes[index]);
@@ -509,5 +513,30 @@ mod tests {
             parse_text("#KODIPROP:inputstream=inputstream.adaptive\nhttp://a/x.mpd\n").unwrap();
         assert!(target.headers.is_empty());
         assert_eq!(target.kind, TargetKind::Url);
+    }
+
+    #[test]
+    fn percent_decode_keeps_literal_percent_before_multibyte() {
+        // 字面 % 后紧跟多字节字符（如 /media/电影100%中.mkv）：
+        // % 不是合法转义，按字面保留，不能 panic。
+        assert_eq!(percent_decode("/media/电影100%中.mkv"), "/media/电影100%中.mkv");
+        assert_eq!(percent_decode("%E4%B8%AD"), "中");
+    }
+
+    #[test]
+    fn percent_decodes_multibyte_after_percent_in_file_path() {
+        // file:// 热路径：中文文件名里混着字面 %，解码不能越字符边界。
+        let target = parse_text("file:///media/%E7%94%B5%E5%BD%B1100%中.mkv").unwrap();
+        assert_eq!(target.kind, TargetKind::LocalPath);
+        assert_eq!(target.target, "/media/电影100%中.mkv");
+    }
+
+    #[test]
+    fn percent_decodes_multibyte_after_percent_in_pipe_headers() {
+        // split_pipe_headers 热路径：header 值里同样可能出现字面 % + 多字节字符。
+        let target = parse_text("https://a.test/x.mkv|Referer=%E4%B8%AD%中\n").unwrap();
+        assert_eq!(target.target, "https://a.test/x.mkv");
+        assert_eq!(target.headers[0].name, "Referer");
+        assert_eq!(target.headers[0].value, "中%中");
     }
 }

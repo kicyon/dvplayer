@@ -353,11 +353,16 @@ impl ScrapeCache {
             .get("mime")
             .and_then(Value::as_str)
             .unwrap_or("application/octet-stream");
-        let bytes = B64.decode(data).ok()?;
         let limit = match kind {
             FileKind::Poster => MAX_POSTER_BYTES as usize,
             FileKind::Nfo => 1024 * 1024,
         };
+        // 预筛：base64 解码后最多是编码长度的 3/4（取整误差至多 2 字节，留 4 字节
+        // 余量保证不误杀），明显超限的大包直接拒掉，不再整块解码出内存尖峰。
+        if data.len().saturating_mul(3) / 4 > limit + 4 {
+            return None;
+        }
+        let bytes = B64.decode(data).ok()?;
         if bytes.is_empty() || bytes.len() > limit {
             return None;
         }

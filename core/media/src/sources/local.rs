@@ -1053,6 +1053,8 @@ impl LocalSource {
                 resolution: resolution_label(rel),
                 color_range: None,
                 dolby_vision: false,
+                // STRM 里没有 DV 元数据。
+                dv_profile: None,
                 video_codec: None,
                 audio_codec: None,
                 audio_streams: Vec::new(),

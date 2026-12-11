@@ -106,6 +106,8 @@ struct CloudFolderBrowser: View {
                     "dataDir": AppSettings.directory.path,
                     "sourceId": sourceId,
                     "online": state.settings.sources.first { $0.id == sourceId }?.onlineScrape ?? false,
+                    "tmdbApiKey": state.settings.tmdbApiKey ?? "",
+                    "proxy": state.settings.tmdbProxy ?? "",
                     "items": list,
                 ]
                 let result = await Task.detached(priority: .userInitiated) {
