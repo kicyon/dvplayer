@@ -113,6 +113,13 @@ class HomeLibraryPrefs(context: Context) {
     fun entries(sourceId: String): List<HomeLibraryEntry> =
         HomeLibraryStore.decode(prefs.getString(KEY_HOME + sourceId, null))
 
+    /** 所有存过的源 id，含本机已经没有的远端源（同步导出用）。 */
+    fun allIds(): Set<String> =
+        prefs.all.keys
+            .filter { it.startsWith(KEY_HOME) }
+            .map { it.removePrefix(KEY_HOME) }
+            .toSet()
+
     fun resolve(
         sourceId: String,
         libs: List<MediaLibrary>,

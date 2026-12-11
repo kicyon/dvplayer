@@ -348,15 +348,21 @@ private fun buildSections(
         }
     }
     if (selected.contains("libraries")) {
-        val items = repo.configs.map { cfg ->
-            val home = homePrefs.entries(cfg.id).map { entry ->
+        // 只导出本机源会把「对方源的条目」变成删除；把上次应用后留下的
+        // 非本机源也一起导出，两端源集合不同也不会互相删或报冲突。
+        val localIds = repo.configs.map { it.id }
+        val extraIds = (homePrefs.allIds() + repo.libraryCollagePrefs.ids)
+            .filter { it !in localIds }
+            .sorted()
+        val items = (localIds + extraIds).map { id ->
+            val home = homePrefs.entries(id).map { entry ->
                 buildJsonObject {
                     put("id", entry.id); put("alias", entry.alias); put("hidden", entry.hidden)
                 }
             }
-            val collage = repo.libraryCollagePrefs[cfg.id]
+            val collage = repo.libraryCollagePrefs[id]
             buildJsonObject {
-                put("id", cfg.id)
+                put("id", id)
                 putJsonObject("data") {
                     put("home", JsonArray(home))
                     putJsonObject("collage") {

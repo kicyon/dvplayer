@@ -1448,12 +1448,16 @@ fn push_overwrite_does_not_resurrect_on_other_devices() {
     let outcome = engine_d
         .sync(request(&url, "dddddddd", "merge", sections_sources(&[("a", "A")])))
         .unwrap();
-    // 远端已经带着覆盖产生的墓碑：D 合并后与远端一致，不产生新包、
-    // 更不会把 A 推回去。
-    assert_eq!(outcome.status, "noChanges");
-    if outcome.pending {
-        engine_d.commit(&outcome.package_id).unwrap();
-    }
+    // 远端已经带着覆盖产生的墓碑：D 必须收到「A 已删除」的可应用包
+    //（远端变化不能因为本机没改就被 noChanges 跳过），合并后与远端一致。
+    assert_eq!(outcome.status, "merged");
+    assert!(outcome.pending);
+    let applied = outcome.package.as_ref().unwrap();
+    let items = applied["sections"]["sources"]["items"].as_array().unwrap();
+    assert!(items
+        .iter()
+        .any(|item| item["id"] == "a" && item["deleted"].as_bool().unwrap_or(false)));
+    engine_d.commit(&outcome.package_id).unwrap();
 
     let dir_c = tempfile::tempdir().unwrap();
     let package = pull_package(&url, dir_c.path());
