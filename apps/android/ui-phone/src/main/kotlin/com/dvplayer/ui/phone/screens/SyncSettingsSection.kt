@@ -277,6 +277,29 @@ fun SyncSettingsSection(
                             packageData = data,
                             selected = categories,
                         )
+                        // 应用成功不等于基线推进：核心要 commit 才会把 pending 包
+                        // 写成 last 并更新 sections，否则冲突检测永远是首次合并。
+                        val packageId = data?.get("packageId")?.jsonPrimitive?.content
+                        if (data?.get("pending")?.jsonPrimitive?.booleanOrNull == true &&
+                            !packageId.isNullOrEmpty()
+                        ) {
+                            val commitPayload = buildJsonObject {
+                                put("dataDir", context.filesDir.absolutePath)
+                                put("packageId", packageId)
+                            }
+                            val commitResult = withContext(Dispatchers.IO) {
+                                Native.syncCall("commit", commitPayload.toString())
+                            }
+                            val commitOk = runCatching {
+                                syncJson.parseToJsonElement(commitResult).jsonObject["ok"]
+                                    ?.jsonPrimitive?.booleanOrNull == true
+                            }.getOrDefault(false)
+                            if (!commitOk) {
+                                statusError = true
+                                status = "已应用，基线提交失败"
+                                return@launch
+                            }
+                        }
                         if (changed) repo.connect()
                         refreshStats()
                         statusError = false
@@ -401,7 +424,7 @@ private fun applySections(
     val dataDir = context.filesDir.absolutePath
     if (selected.contains("servers")) {
         sections["sources"]?.let { section ->
-            val remote = decodeSources(section)
+            val remote = decodeSources(section, repo.configs)
             var kept = repo.configs.filter { it.kind in setOf("local", "strm", "p115", "quark") }
             remote.forEach { source ->
                 val old = repo.configs.firstOrNull { it.id == source.id }
@@ -415,7 +438,7 @@ private fun applySections(
     }
     if (selected.contains("strm")) {
         sections["strmLibraries"]?.let { section ->
-            val remote = decodeSources(section)
+            val remote = decodeSources(section, repo.configs)
             var kept = repo.configs.filterNot { it.kind == "strm" }
             remote.forEach { source ->
                 val old = repo.configs.firstOrNull { it.id == source.id }
@@ -480,14 +503,25 @@ private fun applySections(
     return changed
 }
 
-private fun decodeSources(section: JsonElement): List<SourceConfig> =
+private fun decodeSources(section: JsonElement, local: List<SourceConfig>): List<SourceConfig> =
     section.jsonObject["items"]?.jsonArray?.mapNotNull { item ->
         if (item.jsonObject["deleted"]?.jsonPrimitive?.booleanOrNull == true) return@mapNotNull null
-        item.jsonObject["data"]?.let {
-            runCatching {
-                syncJson.decodeFromJsonElement(SourceConfig.serializer(), it)
-            }.getOrNull()
+        val data = item.jsonObject["data"]?.jsonObject ?: return@mapNotNull null
+        // 关闭「包含服务器登录凭据」时包内没有 password 字段；按同 id 保留
+        // 本机密码，避免把源应用成无密码（或解码异常）状态。
+        val withPassword = if ("password" !in data) {
+            val id = data["id"]?.jsonPrimitive?.content
+            JsonObject(
+                data + ("password" to JsonPrimitive(
+                    local.firstOrNull { it.id == id }?.password ?: "",
+                )),
+            )
+        } else {
+            data
         }
+        runCatching {
+            syncJson.decodeFromJsonElement(SourceConfig.serializer(), withPassword)
+        }.getOrNull()
     }.orEmpty()
 
 private fun sourceJson(source: SourceConfig, includeCredentials: Boolean): JsonObject {

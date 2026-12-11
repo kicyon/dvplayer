@@ -388,6 +388,29 @@ fn merge_map_section(
     for (id, remote_item) in &remote.items {
         match items.get_mut(id) {
             Some(local_item) => {
+                // 平台导出的 map 条目只覆盖「本机有这个源」的 id：两台设备源集合
+                // 不同时，prepare_local 会把对方源的条目补成墓碑。若上次基线里
+                // 这条还活着、对方也仍然活着，墓碑只是「本机没这个源」的副产物，
+                // 不是删除意图——保留活条目，既别删远端数据，也别报冲突。
+                let last_item = last.and_then(|last| last.items.get(id));
+                let tomb_vs_live = last_item.is_some_and(|last| !last.deleted)
+                    && local_item.deleted != remote_item.deleted;
+                if tomb_vs_live {
+                    let (live, tomb) = if local_item.deleted {
+                        (remote_item.clone(), local_item.clone())
+                    } else {
+                        (local_item.clone(), remote_item.clone())
+                    };
+                    let mut merged = live;
+                    merged.data = Some(merge_unknown(
+                        merged.data.as_ref(),
+                        tomb.data.as_ref(),
+                        supported,
+                    ));
+                    merge_extra(&mut merged.extra, &tomb.extra);
+                    *local_item = merged;
+                    continue;
+                }
                 let both_changed = last
                     .and_then(|last| last.items.get(id))
                     .is_some_and(|last| local_item.rev > last.rev && remote_item.rev > last.rev);
@@ -617,6 +640,72 @@ mod tests {
         let merged = &output.sections["sources"];
         assert!(merged.items["a"].deleted);
         assert_eq!(merged.items["b"].data.as_ref().unwrap()["n"], 2);
+    }
+
+    #[test]
+    fn foreign_item_tombstone_keeps_live_remote_without_conflict() {
+        let old = Rev::new(10, 0, "aa");
+        let local_rev = Rev::new(30, 0, "cc");
+        let remote_rev = Rev::new(20, 0, "bb");
+        let last = list_section(old.clone(), vec![item("foreign", old.clone(), serde_json::json!({"n":1}))]);
+        let local = list_section(
+            local_rev.clone(),
+            vec![Item {
+                id: "foreign".into(),
+                rev: local_rev,
+                deleted: true,
+                data: None,
+                extra: Map::new(),
+            }],
+        );
+        let remote = list_section(
+            remote_rev.clone(),
+            vec![item("foreign", remote_rev, serde_json::json!({"n":1}))],
+        );
+        let local_map = BTreeMap::from([("libraries".to_owned(), local)]);
+        let remote_map = BTreeMap::from([("libraries".to_owned(), remote)]);
+        let last_map = BTreeMap::from([("libraries".to_owned(), last)]);
+        let supported = BTreeMap::new();
+        let output = merge(MergeInput {
+            local: &local_map,
+            remote: &remote_map,
+            last: Some(&last_map),
+            supported_keys: &supported,
+            prefer_remote_values: false,
+            now_ms: 40,
+        });
+        let merged = &output.sections["libraries"];
+        assert!(!merged.items["foreign"].deleted, "本机没有的源不能被导出的墓碑删掉");
+        assert!(output.conflicts.is_empty(), "这不是冲突：{:?}", output.conflicts);
+    }
+
+    #[test]
+    fn both_sides_tombstone_still_deletes() {
+        let old = Rev::new(10, 0, "aa");
+        let newer = Rev::new(20, 0, "bb");
+        let last = list_section(old.clone(), vec![item("a", old, serde_json::json!({"n":1}))]);
+        let tomb = |rev: Rev| Item {
+            id: "a".into(),
+            rev,
+            deleted: true,
+            data: None,
+            extra: Map::new(),
+        };
+        let local = list_section(newer.clone(), vec![tomb(newer.clone())]);
+        let remote = list_section(newer.clone(), vec![tomb(newer)]);
+        let local_map = BTreeMap::from([("libraries".to_owned(), local)]);
+        let remote_map = BTreeMap::from([("libraries".to_owned(), remote)]);
+        let last_map = BTreeMap::from([("libraries".to_owned(), last)]);
+        let supported = BTreeMap::new();
+        let output = merge(MergeInput {
+            local: &local_map,
+            remote: &remote_map,
+            last: Some(&last_map),
+            supported_keys: &supported,
+            prefer_remote_values: false,
+            now_ms: 30,
+        });
+        assert!(output.sections["libraries"].items["a"].deleted);
     }
 
     #[test]
