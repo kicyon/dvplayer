@@ -358,17 +358,24 @@ enum SyncCatalog {
         }
 
         if categories.contains("libraries") {
+            // 只导出本机源会把「对方源的条目」变成删除。上次应用过的包里
+            // 可能还有本机没有的源（两端源集合不同），把它们原样带回去。
+            var ids = settings.sources.map(\.id)
+            let extras = Set(settings.homeLibraries.keys)
+                .union(settings.libraryCollages.keys)
+                .subtracting(ids)
+            ids.append(contentsOf: extras.sorted())
             var items: [[String: Any]] = []
-            for source in settings.sources {
+            for id in ids {
                 var data: [String: Any] = [:]
-                if let home = SyncBridge.object(settings.homeLibraries[source.id] ?? []) {
+                if let home = SyncBridge.object(settings.homeLibraries[id] ?? []) {
                     data["home"] = home
                 }
-                if let collage = SyncBridge.object(settings.libraryCollages[source.id]
+                if let collage = SyncBridge.object(settings.libraryCollages[id]
                                                     ?? LibraryCollageOptions()) {
                     data["collage"] = collage
                 }
-                items.append(["id": source.id, "data": data])
+                items.append(["id": id, "data": data])
             }
             sections["libraries"] = ["kind": "map", "items": items]
             sections["preferences"] = [

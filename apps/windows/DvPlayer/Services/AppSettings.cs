@@ -285,14 +285,14 @@ public sealed class AppSettings
                 settings.SubtitleStyle = settings.SubtitleStyle?.Normalized();
                 settings.Danmaku = settings.Danmaku?.Normalized();
                 settings.LibraryCollages ??= new();
-                var sourceIds = settings.Sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
+                // 不要按本机源过滤：同步包里对方源的首页/封面配置要原样保留，
+                // 再次导出时带回去，否则会被核心当成「已删除」并报冲突。
                 settings.LibraryCollages = settings.LibraryCollages
-                    .Where(entry => sourceIds.Contains(entry.Key) && entry.Value is not null)
+                    .Where(entry => entry.Value is not null)
                     .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
-                // 首页库配置同样兜底：旧版本写进来的 null / 已删除源的残留都清掉。
                 settings.HomeLibraries ??= new();
                 settings.HomeLibraries = settings.HomeLibraries
-                    .Where(entry => sourceIds.Contains(entry.Key) && entry.Value is not null)
+                    .Where(entry => entry.Value is not null)
                     .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
                 return settings;
             }

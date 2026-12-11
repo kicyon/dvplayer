@@ -261,16 +261,24 @@ public partial class SyncSettingsCard : UserControl
         }
         if (selected.Contains("libraries"))
         {
+            // 只导出本机源会把「对方源的条目」当成删除。把上次应用后留下的
+            // 非本机源条目一起带回去，两端源集合不同也不会互相删。
+            var ids = settings.Sources.Select(source => source.Id).ToList();
+            ids.AddRange(settings.HomeLibraries.Keys
+                .Concat(settings.LibraryCollages.Keys)
+                .Distinct(StringComparer.Ordinal)
+                .Where(id => !ids.Contains(id, StringComparer.Ordinal))
+                .OrderBy(id => id, StringComparer.Ordinal));
             var items = new JsonArray();
-            foreach (var source in settings.Sources)
+            foreach (var id in ids)
             {
                 var home = JsonSerializer.SerializeToNode(
-                    settings.HomeLibraries.GetValueOrDefault(source.Id) ?? new List<HomeLibraryEntry>(),
+                    settings.HomeLibraries.GetValueOrDefault(id) ?? new List<HomeLibraryEntry>(),
                     Json);
-                var collage = JsonSerializer.SerializeToNode(settings.CollageFor(source.Id), Json);
+                var collage = JsonSerializer.SerializeToNode(settings.CollageFor(id), Json);
                 items.Add(new JsonObject
                 {
-                    ["id"] = source.Id,
+                    ["id"] = id,
                     ["data"] = new JsonObject { ["home"] = home, ["collage"] = collage },
                 });
             }
