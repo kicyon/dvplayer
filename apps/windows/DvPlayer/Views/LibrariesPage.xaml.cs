@@ -187,6 +187,10 @@ public partial class LibrariesPage : Page
         // 库网格的分类 / 排序 / 风格 / 分页和滚动位置都还在，不用重新选一遍。
         KeepAlive = true;
         InitializeComponent();
+        // OverviewRoot 叠在 Hero 上（滚动时内容往上盖 Hero），而 ScrollViewer 按设计
+        // 边界内永远自命中，Hero 露出区域的悬停/点击会被它截走（2026-12-11 实测：
+        // Hero 中心最上层命中就是 OverviewRoot）。这个区域让命中透给下层 Hero。
+        OverviewRoot.ShouldPassThrough = p => p.Y < HeroPlaceholder.ActualHeight - OverviewRoot.VerticalOffset;
         ContinueRow.ItemsSource = _continueCards;
         SortBox.SelectedIndex = 0;
         UpdateSortIcon();
@@ -1542,23 +1546,54 @@ public partial class LibrariesPage : Page
         !string.IsNullOrWhiteSpace(detail.BackdropPath);
 
     /// <summary>
+    /// Hero 取样只认顶层内容：电影 + 剧集（并集词汇同 mac 的 `heroKindsQuery`；
+    /// "series" 是 Emby 对剧集的别名，其余源忽略不认识的类型）。
+    /// </summary>
+    private static ListQuery HeroKindsQuery => new()
+    {
+        Kinds = new List<string> { "movie", "tv", "series" },
+    };
+
+    /// <summary>
     /// 每库随机翻一页，挑几条有海报的非目录条目取详情，凑成 Hero 候选。
     /// 只挑有海报的：详情页没刮削的条目就算取回来也撑不起横幅。
+    ///
+    /// 飞牛等的祖先列表绝大多数是单集 / 季（本库 10 万+ 条里顶层电影 / 剧集
+    /// 才一千多）：无过滤的随机页号几乎碰不到顶层内容，而单集详情是空对象、
+    /// 没有横版图，Hero 会全落进虚化分支（2026-12-11 复现；mac 已在 3975c1a
+    /// 修掉，这里是同款修复）。所以先带类型过滤探第 1 页拿过滤后的 total，
+    /// 再在过滤范围内随机翻页；随机页恰好是第 1 页就复用探页结果，不多打请求。
     /// </summary>
     private static async Task<List<MediaDetailDto>> SampleHeroDetailsAsync(
         MediaCore core, IReadOnlyList<LibrarySnapshot> pages)
     {
         var picked = await Task.WhenAll(pages.Select(async page =>
         {
-            var result = await Task.Run(() =>
-                core.Items(page.Library.Id, RandomPageOf(page.Total), SamplePageSize))
+            // 先带类型过滤探第 1 页拿过滤后的 total；探页失败该库就没有候选。
+            var first = await Task.Run(() =>
+                core.Items(page.Library.Id, 1, SamplePageSize, HeroKindsQuery))
                 .ConfigureAwait(false);
-            if (!result.Ok || result.Data is null)
+            if (!first.Ok || first.Data is null)
             {
                 return new List<string>();
             }
 
-            return result.Data.Items
+            // 在过滤范围内随机翻页；随机页是第 1 页时直接复用探页结果。
+            // 随机页请求失败就回退探页结果，不为它放弃这个库。
+            var pageNumber = RandomPageOf(first.Data.Total);
+            var paged = first.Data;
+            if (pageNumber != 1)
+            {
+                var random = await Task.Run(() =>
+                    core.Items(page.Library.Id, pageNumber, SamplePageSize, HeroKindsQuery))
+                    .ConfigureAwait(false);
+                if (random.Ok && random.Data is not null)
+                {
+                    paged = random.Data;
+                }
+            }
+
+            return paged.Items
                 .Where(item => !string.Equals(item.Kind, "folder", StringComparison.OrdinalIgnoreCase))
                 .Where(item => !string.IsNullOrWhiteSpace(item.PosterPath))
                 .OrderBy(_ => Random.Shared.Next())
@@ -1891,7 +1926,11 @@ public partial class LibrariesPage : Page
     /// </summary>
     private void OnHeroWheel(object sender, MouseWheelEventArgs e)
     {
-        OverviewRoot.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta));
+        // 滚轮落在 Hero 上（命中透传后）时转给滚动流。不能简单 RaiseEvent 一个
+        // 等价 MouseWheelEventArgs：其公开构造不填 RoutedEvent，2026-12-11 真机
+        // 实测直接崩进程（见 ForwardWheel 注释）。ForwardWheel 补好 RoutedEvent
+        // 后走 ScrollViewer 自己的 OnMouseWheel 算法，步长与内容区滚轮一致。
+        OverviewRoot.ForwardWheel(e.MouseDevice, e.Delta);
         e.Handled = true;
     }
 
@@ -2208,8 +2247,9 @@ public partial class LibrariesPage : Page
     }
 
     /// <summary>
-    /// 顶栏一直浮在内容上：Hero 页顶部不铺蒙层，滚动后渐变才淡入并加深，但不做实底。
-    /// 收藏 / 搜索面板和库内网格不需要这层。
+    /// 顶栏一直浮在内容上，Hero 顶上不垫任何压暗层（§3 顶栏契约：不做实底
+    /// 也不垫渐变；可读性靠各控件自己的玻璃底）。收藏 / 搜索面板和库内网格
+    /// 不需要顶栏。
     /// </summary>
     private void UpdateTopBar()
     {
@@ -2217,28 +2257,11 @@ public partial class LibrariesPage : Page
             MyMediaRoot.Visibility == Visibility.Visible)
         {
             TopBar.Visibility = Visibility.Collapsed;
-            TopBarScrim.Visibility = Visibility.Collapsed;
-            TopBarScrimStrong.Visibility = Visibility.Collapsed;
             return;
         }
 
         TopBar.Visibility = Visibility.Visible;
         TopBar.Background = Brushes.Transparent;
-
-        // 去掉分段之后首页只剩一种视图：顶栏蒙层只看有没有库内网格在盖着。
-        var overview = BrowseRoot.Visibility != Visibility.Visible;
-
-        TopBarScrim.Visibility = overview ? Visibility.Visible : Visibility.Collapsed;
-        TopBarScrimStrong.Visibility = overview ? Visibility.Visible : Visibility.Collapsed;
-
-        if (overview)
-        {
-            // 停在顶部时不铺任何蒙层，Hero 直接透到窗口最上面；
-            // 往下滚才开始淡入，先浅后浓，保证顶栏文字可读。
-            var offset = OverviewRoot.VerticalOffset;
-            TopBarScrim.Opacity = Math.Clamp(offset / 48, 0, 1);
-            TopBarScrimStrong.Opacity = Math.Clamp((offset - 24) / 96, 0, 1);
-        }
     }
 
     private void OnOverviewScroll(object sender, ScrollChangedEventArgs e)

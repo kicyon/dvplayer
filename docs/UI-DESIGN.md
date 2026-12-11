@@ -251,8 +251,8 @@ Android 手机端是同一套语义（存的值、派生规则都一样），实
   刷新 / 全局搜索）的可读性靠各自自带的玻璃底（`glassPanel` 胶囊 / 圆钮）。
   大图上的渐变融合只允许底部淡到页面底色（见本节「大图收尾」）。Windows
   沉浸式（2026-12-11 对齐 mac，见 §8.2）：首页正文从窗口顶起排、Hero 铺到
-  顶栏底下，顶栏浮层，外壳 `TopBarScrim` 渐变作废待移除；其余页正文照旧让出
-  顶栏带 52；
+  顶栏底下，顶栏浮层，外壳 `TopBarScrim` 渐变已移除（2026-12-11，与 mac
+  同批契约）；其余页正文照旧让出顶栏带 52；
 - **控件颜色统一走色板（防漏网）**：Windows 外壳的颜色只来自两处——
   `Themes/Palette.Dark|Light.xaml` 两套同 key 色板（ThemeService 整本替换）
   与它派生的强调色档位（`ThemeService.ApplyAccentOverrides`）；控件样式一律
@@ -745,15 +745,14 @@ alpha 用 smoothstep 排布，两端导数为 0。hero 不做模糊——多一�
   横版图只有 `/item/<guid>` 详情才有，所以首帧只有竖版海报是正常的，靠详情补齐。
   图片真实地址是 `/v/api/v1/sys/img<path>`。
 - **轮播范围**：未选源 = 跨源轮播，每帧 kicker 写源名；选中某源 = 只看该源。
-- **取数口径 = 库内随机**：**不取「最近添加」**。每库随机翻一页（页大小 100），
+- **取数口径 = 库内随机**：**不取「最近添加」**。每库随机翻一页（页大小 24），
   页内随机挑有海报的非目录条目取详情，凑满 8 条候选。采样预算：每库
   `HeroItemsPerLibrary`=6 条、一轮最多 `HeroSampleBudget`=32 条详情；有横版图的
-  够 8 条就收手，不够再随机翻一轮（最多两轮）。2026-12-11 起两端口径分叉：
-  mac 取样只认顶层内容（`kinds`=movie/tv/series，先带过滤探一页拿过滤后的
+  够 8 条就收手，不够再随机翻一轮（最多两轮）。2026-12-11 起两端收口同一
+  口径：取样只认顶层内容（`kinds`=movie/tv/series，先带过滤探一页拿过滤后的
   total 再在过滤范围内随机翻页——否则飞牛的祖先列表绝大多数是单集 / 季，
-  单集详情没有横版图，Hero 会全落进虚化分支）；Windows `SampleHeroDetailsAsync`
-  仍为无过滤随机翻页，**同款修复待做（Owner 决策）**，落地后两端收口回同一
-  口径，措辞与 §3「作废待移除」的标注同批处理。
+  单集详情没有横版图，Hero 会全落进虚化分支）；mac 先落地（`heroKindsQuery`，
+  3975c1a），Windows `SampleHeroDetailsAsync` 同批落地（2026-12-11）。
 - **跨源取样（`HeroSpread`）**：未选源时先按**源**轮流各露一条，再按列表顺序补满
   8 条，**不设「每源 N 条」硬上限**（只有一个源有海报时会把圆点压成两三个）。
   单源走独立分支：照原顺序、同标题去重、收到 8 条为止，且不显示 kicker。
@@ -878,15 +877,16 @@ v2 的 56px 常驻图标栏撤了，内容区拿到整宽。v3.1 把开合改成
   （LibrariesPage）正文从窗口顶起排——`ApplyShellLayout` 对首页把
   ContentFrame 上边距设 0，Hero 一直铺到顶栏底下；顶栏浮层（Z20）压在
   Hero 上。外壳 `TopBarScrim` 渐变（Z19，76 = 顶栏 52 + 24 收尾，色取
-  `TopBarScrimBrush`）**作废待移除**，按 §3 顶栏契约执行（Owner
-  2026-12-11：Hero 顶部要清晰，不垫任何压暗；mac 的 `scrimTop` 已同步
-  删除，该渐变两端不再有对应物），控件可读性靠各自玻璃底。其余页照旧
+  `TopBarScrimBrush`）**已移除**（2026-12-11，按 §3 顶栏契约执行，与 mac
+  同批；Owner 2026-12-11：Hero 顶部要清晰，不垫任何压暗；mac 的 `scrimTop`
+  已同步删除，该渐变两端不再有对应物），控件可读性靠各自玻璃底。其余页照旧
   让出顶栏带 52（mac 非首页同样垫一条 Spacer）；Windows 详情页保留顶栏、
   正文从 52 起排的规则不变。
   首页页内叠层保留顶栏，照「叠层自垫顶栏带」契约自己让位：库网格
   BrowseRoot 垫 64（52 + 行距 12，同 mac BrowsePage）、我的媒体墙
-  MyMediaRoot 垫 52（同 mac myMediaWall）。滚动后首页淡入页内第二层
-  渐变（LibrariesPage 的 TopBarScrim / TopBarScrimStrong，既有逻辑不动）。
+  MyMediaRoot 垫 52（同 mac myMediaWall）。原先滚动后淡入的页内第二层渐变
+  （LibrariesPage 的 TopBarScrim / TopBarScrimStrong）已随外壳渐变同批移除，
+  新契约下滚动不淡入任何压暗层。
   顶栏带同时是窗口拖动区（`CaptionDragHeight` 52）：沉浸式首页上这条
   带压在 Hero 顶部，带内非按钮区域拖动移窗；带内的 Hero 点击不打开详情
   （`OnHeroClick` 按窗口 Y < 52 让位给拖动），带以下的 Hero 本体点击不受影响；

@@ -3581,8 +3581,8 @@ public partial class MainWindow : FluentWindow
         // 先把推挤动画的 hold 释放掉，不然 SetValue 会被动画值盖住。
         ReleaseInsetAnimations();
         // 上边距按页走（沉浸式顶栏，对齐 macOS ShellView）：首页正文从窗口顶
-        // 开始，Hero 一直铺到顶栏底下，顶栏浮层压在图上（底下垫 TopBarScrim
-        // 渐变）；其余页照旧让出顶栏带 52——macOS 非首页同样垫一条。
+        // 开始，Hero 一直铺到顶栏底下，顶栏浮层压在图上（底下不垫任何压暗层，
+        // §3 顶栏契约）；其余页照旧让出顶栏带 52——macOS 非首页同样垫一条。
         var immersiveTop = ContentFrame.Content is LibrariesPage;
         ContentFrame.Margin = new Thickness(_railExpanded ? 224 : 0, immersiveTop ? 0 : 52, 0, 0);
         // 顶栏 68 = 躲左上 ☰（12+32+余量），与正文左缘不再对齐（正文 0+页面 padding 28）。
