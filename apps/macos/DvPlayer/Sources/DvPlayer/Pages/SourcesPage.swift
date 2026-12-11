@@ -996,20 +996,43 @@ struct SourcesPage: View {
         state.showToast("正在刮削「\(config.name)」…")
         let settings = state.settings
         Task.detached(priority: .userInitiated) {
-            let result = SyncBridge.scrapeSource([
-                "config": json,
-                "online": config.onlineScrape ?? false,
-                "tmdbApiKey": settings.tmdbApiKey ?? "",
-                "language": "zh-CN",
-                "proxy": settings.tmdbProxy ?? "",
-            ])
-            await MainActor.run {
-                if result["ok"] as? Bool == true,
-                   let data = result["data"] as? [String: Any] {
-                    state.showToast("已刮削 \(data["scraped"] as? Int ?? 0) 条")
-                } else {
-                    state.showToast(result["error"] as? String ?? "刮削失败")
+            var offset = 0
+            var total = 0
+            var scraped = 0
+            var skipped = 0
+            while true {
+                let result = SyncBridge.scrapeSource([
+                    "config": json,
+                    "online": config.onlineScrape ?? false,
+                    "tmdbApiKey": settings.tmdbApiKey ?? "",
+                    "language": "zh-CN",
+                    "proxy": settings.tmdbProxy ?? "",
+                    "offset": offset,
+                    "limit": 200,
+                ])
+                guard result["ok"] as? Bool == true else {
+                    await MainActor.run {
+                        state.showToast(result["error"] as? String ?? "刮削失败")
+                    }
+                    return
                 }
+                let data = result["data"] as? [String: Any] ?? [:]
+                total = data["total"] as? Int ?? total
+                scraped += data["scraped"] as? Int ?? 0
+                skipped += data["skipped"] as? Int ?? 0
+                let next = data["nextOffset"] as? Int ?? total
+                if data["done"] as? Bool ?? true {
+                    let text = "已刮削 \(scraped) 条" +
+                        (skipped > 0 ? "，跳过 \(skipped) 条" : "")
+                    await MainActor.run { state.showToast(text) }
+                    return
+                }
+                await MainActor.run { state.showToast("刮削中 \(next)/\(total)…") }
+                if next <= offset {
+                    await MainActor.run { state.showToast("刮削失败：批次进度没有前进") }
+                    return
+                }
+                offset = next
             }
         }
     }

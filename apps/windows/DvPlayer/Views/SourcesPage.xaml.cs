@@ -953,7 +953,8 @@ public partial class SourcesPage : Page
             CountsVisibility = countsText is null ? Visibility.Collapsed : Visibility.Visible,
             HintText = hint ?? "",
             HintVisibility = hint is null ? Visibility.Collapsed : Visibility.Visible,
-            ScrapeStatusText = scrapeText,
+            ScrapeStatusText = scrape.Busy ? scrapeText : ShortScrapeMessage(scrapeText, scrape.Error),
+            ScrapeStatusTip = scrapeText,
             ScrapeStatusVisibility = string.IsNullOrEmpty(scrapeText)
                 ? Visibility.Collapsed : Visibility.Visible,
             ScrapeStatusBrush = (Brush)Application.Current.Resources[
@@ -1453,35 +1454,73 @@ public partial class SourcesPage : Page
         var settings = AppServices.Instance.Settings;
         var config = settings.Sources.FirstOrDefault(source => source.Id == id);
         if (config is null) return;
-        var payload = JsonSerializer.Serialize(new
-        {
-            config,
-            online = config.OnlineScrape,
-            tmdbApiKey = settings.TmdbApiKey ?? "",
-            language = "zh-CN",
-            proxy = settings.TmdbProxy ?? "",
-        }, CoreJson);
         var card = SourceGrid.Items.OfType<SourceCard>().FirstOrDefault(item => item.Id == id);
         SetScrapeState(card, "刮削中…", error: false, busy: true);
         var message = "刮削失败：未知错误";
         var failed = true;
         try
         {
-            var raw = await Task.Run(() => MediaCore.ScrapeSource(payload));
-            try
+            var offset = 0;
+            var total = 0;
+            var scraped = 0;
+            var skipped = 0;
+            while (true)
             {
-                var root = JsonNode.Parse(raw);
-                var ok = root?["ok"]?.GetValue<bool>() == true;
-                message = ok
-                    ? "已刮削 " + (root?["data"]?["scraped"]?.GetValue<int>() ?? 0) + " 条"
-                    : "刮削失败：" + (root?["error"]?.GetValue<string>() ?? "未知错误");
-                failed = !ok;
+                var payload = JsonSerializer.Serialize(new
+                {
+                    config,
+                    online = config.OnlineScrape,
+                    tmdbApiKey = settings.TmdbApiKey ?? "",
+                    language = "zh-CN",
+                    proxy = settings.TmdbProxy ?? "",
+                    offset,
+                    limit = 200,
+                }, CoreJson);
+                var raw = await Task.Run(() => MediaCore.ScrapeSource(payload));
+                JsonNode? root;
+                try
+                {
+                    root = JsonNode.Parse(raw);
+                }
+                catch (Exception)
+                {
+                    message = "刮削失败：核心返回不是 JSON";
+                    failed = true;
+                    break;
+                }
+                if (root?["ok"]?.GetValue<bool>() != true)
+                {
+                    message = "刮削失败：" + (root?["error"]?.GetValue<string>() ?? "未知错误");
+                    failed = true;
+                    break;
+                }
+                var data = root["data"];
+                total = data?["total"]?.GetValue<int>() ?? total;
+                scraped += data?["scraped"]?.GetValue<int>() ?? 0;
+                skipped += data?["skipped"]?.GetValue<int>() ?? 0;
+                var next = data?["nextOffset"]?.GetValue<int>() ?? total;
+                var done = data?["done"]?.GetValue<bool>() ?? true;
+                if (done)
+                {
+                    message = "已刮削 " + scraped + " 条" +
+                              (skipped > 0 ? "，跳过 " + skipped + " 条" : "");
+                    failed = false;
+                    break;
+                }
+                if (next <= offset)
+                {
+                    message = "刮削失败：批次进度没有前进";
+                    failed = true;
+                    break;
+                }
+                offset = next;
+                SetScrapeState(card, $"刮削中 {offset}/{total}…", error: false, busy: true);
             }
-            catch (Exception)
-            {
-                message = "刮削失败：核心返回不是 JSON";
-                failed = true;
-            }
+        }
+        catch (Exception ex)
+        {
+            message = "刮削失败：" + ex.Message;
+            failed = true;
         }
         finally
         {
@@ -1489,12 +1528,21 @@ public partial class SourcesPage : Page
         }
     }
 
+    /// <summary>失败原因可能带长路径：卡片只显示「原因」，完整文本进 ToolTip。</summary>
+    private static string ShortScrapeMessage(string text, bool error)
+    {
+        if (!error) return text;
+        var index = text.LastIndexOf('：');
+        return index > 6 ? text[..index].TrimEnd('：') : text;
+    }
+
     /// <summary>更新卡片就地反馈，并记住状态供卡片重建后恢复。</summary>
     private void SetScrapeState(SourceCard? card, string text, bool error, bool busy)
     {
         if (card is null) return;
         _scrapeStates[card.Id] = (text, error, busy);
-        card.SetScrapeState(busy ? "刮削中…" : text, error, busy);
+        card.SetScrapeState(
+            busy ? text : ShortScrapeMessage(text, error), text, error, busy);
     }
 
     private void OnEditClick(object sender, RoutedEventArgs e)
@@ -2261,6 +2309,7 @@ public partial class SourcesPage : Page
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
         private string _scrapeStatusText = "";
+        private string _scrapeStatusTip = "";
         private Visibility _scrapeStatusVisibility = Visibility.Collapsed;
         private Brush _scrapeStatusBrush = Brushes.Transparent;
         private bool _scrapeEnabled = true;
@@ -2270,6 +2319,12 @@ public partial class SourcesPage : Page
         {
             get => _scrapeStatusText;
             internal set { _scrapeStatusText = value; Raise(nameof(ScrapeStatusText)); }
+        }
+
+        public string ScrapeStatusTip
+        {
+            get => _scrapeStatusTip;
+            internal set { _scrapeStatusTip = value; Raise(nameof(ScrapeStatusTip)); }
         }
 
         public Visibility ScrapeStatusVisibility
@@ -2290,9 +2345,10 @@ public partial class SourcesPage : Page
             internal set { _scrapeEnabled = value; Raise(nameof(ScrapeEnabled)); }
         }
 
-        public void SetScrapeState(string text, bool error, bool busy)
+        public void SetScrapeState(string text, string tip, bool error, bool busy)
         {
             ScrapeStatusText = text;
+            ScrapeStatusTip = tip;
             ScrapeStatusVisibility = string.IsNullOrEmpty(text)
                 ? Visibility.Collapsed : Visibility.Visible;
             ScrapeStatusBrush = (Brush)Application.Current.Resources[
