@@ -932,6 +932,7 @@ var tests = new (string Name, Action Run)[]
         {
             Environment.SetEnvironmentVariable("DVPLAYER_DANDANPLAY_BASE", previous);
         }
+    }),
     ("add picker groups follow the entry", () =>
     {
         // 服务器页只开放 storage + media：直播组不进弹框，顺序仍按枚举。
