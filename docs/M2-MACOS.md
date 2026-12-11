@@ -69,17 +69,25 @@
   媒体信息 / 顶部时长口径 / 音轨字幕偏好都跟着选中集走），**双击 = 播放该集**，
   单击不再起播。第一次点击立即生效，不等双击窗口；已选中的集在 0.45s
   （`doubleClickWindow`，略宽于系统双击间隔）内再点一次才起播，三连击只播一次。
-  顶部「播放」按钮不变：仍播续播集（`playTargetId`，「继续观看」语义），
-  选中只驱动展示与轨道偏好。自检：`DVPLAYER_SELECT_EP=<集>` 走单击同一条路
-  选中、`DVPLAYER_DOUBLE_TAP_EP=<集>` 模拟双击起播、
+- 顶部「播放」按钮跟随选中集（2026-12-11 Owner 真机反馈，item 177 后续；
+  Windows / Android 早已如此，mac 此前是离群端）：文案集号、续播时间、点击
+  目标都取选中集（`pillEpisode`），未选中 / 失效时兜底续播集 ?: 第 1 集（与
+  `ensureSelectedEpisode` 同口径）。时间后缀是选中集**自己的**续播位置：取
+  该集 bundle 时写进 `resumeCache`（和 Windows `_resumeCache` 同源），≥5 秒
+  才显示、没有记录不显示（对齐 Windows / Android 观感）；点击播选中集，
+  跨源合并起播点只在目标就是续播集时透传，换选别的集由播放器自己解析
+  （与双击起播同语义）；播放关窗后选中集落到刚播的那集，按钮自然跟着。
+  自检：`DVPLAYER_SELECT_EP=<集>` 走单击同一条路选中、
+  `DVPLAYER_DOUBLE_TAP_EP=<集>` 模拟双击起播、
   `DVPLAYER_SELECT_SEQ=<集,集,集>` 间隔 150ms 连选验竞态。
 - 时长口径跟选中集：顶部 meta 行时长取 `children` 里每集自带的
   `runtimeSeconds`（和播放器同一口径，消掉「飞牛短剧 TMDB 45 分钟、实际
   24 分钟」这类分叉）；选中集没给再退回系列级。
-- 选中集重取与竞态防护：选中集的轨道清单走 `Core.mediaInfo`（只取 info，
-  hub 缓存 30 分钟），`target != infoEpisodeId` 去重——选集没真变不重取；
-  `loadSelectedMediaInfo` 用世代号 + 选中 id 双闸门，快速连选多集时旧响应
-  晚到直接丢掉，不会用旧集的轨道表盖掉新选中集。
+- 选中集重取与竞态防护：换选时 `Core.mediaBundle` 一次取全轨道清单 + 播放源
+  （info 命中 hub 30 分钟缓存、续播点每次取新），选中集自己的续播位置顺手
+  记进 `resumeCache`（播放按钮的时间后缀从这里取）；`target != infoEpisodeId`
+  去重——选集没真变不重取；`loadSelectedMediaInfo` 用世代号 + 选中 id
+  双闸门，快速连选多集时旧响应晚到直接丢掉，不会用旧集的轨道表盖掉新选中集。
 - 详情页一次取全：`Core.mediaBundle` 一次拿媒体信息 + 播放源（核心
   `dv_hub_media_bundle`），飞牛共用 `/play/info` + `/stream`；轨道清单在核心
   缓存 30 分钟，重进详情只取续播点。
@@ -89,9 +97,11 @@
   `load()`。这样「续播 / 继续观看」不会停在播放前那一集，选中集 / 媒体信息
   也不会落回更旧的集（续播挑选会跳过 ≥99.5% 的集），与 Windows 的
   `RefreshAfterPlaybackAsync` 对齐。自检：`DVPLAYER_DETAIL_PLAY=<秒>` 会等详情
-  + 集列表就绪、点一次播放、到时关窗，日志应出现 `[Detail] play shot start` /
+  + 集列表就绪、点一次播放（和按钮点击同一目标：选中集优先，兜底续播集）、
+  到时关窗，日志应出现 `[Detail] play shot start` /
   `closing`、`[Detail] 播放关闭 跟随选中=… played=…`，随后一条
-  `[Detail] … resume=…` 是新值。
+  `[Detail] … resume=…` 是新值。配 `DVPLAYER_SELECT_EP=<集>` 可一并验
+  「播选中集 → 关窗 → 按钮 / 选中跟着刚播的那集」。
 - 切换详情时，旧的季 / 集 / 续播状态先清空再加载，避免嵌套详情或换条目的一瞬间
   `playTargetId` 指向上一部片的集。
 - 海报按显示尺寸取：`PosterStore.image(path:width:)` 把 2 倍显示宽度传给
@@ -266,7 +276,9 @@ core.playSource() ──► PlaySource(url, headers, position, duration, 轨道)
   也不被黑底挡住；单击黑底只把窗口选中，不切暂停。黑底上双击走**最大化 /
   还原**（`actions.zoom()`），和 Windows 一致；进假全屏会把三个圆点收掉，
   打开阶段不能这么干。
-- 详情页带续播（某一集进度 1%–99.5%）时：「播放」按钮写成 `播放 第 20 集 01:47`，
+- 详情页带续播（某一集进度 1%–99.5%）时：「播放」按钮写成 `播放 第 20 集 01:47`
+  ——初值选中 = 续播集，按钮显示的就是它和它自己的续播位置；单击换选后按钮
+  跟随选中集（见 2.2）。
   那一集的卡片用强调色描边、集号变色（进度条向里缩 4pt 并改成白色，免得和描边
   连成一条）——描边即「选中集」的高亮，初值落在续播集，单击选集会把它移走
   （见 2.2）；看完的集（≥99.5%）不画进度条，进页面后选集行自动滚到它（`resumeEpisode`
@@ -274,6 +286,15 @@ core.playSource() ──► PlaySource(url, headers, position, duration, 轨道)
   落在后面的分页时，集数变多（`onChange(of: episodes.count)`）再试一次，补到那页
   才定位。回归：`DVPLAYER_DETAIL=<剧集 id> DVPLAYER_SHOT=…`，日志有
   `[Detail] auto jump resume E20`，截图第一张集卡是描边的 E20、按钮带「第 20 集」。
+- 「重头看」按钮跟**选中集**：只在选中集有续播记录（≥ 5 秒，和「播放」pill
+  显示时间同口径）时才显示——没看过的集这个按钮点了等于「播放」，纯属噪音
+  （Windows 端对齐另批处理）。点击和 pill 同口径：播**选中集**
+  （`pillEpisode`）从 0 起播（Windows 的 `PlayAndWaitAsync(_playTargetId, 0)`，
+  `_playTargetId` 即选中集）；电影 / 单集没有集列表时退回原口径
+  （`playTargetId` ?: 条目 id）。tooltip 恒带「上次看到 xx:xx」。回归：
+  `DVPLAYER_DETAIL=<剧集 id> DVPLAYER_SELECT_EP=2 DVPLAYER_RESTART=2 DVPLAYER_SHOT=…`，
+  日志应出现 `[Detail] 重头看 target=<该集>` 且播放侧 `start=0`；选集无记录
+  时截图里「重头看」应消失。
 - 选集超过 30 集时标题下有 `1-30 / 31-60 …` 段按钮（复用 `FlowChips`，放不下自动
   换行、行间距 8 pt，不用横向滚动）：点一下先补页、再把横向选集行滚到那一段第 1 集。滚动用 `Components.swift` 的
   `RowJumpBridge` 直接设行内 `NSScrollView` 的横向偏移——SwiftUI 的 `scrollTo`
