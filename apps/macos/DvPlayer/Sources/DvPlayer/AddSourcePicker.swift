@@ -10,6 +10,8 @@ struct AddSourcePicker: View {
     let onCancel: () -> Void
 
     @State private var hovered: String?
+    /// 选中类型时卡片先翻走，再由父视图翻出表单。
+    @State private var flipping = false
 
     private let columns = Array(
         repeating: GridItem(.flexible(), spacing: 10, alignment: .top),
@@ -66,6 +68,8 @@ struct AddSourcePicker: View {
                     RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1)
                 )
                 .shadow(color: .black.opacity(0.55), radius: 26, x: 0, y: 10)
+                .rotation3DEffect(.degrees(flipping ? -90 : 0),
+                                  axis: (x: 0, y: 1, z: 0), perspective: 0.35)
             }
         }
         .transition(.opacity)
@@ -73,7 +77,11 @@ struct AddSourcePicker: View {
 
     private func tile(_ entry: SourceKindEntry) -> some View {
         Button {
-            onPick(entry.id)
+            guard !flipping else { return }
+            withAnimation(.easeIn(duration: 0.18)) { flipping = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                onPick(entry.id)
+            }
         } label: {
             VStack(spacing: 9) {
                 icon(entry)

@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using DvPlayer.Views;
 
@@ -116,11 +117,41 @@ public partial class AddSourceDialog : Window
         return button;
     }
 
-    private void OnKindClick(object sender, RoutedEventArgs e)
+    /// <summary>重入守卫：翻转动画进行中忽略第二次类型点击，
+    /// 防动画重启回跳、也防 SelectedKind 被后点覆盖。</summary>
+    private bool _kindClickInFlight;
+
+    private async void OnKindClick(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: string id })
+        if (_kindClickInFlight)
         {
-            SelectedKind = id;
+            return;
+        }
+        if (sender is not Button { Tag: string id })
+        {
+            return;
+        }
+
+        _kindClickInFlight = true;
+        SelectedKind = id;
+        // 选中后弹框先横向翻走，再由调用页把表单翻转进来。
+        if (Content is FrameworkElement root)
+        {
+            root.RenderTransformOrigin = new Point(0.5, 0.5);
+            var scale = new ScaleTransform(1, 1);
+            root.RenderTransform = scale;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty,
+                new DoubleAnimation(1, 0.02, TimeSpan.FromMilliseconds(150))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn },
+                });
+            await Task.Delay(160);
+        }
+        // 160ms 等待期间窗口可能已关闭（双击第二条路径、或 ESC / 取消按钮）：
+        // 对非 dialog 状态的窗口设 DialogResult 会抛 InvalidOperationException，
+        // async void 上无人接住即进程退出，这里用 IsVisible 挡住。
+        if (IsVisible)
+        {
             DialogResult = true;
         }
     }

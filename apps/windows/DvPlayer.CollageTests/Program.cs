@@ -343,21 +343,27 @@ var tests = new (string Name, Action Run)[]
     ("add source kinds keep three-end order and copy", () =>
     {
         Require(SourceKindCatalog.Entries.Select(entry => entry.Id)
-            .SequenceEqual(new[] { "local", "fnos", "emby", "jellyfin", "plex", "iptv" }));
+            .SequenceEqual(new[]
+            {
+                "local", "smb", "nfs", "webdav", "fnos", "emby", "jellyfin", "plex", "iptv",
+            }));
         Require(SourceKindCatalog.Entries.Select(entry => entry.Label)
-            .SequenceEqual(new[] { "本地文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV" }));
+            .SequenceEqual(new[]
+            {
+                "本地文件夹", "SMB", "NFS", "WebDAV", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV",
+            }));
     }),
     ("add source groups hide unimplemented kinds", () =>
     {
         Require(SourceKindCatalog.Groups().Select(group => SourceKindCatalog.GroupTitle(group.Group))
             .SequenceEqual(new[] { "网盘与 NAS", "媒体服务器", "直播" }));
         Require(SourceKindCatalog.Groups()[0].Entries.Select(entry => entry.Id)
-            .SequenceEqual(new[] { "local" }));
+            .SequenceEqual(new[] { "local", "smb", "nfs", "webdav" }));
         Require(SourceKindCatalog.Groups()[1].Entries.Select(entry => entry.Id)
             .SequenceEqual(new[] { "fnos", "emby", "jellyfin", "plex" }));
         Require(SourceKindCatalog.Groups()[2].Entries.Select(entry => entry.Id)
             .SequenceEqual(new[] { "iptv" }));
-        foreach (var kind in new[] { "115", "quark", "webdav", "smb", "nfs", "sftp" })
+        foreach (var kind in new[] { "115", "quark", "sftp" })
             Require(SourceKindCatalog.Entry(kind) is null);
     }),
     ("add source aliases fall back to fnos", () =>

@@ -183,7 +183,7 @@ class PhoneRepository(context: Context) {
 
     suspend fun connect() {
         val loaded = withContext(Dispatchers.IO) { store.load() }
-        configs = loaded.sortedBy { it.name }
+        configs = loaded
         if (loaded.isEmpty()) {
             ready = true
             return
@@ -302,7 +302,7 @@ class PhoneRepository(context: Context) {
             store.upsert(current.withActiveLine(active))
             changed = true
         }
-        if (changed) configs = store.load().sortedBy { it.name }
+        if (changed) configs = store.load()
     }
 
     /**
@@ -328,7 +328,7 @@ class PhoneRepository(context: Context) {
             store.upsert(current.copy(name = name))
             changed = true
         }
-        if (changed) configs = store.load().sortedBy { it.name }
+        if (changed) configs = store.load()
     }
 
     /**
@@ -382,7 +382,7 @@ class PhoneRepository(context: Context) {
         store.upsert(saved)
         if (coverOptions != null) libraryCollagePrefs.save(saved.id, coverOptions)
         invalidateLibraryCovers(saved.id)
-        configs = store.load().sortedBy { it.name }
+        configs = store.load()
     }
 
     /**
@@ -397,15 +397,28 @@ class PhoneRepository(context: Context) {
         if (line.trim() == config.base || line.trim() !in config.allLines) return false
         store.upsert(config.withActiveLine(line))
         invalidateLibraryCovers(id)
-        configs = store.load().sortedBy { it.name }
+        configs = store.load()
         return true
+    }
+
+    /** 拖动排序：把一条源挪到另一条的位置，顺序按当前列表写回。只在同组内调用。 */
+    fun moveSource(fromId: String, toId: String) {
+        if (fromId == toId) return
+        val list = configs.toMutableList()
+        val from = list.indexOfFirst { it.id == fromId }
+        val to = list.indexOfFirst { it.id == toId }
+        if (from < 0 || to < 0) return
+        val item = list.removeAt(from)
+        list.add(to, item)
+        store.save(list)
+        configs = list
     }
 
     fun removeSource(id: String) {
         store.remove(id)
         libraryCollagePrefs.remove(id)
         invalidateLibraryCovers(id)
-        configs = store.load().sortedBy { it.name }
+        configs = store.load()
         connections.remove(id)
         libraries = libraries.filterNot { it.sourceId == id }
         counts = counts.filterKeys { key -> libraries.any { it.id == key } }

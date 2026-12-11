@@ -210,6 +210,8 @@ fun AddSourceSheet(
     val context = androidx.compose.ui.platform.LocalContext.current
     // 0 = 完全收起，1 = 完全展开。拖动时直接改这个值，面板位置和蒙层透明度都跟着走。
     val progress = remember { Animatable(0f) }
+    // 从类型弹框翻过来：新增时表单以 90° 侧面进入，编辑直接正面出现。
+    val flip = remember { Animatable(if (presetKind != null && initial == null) 1f else 0f) }
     var sheetHeight by remember { mutableIntStateOf(0) }
     var closing by remember { mutableStateOf(false) }
 
@@ -362,6 +364,9 @@ fun AddSourceSheet(
             targetValue = 1f,
             animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMedium),
         )
+        if (flip.value > 0f) {
+            flip.animateTo(0f, tween(300, easing = FastOutLinearInEasing))
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -400,6 +405,8 @@ fun AddSourceSheet(
                     .onSizeChanged { sheetHeight = it.height }
                     .graphicsLayer {
                         translationY = (1f - progress.value) * size.height
+                        rotationY = flip.value * 90f
+                        cameraDistance = 16 * density
                     }
                     .clip(shape)
                     .drawBehind {

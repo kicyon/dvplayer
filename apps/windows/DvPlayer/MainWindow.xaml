@@ -271,6 +271,19 @@
                 <ListBox.ItemTemplate>
                   <DataTemplate>
                     <Grid Tag="{Binding Id}" Cursor="Hand">
+                      <Grid.ContextMenu>
+                        <ContextMenu>
+                          <MenuItem Header="上移" Click="OnSourceMoveUp"
+                                    Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                          <MenuItem Header="下移" Click="OnSourceMoveDown"
+                                    Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                          <Separator />
+                          <MenuItem Header="移到最前" Click="OnSourceMoveTop"
+                                    Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                          <MenuItem Header="移到最后" Click="OnSourceMoveBottom"
+                                    Tag="{Binding PlacementTarget.Tag, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
+                        </ContextMenu>
+                      </Grid.ContextMenu>
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />

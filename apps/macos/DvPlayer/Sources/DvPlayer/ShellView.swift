@@ -397,6 +397,35 @@ private struct RailView: View {
                         move: { id, target in state.moveSource(id, to: target) }
                     )
                 )
+                .contextMenu {
+                    let ids = state.settings.sources.map(\.id)
+                    let index = ids.firstIndex(of: connection.id)
+                    Button("上移") {
+                        if let index, index > 0 {
+                            state.moveSource(connection.id, to: ids[index - 1])
+                        }
+                    }
+                    .disabled(index == nil || index == 0)
+                    Button("下移") {
+                        if let index, index < ids.count - 1 {
+                            state.moveSource(connection.id, to: ids[index + 1])
+                        }
+                    }
+                    .disabled(index == nil || index == ids.count - 1)
+                    Divider()
+                    Button("移到最前") {
+                        if let first = ids.first, first != connection.id {
+                            state.moveSource(connection.id, to: first)
+                        }
+                    }
+                    .disabled(ids.first == connection.id)
+                    Button("移到最后") {
+                        if let last = ids.last, last != connection.id {
+                            state.moveSource(connection.id, to: last)
+                        }
+                    }
+                    .disabled(ids.last == connection.id)
+                }
             }
         }
     }
