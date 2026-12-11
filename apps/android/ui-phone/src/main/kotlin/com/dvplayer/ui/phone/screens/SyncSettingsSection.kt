@@ -27,10 +27,10 @@ import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.ui.phone.data.HomeLibraryEntry
 import com.dvplayer.ui.phone.data.HomeLibraryPrefs
-import com.dvplayer.ui.phone.data.LibraryCollageOptions
-import com.dvplayer.ui.phone.data.LibraryCollageStyle
-import com.dvplayer.ui.phone.data.PhoneRepository
-import com.dvplayer.ui.phone.data.PlaybackPrefs
+import com.dvplayer.data.LibraryCollageOptions
+import com.dvplayer.data.LibraryCollageStyle
+import com.dvplayer.data.DvRepository
+import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.ui.phone.data.SubtitleStylePrefs
 import com.dvplayer.ui.phone.data.SyncCatalog
 import com.dvplayer.ui.phone.data.SyncPrefs
@@ -65,7 +65,7 @@ private val syncJson = Json {
 /** 设置页「WebDAV 同步」：远端、口令、同步项清单。 */
 @Composable
 fun SyncSettingsSection(
-    repo: PhoneRepository,
+    repo: DvRepository,
     playback: PlaybackPrefs,
     subtitleStyle: SubtitleStylePrefs,
     danmaku: DanmakuPrefs,
@@ -316,7 +316,7 @@ fun SyncSettingsSection(
 
 private fun buildSections(
     context: android.content.Context,
-    repo: PhoneRepository,
+    repo: DvRepository,
     playback: PlaybackPrefs,
     subtitleStyle: SubtitleStylePrefs,
     danmaku: DanmakuPrefs,
@@ -416,7 +416,7 @@ private fun buildSections(
 
 private fun applySections(
     context: android.content.Context,
-    repo: PhoneRepository,
+    repo: DvRepository,
     playback: PlaybackPrefs,
     subtitleStyle: SubtitleStylePrefs,
     danmaku: DanmakuPrefs,
