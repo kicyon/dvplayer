@@ -112,7 +112,7 @@ struct LibrariesPage: View {
     @State private var loading = true
     @State private var browseTarget: BrowseTarget?
     // 首页要打开的详情存 AppState.homeDetailId（读写走 setDetail），
-    // 外壳的顶栏显隐 / 沉浸左缘靠它判定。
+    // 外壳的 topBarVisible 靠它判定。
     /// 详情关掉后 +1：让库网格重拉已加载页（进度 / 收藏会变），筛选和滚动不动。
     @State private var browseRefresh = 0
     /// 详情关掉后 +1（与 browseRefresh 同处）：重拉各库第一页、只替换首页行的
@@ -1151,7 +1151,7 @@ struct LibrariesPage: View {
     // MARK: - 动作
 
     /// 首页详情开 / 关的唯一出入口：写 AppState.homeDetailId（外壳的
-    /// topBarVisible / immersiveLeading 靠它判定），单一存储不会漂移。
+    /// topBarVisible 靠它判定），单一存储不会漂移。
     private func setDetail(_ id: String?) {
         state.homeDetailId = id
     }

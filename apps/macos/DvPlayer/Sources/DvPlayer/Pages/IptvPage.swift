@@ -76,7 +76,10 @@ struct IptvPage: View {
             }
             .padding(.leading, state.contentLeading)
             .padding(.trailing, Theme.pageMargin)
-            .padding(.top, Theme.topBarHeight + 18)
+            // 外壳已给非首页垫了 52px 顶栏带（ShellView），这里只垫行距，
+            // 对齐 RecordsPage；再垫一份 topBarHeight 就是双重计算
+            // （2d88956 的直播页 bug：标题低了 52px）。
+            .padding(.top, 18)
             .padding(.bottom, 48)
         }
         .task {

@@ -257,7 +257,7 @@ struct DailyPage: View {
     }
 
     /// 资料页开 / 关的唯一出入口：写 AppState.dailyDetailItem（外壳的
-    /// topBarVisible / immersiveLeading 靠它判定），单一存储不会漂移。
+    /// topBarVisible 靠它判定），单一存储不会漂移。
     private func setDetail(_ item: DailyItem?) {
         state.dailyDetailItem = item
     }

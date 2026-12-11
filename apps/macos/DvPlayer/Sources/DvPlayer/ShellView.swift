@@ -105,11 +105,12 @@ struct ShellView: View {
     /// 详情页自带全套浮层控制（返回 / 片名），不再压一条全局顶栏。
     /// 首页本地详情（`homeDetailId`）与每日推荐资料页（`dailyDetailItem`）
     /// 叠在页面内部，外壳不知情时顶栏该藏没藏：首页还会被源胶囊
-    /// （与返回钮同一条 leading）盖住返回钮。每日推荐藏顶栏后 52px
-    /// 让位随之消失，返回钮改由 `immersiveLeading` 躲 ☰ 胶囊。
+    /// （与返回钮同一条 leading）盖住返回钮。
+    /// 2026-12-11 Owner 定稿：胶囊不挪位（窗口圆点留在左上才是 macOS
+    /// 的样子），详情返回钮让到胶囊右边同一行（`contentLeadingTop`），
+    /// 正文 / 标题保持满幅 40。
     private var topBarVisible: Bool {
-        state.detailItemId == nil && state.homeDetailId == nil
-            && state.dailyDetailItem == nil
+        !state.detailOpen
     }
 
     @ViewBuilder
@@ -282,6 +283,7 @@ private struct RailView: View {
 
     /// 收起态左上角：一颗玻璃胶囊 = 三个窗口按钮 + ☰。收起不是留一条
     /// 突兀的细边，而是收成一簇完整的按钮；点 ☰ = 常驻展开。
+    /// 胶囊不挪位：详情打开时返回钮让到它右边同一行（见 DetailPage）。
     private var pill: some View {
         HStack(spacing: 10) {
             WindowControls()
@@ -328,7 +330,8 @@ private struct RailView: View {
         }
         .clipShape(Capsule())
         .padding(.leading, 14)
-        // 中心 y = 8 + 36/2 = 26 = 顶栏 52 的中线，和源胶囊 / 搜索框同线。
+        // 中心 y = 8 + 36/2 = 26 = 顶栏 52 的中线，和源胶囊 / 搜索框同线；
+        // 详情返回钮也让到胶囊右边同一行、压这条中线（top=9）。
         .padding(.top, 8)
         // 展开后胶囊的活干完了：别让一颗隐形的按钮挡在面板头部前面。
         .allowsHitTesting(!open)

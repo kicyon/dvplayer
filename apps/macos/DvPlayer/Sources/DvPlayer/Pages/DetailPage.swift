@@ -316,8 +316,12 @@ struct DetailPage: View {
                     .background(Color.black.opacity(0.4), in: Circle())
             }
             .buttonStyle(.plain)
-            .padding(.leading, state.immersiveLeading)
-            .padding(.top, 20)
+            // 2026-12-11 Owner 定稿：胶囊留在左上不挪位，返回钮让到它
+            // 右边同一行（收起 144 / 展开 264），和顶栏控件同一套让位口径。
+            .padding(.leading, state.contentLeadingTop)
+            // top 9 = 胶囊中线 26 − 按钮半径 17：与胶囊同一条中线
+            //（旧 top 20 中心 37，差 11px）。
+            .padding(.top, 9)
         }
         .task(id: itemId) { await load() }
         // 续播集可能在后面的分页里：集数变多就再试一次定位。
