@@ -1206,15 +1206,19 @@ impl GroupKey {
     }
 
     fn matches(&self, other: &Self) -> bool {
+        // 同源同条目 id 就是同一条目。搜索把多集归并到同一个父级后，
+        // 各集自带的年份等字段可能不同，不能因此拆成多个组，否则结果里会出现重复 id。
+        if !self.id.is_empty() && self.id == other.id {
+            return true;
+        }
         if self.kind != other.kind { return false; }
         compatible(self.year, other.year)
             && compatible(self.episodes, other.episodes)
             && compatible(self.tmdb, other.tmdb)
             && compatible(self.imdb.as_deref(), other.imdb.as_deref())
-            && ((!self.id.is_empty() && self.id == other.id)
-                || (matches!(self.kind, MediaKind::Movie | MediaKind::Series)
-                    && ((self.tmdb.is_some() && self.tmdb == other.tmdb)
-                        || (self.imdb.is_some() && self.imdb == other.imdb))))
+            && matches!(self.kind, MediaKind::Movie | MediaKind::Series)
+            && ((self.tmdb.is_some() && self.tmdb == other.tmdb)
+                || (self.imdb.is_some() && self.imdb == other.imdb))
     }
 
     fn absorb(&mut self, other: &Self) -> bool {
@@ -2311,6 +2315,37 @@ mod tests {
         assert_eq!(result.items[0].id, "a:show-1");
         assert_eq!(result.items[0].kind, crate::models::MediaKind::Series);
         assert_eq!(result.items[0].sources.len(), 2);
+    }
+
+    #[test]
+    fn search_merges_promoted_episodes_with_conflicting_years() {
+        let mut first = hit(
+            "a",
+            "e1",
+            "第 1 集",
+            crate::models::MediaKind::Episode,
+            Some(2019),
+            0.0,
+        );
+        first.parent_id = Some("season-4".into());
+        first.parent_title = Some("某部剧".into());
+
+        let mut second = hit(
+            "a",
+            "e2",
+            "第 2 集",
+            crate::models::MediaKind::Episode,
+            Some(2020),
+            0.0,
+        );
+        second.parent_id = Some("season-4".into());
+        second.parent_title = Some("某部剧".into());
+
+        let hub = hub_with(vec![first, second], vec![]);
+        let result = hub.search("某部剧").unwrap();
+
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].id, "a:season-4");
     }
 
     #[test]
