@@ -1332,15 +1332,22 @@ impl EmbySource {
     }
 
     fn auth_headers(&self) -> Vec<HttpHeader> {
-        self.token
-            .as_ref()
-            .map(|t| {
-                vec![HttpHeader {
-                    name: "X-Emby-Token".into(),
-                    value: t.clone(),
-                }]
-            })
-            .unwrap_or_default()
+        let mut headers = Vec::new();
+        if let Some(token) = &self.token {
+            headers.push(HttpHeader {
+                name: "X-Emby-Token".into(),
+                value: token.clone(),
+            });
+        }
+        // 部分 302 反代会拒绝缺少用户标识的播放请求；
+        // 官方 Emby 忽略这个头，带上可兼容两条线路。
+        if let Some(user_id) = &self.user_id {
+            headers.push(HttpHeader {
+                name: "X-Emby-User-Id".into(),
+                value: user_id.clone(),
+            });
+        }
+        headers
     }
 
     /// 客户端标识头。Emby 客户端用 `X-Emby-Authorization`、Jellyfin 用
@@ -2185,6 +2192,22 @@ mod tests {
         assert!(image.url.contains("/Items/abc/Images/Backdrop/0"));
         assert!(image.url.contains("maxWidth=1600"));
         assert!(source().image_source("abc").is_err());
+    }
+
+    #[test]
+    fn auth_headers_include_token_and_user_id() {
+        let mut emby = source();
+        emby.token = Some("test-key".into());
+        emby.user_id = Some("user-1".into());
+
+        let headers = emby.auth_headers();
+
+        assert!(headers
+            .iter()
+            .any(|h| h.name == "X-Emby-Token" && h.value == "test-key"));
+        assert!(headers
+            .iter()
+            .any(|h| h.name == "X-Emby-User-Id" && h.value == "user-1"));
     }
 
     fn param<'a>(query: &'a [(&'static str, String)], name: &str) -> Option<&'a str> {
