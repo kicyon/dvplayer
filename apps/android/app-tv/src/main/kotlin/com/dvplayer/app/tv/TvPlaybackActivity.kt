@@ -58,6 +58,7 @@ import com.dvplayer.ui.tv.LocalDvRepo
 import com.dvplayer.ui.tv.TvEpisode
 import com.dvplayer.ui.tv.TvPlaybackLoadingScreen
 import com.dvplayer.ui.tv.TvPlaybackScreen
+import com.dvplayer.ui.tv.TvPlaybackSettings
 import com.dvplayer.ui.tv.TvPlaybackState
 import com.dvplayer.ui.tv.TvPlaybackUi
 import com.dvplayer.ui.tv.TvSeason
@@ -73,13 +74,21 @@ import com.dvplayer.data.runCatchingNoCancellation
  * 进入方式：`--es item <sourceId:itemId>`（和手机侧同一个约定）；IPTV 直播
  * 走 `--es live_url <url> live_title <名> live_headers <json> live_proxy <代理>`
  * 直链分支（同手机 extras 约定，不经媒体库）。
- * 键位（Android 官方 peek 口径，docs/UI-DESIGN §5）：OK 播放/暂停 / 错误重试；
- * ↑↓ / MENU 唤出控件预览 / 控制栏（不暂停视频；抽屉 / 轨道面板开着时 ↑ 收起
- * 并把焦点送回控制条，焦点在控制条里时 ↑ 退出控制条）；←→ seek ±10s、长按
- * 阶梯加速 10s→30s→60s（直播直链禁用，无时长语义）；物理媒体键始终有效：
- * 播放/暂停、快进/快退 ±10s（直播禁用）、停止（= 退出播放）、下一集/上一集
- * （无选集忽略不报错）；控制条选集 / 音轨 / 字幕 / 信息胶囊 OK 开对应面板
- * （抽屉内 OK 换集，多季时焦点先落季胶囊、↓ 再进剧集行）；BACK 停播退出。
+ * 键位（新键位口径，docs/UI-DESIGN §5、docs/M2-ANDROID §10）：
+ * - 进入播放页控制层隐藏；按上或任意其它键都不唤出（只刷新淡出计时）；
+ * - ↓ 唤出控制条并聚焦第一颗胶囊「播放」；再按 ↓ 进入控制条面板（默认选中
+ *   第一个标签页：有选集时「选集」，否则「原画」），面板标签行 = 选集 / 原画 /
+ *   字幕 / 音轨 / 倍速 / 设置；
+ * - 控制条内 ←→ 移焦、OK 激活胶囊；↑ 不隐藏控制条；BACK 隐藏控制条；
+ * - 面板内标签行 ←→ 切标签、↓ / OK 进内容第一项，内容区 ←→ 选值、OK 确认；
+ *   内容区 / 标签行按 ↑ 收起面板回控制条（选集抽屉内 ↑ 收起回标签行）；
+ *   BACK 隐藏控制条；
+ * - 非控制态：OK 播放/暂停（错误时重试）、←→ seek ±10s（长按阶梯加速
+ *   10s→30s→60s，直播直链禁用），控制条可见但未聚焦时 ←→ 仍 seek；
+ * - 物理媒体键始终有效：播放/暂停、快进/快退 ±10s（直播禁用）、停止（= 退出
+ *   播放）、下一集/上一集（无选集忽略不报错）；
+ * - 控制条可见且无操作 4.5s 淡出；focus 在控制条 / 面板 / 抽屉时不自淡出；
+ * - BACK（控制层隐藏时）停播退出。
  *
  * TV 不做 PiP / 投屏 / 弹幕，会话是 [TvPlaybackSession] 精简版。
  */
@@ -110,6 +119,11 @@ class TvPlaybackActivity : ComponentActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                // 控制层可见时 BACK 只隐藏控制条（面板一起收），再按 BACK 才退出播放页。
+                if (ui.controlsVisible) {
+                    ui.closeControls()
+                    return
+                }
                 sessionRef?.close()
                 finish()
             }
@@ -162,6 +176,18 @@ class TvPlaybackActivity : ComponentActivity() {
                     onTogglePause = { sessionRef?.togglePause() },
                     onCycleAudio = { sessionRef?.cycleAudio() },
                     onToggleSubtitle = { sessionRef?.toggleSubtitle() },
+                    onSetSpeed = { speed -> sessionRef?.setSpeed(speed) },
+                    onSetAspect = { mode -> sessionRef?.setAspectMode(mode) },
+                    onToggleHdrPassthrough = { enabled ->
+                        PlaybackPrefs(this).chooseHdrPassthrough(enabled)
+                    },
+                    onToggleAudioPassthrough = { enabled ->
+                        PlaybackPrefs(this).chooseAudioPassthrough(enabled)
+                    },
+                    onToggleAutoNext = { enabled ->
+                        PlaybackPrefs(this).chooseAutoNext(enabled)
+                    },
+                    onToggleDecodeMode = { software -> sessionRef?.setSoftwareDecode(software) },
                 )
             }
         }
@@ -325,6 +351,12 @@ private fun TvPlaybackRoute(
     onCycleAudio: () -> Unit,
     onToggleSubtitle: () -> Unit,
     live: LiveIntent? = null,
+    onSetSpeed: (Float) -> Unit = {},
+    onSetAspect: (String) -> Unit = {},
+    onToggleHdrPassthrough: (Boolean) -> Unit = {},
+    onToggleAudioPassthrough: (Boolean) -> Unit = {},
+    onToggleAutoNext: (Boolean) -> Unit = {},
+    onToggleDecodeMode: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     if (live != null) {
@@ -341,6 +373,12 @@ private fun TvPlaybackRoute(
             onTogglePause = onTogglePause,
             onCycleAudio = onCycleAudio,
             onToggleSubtitle = onToggleSubtitle,
+            onSetSpeed = onSetSpeed,
+            onSetAspect = onSetAspect,
+            onToggleHdrPassthrough = onToggleHdrPassthrough,
+            onToggleAudioPassthrough = onToggleAudioPassthrough,
+            onToggleAutoNext = onToggleAutoNext,
+            onToggleDecodeMode = onToggleDecodeMode,
         )
         return
     }
@@ -425,19 +463,24 @@ private fun TvPlaybackRoute(
                 onPlayEpisode = { id ->
                     // 重选当前集也收抽屉，别留在原地；换集时先立即关掉旧会话
                     // （Crossfade 退场还有 240ms，不能让它继续出声），再清回 null
-                    // 重新 load（见 produceState 处）。
-                    ui.drawerOpen = false
+                    // 重新 load（见 produceState 处）。面板 / 抽屉一起收，控制条保留。
+                    ui.closePanel()
+                    ui.barFocused = false
+                    ui.focusBarRequested = false
+                    ui.infoOpen = false
                     if (id != currentItemId) {
                         onCloseSession()
-                        ui.barFocused = false
-                        ui.focusBarRequested = false
-                        ui.trackPanel = null
-                        ui.infoOpen = false
                         currentItemId = id
                     }
                 },
                 softRetry = softRetry,
                 onStallFallback = { softRetry++ },
+                onSetSpeed = onSetSpeed,
+                onSetAspect = onSetAspect,
+                onToggleHdrPassthrough = onToggleHdrPassthrough,
+                onToggleAudioPassthrough = onToggleAudioPassthrough,
+                onToggleAutoNext = onToggleAutoNext,
+                onToggleDecodeMode = onToggleDecodeMode,
             )
         }
     }
@@ -459,6 +502,12 @@ private fun ReadyPlayback(
     onPlayEpisode: (String) -> Unit,
     softRetry: Int,
     onStallFallback: () -> Unit,
+    onSetSpeed: (Float) -> Unit = {},
+    onSetAspect: (String) -> Unit = {},
+    onToggleHdrPassthrough: (Boolean) -> Unit = {},
+    onToggleAudioPassthrough: (Boolean) -> Unit = {},
+    onToggleAutoNext: (Boolean) -> Unit = {},
+    onToggleDecodeMode: (Boolean) -> Unit = {},
 ) {
     // Media3 失败回退 mpv 的计数：起播 / 解码出错时递增，会话按 mpv 重建一次
     // （手机侧 PlaybackController.recovery 同口径，只 Media3 → mpv，不循环）。
@@ -662,10 +711,23 @@ private fun ReadyPlayback(
                     TvTrackPanelKind.SUBTITLE ->
                         session.selectTrack(TrackKind.SUB, id ?: "no")
                 }
-                // 选完关面板，焦点回控制条。
-                ui.trackPanel = null
-                ui.barFocused = false
-                ui.focusBarRequested = true
+            },
+            onSetSpeed = { speed ->
+                ui.speed = speed
+                onSetSpeed(speed)
+            },
+            onSetAspect = { mode ->
+                ui.aspectMode = mode
+                onSetAspect(mode)
+            },
+            aspectMode = ui.aspectMode,
+            settings = playbackSettings(ui, spec),
+            onToggleHdrPassthrough = onToggleHdrPassthrough,
+            onToggleAudioPassthrough = onToggleAudioPassthrough,
+            onToggleAutoNext = onToggleAutoNext,
+            onToggleDecodeMode = { software ->
+                ui.softwareDecode = software
+                onToggleDecodeMode(software)
             },
             video = {
                 // AndroidView 的 factory 只跑一次：换集后 session 变了要连 View 一起换。
@@ -697,6 +759,12 @@ private fun DirectPlayback(
     onTogglePause: () -> Unit,
     onCycleAudio: () -> Unit,
     onToggleSubtitle: () -> Unit,
+    onSetSpeed: (Float) -> Unit = {},
+    onSetAspect: (String) -> Unit = {},
+    onToggleHdrPassthrough: (Boolean) -> Unit = {},
+    onToggleAudioPassthrough: (Boolean) -> Unit = {},
+    onToggleAutoNext: (Boolean) -> Unit = {},
+    onToggleDecodeMode: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     // 会话构造仍要一个仓库实例（直播路径不碰它）：与主界面共用 holder。
@@ -813,9 +881,24 @@ private fun DirectPlayback(
                 TvTrackPanelKind.SUBTITLE ->
                     session.selectTrack(TrackKind.SUB, id ?: "no")
             }
-            ui.trackPanel = null
-            ui.barFocused = false
-            ui.focusBarRequested = true
+        },
+        onSetSpeed = { speed ->
+            ui.speed = speed
+            onSetSpeed(speed)
+        },
+        onSetAspect = { mode ->
+            ui.aspectMode = mode
+            onSetAspect(mode)
+        },
+        aspectMode = ui.aspectMode,
+        // 直播直链走 mpv：解码方式可热切。
+        settings = playbackSettings(ui, null),
+        onToggleHdrPassthrough = onToggleHdrPassthrough,
+        onToggleAudioPassthrough = onToggleAudioPassthrough,
+        onToggleAutoNext = onToggleAutoNext,
+        onToggleDecodeMode = { software ->
+            ui.softwareDecode = software
+            onToggleDecodeMode(software)
         },
         video = {
             key(session) {
@@ -830,6 +913,21 @@ private fun DirectPlayback(
 internal fun fpsLabel(fps: Double): String =
     if (fps % 1.0 == 0.0) "${fps.toLong()}fps"
     else "%.3f".format(fps).trimEnd('0').trimEnd('.') + "fps"
+
+/** 设置面板的开关键值（从 PlaybackPrefs 读当前值；解码方式看内核能力）。 */
+@Composable
+private fun playbackSettings(ui: TvPlaybackUi, spec: TvSpec?): TvPlaybackSettings {
+    val context = LocalContext.current
+    val prefs = remember(context) { PlaybackPrefs(context.applicationContext) }
+    return TvPlaybackSettings(
+        hdrPassthrough = prefs.hdrPassthrough,
+        audioPassthrough = prefs.audioPassthrough,
+        autoNext = prefs.autoNext,
+        hardwareDecode = !ui.softwareDecode,
+        // 解码方式热切只有 mpv 支持（Media3 走平台解码器）；拿不到 spec 时按 mpv 默认放行。
+        decodeSwitchable = spec?.kernel == null || spec.kernel == "mpv",
+    )
+}
 
 /** 起播加载：直链 / 引擎路由 / 续播点，和手机侧同一套约定但只留 TV 要用的。 */
 private suspend fun load(repo: DvRepository, context: Context, itemId: String): Load {

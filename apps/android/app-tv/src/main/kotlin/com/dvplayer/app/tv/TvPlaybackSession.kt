@@ -357,6 +357,38 @@ class TvPlaybackSession(
     fun selectTrack(kind: TrackKind, id: String) =
         postCommand { engine.selectTrack(kind, id) }
 
+    /** 倍速（1f / 1.25f / 1.5f / 2f / 0.5f）；走命令队列，不阻塞主线程。 */
+    fun setSpeed(speed: Float) = postCommand { engine.setSpeed(speed) }
+
+    /**
+     * 画面比例（空串 = 适应；"16:9" / "4:3" / "fill" = 拉伸填满）。
+     * 走 [PlayerEngine.setAspect]：keepAspect 由比例模式决定。
+     */
+    fun setAspectMode(mode: String) = postCommand {
+        when (mode) {
+            "" -> engine.setAspect(keepAspect = true, panscan = 0f, aspectOverride = "")
+            "fill" -> engine.setAspect(keepAspect = false, panscan = 1f, aspectOverride = "")
+            else -> engine.setAspect(keepAspect = true, panscan = 0f, aspectOverride = mode)
+        }
+    }
+
+    /**
+     * 设置面板切解码方式：软解用 mpv 的 forceSoftDecode（起播前切 hwdec=no），
+     * 硬件解码则重新 load 让内核按默认硬解起播。Media3 不支持热切，忽略。
+     */
+    fun setSoftwareDecode(software: Boolean) = postCommand {
+        val mpv = engine as? MpvPlayer ?: return@postCommand
+        val resumeMs = lastPositionMs
+        mpv.forceSoftDecode = software
+        // 重开时沿用 retry 的续播口径：把上次位置记成 pendingSeekMs，等首帧事件后由
+        // onEvent 的 pendingSeek 路径定位（直接在这里 seekTo 会被 load 的异步起播冲掉）。
+        pendingSeekMs = resumeMs
+        // 复位进度上报节流：重开从 0 起播，避免被上一次的节流窗口吞掉新位置。
+        lastReportedMs = -1L
+        engine.load(source.url)
+        engine.play()
+    }
+
     /** 字幕开 / 关：有选中的就关（`no`），没选中的就开第一条。 */
     fun toggleSubtitle(): Boolean {
         val subs = _state.value.subtitles

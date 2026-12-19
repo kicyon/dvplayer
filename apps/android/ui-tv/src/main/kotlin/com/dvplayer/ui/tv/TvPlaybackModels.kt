@@ -6,34 +6,57 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.focus.FocusRequester
 
-/** 播放页的跨组件 UI 状态：Activity 的键位分发和 Compose 共用。 */
+/**
+ * 播放页的跨组件 UI 状态：Activity 的键位分发和 Compose 共用。
+ *
+ * 控制层交互（飞牛播放器口径，2026-12 改）：
+ * - [controlsVisible] 控制层外壳（标题 + 底部控制条）。初始隐藏；按上不唤出、任意键
+ *   也不唤出；只有 ↓ / MENU 能唤出。焦点在控制条 / 面板 / 抽屉里及起播加载期间不淡出，
+ *   否则 4.5s 无操作自动淡出；BACK 隐藏。
+ * - 控制条 [barFocused]：←→ 在胶囊间移焦，OK 激活（后退 / 播放 / 前进直接执行；选集 /
+ *   原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息打开对应面板）。↑ 不隐藏控制条。
+ * - 控制面板 [panelOpen]：标签行「选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置」+ 内容区；
+ *   控制条聚焦时再按 ↓ 进入面板，默认选中第一个标签页的内容第一项（[panelFocusTick]
+ *   触发屏幕层 requestFocus）；面板内容 ↑ 回标签行，标签行 ↑ 回控制条；BACK 隐藏控制条。
+ * - [drawerOpen] 选集抽屉（选集标签 / 选集胶囊打开：底部剧集横滑卡 + 季胶囊）。
+ * - [infoOpen] 播放信息（「信息」胶囊，随控制条淡出）。
+ */
 class TvPlaybackUi {
-    /** 每次有按键自增，控制层重新出现并 4.5s 后淡出。 */
+    /** 每次有按键自增：控制层已可见时重置 4.5s 自动隐藏计时（不再唤出）。 */
     var controlsTick by mutableIntStateOf(0)
 
-    /** 控制层当前是否可见（屏幕负责自动隐藏）。 */
-    var controlsVisible by mutableStateOf(true)
+    /** 控制层当前是否可见（屏幕负责自动隐藏）。初始隐藏：按上 / 任意键都不唤出。 */
+    var controlsVisible by mutableStateOf(false)
 
-    /** 焦点在控制条里：OK / ←→ 交给焦点系统，不再当播放键 / seek。 */
+    /** 焦点在控制条（胶囊行）里：OK / ←→ 交给焦点系统，不再当播放键 / seek。 */
     var barFocused by mutableStateOf(false)
 
-    /** Activity 请求把焦点送进控制条（屏幕收到后真正 requestFocus）。 */
+    /** Activity 请求把焦点送进控制条第一颗胶囊（屏幕收到后真正 requestFocus）。 */
     var focusBarRequested by mutableStateOf(false)
 
     /** ←→ seek 的浮动提示，如「快进 10s」。 */
     var seekHint by mutableStateOf<String?>(null)
 
-    /** MENU 信息层。 */
+    /** 控制面板（标签行 + 内容区）是否展开。 */
+    var panelOpen by mutableStateOf(false)
+
+    /** 面板当前标签页（[panelOpen] 为真时有效）。默认第一个标签页「原画」。 */
+    var activeTab by mutableStateOf(TvPlaybackTab.ORIGINAL)
+
+    /** 焦点在面板内容里（标签行下方的选项区）：↑ 回标签行由 Activity 键路由处理。 */
+    var panelFocused by mutableStateOf(false)
+
+    /** 每次请求把焦点落进面板内容第一项时自增（同一标签重开也重新拉焦点）。 */
+    var panelFocusTick by mutableIntStateOf(0)
+
+    /** MENU 信息层（并入控制层胶囊：随控制层淡出）。 */
     var infoOpen by mutableStateOf(false)
 
-    /** 选集抽屉。 */
+    /** 选集抽屉：标签行「选集」标签激活时就是它（底部横滑剧集卡），或控制条「选集」。 */
     var drawerOpen by mutableStateOf(false)
 
     /** 当前条目有没有选集（季或集）：没有就不让抽屉开，别弹一个空壳。 */
     var episodesAvailable by mutableStateOf(false)
-
-    /** 轨道 / 字幕面板：控制条音轨 / 字幕胶囊 OK 打开，null 关着。 */
-    var trackPanel by mutableStateOf<TvTrackPanelKind?>(null)
 
     /**
      * 物理下一集 / 上一集键入口：±1 换邻集。播放层组合时注册（回调里读最新
@@ -53,13 +76,73 @@ class TvPlaybackUi {
      */
     var retryLoad: (() -> Unit)? by mutableStateOf(null)
 
+    /** 当前会话倍速（1f = 正常）；倍速面板写入，控制条显示当前值。 */
+    var speed by mutableStateOf(1f)
+
+    /** 当前画面比例（空串 = 适应）；「原画」标签页写入。 */
+    var aspectMode by mutableStateOf("")
+
+    /** 当前解码方式：true = 软解（设置面板切换「解码方式」）。 */
+    var softwareDecode by mutableStateOf(false)
+
+
+    /** 控制条第一颗胶囊「播放」的焦点请求器。 */
     val barFocusRequester = FocusRequester()
+
+    /** 标签行里某个标签的请求器；面板内容第一项也会挂它，面板打开时落焦点。 */
+    val tabRequesters: Map<TvPlaybackTab, FocusRequester> =
+        TvPlaybackTab.entries.associateWith { FocusRequester() }
+
+    /** 展开面板的标签页（选集 = 抽屉；其它 = 标签行 + 内容区），并同步清掉信息层。 */
+    fun openPanel(tab: TvPlaybackTab) {
+        activeTab = tab
+        panelOpen = true
+        panelFocused = false
+        panelFocusTick++
+        infoOpen = false
+        drawerOpen = tab == TvPlaybackTab.EPISODES
+    }
+
+    /** 收起面板（↑ 回控制条 / 标签行）。 */
+    fun closePanel() {
+        panelOpen = false
+        panelFocused = false
+        drawerOpen = false
+    }
+
+    /** 请求屏幕把面板焦点重新拉回当前标签内容第一项（切标签 / 进面板）。 */
+    fun requestPanelFocus() {
+        panelFocusTick++
+    }
+
+    /** 关闭控制层时顺带清掉焦点 / 面板 / 信息层（BACK 隐藏控制条）。 */
+    fun closeControls() {
+        controlsVisible = false
+        barFocused = false
+        panelFocused = false
+        panelOpen = false
+        drawerOpen = false
+        infoOpen = false
+        focusBarRequested = false
+    }
+}
+
+/** 控制面板标签页（顶部横向标签行：选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置）。 */
+enum class TvPlaybackTab(val label: String) {
+    /** 选集（有剧集才出现；底部剧集横滑抽屉）。 */
+    EPISODES("选集"),
+    /** 原画：画面比例 / 画质。 */
+    ORIGINAL("原画"),
+    SUBTITLE("字幕"),
+    AUDIO("音轨"),
+    SPEED("倍速"),
+    SETTINGS("设置"),
 }
 
 /** 界面用的一条轨道（app-tv 的会话翻好递过来）。 */
 data class TvTrack(val id: String, val title: String, val selected: Boolean)
 
-/** 轨道 / 字幕面板的种类。 */
+/** 轨道 / 字幕面板的种类（选轨回调的 kind 参数；与 [TvPlaybackTab] 对应）。 */
 enum class TvTrackPanelKind { AUDIO, SUBTITLE }
 
 /** 播放页实际输出规格：底部 chips 和信息层同源。 */
@@ -79,6 +162,24 @@ data class TvSpec(
     val audioOutput: String? = null,
 )
 
+/** 设置面板的开关键当前值（由 app-tv 从 PlaybackPrefs 递过来）。 */
+data class TvPlaybackSettings(
+    /** HDR 直出（总开关）；关掉后一律 SDR。 */
+    val hdrPassthrough: Boolean = true,
+    /** 音频直通（AC3 / EAC3 / DTS / DTS-HD / TrueHD）。 */
+    val audioPassthrough: Boolean = true,
+    /** 播完自动下一集（有选集才生效）。 */
+    val autoNext: Boolean = false,
+    /** 当前解码方式：true = 硬解优先（默认），false = 软解。 */
+    val hardwareDecode: Boolean = true,
+    /** 是否允许切换解码方式（拿不到内核能力时禁用）。 */
+    val decodeSwitchable: Boolean = true,
+) {
+    companion object {
+        val Default = TvPlaybackSettings()
+    }
+}
+
 /** 选集抽屉里的一集：剧照 + 集号标签 + 集名（服务端刮削才有）+ 是否当前集。 */
 data class TvEpisode(
     val id: String,
@@ -87,7 +188,7 @@ data class TvEpisode(
     val image: String?,
     val current: Boolean,
     /**
-     * 已看进度 0..1（核心 records()，与手机端选集面板、观看页同源）。
+     * 已看进度 0..1（核心 records()，和手机端选集面板、观看页同源）。
      * 0 = 没看过 / 记录没取到；卡上不画进度。
      */
     val progress: Float = 0f,

@@ -2,6 +2,7 @@ package com.dvplayer.app.tv
 
 import android.view.KeyEvent
 import com.dvplayer.ui.tv.TvEpisode
+import com.dvplayer.ui.tv.TvPlaybackTab
 import com.dvplayer.ui.tv.TvPlaybackUi
 
 /**
@@ -29,16 +30,22 @@ interface TvPlaybackControls {
  * 播放页物理键路由的纯函数（自 [TvPlaybackActivity.handleTvKey] 提出，
  * 判定顺序保持一致）。返回 true = 该键被消费、不进默认分发链；false =
  * 放行进默认链（View 树 / Compose 焦点系统 / OnBackPressedDispatcher）。
- * 抽屉关着时全部吃掉，开着时放给焦点系统。
  *
- * 键位语义（Android 官方 peek 口径）：
- * - OK：播放 / 暂停（有错重试）；任何键都会唤出控制层（controlsTick）；
- * - ↑↓ / MENU：唤出控件预览 / 控制栏（不暂停视频）；抽屉 / 轨道面板开着时
- *   ↑ 收起并把焦点送回控制条，焦点在控制条里时 ↑ 退出控制条；
- * - ←→：seek ±10s，长按阶梯加速（[seekStepMs]）；直播直链禁用；
- * - 物理媒体键始终有效（不让位 UI 状态）：播放 / 暂停、快进 / 快退（±10s，
- *   直播禁用）、停止（= 退出播放）、下一集 / 上一集（无选集忽略不报错）；
- * - BACK 不在这里消费（默认链的 OnBackPressedDispatcher 统一处理）。
+ * 键位语义（飞牛播放器口径，2026-12 改）：
+ * - 初始控制层隐藏；按上不唤出、任意键也不唤出（controlsVisible 只由 ↓ / MENU 置真）；
+ * - ↓：控制层没开时唤出控制条并把焦点送进第一颗胶囊（barFocused）；焦点在控制条里
+ *   时再按 ↓ 进入控制面板（panelOpen，默认选中第一个标签页的内容第一项）；
+ * - MENU：同 ↓（唤出控制条并进面板；面板已开时等同 ↓）；
+ * - OK：控制条 / 面板 / 抽屉里交给焦点系统（激活胶囊 / 选值）；非控制态播放 / 暂停
+ *   （有错重试）；媒体库加载失败时触发重新 load；
+ * - ↑：不唤出控制条、不隐藏控制条。面板内容 → 标签行 → 控制条。焦点在控制条
+ *   胶囊行里时无操作（控制条继续显示）；非控制态消费但不做任何事；
+ * - BACK：不在这里消费（放行进默认链的 OnBackPressedDispatcher）；Activity 在
+ *   控制条可见时先隐藏控制条，否则退出播放页；
+ * - ←→：控制层焦点里交给焦点系统；非控制态 seek ±10s，长按阶梯加速（[seekStepMs]）；
+ *   直播直链禁用；
+ * - 物理媒体键始终有效（不让位 UI 状态）：播放 / 暂停、快进 / 快退（±10s，直播禁用）、
+ *   停止（= 退出播放）、下一集 / 上一集（无选集忽略不报错）。
  *
  * [action] / [keyCode] 取 [KeyEvent] 的 ACTION_DOWN / KEYCODE_* 值；
  * [ui] 是键位分发和 Compose 共用的 UI 状态（[TvPlaybackUi]）。
@@ -58,22 +65,27 @@ internal fun routeTvKey(
     seekAllowed: Boolean = true,
 ): Boolean {
     if (action != KeyEvent.ACTION_DOWN) return false
+    // 任何按键只重置已可见控制层的 4.5s 淡出计时，不再唤出控制层。
     ui.controlsTick++
     when (keyCode) {
         KeyEvent.KEYCODE_MENU -> {
-            // MENU 职责并入控制栏：唤出控制栏（同 ↑↓），信息面板经条内
-            // 「信息」胶囊进出（随控制层淡出），不再单独开合信息层。
-            // controlsVisible 同步置真：focusBarRequested 的消费（requestFocus）
-            // 与 controlsTick 的淡出计时同轮跑，若等 LaunchedEffect 异步翻旗，
-            // 胶囊还没组合、requestFocus 必落空（淡出后第一步 ↑ 进不了条）。
-            ui.controlsVisible = true
+            // MENU = 唤出控制条（同 ↓）并进面板；控制层已开且焦点在控制条时也进面板。
+            if (!ui.controlsVisible) {
+                ui.controlsVisible = true
+                ui.focusBarRequested = true
+                return true
+            }
+            if (ui.panelOpen || ui.drawerOpen || ui.barFocused) {
+                enterPanel(ui)
+                return true
+            }
             ui.focusBarRequested = true
             return true
         }
 
         KeyEvent.KEYCODE_DPAD_CENTER -> {
-            // 焦点在控制条 / 面板里时 OK 是「激活胶囊 / 选轨」，交给 Compose 焦点系统。
-            if (ui.drawerOpen || ui.trackPanel != null || ui.barFocused) {
+            // 控制层 / 面板 / 抽屉开着时 OK 交给焦点系统（激活胶囊 / 选值 / 换集）。
+            if (ui.drawerOpen || ui.panelOpen || ui.barFocused) {
                 return false
             }
             if (controls == null) {
@@ -88,49 +100,51 @@ internal fun routeTvKey(
         }
 
         KeyEvent.KEYCODE_DPAD_DOWN -> {
-            if (ui.drawerOpen || ui.trackPanel != null) return false
-            // 唤出控制栏（与 ↑ 同义）。原「焦点在控制条再按 ↓ 开选集」的两段式
-            // 已删：选集抽屉改由控制条「选集」胶囊 OK 打开。
-            // controlsVisible 同步置真（理由同 MENU 分支的注释）。
-            ui.controlsVisible = true
-            // 焦点已在条内 / 正在送进去的路上时不重复请求。
-            if (!ui.barFocused && !ui.focusBarRequested) ui.focusBarRequested = true
+            // 面板 / 抽屉里 ↓ 交给焦点系统（选项行 / 季胶囊 → 剧集行移焦）。
+            if (ui.drawerOpen || ui.panelOpen) return false
+            if (!ui.controlsVisible) {
+                // 第一次 ↓：唤出控制条并把焦点送进第一颗胶囊。
+                ui.controlsVisible = true
+                ui.focusBarRequested = true
+                return true
+            }
+            if (ui.barFocused) {
+                // 控制条已聚焦：再按 ↓ 进入控制面板（默认选中第一个标签页）。
+                enterPanel(ui)
+                return true
+            }
+            // 控制条可见但焦点不在控制条：补一次送焦点。
+            ui.focusBarRequested = true
             return true
         }
 
         KeyEvent.KEYCODE_DPAD_UP -> {
-            // 抽屉优先：抽屉从控制条里打开时 barFocused 还挂着 true，
-            // 先判抽屉，不然第一下 ↑ 只清了 barFocused、抽屉收不起来。
-            // 收抽屉 / 收面板后焦点回控制条：抽屉开着时控制条被让位隐藏
-            // （见 TvPlaybackScreen 的 AnimatedVisibility），这里同步把旗
-            // 翻回来，胶囊才组合得及接住 requestFocus（竞态同 MENU 分支）。
+            // ↑ 不唤出控制条（非控制态什么都不做）；控制层开着时：
+            // 面板内容 → 收起面板回控制条（焦点回第一颗胶囊）；
+            // 面板标签行（面板开着、焦点在标签行）→ 收起面板回控制条；
+            // 控制条胶囊行 → 无操作（不隐藏控制条）。
+            if (!ui.controlsVisible) return true
             if (ui.drawerOpen) {
-                // 收抽屉后焦点回控制条，别悬空。
-                ui.drawerOpen = false
+                // 抽屉（选集标签）↑ 收起回控制条。
+                ui.closePanel()
                 ui.barFocused = false
-                ui.controlsVisible = true
                 ui.focusBarRequested = true
-            } else if (ui.trackPanel != null) {
-                // 收面板后焦点回控制条，别悬空。
-                ui.trackPanel = null
+            } else if (ui.panelOpen) {
+                // 面板内容 / 标签行 ↑ 都收起面板回控制条。
+                ui.closePanel()
                 ui.barFocused = false
-                ui.controlsVisible = true
-                ui.focusBarRequested = true
-            } else if (ui.barFocused) {
-                ui.barFocused = false
-            } else {
-                // 唤出控制栏（与 ↓ 同义，不暂停视频）。不再切音轨：
-                // 切音轨收回控制条，走「音轨」胶囊（开面板选轨）。
-                ui.controlsVisible = true
                 ui.focusBarRequested = true
             }
+            // 控制条自身上按 ↑：不隐藏、不改变焦点。
             return true
         }
 
         KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-            if (ui.drawerOpen || ui.trackPanel != null || ui.barFocused || controls == null) {
+            // 控制层 / 面板 / 抽屉开着且焦点在里面：交给焦点系统移焦 / 切标签。
+            if (ui.drawerOpen || ui.panelOpen || ui.barFocused) {
                 return false
             }
+            if (controls == null) return false
             // 直播直链没有时长语义：seek 键吃掉不做任何事。
             if (ui.live) return true
             // 长按重复的节流窗内：消费但不 seek（阶梯时长照 holdMs 算）。
@@ -184,6 +198,23 @@ internal fun routeTvKey(
         }
     }
     return false
+}
+
+/**
+ * 进入控制面板：默认选中第一个标签页（有选集时是「选集」，否则「原画」），
+ * 把焦点送进内容第一项（[TvPlaybackUi.panelFocusTick] 触发屏幕层 requestFocus）。
+ * 面板已开时再按 ↓ / MENU：重新把焦点落回当前标签内容第一项。
+ */
+private fun enterPanel(ui: TvPlaybackUi) {
+    if (!ui.panelOpen) {
+        val first = if (!ui.live && ui.episodesAvailable) TvPlaybackTab.EPISODES else TvPlaybackTab.ORIGINAL
+        ui.openPanel(first)
+    } else {
+        ui.panelFocusTick++
+    }
+    ui.barFocused = false
+    ui.panelFocused = true
+    ui.controlsVisible = true
 }
 
 /**
