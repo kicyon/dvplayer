@@ -393,6 +393,7 @@ class Media3Player(
             paused = !player.playWhenReady,
             speed = player.playbackParameters.speed,
             ended = player.playbackState == Player.STATE_ENDED,
+            buffering = player.playbackState == Player.STATE_BUFFERING,
             // ExoPlayer 只给缓存到的位置，没有「字节 / 秒」；速度条留给 mpv 显示。
             bufferedMs = player.bufferedPosition.coerceAtLeast(position),
         )

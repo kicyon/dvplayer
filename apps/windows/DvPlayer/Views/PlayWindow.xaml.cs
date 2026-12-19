@@ -622,9 +622,9 @@ public partial class PlayWindow : Window
     private static DateTime _lastOpenAt = DateTime.MinValue;
 
     /// <summary>
-    /// 打开播放窗口。窗口先出来（带「正在打开…」），再去解析播放源：
-    /// 取地址慢的时候用户也能马上看到反馈，不会以为没点上而连点开出一堆播放器。
-    /// 失败时关掉窗口，在主窗口提示，不抛异常。
+    /// 打开播放窗口。窗口先出来（播放器壳 + 加载胶囊），再去解析播放源：
+    /// 取地址慢的时候用户也能马上看到「进了播放页、正在加载」，不会以为没点上而连点开出一堆播放器。
+    /// 失败时黑底上显示原因，不抛异常。
     /// </summary>
     /// <param name="startSeconds">null = 按服务器给的续播点（受「从上次位置继续」开关门控）；
     /// 0 = 重头看；&gt;0 = 显式起播点（「继续观看」类续播入口传记录位置，不受开关门控）。</param>
@@ -665,7 +665,7 @@ public partial class PlayWindow : Window
             var hint = hintTitle ?? window.DisplayTitle(window._current);
             if (IsRealTitle(hint))
             {
-                window.LoadingTitle.Text = hint;
+                window.TopTitle.Text = hint;
             }
 
             // 淡入：浮层是透明窗口，硬出现会像一块悬空的控制条。
@@ -1155,7 +1155,7 @@ public partial class PlayWindow : Window
         Seek.Maximum = Math.Max(1, source.DurationSeconds);
         UpdatePlaylistSelection();
 
-        LoadingStatus.Text = "正在打开…";
+        LoadingStatus.Text = "正在加载…";
         LoadingPanel.Visibility = Visibility.Visible;
         StartMpv();
     }
@@ -1241,7 +1241,6 @@ public partial class PlayWindow : Window
         var title = DisplayTitle(source);
         Title = "DV Player — " + title;
         TopTitle.Text = title;
-        LoadingTitle.Text = title;
 
         // 任务栏里那个窗口是视频层，标题跟着片名走。
         if (_surface is not null)
@@ -7597,7 +7596,7 @@ public partial class PlayWindow : Window
         // （对齐 macOS onChange(of: session.itemId) → scrollTo）。
         ScrollPlaylistToCurrent();
         LoadingPanel.Visibility = Visibility.Visible;
-        LoadingStatus.Text = "正在打开…";
+        LoadingStatus.Text = "正在加载…";
 
         // 切集一律从头开始：服务器给的续播点是「上次看到哪」，
         // 已经看完的集会带着片尾位置回来，起播就立刻 EOF 跳到下一集。
@@ -8295,7 +8294,11 @@ public partial class PlayWindow : Window
         ResetHideTimer();
     }
 
-    /// <summary>整窗黑底 + 「正在打开…」，控制条藏起来。每次起播 / 切集都重新盖一次。</summary>
+    /// <summary>
+    /// 整窗黑底 + 加载胶囊，同时把播放器壳（顶栏 / 右侧 / 底栏）亮出来：
+    /// 打开 / 切集看起来就是进了播放页、画面还在加载。壳的命中测试仍由
+    /// <see cref="RefreshChromeHitTest"/> 按 `_ready` 关着，只有窗口按钮可点。
+    /// </summary>
     private void ShowOpeningCover()
     {
         _ready = false;
@@ -8306,38 +8309,24 @@ public partial class PlayWindow : Window
         _chromeSleeping = false;
 
         // 慢网络下 time-pos 会一直停在续播点，黑底要留到播放位置真的往前走。
-        // 这里不设时限定时器：没出画就一直是「正在打开…」+ 转圈（Esc 可以关窗）。
+        // 这里不设时限定时器：没出画就一直是「正在加载…」+ 转圈（Esc 可以关窗）。
         _buffering = false;
         _bufferingCts?.Cancel();
         BufferingPanel.BeginAnimation(OpacityProperty, null);
         BufferingPanel.Visibility = Visibility.Collapsed;
 
         LoadingPanel.Visibility = Visibility.Visible;
-        LoadingStatus.Text = "正在打开…";
+        LoadingStatus.Text = "正在加载…";
         StartSpinner();
 
         OpeningCover.BeginAnimation(OpacityProperty, null);
         OpeningCover.Opacity = 1;
         OpeningCover.Visibility = Visibility.Visible;
-        SetChromeOpacity(0);
 
-        // 打开 / 切集期间也保留顶栏（片名 + 右上角窗口按钮）：黑屏上总得能
-        // 最小化 / 最大化 / 关窗，鼠标也有箭头可点。底部控制条仍然等首帧。
-        ShowOpeningTopBar();
+        // 播放器壳整组亮出来（不仅是顶栏）：黑底上先摆好完整的播放页框架，
+        // 首帧到了黑底淡出，壳不用再弹一次；打开阶段只有右上角窗口按钮能点。
+        SetChromeOpacity(1);
         Cursor = Cursors.Arrow;
-    }
-
-    /// <summary>打开 / 切集黑底期间只保留顶部组（片名 / 状态 / 窗口按钮），其余组收起。</summary>
-    private void ShowOpeningTopBar()
-    {
-        TopBar.Opacity = 1;
-        foreach (var element in PartElements(ChromePart.Top))
-        {
-            element.BeginAnimation(OpacityProperty, null);
-            element.Opacity = 1;
-        }
-        _partTargetOpacity[PartIndex(ChromePart.Top)] = 1;
-        RefreshChromeHitTest();
     }
 
     private void StartSpinner()
@@ -8353,7 +8342,7 @@ public partial class PlayWindow : Window
         SpinnerRotate.BeginAnimation(RotateTransform.AngleProperty, null);
 
     /// <summary>
-    /// mpv 报「在等缓存」。打开阶段黑底自己写着「正在打开…」，不出这个状态；
+    /// mpv 报「在等缓存」。打开阶段黑底自己写着「正在加载…」，不出这个状态；
     /// 出画后卡住才在播放窗中间浮一个小胶囊，画面和控制条都不盖掉。
     /// </summary>
     private void SetBuffering(bool value)
@@ -8480,15 +8469,17 @@ public partial class PlayWindow : Window
         // 不在这里补一次的话，起播时 _paused 可能还是上一集的值。
         RefreshSleepBlocker();
         StopSpinner();
-        LoadingPanel.Visibility = Visibility.Collapsed;
 
         // 打开期间 mpv 就在等缓存：出画后直接把播放窗的缓冲状态亮出来。
+        // 加载胶囊和缓冲胶囊同位：有缓冲状态时先把加载胶囊换掉，别叠两颗。
         if (_buffering)
         {
+            LoadingPanel.Visibility = Visibility.Collapsed;
             ShowBuffering();
         }
 
-        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(140))
+        // 黑底连同加载胶囊一起淡出（180ms）：加载胶囊随黑底渐隐，不会先硬消失。
+        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(180))
         {
             EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
         };
@@ -8502,6 +8493,7 @@ public partial class PlayWindow : Window
 
             OpeningCover.Visibility = Visibility.Collapsed;
             OpeningCover.Opacity = 1;
+            LoadingPanel.Visibility = Visibility.Collapsed;
         };
         OpeningCover.BeginAnimation(OpacityProperty, fade);
 

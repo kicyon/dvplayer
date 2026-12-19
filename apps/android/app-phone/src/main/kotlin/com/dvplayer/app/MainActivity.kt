@@ -33,12 +33,13 @@ class MainActivity : ComponentActivity() {
         applySystemBars()
         setContent {
             PhoneApp(
-                onPlay = { itemId, seriesId, fromStart ->
+                onPlay = { itemId, seriesId, fromStart, title ->
                     startActivity(
                         Intent(this, PlaybackActivity::class.java)
                             .putExtra("item", itemId)
                             .putExtra("series", seriesId)
-                            .putExtra("from_start", fromStart),
+                            .putExtra("from_start", fromStart)
+                            .putExtra("title", title),
                     )
                     // 播放页窗口淡入接管；起播不等动画。
                     PlaybackTransitions.open(this)

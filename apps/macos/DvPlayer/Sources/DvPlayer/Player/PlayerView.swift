@@ -140,17 +140,20 @@ struct PlayerView: View {
                 errorPanel(error)
             }
 
-            // 盘内菜单期间只留盘自己的界面：片名 / 置顶 / 截图 / 选集按钮都收掉。
-            if !session.loading && session.error == nil && !session.discMenuActive
-                && (session.chromeVisible || session.panel != .none) {
+            // 播放器壳（顶栏 / 右侧 / 底栏）打开阶段也直接亮出来：视觉上就是
+            // 「已进播放页，还在加载」。加载期间右侧和底栏暂不接受点击（窗口按钮
+            // 和拖拽照常），首帧到了以后自然可用；盘内菜单期间仍整组收掉。
+            if session.error == nil && !session.discMenuActive
+                && (session.loading || session.chromeVisible || session.panel != .none) {
                 topBar
                     .frame(maxHeight: .infinity, alignment: .top)
                     // 控制条藏起来时不能拦点击：透明度 0 的视图仍然参与命中测试，
                     // 会把右上角（置顶按钮那块）的画面点击吞掉。
-                    .allowsHitTesting(session.chromeVisible)
+                    .allowsHitTesting(session.loading || session.chromeVisible)
                 rightActions
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .padding(.trailing, 18)
+                    .allowsHitTesting(!session.loading)
             }
 
             // 红绿灯放在 topBar **之后**：topBar 顶部那条黑色渐变会盖住
@@ -163,9 +166,10 @@ struct PlayerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
 
-            if !session.loading && session.error == nil && session.chromeVisible {
+            if session.error == nil && (session.loading || session.chromeVisible) {
                 bottomBar
                     .frame(maxHeight: .infinity, alignment: .bottom)
+                    .allowsHitTesting(!session.loading)
             }
 
             if session.panel == .episodes && !session.discMenuActive {
@@ -222,7 +226,7 @@ struct PlayerView: View {
                     .padding(.bottom, 132)
             }
         }
-        .animation(.easeOut(duration: 0.14), value: session.loading)
+        .animation(.easeOut(duration: 0.22), value: session.loading)
         .animation(.easeOut(duration: 0.18), value: session.buffering)
         .background(
             GeometryReader { proxy in
@@ -1648,22 +1652,23 @@ struct PlayerView: View {
 
     // MARK: - 提示
 
+    /// 打开 / 切集加载状态：和播放中的「正在缓冲…」同一套胶囊样式，
+    /// 黑底 + 播放器壳上只浮一颗带转圈的小状态，不再是居中大标题的过渡页。
     private var loadingPanel: some View {
-        VStack(spacing: 11) {
+        HStack(spacing: 10) {
             ProgressView()
                 .controlSize(.regular)
-                .tint(Color.white.opacity(0.85))
-
-            Text(session.title)
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.9))
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 720)
-            Text("正在打开…")
-                .font(.system(size: 13.5))
-                .foregroundStyle(Color.white.opacity(0.6))
+                .tint(Color.white.opacity(0.9))
+            Text("正在加载…")
+                .font(.system(size: Tokens.caption, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.92))
         }
-        .padding(28)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(Color.black.opacity(0.62), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
+        .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
     /// 播放中缓冲的小胶囊：有画面时只标记状态，不盖黑整窗。

@@ -10,6 +10,8 @@ import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -61,6 +63,7 @@ import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.TrackKind
 import com.dvplayer.ui.tv.LocalDvRepo
 import com.dvplayer.ui.tv.TvEpisode
+import com.dvplayer.ui.tv.TvPlaybackLoadingScreen
 import com.dvplayer.ui.tv.TvPlaybackScreen
 import com.dvplayer.ui.tv.TvPlaybackState
 import com.dvplayer.ui.tv.TvPlaybackUi
@@ -355,58 +358,59 @@ private fun TvPlaybackRoute(
         value = withContext(Dispatchers.IO) { load(repo, context, currentItemId) }
     }
 
-    when (val current = loaded) {
-        null -> LoadingNotice("正在连接媒体源…")
+    // 打开阶段直接进播放器壳（顶栏 + 转圈胶囊），加载完交叉淡入真正的
+    // 播放层；换集同样是壳淡入，避免从「正在连接媒体源」文字页硬切。
+    Crossfade(
+        targetState = loaded,
+        animationSpec = tween(240),
+        label = "tvPlaybackLoad",
+    ) { current ->
+        when (current) {
+            null -> TvPlaybackLoadingScreen()
 
-        is Load.Failed -> TvPlaybackScreen(
-            ui = ui,
-            title = "播放失败",
-            sourceId = "",
-            state = TvPlaybackState(),
-            error = current.message,
-            onRetry = onExit,
-            onSeek = onSeek,
-            onTogglePause = onTogglePause,
-            onCycleAudio = onCycleAudio,
-            onToggleSubtitle = onToggleSubtitle,
-            seasons = emptyList(),
-            activeSeason = 0,
-            episodes = emptyList(),
-            onSeasonSelect = {},
-            onPlayEpisode = {},
-            spec = null,
-            onSelectTrack = { _, _ -> },
-            video = {},
-        )
+            is Load.Failed -> TvPlaybackScreen(
+                ui = ui,
+                title = "播放失败",
+                sourceId = "",
+                state = TvPlaybackState(),
+                error = current.message,
+                onRetry = onExit,
+                onSeek = onSeek,
+                onTogglePause = onTogglePause,
+                onCycleAudio = onCycleAudio,
+                onToggleSubtitle = onToggleSubtitle,
+                seasons = emptyList(),
+                activeSeason = 0,
+                episodes = emptyList(),
+                onSeasonSelect = {},
+                onPlayEpisode = {},
+                spec = null,
+                onSelectTrack = { _, _ -> },
+                video = {},
+            )
 
-        is Load.Ready -> ReadyPlayback(
-            current,
-            repo,
-            context,
-            ui,
-            onSession,
-            onSeek,
-            onTogglePause,
-            onCycleAudio,
-            onToggleSubtitle,
-            onPlayEpisode = { id ->
-                // 重选当前集也收抽屉，别留在原地；换集时 load 的 producer
-                // 第一行会把值清成 null（见 produceState 处），旧集立即停。
-                ui.drawerOpen = false
-                if (id != currentItemId) {
-                    currentItemId = id
-                }
-            },
-            softRetry = softRetry,
-            onStallFallback = { softRetry++ },
-        )
-    }
-}
-
-@Composable
-private fun LoadingNotice(text: String) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Text(text, color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp)
+            is Load.Ready -> ReadyPlayback(
+                current,
+                repo,
+                context,
+                ui,
+                onSession,
+                onSeek,
+                onTogglePause,
+                onCycleAudio,
+                onToggleSubtitle,
+                onPlayEpisode = { id ->
+                    // 重选当前集也收抽屉，别留在原地；换集时 load 的 producer
+                    // 第一行会把值清成 null（见 produceState 处），旧集立即停。
+                    ui.drawerOpen = false
+                    if (id != currentItemId) {
+                        currentItemId = id
+                    }
+                },
+                softRetry = softRetry,
+                onStallFallback = { softRetry++ },
+            )
+        }
     }
 }
 

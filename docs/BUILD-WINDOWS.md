@@ -251,7 +251,7 @@ DvPlayer.exe --screenshot D:\dvplayer\tmp\ui
 | `--play-shot <dir>` | 播放页巡检：依次截图 `play.png` / `play-episodes.png` / `play-audio.png` / `play-more.png` / `play-info.png`（浮层、选集、两个菜单、媒体信息），另有 `play-screen.png` / `play-episodes-screen.png` 是从桌面抓的真实画面（含视频） |
 | `--seek-hover <0..1>` | 配合 `--play-shot`（或 `--play-file ... --play-shot`）：真实鼠标停到进度条该比例处，截 `play-seek-hover.png` / `desktop-seek-hover.png`，日志 `seek hover visible=True text=...` 核对时间与位置 |
 | `--records-general-fav` | 配合 `--screenshot <目录> records`：停在「通用」，临时收藏第一条记录后截图，验证收藏数据晚到时不会盖到继续观看上（截 `records-general-fav.png`，最后自动取消） |
-| `--play-opening-shot <png>` | 配合 `--play` / `--play-record`：窗口刚弹出、视频还没出画时截一张，确认打开阶段是不透明黑底 + 片名 +「正在打开…」，没有控制条、也不透出桌面 |
+| `--play-opening-shot <png>` | 配合 `--play` / `--play-record`：窗口刚弹出、视频还没出画时截一张，确认打开阶段是不透明黑底 + 播放器壳（顶栏 / 右侧 / 底栏）+ 中间带转圈的「正在加载…」胶囊，不先跳到单独的连接页、也不透出桌面 |
 | `--play-end` | 配合 `--play-shot`：跳到片尾前 4 秒，20 秒后截 `play-next.png`，验证播完自动接下一集 |
 | `--play-input` | 配合 `--play-shot`：用真实鼠标事件验证 1 秒内双击画面暂停 / 拖顶栏移动 / 拖右边缘改大小，结果写进 `player.log`，最后截 `desktop-input.png` |
 | `--play-file <路径> --chrome-shot <dir>` | 本地样片验控制条外观与自动收起：`chrome-idle.png` / `chrome-hover.png` / `chrome-panel.png` / `chrome-menu.png` / `chrome-submenu.png` / `chrome-closed.png`，日志 `chrome shot ...` 核对闲置 / 悬停胶囊色、面板底边不压控制条、鼠标停在面板或菜单上超过 5 秒不收、挪开 5 秒后面板 + 菜单 + 控制条一起收、单击空白只收菜单不暂停、1 秒内双击才暂停、重复 `ShowChrome` 不重复起重淡入，以及 `submenu ... root=True`（画面比例等下一级挂在同一个菜单树上，不另开第二个菜单）、`overlay-panel` / `click-panel`（开菜单收面板、开面板收菜单） |

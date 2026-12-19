@@ -92,6 +92,8 @@ data class TvPlaybackState(
     val durationMs: Long = 0,
     val paused: Boolean = true,
     val ended: Boolean = false,
+    /** 内核正在等缓存 / 缓冲（mpv `paused-for-cache`、Media3 `STATE_BUFFERING`）。 */
+    val buffering: Boolean = false,
     val bufferedMs: Long = 0,
     val audios: List<TvTrack> = emptyList(),
     val subtitles: List<TvTrack> = emptyList(),

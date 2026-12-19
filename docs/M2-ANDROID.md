@@ -2085,7 +2085,7 @@ UPnP 错误、SSDP 头）、`DlnaClientTest`（SOAPAction、状态 / 进度、�
   当前集强调色描边 + 「正在播」角标，打开滚到当前集并拿焦点。取集和手机侧
   同一条路（集 → 季 → 整部剧拿季列表；上溯不到就把当前容器当集源；电影空），
   换季重拉该季的集。键位：抽屉内 ←→ 移焦、OK 换集（先收抽屉；load 的 producer
-  先清值出「正在连接媒体源」——produceState 换键不重置旧值，旧会话会在新 load
+  先清值回带转圈加载胶囊的播放器壳（不再停在「正在连接媒体源」文字页）——produceState 换键不重置旧值，旧会话会在新 load
   完成前继续出声，手机侧同款先停旧会话；旧会话在 DisposableEffect 里 close）、↑ 收起且
   焦点回控制条；多季焦点先落当前季胶囊、↓ 进剧集行。
   集名第二行（2026-12-08 补）：刮削出来的集名显示在「第 N 集」下面
@@ -2310,3 +2310,23 @@ band。胶囊是单枚入口、没有并列源项，←→ 不动；OK 跳设置
 回顶 Hero 完整）、胶囊 OK 跳设置页媒体源区块。:ui-tv 单测全绿（含胶囊
 组合 + 回调用例），:app-tv 三 ABI debug 包构建通过（native 核心按当前
 core/ 重编，版本串核验一致）。
+
+### 10.7 播放打开过渡与缓冲状态（2026-12-19）
+
+- 打开 / 切集不再停在独立连接文字页：手机 `PlayerLoadingScreen`、TV
+  `TvPlaybackLoadingScreen` 直接渲染播放器壳（黑底 + 顶 / 底压暗；手机带
+  片名与返回的顶栏），中间是带转圈动画的「正在加载…」胶囊（Canvas 轨道 +
+  旋转弧，不依赖系统 ProgressView）。`PlaybackActivity` / `TvPlaybackRoute`
+  对 `Load` 状态套 `Crossfade(tween(240))`，Loading → Ready 交叉淡入。
+  手机 `onPlay` 增加第 4 参片名（详情页 / 观看页 → Intent `"title"`），
+  打开阶段的壳顶栏就有标题；TV 媒体库条目片名未知时壳只留压暗 + 胶囊，
+  片名随 Ready 页一起进来。
+- 播放页起播加载：手机 `startupLoading = durationMs <= 0 && !live` 浮大胶囊
+  「正在加载…」；TV `loadingNow` 同口径浮大胶囊「正在起播…」。两者都暂停
+  3 / 4.5 秒自动隐藏计时，时长报出（出画）后才开始正常隐藏倒计时；直播
+  用 `live` 显式排除在 duration 判据外，不会永驻加载层。
+- 播放中缓冲：引擎 `PlaybackState.buffering` 打通（mpv `paused-for-cache`、
+  Media3 `STATE_BUFFERING` → `PlayerPlaybackState` / `TvPlaybackState`），
+  会话初始 `buffering = true`。手机延迟 220ms 才浮小胶囊「正在缓冲…」
+  （短闪不弹），TV 直接浮小胶囊；均 180ms 淡入 / 240–260ms 淡出，不盖
+  画面与控制层。

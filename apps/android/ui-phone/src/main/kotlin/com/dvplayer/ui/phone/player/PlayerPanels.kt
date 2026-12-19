@@ -1359,10 +1359,5 @@ private fun MarkerSection(
 /** 加载 / 错误覆盖层（静态版先给结构，接内核后由状态驱动）。 */
 @Composable
 fun PlayerLoadingOverlay(text: String) {
-    Box(
-        modifier = Modifier.fillMaxSize().background(Color(0xE6000000)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(text, color = subtle, fontSize = DvType.CardTitle.fontSize)
-    }
+    PlayerBufferingOverlay(visible = true, text = text, dim = true)
 }

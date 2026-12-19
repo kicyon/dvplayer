@@ -83,6 +83,8 @@ fun PlayerScreen(
      * 传入后位置、时长、暂停、倍速、音轨都以它为准。
      */
     playback: PlayerPlaybackState? = null,
+    /** 直播直链：时长恒为 0，不能拿 durationMs 当起播加载判据。 */
+    live: Boolean = false,
     /**
      * 播放失败的原因。非空时在画面上盖一层「播放失败 + 原因 + 重试 / 返回」，
      * 而不是停在黑屏。PiP 里不显示（小窗点不到按钮）。
@@ -363,9 +365,28 @@ fun PlayerScreen(
         mutableStateOf(model.subtitles.indexOfFirst { it.selected }.coerceAtLeast(0))
     }
 
-    // 3 秒无操作淡出；面板 / 菜单 / 拖动期间不淡出。
-    LaunchedEffect(chromeVisible, panel, menuOpen, locked, scrubbing, autoHide) {
-        if (autoHide && chromeVisible && panel == PlayerPanel.None && !menuOpen && !locked && !scrubbing) {
+    // 起播加载：时长还没报出来（0）且不是直播。此时画面是黑底，界面已经是
+    // 播放器壳 + 中间转圈；报出时长（或出画）后淡出，不硬切。
+    val startupLoading = playback != null && !live &&
+        playback.durationMs <= 0L && playbackError == null
+    // 播放中等缓存（mpv paused-for-cache / Media3 STATE_BUFFERING）：短闪不弹，
+    // 超过 220ms 才浮小胶囊，避免拖动 / 切轨时闪一下。
+    val bufferingSignal = playback?.buffering == true && !startupLoading && playbackError == null
+    var showBuffering by remember { mutableStateOf(false) }
+    LaunchedEffect(bufferingSignal) {
+        if (bufferingSignal) {
+            kotlinx.coroutines.delay(220)
+            showBuffering = true
+        } else {
+            showBuffering = false
+        }
+    }
+
+    // 3 秒无操作淡出；面板 / 菜单 / 拖动 / 起播加载期间不淡出。
+    LaunchedEffect(chromeVisible, panel, menuOpen, locked, scrubbing, autoHide, startupLoading) {
+        if (autoHide && chromeVisible && panel == PlayerPanel.None && !menuOpen &&
+            !locked && !scrubbing && !startupLoading
+        ) {
             delay(3000)
             chromeVisible = false
         }
@@ -1211,9 +1232,29 @@ fun PlayerScreen(
             }
         }
 
-        // 切内核期间的等待提示：这十几秒 Surface 是空的，不提示就是一块黑屏。
-        if (engineSwitching && playbackError == null && !inPip) {
-            PlayerLoadingOverlay("正在切换内核…")
+        // 切内核 / 起播加载 / 播放中缓冲：淡入淡出，不硬切。
+        if (!inPip && playbackError == null) {
+            val dimText = when {
+                engineSwitching -> "正在切换内核…"
+                else -> null
+            }
+            // 切内核时旧画面还在，压暗盖住它；起播阶段底下是黑底，只浮胶囊，
+            // 顶栏 / 底栏（播放器壳）保持可见。
+            PlayerBufferingOverlay(
+                visible = dimText != null,
+                text = dimText.orEmpty(),
+                dim = true,
+            )
+            PlayerBufferingOverlay(
+                visible = dimText == null && startupLoading,
+                text = "正在加载…",
+                dim = false,
+            )
+            PlayerBufferingOverlay(
+                visible = dimText == null && !startupLoading && showBuffering,
+                text = "正在缓冲…",
+                dim = false,
+            )
         }
 
         // 失败提示放最后：盖住控制层和面板，重试 / 返回是唯一可点的两个。

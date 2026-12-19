@@ -268,10 +268,13 @@ core.playSource() ──► PlaySource(url, headers, position, duration, 轨道)
   `eof-reached` / `speed` / `volume` / `mute` / `track-list` / `aid` / `sid` /
   `paused-for-cache`），
   暴露 loadfile / seek / 音量 / 静音 / 倍速 / 选轨 / 截图 / `shutdown`。
-- 打开 / 切集先铺不透明黑底（片名 +「正在打开…」+ 转圈）。起播时 mpv 先
+- 打开 / 切集先铺不透明黑底，同时已经亮出播放页壳（顶栏片名 / 右侧按钮 /
+  底栏，底栏与右侧在加载期间暂不接受点击）和中间带转圈的「正在加载…」胶囊
+  （与播放中的「正在缓冲…」同款，不再是居中大标题的过渡页）。起播时 mpv 先
   `pause=yes`，`vo-configured` 就绪后 unpause，声音和画面一起开始；首帧看
   `video-frame-info`，`time-pos > 起播点 + 0.5`（片头跳过后从跳到的位置算）
-  兜底，`file-loaded` 不再直接收黑底。播放中卡住（`paused-for-cache`）只在
+  兜底，`file-loaded` 不再直接收黑底。黑底连同加载胶囊以 220ms 淡出，壳保持
+  可见并开始正常的 3 秒闲置隐藏计时。播放中卡住（`paused-for-cache`）只在
   画面中间浮一个「正在缓冲…」小胶囊，不盖画面、不藏控制条。
 - 打开阶段三个窗口圆点（关闭 / 最小化 / 全屏）照常显示，顶部 30px 拖窗区
   也不被黑底挡住；单击黑底只把窗口选中，不切暂停。黑底上双击走**最大化 /

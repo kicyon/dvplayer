@@ -1,8 +1,15 @@
 package com.dvplayer.ui.tv
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,7 +36,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,8 +46,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,12 +100,14 @@ fun TvPlaybackScreen(
         ui.trackPanel = kind
         ui.barFocused = false
     }
-    // 控制层有按键出现、4.5s 无操作淡出；焦点在条里时不淡出。
-    // 信息面板并入控制层：控制条淡出时一起收，不再单独悬在屏上。
-    LaunchedEffect(ui.controlsTick) {
+    // 顶栏 / 底栏保持可见的打开阶段：还没拿到时长且不是直播。
+    val loadingNow = error == null && !ui.live && state.durationMs == 0L
+    // 控制层有按键出现、4.5s 无操作淡出；焦点在条里时不淡出；起播加载期间
+    // 也先留着（播放器壳可见），时长报出后再开始计自动淡出。
+    LaunchedEffect(ui.controlsTick, loadingNow) {
         ui.controlsVisible = true
         delay(4500)
-        if (!ui.barFocused) {
+        if (!ui.barFocused && !loadingNow) {
             ui.controlsVisible = false
             ui.barFocused = false
             ui.infoOpen = false
@@ -343,10 +355,30 @@ fun TvPlaybackScreen(
         }
 
         // 起播加载层。直播流时长恒为 0，不能拿 durationMs==0 当「还在缓冲」
-        // （否则直播画面上永远压着一层「正在起播…」）。
-        if (error == null && !ui.live && state.durationMs == 0L) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("正在起播…", color = Color.White.copy(alpha = 0.8f), fontSize = 15.sp)
+        // （否则直播画面上永远压着一层「正在起播…」）；直播的等待由 buffering
+        // 信号驱动中间的小胶囊。
+        val startupLoading = loadingNow
+        if (error == null) {
+            AnimatedVisibility(
+                visible = startupLoading,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(240)),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    TvBufferingPill("正在起播…", large = true)
+                }
+            }
+            // 播放中等缓存：只在已经起播后浮小胶囊，不盖画面 / 控制层。
+            AnimatedVisibility(
+                visible = !startupLoading && state.buffering,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(240)),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    TvBufferingPill("正在缓冲…", large = false)
+                }
             }
         }
 
@@ -400,6 +432,127 @@ fun TvPlaybackScreen(
 }
 
 private val TvSafeEdgePadding = 32.dp
+
+/**
+ * 打开阶段的 TV 播放器壳：黑底 + 顶部 / 底部压暗（播放页骨架），中间是带
+ * 转圈的加载胶囊。不再停在独立的一行「正在连接媒体源…」提示上；媒体源 /
+ * 会话就绪后交叉淡入真正的 [TvPlaybackScreen]。
+ * [title] 已知时放顶栏（例如直播直链）；媒体库条目要等 load 返回才知道片名，
+ * 就先只留壳和加载状态，片名随 Ready 页一起进来。
+ */
+@Composable
+fun TvPlaybackLoadingScreen(
+    title: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier.fillMaxSize().background(Color.Black)) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(96.dp)
+                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.6f), Color.Transparent))),
+        )
+        if (!title.isNullOrBlank()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = TvSafeEdgePadding, vertical = 24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    title,
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+        }
+        Box(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(140.dp)
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)))),
+        )
+        TvBufferingPill(
+            text = "正在加载…",
+            large = true,
+            modifier = Modifier.align(Alignment.Center),
+        )
+    }
+}
+
+/** 播放页的缓冲 / 加载胶囊：深色玻璃底 + 转圈 + 文案。 */
+@Composable
+private fun TvBufferingPill(
+    text: String,
+    large: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    Row(
+        modifier = modifier
+            .background(Color(0xCC101014), shape)
+            .border(1.dp, Color.White.copy(alpha = 0.12f), shape)
+            .padding(
+                horizontal = if (large) 20.dp else 18.dp,
+                vertical = if (large) 14.dp else 11.dp,
+            ),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TvBufferingSpinner(size = if (large) 22.dp else 18.dp)
+        Text(
+            text = text,
+            color = Color.White.copy(alpha = 0.92f),
+            fontSize = if (large) 14.sp else 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+private fun TvBufferingSpinner(
+    size: androidx.compose.ui.unit.Dp,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "tvBuffering")
+    val angle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "tvBufferingAngle",
+    )
+    Canvas(modifier = modifier.size(size)) {
+        val stroke = 2.dp.toPx()
+        val inset = stroke / 2f
+        val arcSize = Size(this.size.width - stroke, this.size.height - stroke)
+        drawArc(
+            color = Color.White.copy(alpha = 0.18f),
+            startAngle = 0f,
+            sweepAngle = 360f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = arcSize,
+            style = Stroke(width = stroke),
+        )
+        drawArc(
+            color = Color.White.copy(alpha = 0.92f),
+            startAngle = angle,
+            sweepAngle = 105f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = arcSize,
+            style = Stroke(width = stroke, cap = StrokeCap.Round),
+        )
+    }
+}
 
 /** 控制条 / 抽屉上的胶囊：玻璃底 + 2dp 主色焦点环，OK 键激活；选中态填强调色。 */
 @Composable

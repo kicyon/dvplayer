@@ -251,6 +251,7 @@ class PlaybackSession(
             positionMs = startPositionMs,
             durationMs = 0,
             paused = true,
+            buffering = true,
             engine = if (engineId == EngineId.MPV) "mpv" else "Media3",
         ),
     )
@@ -859,6 +860,7 @@ class PlaybackSession(
                     paused = s.paused,
                     speed = s.speed,
                     ended = s.ended,
+                    buffering = s.buffering,
                     bufferedMs = maxOf(s.bufferedMs, position),
                     bufferSpeedBps = s.cacheSpeedBps,
                 )

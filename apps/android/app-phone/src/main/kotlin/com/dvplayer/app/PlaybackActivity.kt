@@ -20,6 +20,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -226,6 +228,9 @@ class PlaybackActivity : ComponentActivity() {
         val itemId = intent.getStringExtra("item")?.takeIf { it.isNotBlank() }
         // 从头播放（详情页「从头播放」钮）：忽略续播点，从 0 起播。
         val fromStart = intent.getBooleanExtra("from_start", false)
+        // 详情页点击播放时带过来的片名：打开阶段的播放器壳顶栏就有标题，
+        // 和真正播放页同一份标题，不会先出现一个空白的「正在连接」页。
+        val playTitle = intent.getStringExtra("title")?.takeIf { it.isNotBlank() }
         // IPTV 直播：直链 + 订阅请求头，不经过媒体库 core。
         val liveUrl = intent.getStringExtra("live_url")?.takeIf { it.isNotBlank() }
         val liveTitle = intent.getStringExtra("live_title")?.takeIf { it.isNotBlank() } ?: "直播"
@@ -273,6 +278,7 @@ class PlaybackActivity : ComponentActivity() {
                         RealPlayback(
                             itemId = itemId,
                             fromStart = fromStart,
+                            initialTitle = playTitle,
                             panel = panel,
                             menuOpen = menuOpen,
                             autoHide = !noHide,
@@ -608,6 +614,7 @@ class PlaybackActivity : ComponentActivity() {
     private fun RealPlayback(
         itemId: String,
         fromStart: Boolean = false,
+        initialTitle: String? = null,
         panel: PlayerPanel,
         menuOpen: Boolean,
         autoHide: Boolean,
@@ -642,42 +649,53 @@ class PlaybackActivity : ComponentActivity() {
             if (hasEpisodes) refreshEpisodeRecords()
         }
 
-        when (val current = state) {
-            Load.Loading -> PlayerLoadingScreen()
-            is Load.Failed -> PlayerErrorScreen(current.message, onBack)
-            is Load.Ready -> RealPlayerScreen(
-                model = current.model,
-                fromStart = fromStart,
-                play = current.play,
-                engineId = current.engine,
-                dvProfile = current.dvProfile,
-                proxy = current.proxy,
-                allowSelfSigned = current.allowSelfSigned,
-                mediaInfo = current.info,
-                markerKey = current.markerKey,
-                danmakuTitle = current.danmakuTitle,
-                danmakuEpisode = current.danmakuEpisode,
-                danmakuYear = current.danmakuYear,
-                episodeRecords = episodeRecords,
-                onEpisodePanelOpened = refreshEpisodeRecords,
-                panel = panel,
-                menuOpen = menuOpen,
-                autoHide = autoHide,
-                onBack = {
-                    // 用户主动退出播放：存进度并释放内核（和 Activity 被回收区分开）。
-                    PlaybackHolder.close()
-                    onBack()
-                },
-                onRotate = onRotate,
-                onPip = ::enterPip,
-                onPlayEpisode = { id ->
-                    if (id != playingItemId) {
-                        // 先停旧会话：新的一集要重新登录取直链，别让上一集继续响。
+        // 打开阶段直接进播放器壳（顶栏 + 加载胶囊），拿齐数据后淡入真正的
+        // 播放页；换集也是 Loading 壳淡入，避免黑屏 / 连接页硬切。
+        Crossfade(
+            targetState = state,
+            animationSpec = tween(240),
+            label = "playbackLoad",
+        ) { current ->
+            when (current) {
+                Load.Loading -> PlayerLoadingScreen(
+                    title = initialTitle,
+                    onBack = onBack,
+                )
+                is Load.Failed -> PlayerErrorScreen(current.message, onBack)
+                is Load.Ready -> RealPlayerScreen(
+                    model = current.model,
+                    fromStart = fromStart,
+                    play = current.play,
+                    engineId = current.engine,
+                    dvProfile = current.dvProfile,
+                    proxy = current.proxy,
+                    allowSelfSigned = current.allowSelfSigned,
+                    mediaInfo = current.info,
+                    markerKey = current.markerKey,
+                    danmakuTitle = current.danmakuTitle,
+                    danmakuEpisode = current.danmakuEpisode,
+                    danmakuYear = current.danmakuYear,
+                    episodeRecords = episodeRecords,
+                    onEpisodePanelOpened = refreshEpisodeRecords,
+                    panel = panel,
+                    menuOpen = menuOpen,
+                    autoHide = autoHide,
+                    onBack = {
+                        // 用户主动退出播放：存进度并释放内核（和 Activity 被回收区分开）。
                         PlaybackHolder.close()
-                        playingItemId = id
-                    }
-                },
-            )
+                        onBack()
+                    },
+                    onRotate = onRotate,
+                    onPip = ::enterPip,
+                    onPlayEpisode = { id ->
+                        if (id != playingItemId) {
+                            // 先停旧会话：新的一集要重新登录取直链，别让上一集继续响。
+                            PlaybackHolder.close()
+                            playingItemId = id
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -1083,6 +1101,7 @@ class PlaybackActivity : ComponentActivity() {
                 initialMenuOpen = menuOpen,
                 autoHide = autoHide,
                 playback = playback,
+                live = play.itemId.startsWith("live:"),
                 playbackError = playbackError,
                 onRetry = session::retry,
                 onSeek = session::seekTo,

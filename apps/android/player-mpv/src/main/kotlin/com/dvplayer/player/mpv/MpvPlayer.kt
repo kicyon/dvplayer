@@ -677,6 +677,7 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
             paused = getProperty("pause") != "no",
             speed = getProperty("speed")?.toFloatOrNull()?.takeIf { it > 0f } ?: 1f,
             ended = getProperty("eof-reached") == "yes",
+            buffering = getProperty("paused-for-cache") == "yes",
             bufferedMs = maxOf(cacheTimeMs, positionMs + cacheAheadMs, positionMs),
             cacheSpeedBps = cacheSpeed.toLong(),
         )

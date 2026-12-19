@@ -123,7 +123,7 @@ class TvPlaybackSession(
     private fun mpvVideoOutputEstablished(mpv: MpvPlayer): Boolean =
         mpv.getProperty("vo-configured")?.trim() == "yes" && mpv.videoSize() != null
 
-    private val _state = MutableStateFlow(TvPlaybackState(positionMs = startPositionMs))
+    private val _state = MutableStateFlow(TvPlaybackState(positionMs = startPositionMs, buffering = true))
     val state: StateFlow<TvPlaybackState> = _state
 
     private val _error = MutableStateFlow<String?>(null)
@@ -412,6 +412,7 @@ class TvPlaybackSession(
                     durationMs = duration,
                     paused = s.paused,
                     ended = s.ended,
+                    buffering = s.buffering,
                     bufferedMs = maxOf(s.bufferedMs, position),
                 )
                 reportProgress(position, duration)

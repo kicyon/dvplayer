@@ -175,28 +175,29 @@
 
     <!-- 打开中 / 切集：整窗一层不透明黑。
          浮层本身是透明的，视频窗还没出画面时下面就是桌面，看着像「透明窗口」。
-         就绪后这层淡出（FinishOpening），控制条那时候才淡入。 -->
+         这一层只负责挡桌面和放中间的加载状态；播放器壳（顶栏 / 右侧 / 底栏）
+         在它上面直接可见，视觉上就是「进了播放页、还在加载」。就绪后黑底淡出。 -->
     <Border x:Name="OpeningCover" Background="#FF000000">
-      <StackPanel x:Name="LoadingPanel" HorizontalAlignment="Center" VerticalAlignment="Center">
-        <!-- 转圈：慢网络下要让人看出「还在动」，不是卡死的黑窗 -->
-        <Grid x:Name="LoadingSpinner" Width="30" Height="30" Margin="0,0,0,18"
-              HorizontalAlignment="Center">
-          <Ellipse Width="30" Height="30" Stroke="#26FFFFFF" StrokeThickness="2" />
-          <Ellipse Width="30" Height="30" Stroke="#E6FFFFFF" StrokeThickness="2"
-                   StrokeDashArray="12 40" StrokeDashCap="Round"
-                   RenderTransformOrigin="0.5,0.5">
-            <Ellipse.RenderTransform>
-              <RotateTransform x:Name="SpinnerRotate" />
-            </Ellipse.RenderTransform>
-          </Ellipse>
-        </Grid>
-
-        <TextBlock x:Name="LoadingTitle" Text="" FontFamily="{StaticResource DisplayFont}"
-                   FontSize="22" Foreground="#E6FFFFFF" TextAlignment="Center"
-                   TextWrapping="Wrap" MaxWidth="720" />
-        <TextBlock x:Name="LoadingStatus" Text="正在打开…" FontSize="13.5"
-                   Foreground="#99FFFFFF" Margin="0,10,0,0" TextAlignment="Center" />
-      </StackPanel>
+      <Border x:Name="LoadingPanel" HorizontalAlignment="Center" VerticalAlignment="Center"
+              Background="#CC101014" BorderBrush="#22FFFFFF" BorderThickness="1"
+              CornerRadius="{StaticResource TokenRadiusCard}" Padding="20,14"
+              IsHitTestVisible="False">
+        <StackPanel Orientation="Horizontal">
+          <!-- 转圈：慢网络下要让人看出「还在动」，不是卡死的黑窗 -->
+          <Grid Width="20" Height="20" VerticalAlignment="Center">
+            <Ellipse Width="20" Height="20" Stroke="#26FFFFFF" StrokeThickness="2" />
+            <Ellipse Width="20" Height="20" Stroke="#E6FFFFFF" StrokeThickness="2"
+                     StrokeDashArray="12 40" StrokeDashCap="Round"
+                     RenderTransformOrigin="0.5,0.5">
+              <Ellipse.RenderTransform>
+                <RotateTransform x:Name="SpinnerRotate" />
+              </Ellipse.RenderTransform>
+            </Ellipse>
+          </Grid>
+          <TextBlock x:Name="LoadingStatus" Text="正在加载…" FontSize="{StaticResource TokenTypeCaption}"
+                     Foreground="#E6FFFFFF" VerticalAlignment="Center" Margin="10,0,0,0" />
+        </StackPanel>
+      </Border>
     </Border>
 
     <!-- 播放器浮层：跟着鼠标显隐 -->

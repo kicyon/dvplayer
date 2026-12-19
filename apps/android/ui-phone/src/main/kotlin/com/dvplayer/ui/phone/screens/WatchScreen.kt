@@ -63,7 +63,7 @@ import com.dvplayer.data.runCatchingNoCancellation
 @Composable
 fun WatchScreen(
     repo: DvRepository,
-    onPlay: (String, String?) -> Unit,
+    onPlay: (String, String?, String?) -> Unit,
     onOpenDetail: (String) -> Unit,
     revision: Int = 0,
 ) {
@@ -196,7 +196,7 @@ fun WatchScreen(
                     items(records, key = { it.itemId }) { record ->
                         WideCard(
                             record = record,
-                            onClick = { onPlay(record.itemId, record.parentId) },
+                            onClick = { onPlay(record.itemId, record.parentId, record.title) },
                             fillWidth = true,
                         )
                     }

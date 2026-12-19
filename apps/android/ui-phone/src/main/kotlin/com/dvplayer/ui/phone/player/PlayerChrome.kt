@@ -151,6 +151,8 @@ fun PlayerTopBar(
     onCast: (() -> Unit)? = null,
     /** 网络缓冲 / 下载速度（字节每秒）；0 或低于 0.05 MB/s 不显示。 */
     bufferSpeedBps: Long = 0,
+    /** 打开 / 加载阶段的壳顶栏只留关闭 + 片名（其余入口还没接上）。 */
+    showActions: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -172,29 +174,31 @@ fun PlayerTopBar(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        // 缓冲 / 下载速度放在顶栏右侧（和桌面端一致），不和底部的规格 chip 抢位置：
-        // 竖屏短剧的规格行本来就排满了。
-        bufferSpeedLabel(bufferSpeedBps)?.let { speed ->
-            Text(
-                text = speed,
-                color = Color.White,
-                fontSize = DvType.Micro.fontSize,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                modifier = Modifier.padding(end = 6.dp),
-            )
-        }
-        onCast?.let { cast ->
-            IconAction(DvIcon.Cast, 22, cast, contentDescription = "投屏")
+        if (showActions) {
+            // 缓冲 / 下载速度放在顶栏右侧（和桌面端一致），不和底部的规格 chip 抢位置：
+            // 竖屏短剧的规格行本来就排满了。
+            bufferSpeedLabel(bufferSpeedBps)?.let { speed ->
+                Text(
+                    text = speed,
+                    color = Color.White,
+                    fontSize = DvType.Micro.fontSize,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    modifier = Modifier.padding(end = 6.dp),
+                )
+            }
+            onCast?.let { cast ->
+                IconAction(DvIcon.Cast, 22, cast, contentDescription = "投屏")
+                Spacer(Modifier.width(2.dp))
+            }
+            IconAction(DvIcon.Pip, 22, onPip, contentDescription = "画中画")
             Spacer(Modifier.width(2.dp))
+            onDanmaku?.let { danmaku ->
+                DanmakuAction(danmaku)
+                Spacer(Modifier.width(2.dp))
+            }
+            IconAction(DvIcon.Gear, 22, onSettings, contentDescription = "设置")
         }
-        IconAction(DvIcon.Pip, 22, onPip, contentDescription = "画中画")
-        Spacer(Modifier.width(2.dp))
-        onDanmaku?.let { danmaku ->
-            DanmakuAction(danmaku)
-            Spacer(Modifier.width(2.dp))
-        }
-        IconAction(DvIcon.Gear, 22, onSettings, contentDescription = "设置")
     }
 }
 

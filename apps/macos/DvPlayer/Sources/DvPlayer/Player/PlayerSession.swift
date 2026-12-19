@@ -717,9 +717,10 @@ final class PlayerSession: ObservableObject {
         loadToken += 1
         let token = loadToken
         loading = true
-        // 新一轮起播 / 切集：上一集的单击隐藏状态不带过来。
+        // 新一轮起播 / 切集：上一集的单击隐藏状态不带过来；加载期间壳常亮。
         cancelSurfaceChromeHide()
         surfaceChromeSleeping = false
+        enterLoadingChrome()
         buffering = false
         error = nil
         loadTimedOut = false
@@ -922,9 +923,10 @@ final class PlayerSession: ObservableObject {
             NSLog("[Play] load \(itemId) from=\(String(format: "%.1f", start)) dur=\(source.durationSeconds)")
             // 拿到地址、真正要 loadfile 了才盖上黑底。
             loading = true
-            // 新一轮起播 / 切集：上一集的单击隐藏状态不带过来。
+            // 新一轮起播 / 切集：上一集的单击隐藏状态不带过来；加载期间壳常亮。
             cancelSurfaceChromeHide()
             surfaceChromeSleeping = false
+            enterLoadingChrome()
             ignoringStalePositions = true
             mpv.loadURL(source.url, headers: headers, start: start, proxy: source.proxy)
             prepareServerSubtitles(source, token: token)
@@ -1152,6 +1154,8 @@ final class PlayerSession: ObservableObject {
         if Self.bufferingHold {
             buffering = true
         }
+        // 加载期间壳一直亮着（没排自动隐藏）：出画后从这一刻开始正常的 3 秒隐藏计时。
+        showChrome()
     }
 
     /// 加载超时：网络慢或文件读不出来时，别让黑底一直转。
@@ -2196,13 +2200,23 @@ final class PlayerSession: ObservableObject {
         lastChromePoke = now
 
         hideTask?.cancel()
-        guard panel == .none, !isScrubbing else { return }
+        // 加载期间壳常亮，不排自动隐藏；出画后 finishLoading 会再走 showChrome()。
+        guard !loading, panel == .none, !isScrubbing else { return }
         hideTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled else { return }
             guard let self, self.panel == .none, !self.isScrubbing else { return }
             self.hideChromeNow()
         }
+    }
+
+    /// 打开 / 切集进入加载：把播放器壳亮出来并停掉闲置隐藏计时，
+    /// 让用户直接看到「进了播放页、正在加载」而不是切回一个空黑屏。
+    private func enterLoadingChrome() {
+        hideTask?.cancel()
+        hideTask = nil
+        chromeVisible = true
+        NSCursor.setHiddenUntilMouseMoves(false)
     }
 
     /// 立刻收掉控制条：焦点交回窗口、光标跟着藏。闲置到点自动隐藏与

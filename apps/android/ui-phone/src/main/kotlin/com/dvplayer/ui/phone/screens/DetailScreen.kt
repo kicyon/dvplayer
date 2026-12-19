@@ -131,7 +131,7 @@ fun DetailScreen(
     repo: DvRepository,
     itemId: String,
     onBack: () -> Unit,
-    onPlay: (String, String?, Boolean) -> Unit,
+    onPlay: (String, String?, Boolean, String?) -> Unit,
     /** 「资源」卡点其它源：切到那个源的详情（桌面 SourceCard 同行为）。 */
     onOpenDetail: (String) -> Unit,
 ) {
@@ -152,7 +152,7 @@ private fun DetailBody(
     repo: DvRepository,
     itemId: String,
     onBack: () -> Unit,
-    onPlay: (String, String?, Boolean) -> Unit,
+    onPlay: (String, String?, Boolean, String?) -> Unit,
     onOpenDetail: (String) -> Unit,
 ) {
     val p = DvTheme.palette
@@ -383,7 +383,7 @@ private fun DetailBody(
             parentId = d.id,
             title = d.title,
             onBack = onBack,
-            onOpenDetail = { id -> onPlay(id, d.id, false) },
+            onOpenDetail = { id -> onPlay(id, d.id, false, d.title) },
         )
         return
     }
@@ -641,7 +641,14 @@ private fun DetailBody(
                                         meta = playMeta,
                                         // 播放器第二个参数用来列同一季的选集：传当前季 id，
                                         // 传整部剧 id 会让它永远取第一季（下一集 / 高亮都会坏）。
-                                        onClick = { onPlay(playTarget, selectedSeasonId ?: effectiveId, false) },
+                                        onClick = {
+                                            onPlay(
+                                                playTarget,
+                                                selectedSeasonId ?: effectiveId,
+                                                false,
+                                                selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
+                                            )
+                                        },
                                         // 手机定宽：按钮不再随「播放 / 集信息」
                                         // 内容收缩，最宽态也撑得住、居中不跳；平板双栏保持
                                         // 内容宽（本次只动手机端呈现）。
@@ -699,7 +706,14 @@ private fun DetailBody(
                                         RoundAction(
                                             glyph = DvGlyph.Restart,
                                             label = "从头播放",
-                                            onClick = { onPlay(playTarget, selectedSeasonId ?: effectiveId, true) },
+                                            onClick = {
+                                                onPlay(
+                                                    playTarget,
+                                                    selectedSeasonId ?: effectiveId,
+                                                    true,
+                                                    selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
+                                                )
+                                            },
                                             modifier = Modifier,
                                         )
                                         RoundAction(
@@ -855,7 +869,7 @@ private fun DetailBody(
                                                     // 清掉点击记录，第三击不会再被误判成一次双击。
                                                     lastTapEpisodeId = null
                                                     lastTapAt = 0L
-                                                    onPlay(ep.id, selectedSeasonId ?: effectiveId, false)
+                                                    onPlay(ep.id, selectedSeasonId ?: effectiveId, false, ep.title)
                                                 } else {
                                                     // 单击：只选中（高亮 + 媒体信息切到该集），不再直接起播。
                                                     lastTapEpisodeId = ep.id

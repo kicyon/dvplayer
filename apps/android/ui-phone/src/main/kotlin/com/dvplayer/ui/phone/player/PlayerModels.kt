@@ -83,6 +83,8 @@ data class PlayerPlaybackState(
     val paused: Boolean,
     val speed: Float = 1f,
     val ended: Boolean = false,
+    /** 内核正在等缓存 / 缓冲（mpv `paused-for-cache`、Media3 `STATE_BUFFERING`）。 */
+    val buffering: Boolean = false,
     val bufferedMs: Long = 0,
     /** 网络缓存 / 下载速度（字节每秒）；0 = 没在缓冲（本地文件或已缓存完）。 */
     val bufferSpeedBps: Long = 0,
