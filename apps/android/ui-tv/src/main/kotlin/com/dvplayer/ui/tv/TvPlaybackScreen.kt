@@ -100,8 +100,23 @@ fun TvPlaybackScreen(
         ui.trackPanel = kind
         ui.barFocused = false
     }
-    // 顶栏 / 底栏保持可见的打开阶段：还没拿到时长且不是直播。
-    val loadingNow = error == null && !ui.live && state.durationMs == 0L
+    // 顶栏 / 底栏保持可见的打开阶段：内核还没起播（started=false）且时长未知。
+    // 直播 / 无时长流时长恒为 0，用 started 判定起播完成，起播后照常淡出。
+    // 失败重试时 started 清回 false、buffering 置 true：旧时长还在也要重新显示加载层。
+    val loadingNow = error == null && !state.started &&
+        (state.durationMs == 0L || state.buffering)
+    // 播放中等缓存：暂停时内核可能仍报 paused-for-cache / STATE_BUFFERING，不算缓冲；
+    // 延迟 260ms 再浮小胶囊，避开拖动 / 切轨的短闪，也等起播大胶囊 240ms 退场。
+    val bufferingSignal = !loadingNow && state.buffering && !state.paused && error == null
+    var showBuffering by remember { mutableStateOf(false) }
+    LaunchedEffect(bufferingSignal) {
+        if (bufferingSignal) {
+            delay(260)
+            showBuffering = true
+        } else {
+            showBuffering = false
+        }
+    }
     // 控制层有按键出现、4.5s 无操作淡出；焦点在条里时不淡出；起播加载期间
     // 也先留着（播放器壳可见），时长报出后再开始计自动淡出。
     LaunchedEffect(ui.controlsTick, loadingNow) {
@@ -114,9 +129,12 @@ fun TvPlaybackScreen(
         }
     }
     // Activity 请求进控制条：等胶囊组合完再要焦点。
-    LaunchedEffect(ui.focusBarRequested) {
+    LaunchedEffect(ui.focusBarRequested, loadingNow) {
         if (!ui.focusBarRequested) return@LaunchedEffect
         ui.focusBarRequested = false
+        // 加载期间按方向键 / MENU 只是唤出壳，请求不带进真正起播后的控制条：
+        // 否则一进播放页焦点已经落在胶囊上，第一次 OK 变成激活胶囊而不是暂停。
+        if (loadingNow) return@LaunchedEffect
         // 快速 ↓↓ 开抽屉时这条请求可能后到：抽屉 / 面板已开就别抢焦点，
         // 不然焦点从当前集卡跳回胶囊、抽屉像没开。
         if (ui.drawerOpen || ui.trackPanel != null) return@LaunchedEffect
@@ -371,7 +389,7 @@ fun TvPlaybackScreen(
             }
             // 播放中等缓存：只在已经起播后浮小胶囊，不盖画面 / 控制层。
             AnimatedVisibility(
-                visible = !startupLoading && state.buffering,
+                visible = !startupLoading && showBuffering,
                 enter = fadeIn(tween(180)),
                 exit = fadeOut(tween(240)),
                 modifier = Modifier.fillMaxSize(),

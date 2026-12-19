@@ -43,9 +43,15 @@ class TvPlaybackUi {
 
     /**
      * IPTV 直播直链模式：无时长语义（←→ seek 禁用、时长位显「直播」）、
-     * 无选集、不起播加载层（直播流时长恒为 0，不能拿它当「还在缓冲」）。
+     * 无选集。起播加载层照常走（用 state.started 判定起播完成，不看时长）。
      */
     var live by mutableStateOf(false)
+
+    /**
+     * 媒体库条目加载失败（还没有会话）时的重试入口：OK / 播放键触发重新
+     * load。null = 当前不在加载失败态（正常由会话的 retry 处理）。
+     */
+    var retryLoad: (() -> Unit)? by mutableStateOf(null)
 
     val barFocusRequester = FocusRequester()
 }
@@ -94,6 +100,11 @@ data class TvPlaybackState(
     val ended: Boolean = false,
     /** 内核正在等缓存 / 缓冲（mpv `paused-for-cache`、Media3 `STATE_BUFFERING`）。 */
     val buffering: Boolean = false,
+    /**
+     * 内核已起播（Media3 `STATE_READY` / mpv 播放位置开始推进）；直播等无时长流
+     * 时长恒为 0，用这个信号结束起播加载层。一旦置真不再回退。
+     */
+    val started: Boolean = false,
     val bufferedMs: Long = 0,
     val audios: List<TvTrack> = emptyList(),
     val subtitles: List<TvTrack> = emptyList(),

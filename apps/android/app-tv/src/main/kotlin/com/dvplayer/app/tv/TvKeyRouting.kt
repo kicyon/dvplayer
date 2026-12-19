@@ -73,8 +73,15 @@ internal fun routeTvKey(
 
         KeyEvent.KEYCODE_DPAD_CENTER -> {
             // 焦点在控制条 / 面板里时 OK 是「激活胶囊 / 选轨」，交给 Compose 焦点系统。
-            if (ui.drawerOpen || ui.trackPanel != null || ui.barFocused || controls == null) {
+            if (ui.drawerOpen || ui.trackPanel != null || ui.barFocused) {
                 return false
+            }
+            if (controls == null) {
+                // 媒体库加载失败时还没有会话：OK 触发重新 load（错误层文案
+                // 写的是「按 OK 重试」）。没有重试入口就放行（旧行为）。
+                val retry = ui.retryLoad ?: return false
+                retry()
+                return true
             }
             if (controls.errorText != null) controls.retry() else controls.togglePause()
             return true
@@ -139,9 +146,12 @@ internal fun routeTvKey(
         // ---- 物理媒体键：始终有效（主流承诺），不让位抽屉 / 面板 / 条焦点 ----
 
         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-            // 与 OK 同义：有错重试，否则切暂停。会话缺失（还在加载）时只消费。
+            // 与 OK 同义：有错重试，否则切暂停。会话缺失（还在加载 / 加载失败）
+            // 时有加载重试入口就走重试，否则只消费。
             if (controls != null) {
                 if (controls.errorText != null) controls.retry() else controls.togglePause()
+            } else {
+                ui.retryLoad?.invoke()
             }
             return true
         }

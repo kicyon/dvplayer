@@ -303,9 +303,21 @@ object PlaybackHolder {
         return old
     }
 
-    /** Activity 销毁：只断开画面，播放继续。 */
-    fun detachSurface() {
-        session?.detach()
+    /**
+     * Activity 销毁 / 播放层离场：只断开画面，播放继续。
+     *
+     * 传 [target] 时只在它仍是当前会话才 detach：Crossfade 退场期间旧播放层
+     * 的 onDispose 可能晚于新会话的 attach，不能把新会话的 Surface 拆掉。
+     */
+    fun detachSurface(target: PlaybackSession? = null) {
+        val current = session ?: return
+        if (target == null || current === target) current.detach()
+    }
+
+    /** [target] 之外是否还有另一个活跃会话（Crossfade 新旧重叠时保护共享窗口状态）。 */
+    fun hasOtherSession(target: PlaybackSession): Boolean {
+        val current = session ?: return false
+        return current !== target
     }
 
     /** 用户真正退出播放：存进度、停服务、释放内核。 */

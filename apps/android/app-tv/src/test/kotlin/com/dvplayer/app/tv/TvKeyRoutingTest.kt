@@ -70,6 +70,14 @@ class TvKeyRoutingTest {
     }
 
     @Test
+    fun `OK 在加载失败时触发重新加载`() {
+        var retries = 0
+        val ui = TvPlaybackUi().apply { retryLoad = { retries++ } }
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_CENTER, ui, null))
+        assertEquals(1, retries)
+    }
+
+    @Test
     fun `OK 有错误时重试`() {
         val ui = TvPlaybackUi()
         val controls = FakeControls(errorText = "解码失败")

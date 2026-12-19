@@ -240,12 +240,8 @@ fun PlayerScreen(
     // 内核」，新内核报出时长或报错时收起。
     var engineSwitching by remember { mutableStateOf(false) }
     // 切换超时兜底：内核卡在打开中（不报错也不出时长）时，光等错误永远等不到。
-    // 25 秒还没拿到时长就按失败处理，回滚到原来那个内核。
+    // 25 秒还没起播就按失败处理，回滚到原来那个内核。
     var switchTimedOut by remember { mutableStateOf(false) }
-    // 切换那一刻的时长。新 session 建好之前 playback 还是旧会话的，durationMs
-    // 会一直是个大于 0 的旧值——直接判 `> 0` 会在切换当帧就误判成「已完成」。
-    // 只有时长真的变了（新内核报出新时长），才算切换完成。
-    var switchBaseDuration by remember { mutableStateOf(0L) }
     // 画面比例：适应 / 填充 / 拉伸 / 16:9 / 4:3。
     var aspectMode by remember { mutableStateOf(initialAspect) }
     // 外部恢复的比例（Activity 重建 / 换内核后）同步回来：内核属性是真身，
@@ -365,17 +361,22 @@ fun PlayerScreen(
         mutableStateOf(model.subtitles.indexOfFirst { it.selected }.coerceAtLeast(0))
     }
 
-    // 起播加载：时长还没报出来（0）且不是直播。此时画面是黑底，界面已经是
-    // 播放器壳 + 中间转圈；报出时长（或出画）后淡出，不硬切。
-    val startupLoading = playback != null && !live &&
-        playback.durationMs <= 0L && playbackError == null
+    // 起播加载：内核还没起播（started=false）。普通条目拿到时长也视为打开完成
+    // （沿用旧口径）；直播 / 无时长流 durationMs 恒为 0，只能等 started。
+    // 失败后重试时 started 会清回 false，buffering 置回 true：即使旧时长还在，
+    // 也要重新盖起播加载层。此时画面是黑底，界面已经是播放器壳 + 中间转圈；
+    // 起播后淡出，不硬切。
+    val startupLoading = playback != null && playbackError == null &&
+        !playback.started && (live || playback.durationMs <= 0L || playback.buffering)
     // 播放中等缓存（mpv paused-for-cache / Media3 STATE_BUFFERING）：短闪不弹，
-    // 超过 220ms 才浮小胶囊，避免拖动 / 切轨时闪一下。
-    val bufferingSignal = playback?.buffering == true && !startupLoading && playbackError == null
+    // 超过 260ms 才浮小胶囊，避开拖动 / 切轨短闪和起播大胶囊 260ms 退场。
+    // 暂停时内核可能仍报 buffering，用户自己按的暂停不算「正在缓冲」。
+    val bufferingSignal = playback?.buffering == true && !paused &&
+        !startupLoading && playbackError == null
     var showBuffering by remember { mutableStateOf(false) }
     LaunchedEffect(bufferingSignal) {
         if (bufferingSignal) {
-            kotlinx.coroutines.delay(220)
+            kotlinx.coroutines.delay(260)
             showBuffering = true
         } else {
             showBuffering = false
@@ -989,7 +990,6 @@ fun PlayerScreen(
                         rollbackDone = false
                         engineSwitching = true
                         switchTimedOut = false
-                        switchBaseDuration = playback?.durationMs ?: 0L
                         onSwitchEngine(next)
                         toast = "正在切到 $next…"
                     } else {
@@ -1185,11 +1185,17 @@ fun PlayerScreen(
         // 之前的行为是「新内核报错 → 停在错误页」，只能退出去重进（用户实测）。
         // 这里判断「当前内核正是这次切换的目标」，说明是切换导致失败，回滚到
         // 切换前的内核，位置由上层沿用（PlaybackActivity 会用当前位置重建）。
-        // 切换完成（新内核报出了不同的时长）或失败（有错误）都收起「正在切换」。
+        // 切换完成（新内核已起播 / 拿到时长）或失败（有错误）都收起「正在切换」。
+        // 用 started 信号而不是比较时长数值：新旧内核时长可能恰好相同，会误超时回滚。
         if (engineSwitching) {
-            val duration = playback?.durationMs ?: 0L
+            val target = engineSwitch?.second
+            // 新 session 建好前 playback 可能还是旧内核的状态（collectAsState 首帧沿用旧值）：
+            // 先等上报的 engine 切到目标内核，再看 started / 时长，避免当帧误判「已完成」
+            // 提前释放挂起的旧会话；也不再用「时长和切换前不同」判定（同片长会误超时）。
+            val onTarget = target == null ||
+                playback?.engine?.contains(target, ignoreCase = true) == true
             val settled = playbackError != null ||
-                (duration > 0L && duration != switchBaseDuration)
+                (onTarget && (playback?.started == true || (playback?.durationMs ?: 0L) > 0L))
             if (settled) {
                 SideEffect {
                     engineSwitching = false
@@ -1251,7 +1257,8 @@ fun PlayerScreen(
                 dim = false,
             )
             PlayerBufferingOverlay(
-                visible = dimText == null && !startupLoading && showBuffering,
+                visible = dimText == null && !startupLoading && showBuffering &&
+                    panel == PlayerPanel.None && !menuOpen,
                 text = "正在缓冲…",
                 dim = false,
             )

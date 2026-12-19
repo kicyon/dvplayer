@@ -467,7 +467,12 @@ class PlaybackSession(
         _error.value = null
         appliedPreferredTracks = false
         pendingSeekMs = progress.snapshot().positionMs
-        _state.value = _state.value.copy(paused = false, ended = false)
+        _state.value = _state.value.copy(
+            paused = false,
+            ended = false,
+            buffering = true,
+            started = false,
+        )
         engine.load(source.url)
         engine.play()
         // 重开后内核的轨道被清空，弹幕要重挂（用内存里的弹幕，不重新联网）。
@@ -861,6 +866,8 @@ class PlaybackSession(
                     speed = s.speed,
                     ended = s.ended,
                     buffering = s.buffering,
+                    // 起播信号锁存：seek / 换轨进缓冲时 started 不会回退。
+                    started = _state.value.started || s.started || duration > 0,
                     bufferedMs = maxOf(s.bufferedMs, position),
                     bufferSpeedBps = s.cacheSpeedBps,
                 )

@@ -393,7 +393,12 @@ class Media3Player(
             paused = !player.playWhenReady,
             speed = player.playbackParameters.speed,
             ended = player.playbackState == Player.STATE_ENDED,
-            buffering = player.playbackState == Player.STATE_BUFFERING,
+            // 暂停时 ExoPlayer 也可能停在 STATE_BUFFERING（起播前暂停 / 暂停中 seek
+            // 到未缓冲处），这时画面是暂停的，不该报「正在缓冲」。
+            buffering = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady,
+            // READY 才表示起播完成；直播 HLS 的 duration 是 TIME_UNSET，只能看这个。
+            started = player.playbackState == Player.STATE_READY ||
+                player.playbackState == Player.STATE_ENDED,
             // ExoPlayer 只给缓存到的位置，没有「字节 / 秒」；速度条留给 mpv 显示。
             bufferedMs = player.bufferedPosition.coerceAtLeast(position),
         )

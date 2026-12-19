@@ -760,6 +760,7 @@ final class PlayerSession: ObservableObject {
         videoBitrate = 0
         videoCodecName = ""
         bufferedPosition = 0
+        cacheSpeed = 0
         markers = SkipMarkerStore.marker(for: markerKey)
         danmakuTask?.cancel()
         danmakuAreaTask?.cancel()
@@ -866,6 +867,7 @@ final class PlayerSession: ObservableObject {
         videoBitrate = 0
         videoCodecName = ""
         bufferedPosition = 0
+        cacheSpeed = 0
         markers = SkipMarkerStore.marker(for: markerKey)
         danmakuTask?.cancel()
         danmakuAreaTask?.cancel()
@@ -992,6 +994,13 @@ final class PlayerSession: ObservableObject {
               "mpvAlive=\(mpv.isAlive)")
 
         error = nil
+        // 同步进入加载态：取地址 / 重连可能等上一会儿，期间不能停在无黑底、
+        // 无加载胶囊且壳还能点的空档。begin() 内部还会按新 token 再盖一次。
+        loading = true
+        buffering = false
+        cancelSurfaceChromeHide()
+        surfaceChromeSleeping = false
+        enterLoadingChrome()
 
         // mpv 子进程已经退出，或 IPC 已经断了：这个实例不能再复用，换个新实例再试。
         if !mpv.isAlive || !mpv.isReady {
@@ -1145,7 +1154,12 @@ final class PlayerSession: ObservableObject {
             }
         }
 
-        guard loading else { return }
+        guard loading else {
+            // 超时兜底后首帧才到：loading 已被超时任务置 false，但加载期间壳的
+            // 自动隐藏计时也被停了，仍要补一次 showChrome() 把计时排回去。
+            showChrome()
+            return
+        }
         loading = false
         loadTimeoutTask?.cancel()
         loadTimeoutTask = nil
@@ -2215,6 +2229,8 @@ final class PlayerSession: ObservableObject {
     private func enterLoadingChrome() {
         hideTask?.cancel()
         hideTask = nil
+        // 盘内菜单期间壳整组收掉：菜单自己就是界面，别把控制条叫出来。
+        guard !chromeSuppressed else { return }
         chromeVisible = true
         NSCursor.setHiddenUntilMouseMoves(false)
     }

@@ -510,7 +510,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         render(
             ui = ui,
             title = "CCTV-1 综合",
-            state = TvPlaybackState(positionMs = 90_000, durationMs = 0),
+            state = TvPlaybackState(positionMs = 90_000, durationMs = 0, started = true),
         )
         // 时长位显「直播」，不摆 00:00。
         compose.onNodeWithText("直播").assertExists()
@@ -522,8 +522,56 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
             .onNodeWithText("OK 播放/暂停 · ↑↓/MENU 控制条 · 媒体键 播放/停止")
             .assertExists()
         compose.onNodeWithText("选集").assertDoesNotExist()
-        // 直播流时长恒为 0：不起播加载层。
+        // 已起播（started=true）后直播时长恒为 0 也不压起播加载层。
         compose.onNodeWithText("正在起播…").assertDoesNotExist()
+    }
+
+    @Test
+    fun `live shows the startup pill until playback has started`() {
+        val ui = TvPlaybackUi().apply { live = true }
+        render(
+            ui = ui,
+            state = TvPlaybackState(positionMs = 0, durationMs = 0, paused = false, started = false),
+        )
+        // 起播连接期即使 buffering 初值被首条状态覆盖，也仍有起播加载提示。
+        compose.onNodeWithText("正在起播…").assertExists()
+    }
+
+    @Test
+    fun `live buffering after start shows the small buffering pill`() {
+        val ui = TvPlaybackUi().apply { live = true }
+        render(
+            ui = ui,
+            state = TvPlaybackState(
+                positionMs = 90_000,
+                durationMs = 0,
+                paused = false,
+                buffering = true,
+                started = true,
+            ),
+        )
+        compose.mainClock.advanceTimeBy(300)
+        advanceFrames()
+        compose.onNodeWithText("正在缓冲…").assertExists()
+        compose.onNodeWithText("正在起播…").assertDoesNotExist()
+    }
+
+    @Test
+    fun `paused buffering does not show the buffering pill`() {
+        // 暂停时内核可能仍报 buffering（暂停中 seek / paused-for-cache），
+        // 用户自己按的暂停不该一直挂「正在缓冲…」。
+        render(
+            state = TvPlaybackState(
+                positionMs = 90_000,
+                durationMs = 60_000,
+                paused = true,
+                buffering = true,
+                started = true,
+            ),
+        )
+        compose.mainClock.advanceTimeBy(400)
+        advanceFrames()
+        compose.onNodeWithText("正在缓冲…").assertDoesNotExist()
     }
 
     @Test

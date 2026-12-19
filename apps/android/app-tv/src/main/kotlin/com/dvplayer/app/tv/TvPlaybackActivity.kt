@@ -12,11 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -30,19 +26,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.compose.material3.Text
 import com.dvplayer.core.HttpHeader
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaInfo
@@ -153,7 +142,14 @@ class TvPlaybackActivity : ComponentActivity() {
                     live = live,
                     ui = ui,
                     onSession = { sessionRef = it },
-                    onExit = { finish() },
+                    // 旧播放层在 Crossfade 退场后 dispose 时不能把新会话的引用清掉。
+                    onSessionGone = { s -> if (sessionRef === s) sessionRef = null },
+                    onCloseSession = {
+                        val s = sessionRef
+                        sessionRef = null
+                        s?.close()
+                    },
+                    hasOtherSession = { s -> sessionRef?.let { it !== s } == true },
                     onSeek = { delta ->
                         sessionRef?.let { s ->
                             s.seekTo((s.state.value.positionMs + delta).coerceAtLeast(0))
@@ -314,8 +310,10 @@ private sealed interface Load {
 private fun TvPlaybackRoute(
     itemId: String,
     ui: TvPlaybackUi,
-    onSession: (TvPlaybackSession?) -> Unit,
-    onExit: () -> Unit,
+    onSession: (TvPlaybackSession) -> Unit,
+    onSessionGone: (TvPlaybackSession) -> Unit,
+    onCloseSession: () -> Unit,
+    hasOtherSession: (TvPlaybackSession) -> Boolean,
     onSeek: (Long) -> Unit,
     onTogglePause: () -> Unit,
     onCycleAudio: () -> Unit,
@@ -332,6 +330,8 @@ private fun TvPlaybackRoute(
             proxy = live.proxy,
             ui = ui,
             onSession = onSession,
+            onSessionGone = onSessionGone,
+            hasOtherSession = hasOtherSession,
             onTogglePause = onTogglePause,
             onCycleAudio = onCycleAudio,
             onToggleSubtitle = onToggleSubtitle,
@@ -349,11 +349,13 @@ private fun TvPlaybackRoute(
     // 跟着变（复用换集机制：旧会话 close、新会话以软解起播）。每条目一次
     // （remember(itemId) 归零），软解实例不再挂 stall 回调，不循环。
     var softRetry by remember(itemId) { mutableIntStateOf(0) }
+    // 媒体库加载失败后的重试计数：递增即重新 load。
+    var loadAttempt by remember(itemId) { mutableIntStateOf(0) }
     // 换集重跑时先把值清成 null：produceState 的 state 无键，旧值会保留到
     // 新 load 完成，旧会话会继续出声（手机侧同款先停旧会话：
-    // PlaybackActivity.kt:414-420）。producer 第一行清值，ReadyPlayback
-    // 离场、DisposableEffect 顺带 close 旧会话。
-    val loaded by produceState<Load?>(null, currentItemId) {
+    // PlaybackActivity.kt）。producer 第一行清值，ReadyPlayback 离场、
+    // DisposableEffect 顺带 close 旧会话。
+    val loaded by produceState<Load?>(null, currentItemId, loadAttempt) {
         value = null
         value = withContext(Dispatchers.IO) { load(repo, context, currentItemId) }
     }
@@ -368,26 +370,39 @@ private fun TvPlaybackRoute(
         when (current) {
             null -> TvPlaybackLoadingScreen()
 
-            is Load.Failed -> TvPlaybackScreen(
-                ui = ui,
-                title = "播放失败",
-                sourceId = "",
-                state = TvPlaybackState(),
-                error = current.message,
-                onRetry = onExit,
-                onSeek = onSeek,
-                onTogglePause = onTogglePause,
-                onCycleAudio = onCycleAudio,
-                onToggleSubtitle = onToggleSubtitle,
-                seasons = emptyList(),
-                activeSeason = 0,
-                episodes = emptyList(),
-                onSeasonSelect = {},
-                onPlayEpisode = {},
-                spec = null,
-                onSelectTrack = { _, _ -> },
-                video = {},
-            )
+            is Load.Failed -> {
+                // 媒体库加载失败时还没有会话，OK 键要能重新 load（而不是死路）。
+                val retryHandler: () -> Unit = remember {
+                    {
+                        ui.retryLoad = null
+                        loadAttempt++
+                    }
+                }
+                DisposableEffect(ui, retryHandler) {
+                    ui.retryLoad = retryHandler
+                    onDispose { if (ui.retryLoad === retryHandler) ui.retryLoad = null }
+                }
+                TvPlaybackScreen(
+                    ui = ui,
+                    title = "播放失败",
+                    sourceId = "",
+                    state = TvPlaybackState(),
+                    error = current.message,
+                    onRetry = retryHandler,
+                    onSeek = onSeek,
+                    onTogglePause = onTogglePause,
+                    onCycleAudio = onCycleAudio,
+                    onToggleSubtitle = onToggleSubtitle,
+                    seasons = emptyList(),
+                    activeSeason = 0,
+                    episodes = emptyList(),
+                    onSeasonSelect = {},
+                    onPlayEpisode = {},
+                    spec = null,
+                    onSelectTrack = { _, _ -> },
+                    video = {},
+                )
+            }
 
             is Load.Ready -> ReadyPlayback(
                 current,
@@ -395,15 +410,23 @@ private fun TvPlaybackRoute(
                 context,
                 ui,
                 onSession,
+                onSessionGone,
+                hasOtherSession,
                 onSeek,
                 onTogglePause,
                 onCycleAudio,
                 onToggleSubtitle,
                 onPlayEpisode = { id ->
-                    // 重选当前集也收抽屉，别留在原地；换集时 load 的 producer
-                    // 第一行会把值清成 null（见 produceState 处），旧集立即停。
+                    // 重选当前集也收抽屉，别留在原地；换集时先立即关掉旧会话
+                    // （Crossfade 退场还有 240ms，不能让它继续出声），再清回 null
+                    // 重新 load（见 produceState 处）。
                     ui.drawerOpen = false
                     if (id != currentItemId) {
+                        onCloseSession()
+                        ui.barFocused = false
+                        ui.focusBarRequested = false
+                        ui.trackPanel = null
+                        ui.infoOpen = false
                         currentItemId = id
                     }
                 },
@@ -420,7 +443,9 @@ private fun ReadyPlayback(
     repo: DvRepository,
     context: Context,
     ui: TvPlaybackUi,
-    onSession: (TvPlaybackSession?) -> Unit,
+    onSession: (TvPlaybackSession) -> Unit,
+    onSessionGone: (TvPlaybackSession) -> Unit,
+    hasOtherSession: (TvPlaybackSession) -> Boolean,
     onSeek: (Long) -> Unit,
     onTogglePause: () -> Unit,
     onCycleAudio: () -> Unit,
@@ -450,7 +475,9 @@ private fun ReadyPlayback(
     DisposableEffect(session) {
         onSession(session)
         onDispose {
-            onSession(null)
+            // 只摘自己：Crossfade 退场时旧层 dispose 晚于新会话挂上，
+            // 不能把 sessionRef 清成 null。
+            onSessionGone(session)
             session.close()
         }
     }
@@ -471,8 +498,13 @@ private fun ReadyPlayback(
             activityWindow.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
-    DisposableEffect(activityWindow) {
-        onDispose { activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    DisposableEffect(activityWindow, session) {
+        onDispose {
+            // 新旧播放层重叠时旧层的 dispose 不能清掉新会话刚挂上的常亮。
+            if (!hasOtherSession(session)) {
+                activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
     }
 
     // ---- 选集抽屉 ----
@@ -518,8 +550,8 @@ private fun ReadyPlayback(
     val navEpisodes by rememberUpdatedState(episodes)
     val navItemId by rememberUpdatedState(load.itemId)
     val navOnPlay by rememberUpdatedState(onPlayEpisode)
-    DisposableEffect(ui) {
-        ui.playNeighborEpisode = { delta ->
+    val neighborHandler: (Int) -> Unit = remember(session) {
+        { delta ->
             val target = neighborEpisodeId(navEpisodes, navItemId, delta)
             if (target != null) {
                 Log.i(TAG, "邻集键：delta=$delta → $target")
@@ -528,7 +560,11 @@ private fun ReadyPlayback(
                 Log.i(TAG, "邻集键：delta=$delta 无邻集（无选集 / 已到边界），忽略")
             }
         }
-        onDispose { ui.playNeighborEpisode = null }
+    }
+    DisposableEffect(ui, neighborHandler) {
+        ui.playNeighborEpisode = neighborHandler
+        // 只清自己：旧层退场晚于新层注册时别把新回调抹掉。
+        onDispose { if (ui.playNeighborEpisode === neighborHandler) ui.playNeighborEpisode = null }
     }
 
     // 实际输出规格：内核来自路由结果，分辨率 / 帧率 / 动态范围来自
@@ -627,7 +663,9 @@ private fun DirectPlayback(
     headers: List<HttpHeader>,
     proxy: String,
     ui: TvPlaybackUi,
-    onSession: (TvPlaybackSession?) -> Unit,
+    onSession: (TvPlaybackSession) -> Unit,
+    onSessionGone: (TvPlaybackSession) -> Unit,
+    hasOtherSession: (TvPlaybackSession) -> Boolean,
     onTogglePause: () -> Unit,
     onCycleAudio: () -> Unit,
     onToggleSubtitle: () -> Unit,
@@ -665,7 +703,9 @@ private fun DirectPlayback(
     DisposableEffect(session) {
         onSession(session)
         onDispose {
-            onSession(null)
+            // 只摘自己：Crossfade 退场时旧层 dispose 晚于新会话挂上，
+            // 不能把 sessionRef 清成 null。
+            onSessionGone(session)
             session.close()
         }
     }
@@ -683,8 +723,13 @@ private fun DirectPlayback(
             activityWindow.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
-    DisposableEffect(activityWindow) {
-        onDispose { activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    DisposableEffect(activityWindow, session) {
+        onDispose {
+            // 新旧播放层重叠时旧层的 dispose 不能清掉新会话刚挂上的常亮。
+            if (!hasOtherSession(session)) {
+                activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
     }
 
     val surfaceView = remember(session) {

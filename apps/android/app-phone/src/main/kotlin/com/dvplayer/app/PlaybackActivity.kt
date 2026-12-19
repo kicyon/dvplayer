@@ -624,6 +624,9 @@ class PlaybackActivity : ComponentActivity() {
         // 选集：点了另一集就换 itemId 重新取播放源，不用退出播放页。
         var playingItemId by remember(itemId) { mutableStateOf(itemId) }
         val state by produceState<Load>(Load.Loading, playingItemId) {
+            // produceState 换 key 只重启 producer、不会把 state 重置回 initialValue；
+            // 不先清回 Loading 的话，整段取地址期间旧播放页会残留（旧会话已关）。
+            value = Load.Loading
             value = withContext(Dispatchers.IO) { load(playingItemId) }
         }
 
@@ -649,6 +652,13 @@ class PlaybackActivity : ComponentActivity() {
             if (hasEpisodes) refreshEpisodeRecords()
         }
 
+        // 加载壳 / 失败页的返回也要先释放可能仍活着的会话（例如 Activity 重建时
+        // 旧会话还在 PlaybackHolder 里播放），不能只 finish()。
+        val closeAndBack: () -> Unit = {
+            PlaybackHolder.close()
+            onBack()
+        }
+
         // 打开阶段直接进播放器壳（顶栏 + 加载胶囊），拿齐数据后淡入真正的
         // 播放页；换集也是 Loading 壳淡入，避免黑屏 / 连接页硬切。
         Crossfade(
@@ -659,9 +669,9 @@ class PlaybackActivity : ComponentActivity() {
             when (current) {
                 Load.Loading -> PlayerLoadingScreen(
                     title = initialTitle,
-                    onBack = onBack,
+                    onBack = closeAndBack,
                 )
-                is Load.Failed -> PlayerErrorScreen(current.message, onBack)
+                is Load.Failed -> PlayerErrorScreen(current.message, closeAndBack)
                 is Load.Ready -> RealPlayerScreen(
                     model = current.model,
                     fromStart = fromStart,
@@ -680,11 +690,7 @@ class PlaybackActivity : ComponentActivity() {
                     panel = panel,
                     menuOpen = menuOpen,
                     autoHide = autoHide,
-                    onBack = {
-                        // 用户主动退出播放：存进度并释放内核（和 Activity 被回收区分开）。
-                        PlaybackHolder.close()
-                        onBack()
-                    },
+                    onBack = closeAndBack,
                     onRotate = onRotate,
                     onPip = ::enterPip,
                     onPlayEpisode = { id ->
@@ -824,8 +830,9 @@ class PlaybackActivity : ComponentActivity() {
         }
 
         // Activity 销毁只断开画面，播放继续（音频不断）。
+        // 带上会话身份：切集 Crossfade 退场时旧层不能 detach 掉新会话。
         DisposableEffect(session) {
-            onDispose { PlaybackHolder.detachSurface() }
+            onDispose { PlaybackHolder.detachSurface(session) }
         }
 
         // 画面比例的真身在内核里。这里留一份供菜单显示，并保证：
@@ -945,10 +952,11 @@ class PlaybackActivity : ComponentActivity() {
             skipOutro()
         }
 
-        // PiP 的窗口形状用内核报的真实比例；起播拿到时长后才允许按 Home 进 PiP。
-        LaunchedEffect(reportedAspect, playback.durationMs) {
+        // PiP 的窗口形状用内核报的真实比例；起播拿到时长（或内核已起播）后才允许
+        // 按 Home 进 PiP。
+        LaunchedEffect(reportedAspect, playback.durationMs, playback.started) {
             reportedAspect?.let { if (it > 0.1f) videoAspect = it }
-            playbackReady = playback.durationMs > 0
+            playbackReady = playback.started || playback.durationMs > 0
             // API 31+：注册 auto-enter 后系统自己接管 Home 键进 PiP；
             // 媒体没就绪前要关掉，否则会把加载中的黑屏缩成小窗。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) syncAutoEnterPip()
@@ -989,8 +997,14 @@ class PlaybackActivity : ComponentActivity() {
                 activityWindow.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         }
-        DisposableEffect(activityWindow) {
-            onDispose { activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        DisposableEffect(activityWindow, session) {
+            onDispose {
+                // 切集 Crossfade 新旧两层重叠时，旧层的 onDispose 不能把新会话刚
+                // 挂上的常亮标志清掉；只有没有别的活跃会话时才清。
+                if (!PlaybackHolder.hasOtherSession(session)) {
+                    activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
         }
 
         val surfaceView = remember(session) {

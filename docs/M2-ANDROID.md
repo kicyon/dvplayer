@@ -2321,12 +2321,19 @@ core/ 重编，版本串核验一致）。
   手机 `onPlay` 增加第 4 参片名（详情页 / 观看页 → Intent `"title"`），
   打开阶段的壳顶栏就有标题；TV 媒体库条目片名未知时壳只留压暗 + 胶囊，
   片名随 Ready 页一起进来。
-- 播放页起播加载：手机 `startupLoading = durationMs <= 0 && !live` 浮大胶囊
-  「正在加载…」；TV `loadingNow` 同口径浮大胶囊「正在起播…」。两者都暂停
-  3 / 4.5 秒自动隐藏计时，时长报出（出画）后才开始正常隐藏倒计时；直播
-  用 `live` 显式排除在 duration 判据外，不会永驻加载层。
+- 播放页起播加载：引擎 `PlaybackState.started`（Media3 `STATE_READY` / mpv
+  播放位置开始推进）锁存进 `PlayerPlaybackState` / `TvPlaybackState`。手机
+  `startupLoading`、TV `loadingNow` 在内核未起播且时长未知（或重试缓冲中）
+  时浮大胶囊「正在加载… / 正在起播…」；直播等无时长流起播后靠 `started`
+  收起，不会永驻加载层。两者都暂停 3 / 4.5 秒自动隐藏计时，起播后才开始
+  正常隐藏倒计时。
 - 播放中缓冲：引擎 `PlaybackState.buffering` 打通（mpv `paused-for-cache`、
-  Media3 `STATE_BUFFERING` → `PlayerPlaybackState` / `TvPlaybackState`），
-  会话初始 `buffering = true`。手机延迟 220ms 才浮小胶囊「正在缓冲…」
-  （短闪不弹），TV 直接浮小胶囊；均 180ms 淡入 / 240–260ms 淡出，不盖
-  画面与控制层。
+  Media3 `STATE_BUFFERING && playWhenReady` → `PlayerPlaybackState` /
+  `TvPlaybackState`），会话初始 `buffering = true`；暂停态不算缓冲。手机 /
+  TV 都延迟 260ms 才浮小胶囊「正在缓冲…」（短闪不弹，手机面板 / 菜单开着
+  时不盖），180ms 淡入 / 240–260ms 淡出，不盖画面与控制层。
+- 审计补齐（2026-12-19）：换集 Crossfade 新旧播放层重叠时按会话身份保护
+  Surface detach / 常亮标志 / 会话引用，旧层 dispose 不误清新会话；换集先
+  立即关旧会话；手机 `produceState` 换键先清回 Loading；TV 媒体库加载失败
+  OK / 播放键可重试（`ui.retryLoad` + `loadAttempt`）；内核切换等新内核
+  `started` 后再收「正在切换内核…」，同片长不再误超时回滚。

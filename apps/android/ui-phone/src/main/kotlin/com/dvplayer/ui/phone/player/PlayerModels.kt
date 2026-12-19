@@ -85,6 +85,11 @@ data class PlayerPlaybackState(
     val ended: Boolean = false,
     /** 内核正在等缓存 / 缓冲（mpv `paused-for-cache`、Media3 `STATE_BUFFERING`）。 */
     val buffering: Boolean = false,
+    /**
+     * 内核已起播（Media3 `STATE_READY` / mpv 播放位置开始推进）。直播等无时长流
+     * 时长恒为 0，用这个信号结束「正在加载」；一旦置真不再回退。
+     */
+    val started: Boolean = false,
     val bufferedMs: Long = 0,
     /** 网络缓存 / 下载速度（字节每秒）；0 = 没在缓冲（本地文件或已缓存完）。 */
     val bufferSpeedBps: Long = 0,

@@ -149,7 +149,7 @@ struct PlayerView: View {
                     .frame(maxHeight: .infinity, alignment: .top)
                     // 控制条藏起来时不能拦点击：透明度 0 的视图仍然参与命中测试，
                     // 会把右上角（置顶按钮那块）的画面点击吞掉。
-                    .allowsHitTesting(session.loading || session.chromeVisible)
+                    .allowsHitTesting(session.chromeVisible)
                 rightActions
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .padding(.trailing, 18)
@@ -166,7 +166,8 @@ struct PlayerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
 
-            if session.error == nil && (session.loading || session.chromeVisible) {
+            if session.error == nil && !session.discMenuActive
+                && (session.loading || session.chromeVisible) {
                 bottomBar
                     .frame(maxHeight: .infinity, alignment: .bottom)
                     .allowsHitTesting(!session.loading)
@@ -1686,7 +1687,11 @@ struct PlayerView: View {
         .background(Color.black.opacity(0.62), in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
         .allowsHitTesting(false)
-        .transition(.opacity)
+        // 起播大胶囊淡出（0.22s）后再浮小胶囊：两颗同位置，交叉淡入淡出会叠影。
+        .transition(.asymmetric(
+            insertion: .opacity.animation(.easeOut(duration: 0.18).delay(0.24)),
+            removal: .opacity.animation(.easeOut(duration: 0.18))
+        ))
     }
 
     private func errorPanel(_ message: String) -> some View {

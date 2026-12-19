@@ -678,6 +678,8 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
             speed = getProperty("speed")?.toFloatOrNull()?.takeIf { it > 0f } ?: 1f,
             ended = getProperty("eof-reached") == "yes",
             buffering = getProperty("paused-for-cache") == "yes",
+            // 播放位置真的开始推进 = 已起播；直播 / 无时长流也适用。
+            started = positionMs > 0,
             bufferedMs = maxOf(cacheTimeMs, positionMs + cacheAheadMs, positionMs),
             cacheSpeedBps = cacheSpeed.toLong(),
         )

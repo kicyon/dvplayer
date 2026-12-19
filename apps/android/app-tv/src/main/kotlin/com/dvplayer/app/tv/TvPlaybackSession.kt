@@ -292,6 +292,13 @@ class TvPlaybackSession(
         if (_error.value == null) return
         _error.value = null
         pendingSeekMs = lastPositionMs
+        // 重新打开：回到起播加载态（直播等无时长流靠 started 结束加载层）。
+        _state.value = _state.value.copy(
+            paused = false,
+            ended = false,
+            buffering = true,
+            started = false,
+        )
         postCommand {
             engine.load(source.url)
             engine.play()
@@ -413,6 +420,8 @@ class TvPlaybackSession(
                     paused = s.paused,
                     ended = s.ended,
                     buffering = s.buffering,
+                    // 起播信号锁存：直播 / 无时长流靠它结束起播加载层。
+                    started = _state.value.started || s.started || duration > 0,
                     bufferedMs = maxOf(s.bufferedMs, position),
                 )
                 reportProgress(position, duration)

@@ -8291,6 +8291,9 @@ public partial class PlayWindow : Window
         _chromeSleeping = false;
         _chromeHoverParts = ChromePart.None;
         AnimateChrome(1);
+        // 打开遮罩里壳的透明度已经是 1，AnimateChrome(1) 会提前返回；_ready 刚变 true
+        // 后必须在这里同步一次命中测试，否则壳画出来了却要等下一次显隐才能点。
+        RefreshChromeHitTest();
         ResetHideTimer();
     }
 
@@ -8314,6 +8317,10 @@ public partial class PlayWindow : Window
         _bufferingCts?.Cancel();
         BufferingPanel.BeginAnimation(OpacityProperty, null);
         BufferingPanel.Visibility = Visibility.Collapsed;
+        // 上一集的下载速度不带进新一轮加载：显示由新会话的 cache-speed 重新驱动。
+        _cacheSpeed = 0;
+        SpeedText.Text = string.Empty;
+        SpeedText.Visibility = Visibility.Collapsed;
 
         LoadingPanel.Visibility = Visibility.Visible;
         LoadingStatus.Text = "正在加载…";
@@ -8569,6 +8576,8 @@ public partial class PlayWindow : Window
         if (Math.Abs(_chromeTargetOpacity - next) < 0.001)
         {
             _chromeFadeSkips++;
+            // 目标没变，但 _ready / 盘内菜单可能刚变过：命中测试仍要按当前状态刷新。
+            RefreshChromeHitTest();
             return;
         }
 
