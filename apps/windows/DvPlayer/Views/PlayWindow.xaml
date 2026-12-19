@@ -831,7 +831,7 @@
             </Button>
 
             <Button x:Name="FullscreenButton" Grid.Column="12" Style="{StaticResource PlayGlassButton}"
-                    Click="OnFullscreenClick" ToolTip="全屏（F11 / 全屏按钮）" VerticalAlignment="Center">
+                    Click="OnFullscreenClick" ToolTip="全屏（F11 / 回车）" VerticalAlignment="Center">
               <TextBlock x:Name="FullscreenGlyph" Text="&#xE740;" FontFamily="{StaticResource IconFont}"
                          FontSize="16" Foreground="#F2FFFFFF" />
             </Button>

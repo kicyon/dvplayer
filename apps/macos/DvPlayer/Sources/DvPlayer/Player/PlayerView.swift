@@ -607,7 +607,7 @@ struct PlayerView: View {
                             size: 14) {
                 session.toggleFullscreen()
             }
-            .help("全屏（F / 回车）")
+            .help(session.isFullscreen ? "退出全屏（F / 回车 / Esc）" : "全屏（F / 回车）")
 
             moreMenu
         }

@@ -288,7 +288,9 @@ core.playSource() ──► PlaySource(url, headers, position, duration, 轨道)
   恢复，否则鼠标一动控件又跟出来，和「单击隐藏」打架。闲置到点自动隐藏不走
   这套，鼠标移动照常唤出。**1 秒内双击**才播放 / 暂停（`surfaceDoubleClickWindow
   = 1.0`，自己记时间戳，不用手势识别器的 count）。双击不再切全屏，全屏走
-  全屏按钮 / F 键 / 回车 / 顶栏双击。回归：`DVPLAYER_LOCAL=<样片>
+  全屏按钮 / F 键 / 回车 / 顶栏双击，全屏时 Esc 先退全屏、再按关窗（有面板 /
+  菜单时先收它们；回车 / F 在面板开着时也切全屏，Esc 先收面板，再按退全屏 /
+  关窗）。回归：`DVPLAYER_LOCAL=<样片>
   DVPLAYER_PLAY_UI=surfaceprobe:<目录>` 进程内探针（直接调真实手势的同一条
   判定入口 `handleSurfaceTap`，不走真实鼠标事件），日志应有
   `[TapProbe] single-click hide chrome=false sleeping=true pausedUnchanged=true`、
