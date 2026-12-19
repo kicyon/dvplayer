@@ -33,6 +33,25 @@ class PlaybackPrefsTest {
         assertEquals(PlaybackPrefs.DEFAULT_BUFFER_MB, prefs.bufferSizeMb)
         assertEquals(10, prefs.cacheMinutes)
         assertEquals(PlaybackPrefs.DEFAULT_CACHE_MINUTES, prefs.cacheMinutes)
+        // TV 新增开关默认打开：HDR 直出 / 音频直通。
+        assertEquals(PlaybackPrefs.DEFAULT_HDR_PASSTHROUGH, prefs.hdrPassthrough)
+        assertEquals(PlaybackPrefs.DEFAULT_AUDIO_PASSTHROUGH, prefs.audioPassthrough)
+        assertEquals(true, prefs.hdrPassthrough)
+        assertEquals(true, prefs.audioPassthrough)
+    }
+
+    @Test
+    fun `hdr and audio passthrough toggles round-trip`() {
+        PlaybackPrefs(context).chooseHdrPassthrough(false)
+        PlaybackPrefs(context).chooseAudioPassthrough(false)
+        val reloaded = PlaybackPrefs(context)
+        assertEquals(false, reloaded.hdrPassthrough)
+        assertEquals(false, reloaded.audioPassthrough)
+        reloaded.chooseHdrPassthrough(true)
+        reloaded.chooseAudioPassthrough(true)
+        val again = PlaybackPrefs(context)
+        assertEquals(true, again.hdrPassthrough)
+        assertEquals(true, again.audioPassthrough)
     }
 
     @Test

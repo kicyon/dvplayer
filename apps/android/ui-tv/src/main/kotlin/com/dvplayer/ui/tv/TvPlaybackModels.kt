@@ -68,11 +68,15 @@ data class TvSpec(
     val kernel: String,
     /** 分辨率 · 帧率，如 3840×2160 · 23.976fps；拿不到为 null。 */
     val resolution: String?,
-    /** 动态范围（当前仅识别 Dolby Vision；VideoInfo 无 HDR10/HLG 标志位，
-     * colorRange 是扫描范围 tv/pc 不是动态范围，不用于此）。 */
+    /** 动态范围：优先显示内核回报的实际输出（[TvPlaybackState.outputVideo]，如
+     * `DV P5 → SDR` / `HDR10` / `HDR10 → SDR`）；还没拿到时退回片源声称格式。 */
     val dynamicRange: String?,
-    /** 降级原因（如 DV P5 → 只播 BL）；没降级为 null。 */
+    /** 降级原因（如 `DV P5 → SDR（需代理）`、`Media3 失败 → 回退 mpv`）；没降级为 null。 */
+    val degradation: String? = null,
+    /** 非降级说明（如 `DV 原盘 → mpv 整形`、`正在以软件解码重试…`）；无说明为 null。 */
     val note: String?,
+    /** 实际音频输出（如 `EAC3 直通` / `EAC3 解码 · 5.1`）；拿不到为 null。 */
+    val audioOutput: String? = null,
 )
 
 /** 选集抽屉里的一集：剧照 + 集号标签 + 集名（服务端刮削才有）+ 是否当前集。 */
@@ -109,6 +113,10 @@ data class TvPlaybackState(
     val audios: List<TvTrack> = emptyList(),
     val subtitles: List<TvTrack> = emptyList(),
     val videoCodec: String? = null,
+    /** 内核回报的实际视频输出（HDR / DV / SDR 与直出 / 降级），见 PlayerEngine.outputInfo。 */
+    val outputVideo: String? = null,
+    /** 内核回报的实际音频输出（直通 / 解码），见 PlayerEngine.outputInfo。 */
+    val outputAudio: String? = null,
     /** 起播 8s 后内核仍没有真实出视频（黑屏看门狗），界面要解释原因；画面后到会撤回。 */
     val noVideo: Boolean = false,
 )

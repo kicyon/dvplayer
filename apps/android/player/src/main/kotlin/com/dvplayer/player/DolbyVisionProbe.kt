@@ -90,7 +90,9 @@ object DolbyVisionProbe {
                 }
                 // 源站不吃 Range（直接 200 全量）：只能顺序读头 1MB 扫一遍。
                 200 -> {
-                    val want = minOf(1L shl 20, probe.contentLengthLong.coerceIn(1L, 1L shl 20)).toInt()
+                    val contentLength = probe.getHeaderField("Content-Length")
+                        ?.trim()?.toLongOrNull() ?: -1L
+                    val want = minOf(1L shl 20, contentLength.coerceIn(1L, 1L shl 20)).toInt()
                     val head = ByteArray(want)
                     var done = 0
                     probe.inputStream.use { input ->

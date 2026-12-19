@@ -66,7 +66,11 @@ class PlaybackForegroundService : Service() {
         fun start(context: Context, notification: Notification) {
             val intent = Intent(context, PlaybackForegroundService::class.java)
                 .putExtra(EXTRA_NOTIFICATION, notification)
-            context.startForegroundService(intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
         }
 
         fun stop(context: Context) {

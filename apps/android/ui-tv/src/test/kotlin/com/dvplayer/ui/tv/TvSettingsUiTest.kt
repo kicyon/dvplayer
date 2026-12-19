@@ -274,14 +274,27 @@ class TvSettingsUiTest : TvScreenTestBase() {
     @Test
     fun `switch controls flip the playback prefs`() {
         renderSettings()
-        scrollSettingsToBottom()
-        // 组合序：无文本可点节点先是播放区块两枚开关（HDR10+ / 自动下一集）。
+        // 组合序：无文本可点节点先是播放区块四枚开关
+        // （HDR10+ / HDR 直出 / 音频直通 / 自动下一集）。
+        // 页面较长，顶部开关可能滚出视口：不先滚到底，逐个从顶部滚进视口再点。
         val hdrBefore = playback.hdr10PlusToMedia3
+        scrollSettingsIntoView("HDR10+ 切 Media3")
         compose.onAllNodes(bareClickables)[0].performClick()
         settle()
         assertEquals("HDR10+ 开关应翻转", !hdrBefore, playback.hdr10PlusToMedia3)
-        val autoBefore = playback.autoNext
+        val hdrOutBefore = playback.hdrPassthrough
+        scrollSettingsIntoView("HDR 直出")
         compose.onAllNodes(bareClickables)[1].performClick()
+        settle()
+        assertEquals("HDR 直出开关应翻转", !hdrOutBefore, playback.hdrPassthrough)
+        val audioBefore = playback.audioPassthrough
+        scrollSettingsIntoView("音频直通")
+        compose.onAllNodes(bareClickables)[2].performClick()
+        settle()
+        assertEquals("音频直通开关应翻转", !audioBefore, playback.audioPassthrough)
+        val autoBefore = playback.autoNext
+        scrollSettingsIntoView("播完自动下一集")
+        compose.onAllNodes(bareClickables)[3].performClick()
         settle()
         assertEquals("自动下一集开关应翻转", !autoBefore, playback.autoNext)
     }
@@ -292,9 +305,9 @@ class TvSettingsUiTest : TvScreenTestBase() {
     fun `swatch click picks the preset`() {
         renderSettings()
         scrollSettingsToBottom()
-        // 缺省未设置：行值是蓝。两枚开关之后的第一枚色块是琥珀。
+        // 缺省未设置：行值是蓝。四枚开关之后的第一枚色块是琥珀。
         compose.onNodeWithText("蓝").assertExists()
-        compose.onAllNodes(bareClickables)[2].performClick()
+        compose.onAllNodes(bareClickables)[4].performClick()
         settle()
         assertEquals(DvAccentPreset.Amber, appearance.preset)
         compose.onNodeWithText("琥珀").assertExists()

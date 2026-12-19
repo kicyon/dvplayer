@@ -3,6 +3,8 @@ package com.dvplayer.app.tv
 import android.content.Context
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
 import android.view.SurfaceHolder
@@ -45,11 +47,13 @@ import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.PlayerTitles
 import com.dvplayer.data.childrenAll
 import com.dvplayer.design.DvTheme
+import com.dvplayer.player.DisplayHdrProbe
 import com.dvplayer.player.DolbyVisionProbe
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.EngineRouter
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.TrackKind
+import com.dvplayer.player.TvRoutePolicy
 import com.dvplayer.ui.tv.LocalDvRepo
 import com.dvplayer.ui.tv.TvEpisode
 import com.dvplayer.ui.tv.TvPlaybackLoadingScreen
@@ -301,6 +305,8 @@ private sealed interface Load {
         val records: List<PlayRecord> = emptyList(),
         /** 降级原因（DV P5 改路由等），播放页规格 chips / 信息层写清；无降级为 null。 */
         val kernelNote: String?,
+    /** 降级说明（如 `DV P5 → SDR（需代理）`）；没降级为 null。 */
+    val kernelDegradation: String?,
     ) : Load
 
     data class Failed(val message: String) : Load
@@ -454,18 +460,32 @@ private fun ReadyPlayback(
     softRetry: Int,
     onStallFallback: () -> Unit,
 ) {
-    val session = remember(load.play.url, softRetry) {
+    // Media3 失败回退 mpv 的计数：起播 / 解码出错时递增，会话按 mpv 重建一次
+    // （手机侧 PlaybackController.recovery 同口径，只 Media3 → mpv，不循环）。
+    var engineFallback by remember(load.play.url) { mutableIntStateOf(0) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val actualEngineId = if (engineFallback > 0 && load.engineId == EngineId.MEDIA3) {
+        EngineId.MPV
+    } else {
+        load.engineId
+    }
+    val session = remember(load.play.url, softRetry, engineFallback) {
         TvPlaybackSession(
             context = context,
             repo = repo,
             source = load.play,
-            engineId = load.engineId,
+            engineId = actualEngineId,
             dvProfile = load.dvProfile,
             startPositionMs = load.startMs,
             proxy = load.proxy,
             mediaInfo = load.info,
             allowSelfSigned = load.allowSelfSigned,
             onStallFallback = onStallFallback,
+            onEngineFallback = if (load.engineId == EngineId.MEDIA3 && engineFallback == 0) {
+                { mainHandler.post { engineFallback++ } }
+            } else {
+                null
+            },
             forceSoftDecode = softRetry > 0,
         )
     }
@@ -567,9 +587,11 @@ private fun ReadyPlayback(
         onDispose { if (ui.playNeighborEpisode === neighborHandler) ui.playNeighborEpisode = null }
     }
 
-    // 实际输出规格：内核来自路由结果，分辨率 / 帧率 / 动态范围来自
-    // 服务端详情；实际解码编码在 state.videoCodec 里，屏幕层合并展示。
-    val spec = remember(load) {
+    // 实际输出规格：内核来自路由结果，分辨率 / 帧率来自服务端详情；动态范围
+    // 与实际音频输出优先用内核回报的 [TvPlaybackState.outputVideo] /
+    // [TvPlaybackState.outputAudio]（实际直出 / 降级 / 直通 / 解码），拿不到才
+    // 退回片源声称格式。实际解码编码在 state.videoCodec 里，屏幕层合并展示。
+    val spec = remember(load, state.outputVideo, state.outputAudio, actualEngineId) {
         val v = load.info?.video
         val resolution = if (v?.width != null && v?.height != null) {
             listOfNotNull(
@@ -580,13 +602,19 @@ private fun ReadyPlayback(
             null
         }
         TvSpec(
-            kernel = if (load.engineId == EngineId.MPV) "mpv" else "Media3",
+            kernel = if (actualEngineId == EngineId.MPV) "mpv" else "Media3",
             resolution = resolution,
-            dynamicRange = if (v?.dolbyVision == true) "Dolby Vision" else null,
+            dynamicRange = state.outputVideo
+                ?: if (v?.dolbyVision == true) "Dolby Vision" else null,
+            degradation = listOfNotNull(
+                load.kernelDegradation,
+                if (engineFallback > 0) "Media3 失败 → 回退 mpv" else null,
+            ).joinToString(" · ").ifBlank { null },
             note = listOfNotNull(
                 load.kernelNote,
                 if (softRetry > 0) "正在以软件解码重试…" else null,
             ).joinToString(" · ").ifBlank { null },
+            audioOutput = state.outputAudio,
         )
     }
 
@@ -770,7 +798,14 @@ private fun DirectPlayback(
         episodes = emptyList(),
         onSeasonSelect = {},
         onPlayEpisode = {},
-        spec = TvSpec(kernel = "mpv", resolution = null, dynamicRange = null, note = null),
+        spec = TvSpec(
+            kernel = "mpv",
+            resolution = null,
+            dynamicRange = state.outputVideo,
+            degradation = null,
+            note = null,
+            audioOutput = state.outputAudio,
+        ),
         onSelectTrack = { kind, id ->
             when (kind) {
                 TvTrackPanelKind.AUDIO ->
@@ -809,13 +844,15 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
         val info = repo.mediaInfo(itemId)
         val cfg = repo.configs.firstOrNull { it.id == sourceId }
 
+        val prefs = PlaybackPrefs(context)
         val routedEngine = if (play.disc) {
             EngineId.MPV
         } else {
             runCatching {
                 EngineRouter(context).choose(
                     play.url,
-                    hdr10PlusToMedia3 = PlaybackPrefs(context).hdr10PlusToMedia3,
+                    // 关闭「HDR 直出」时把 HDR10+ 也留给 mpv 做 SDR（Media3 无法强制 SDR）。
+                    hdr10PlusToMedia3 = prefs.hdr10PlusToMedia3 && prefs.hdrPassthrough,
                 )
             }.getOrDefault(
                 com.dvplayer.player.RoutingPolicy.Decision(EngineId.MPV, "路由失败"),
@@ -828,12 +865,12 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
         } else {
             runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
         }
-        // TV 侧覆盖（2026-12 定）：老设备 mpv 的 DV P5 软整形链路不出帧（黑屏），
-        // 平台 mediacodec 对 P5 也起不来；改交 Media3 把 BL 当普通 HEVC 播——这类
-        // 设备本就没有 DV 显示，丢元数据可接受。只改 TV 路由；手机侧保持
-        // RoutingPolicy 规则 3（DV → mpv 整形）不动。网络源没有本地探测，用 HTTP
-        // Range 头尾扫一遍拿同一个信号；探测失败保持原路由。
-        // 带代理的源不切：Media3 的默认 HttpDataSource 不走代理，切了必失败。
+        // TV 侧路由覆盖（2026-12 定，见 TvRoutePolicy）：
+        // - 设备真能输出 DV（显示端 DV + 平台 DV 解码器，无代理）：P5 / P8 交
+        //   Media3 走 MediaCodec 直出 DV（mpv 的 EGL 路径写不了 DV 元数据）；
+        // - 无 DV 能力时 P5 仍交 Media3 只播 BL（老设备 mpv P5 软整形链路黑屏）；
+        // - P7 / P8 留 mpv，BL 是 HDR10 兼容层：显示端支持 HDR10 就直出，否则 SDR；
+        // - 带代理的源不切 Media3（默认 HttpDataSource 不走代理）。
         val dvForRoute = dvProfile
             ?: if (play.url.contains("://")) {
                 runCatching {
@@ -846,23 +883,26 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             } else {
                 null
             }
-        val engineId = if (
-            routedEngine == EngineId.MPV && !play.disc &&
-            dvForRoute == 5 && cfg?.proxy.isNullOrBlank()
-        ) {
-            EngineId.MEDIA3
-        } else {
-            routedEngine
-        }
+        val hdr = DisplayHdrProbe.probe(context)
+        val routeDecision = TvRoutePolicy.decide(
+            routed = routedEngine,
+            disc = play.disc,
+            dvProfile = dvForRoute,
+            hasProxy = !cfg?.proxy.isNullOrBlank(),
+            device = TvRoutePolicy.Device(
+                dvDisplay = com.dvplayer.player.HdrType.DOLBY_VISION in hdr.types,
+                dvDecoder = hdr.hasDolbyVisionDecoder,
+                dvProfiles = hdr.dvDecoderProfiles,
+            ),
+            hdrEnabled = prefs.hdrPassthrough,
+        )
+        val engineId = routeDecision.engine
         if (engineId != routedEngine) {
-            Log.i(TAG, "DV P$dvForRoute：TV 路由改 Media3（原 $routedEngine）")
+            Log.i(TAG, "DV P$dvForRoute：TV 路由改 $engineId（原 $routedEngine）")
         }
-        // 降级原因：DV P5 改路由 Media3 时播放页写清，别让用户猜。
-        val kernelNote = if (engineId == EngineId.MEDIA3 && routedEngine == EngineId.MPV) {
-            "DV P$dvForRoute → 只播 BL"
-        } else {
-            null
-        }
+        // 降级 / 实际输出说明：路由改了或 DV 走兼容层时写清，别让用户猜。
+        val kernelNote = routeDecision.note
+        val kernelDegradation = routeDecision.degradation
 
         // 续播：本地记录和服务端记录取较晚的（同手机端）；停在片尾就从头放。
         val local = PlaybackMemory(context).position(play.url)
@@ -901,7 +941,9 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             sourceId = sourceId,
             play = play,
             engineId = engineId,
-            dvProfile = dvProfile,
+            // 远端探测到的 profile 也传给会话：mpv 起播前就知道是 DV（P5 先切软解、
+            // P7/P8 直接按 HDR10 / SDR 策略呈现），不用等打开文件后补判闪一帧。
+            dvProfile = dvForRoute,
             proxy = cfg?.proxy.orEmpty(),
             allowSelfSigned = cfg?.allowSelfSigned ?: true,
             info = info,
@@ -912,6 +954,7 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             seasonIndex = episodeBox.seasonIndex,
             records = records,
             kernelNote = kernelNote,
+            kernelDegradation = kernelDegradation,
         )
     } catch (err: Exception) {
         Load.Failed("${err.javaClass.simpleName}：${err.message ?: "未知错误"}")

@@ -296,11 +296,37 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("hev1 · 1920×1080").assertExists()
         compose.onNodeWithText("国语音轨").assertExists()
         compose.onNodeWithText("开 / 2 条").assertExists()
+        // note 是非降级说明，信息层归在「说明」行；「降级」行不占位。
+        compose.onNodeWithText("说明").assertExists()
+        compose.onNodeWithText("降级").assertDoesNotExist()
         assertTextCount("降级原因", 2)
         // 胶囊开合：再按一次收起信息面板（信息层并入控制层后的关闭路径）。
         compose.onNodeWithText("信息").performClick()
         settle()
         assertFalse(ui.infoOpen)
+    }
+
+    @Test
+    fun `info layer puts degradation under the degradation row`() {
+        val ui = TvPlaybackUi()
+        render(
+            ui = ui,
+            state = TvPlaybackState(positionMs = 0, durationMs = 60_000),
+            spec = TvSpec(
+                kernel = "mpv",
+                resolution = "3840×2160",
+                dynamicRange = "DV P5 → SDR",
+                degradation = "DV P5 → SDR（需代理）",
+                note = "DV 原盘 → mpv 整形",
+            ),
+        )
+        ui.infoOpen = true
+        settle()
+        advanceFrames()
+        compose.onNodeWithText("降级").assertExists()
+        compose.onNodeWithText("说明").assertExists()
+        assertTextCount("DV P5 → SDR（需代理）", 2)
+        assertTextCount("DV 原盘 → mpv 整形", 2)
     }
 
     @Test
@@ -310,9 +336,10 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         ui.infoOpen = true
         settle()
         advanceFrames()
-        // 无 spec：内核 / 降级行不占位；视频与音轨两行都给「—」。
+        // 无 spec：内核 / 降级 / 说明行不占位；视频与音轨两行都给「—」。
         compose.onNodeWithText("内核").assertDoesNotExist()
         compose.onNodeWithText("降级").assertDoesNotExist()
+        compose.onNodeWithText("说明").assertDoesNotExist()
         assertTextCount("—", 2)
         compose.onNodeWithText("关 / 0 条").assertExists()
     }

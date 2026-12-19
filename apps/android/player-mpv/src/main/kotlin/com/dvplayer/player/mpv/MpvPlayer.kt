@@ -3,9 +3,14 @@ package com.dvplayer.player.mpv
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import com.dvplayer.player.AudioPassthrough
 import com.dvplayer.player.CacheBudget
 import com.dvplayer.player.ChapterInfo
+import com.dvplayer.player.DisplayHdr
 import com.dvplayer.player.EngineId
+import com.dvplayer.player.HdrOutputPolicy
+import com.dvplayer.player.HdrType
+import com.dvplayer.player.OutputInfo
 import com.dvplayer.player.PlaybackState
 import com.dvplayer.player.PlayerEngine
 import com.dvplayer.player.PlayerEvent
@@ -40,14 +45,9 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         const val IdleGraceMs = 1_500L
 
         /**
-         * 屏幕峰值达到这个值才允许 HDR10 直出。
-         *
-         * HDR10 母版按 1000–4000 nit 制作，显示端拿不到静态元数据时只能按
-         * PQ 名义峰值硬压。手机屏（500–700 nit）压完暗部死黑、发青蓝，实测
-         * 与 Mac 的 SDR 参考差到一眼可见；1000 nit 以上（电视）交显示端映射
-         * 才和母版接近。
+         * 拿不到显示端 HDR 类型声明时的峰值门槛（旧判据，见 [HdrOutputPolicy]）。
          */
-        const val HdrCapablePeakNits = 1000f
+        const val HdrCapablePeakNits = HdrOutputPolicy.HDR_CAPABLE_PEAK_NITS
 
         /**
          * 「系统默认」字体下发给 mpv 的字族。mpv 的 `sub-font` 是粘性属性，
@@ -213,6 +213,42 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
     var displayHdrPeakNits: Float = -1f
 
     /**
+     * 显示端声明的 HDR 类型（[com.dvplayer.player.DisplayHdrProbe] 采集）。
+     * 空集 = 拿不到（手机 / 老设备），判定退回峰值亮度口径，见 [HdrOutputPolicy]。
+     */
+    var displayHdrTypes: Set<HdrType> = emptySet()
+
+    /**
+     * 是否成功拿到显示端的 HDR 类型声明（[DisplayHdr.typesKnown]）。取到且空集 =
+     * 明确 SDR 屏，不能退回峰值阈值。
+     */
+    var displayHdrTypesKnown: Boolean = false
+
+    /** 用户设置里的「HDR 直出」；关闭后 HDR10 / HLG / DV 一律 SDR tone mapping。 */
+    var hdrPassthroughEnabled: Boolean = true
+
+    private fun displayHdr(): DisplayHdr =
+        DisplayHdr(
+            types = displayHdrTypes,
+            peakNits = displayHdrPeakNits,
+            typesKnown = displayHdrTypesKnown || displayHdrTypes.isNotEmpty(),
+        )
+
+    /**
+     * 音频直通（TV）：按设备声明的编码生成 mpv `audio-spdif`；必须在 [load]
+     * 之前调用（音频链在打开文件时初始化）。输出端不支持时 mpv 回落解码。
+     */
+    fun setAudioPassthrough(enabled: Boolean, deviceEncodings: Set<String> = emptySet()) {
+        if (handle == 0L) return
+        val spdif = AudioPassthrough.mpvSpdif(deviceEncodings, enabled)
+        val err = setProperty("audio-spdif", spdif)
+        Log.i(
+            TAG,
+            "音频直通=${if (enabled) "开" else "关"} audio-spdif=\"$spdif\" -> ${err ?: "ok"}",
+        )
+    }
+
+    /**
      * 起播后按「片源是不是 HDR」+「屏幕接不接得住」决定直出还是 SDR tone map。
      *
      * 只在非 DV 的 HDR10 / HLG 上生效（DV 已经由 [applyDolbyVisionRendering]
@@ -228,33 +264,26 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
     private fun maybeDecideHdrOutput() {
         if (hdrOutputDecided || hdrDecisionOverride) return
         val gamma = getProperty("video-params/gamma") ?: return
-        if (gamma != "pq" && gamma != "hlg") {
-            // SDR：直出不成立，mpv 自己转 sRGB 即可，不用再判。
-            hdrOutputDecided = true
-            return
-        }
-        // DV 的呈现已经定过（SDR），这里不再覆盖。
-        if (dvProfile != null) {
-            hdrOutputDecided = true
-            return
-        }
         hdrOutputDecided = true
-        val peak = getProperty("video-params/max-luma")?.toFloatOrNull() ?: 0f
-        // 峰值拿不到（-1）时按「接不住」处理：宁可 SDR，也别暗成一片。
-        val displayPeak = displayHdrPeakNits
-        val known = displayPeak > 0f
-        val canPassthrough = known && displayPeak >= HdrCapablePeakNits
+        // SDR 片源：直出不成立，mpv 自己转 sRGB 即可。
+        if (gamma != "pq" && gamma != "hlg") return
+        val decision = HdrOutputPolicy.decide(
+            gamma = gamma,
+            dvProfile = dvProfile,
+            display = displayHdr(),
+            hdrEnabled = hdrPassthroughEnabled,
+        )
         Log.i(
             TAG,
-            "HDR10 片源：gamma=$gamma max-luma=$peak 屏幕峰值=" +
-                (if (known) "$displayPeak nit" else "未知") +
-                if (canPassthrough) {
-                    " -> 直出（屏幕峰值够，交显示端映射）"
-                } else {
-                    " -> SDR tone mapping（屏幕峰值不够，直出会暗部死黑）"
-                },
+            "HDR 片源：gamma=$gamma dv=${dvProfile ?: "-"} 显示端=" +
+                (if (displayHdr().typesKnown) displayHdr().types.joinToString("/") else "未知") +
+                " 峰值=" + (if (displayHdrPeakNits > 0f) "${displayHdrPeakNits} nit" else "未知") +
+                " -> ${decision.output}（${decision.reason}）",
         )
-        setHdrPassthrough(canPassthrough)
+        // DV 的直通 / SDR 与 BL-only 补偿已由 applyDolbyVisionRendering 按同一策略
+        // 定过，这里只按片源 gamma 确认；重复写会覆盖 native 的 target-peak。
+        if (dvProfile != null) return
+        setHdrPassthrough(decision.passthrough)
     }
 
     /**
@@ -280,14 +309,11 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
      */
     fun preDecideHdrOutput() {
         if (hdrDecisionOverride) return
-        val peak = displayHdrPeakNits
-        val known = peak > 0f
-        if (known && peak >= HdrCapablePeakNits) return
+        if (HdrOutputPolicy.canPassthrough(displayHdr(), hdrPassthroughEnabled)) return
         setHdrPassthrough(false)
         Log.i(
             TAG,
-            "屏幕峰值" + (if (known) "$peak nit" else "未知") +
-                " < ${HdrCapablePeakNits.toInt()} nit：SDR 前置（首帧即 tone-map，无直出窗口）",
+            "显示端不支持 HDR 直出或已关闭：SDR 前置（首帧即 tone-map，无直出窗口）",
         )
     }
 
@@ -360,8 +386,17 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
     private fun applyDolbyVisionRendering(profile: Int) {
         if (dvRenderingApplied) return
         dvRenderingApplied = true
-        setHdrPassthrough(false)
-        Log.i(TAG, "DV P$profile：SDR 呈现（曲线/白点见 native setHdrPassthrough）")
+        if (hdrDecisionOverride) return
+        // 与 HDR10 / HLG 同一套策略：P5 固定 SDR（IPTPQc2 没有兼容层）；
+        // P7 / P8 的 BL 是 HDR10 兼容层，显示端支持 HDR10 就直出，否则 SDR + BL 补偿。
+        val decision = HdrOutputPolicy.decide(
+            gamma = "pq",
+            dvProfile = profile,
+            display = displayHdr(),
+            hdrEnabled = hdrPassthroughEnabled,
+        )
+        setHdrPassthrough(decision.passthrough)
+        Log.i(TAG, "DV P$profile：${decision.output}（${decision.reason}）")
     }
 
     /**
@@ -461,6 +496,9 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
             val err = setProperty("hwdec", "no")
             Log.i(TAG, "DV P5：切软解（IPTPQc2 少了 RPU 会发绿紫） -> ${err ?: "ok"}")
         }
+        // 起播前已经知道 profile（本地探测 / TV 路由远端探测）：load 会清掉上一部片
+        // 留下的 DV 状态，这里记下来在重置后重新应用（重试同片也一样）。
+        val pendingDvProfile = dvProfile
         dvChecked = false
         rebuildVideoPending = false
         hdrOutputDecided = false
@@ -469,6 +507,7 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         dvRenderingApplied = false
         dvProfile = null
         if (handle != 0L) MpvNative.setDolbyVision(handle, false)
+        if (pendingDvProfile != null) setDolbyVisionProfile(pendingDvProfile)
         loadAtMs = SystemClock.elapsedRealtime()
         loadStarted = false
         errorReported = false
@@ -650,6 +689,36 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         val mode = getProperty("hwdec-current")?.trim().orEmpty()
         if (mode.isEmpty()) return null
         return mode != "no"
+    }
+
+    /**
+     * 实际输出：
+     * - 视频：`video-params/gamma` + native 实际生效的 `target-colorspace-hint`
+     *   （直出时是 `yes`；SDR 回退 / 设备给不了 HDR surface 时是 `no`）+
+     *   DV profile，经 [HdrOutputPolicy.outputLabel] 生成标签。
+     * - 音频：`audio-out-params/format` 是 `spdif-*` 即真在直通，否则按
+     *   `audio-codec-name` 显示解码与声道（mpv 不支持时已自动回落解码）。
+     */
+    override fun outputInfo(): OutputInfo? {
+        if (handle == 0L) return null
+        val gamma = getProperty("video-params/gamma")?.trim()
+        val passthrough = getProperty("target-colorspace-hint")?.trim() == "yes"
+        val video = HdrOutputPolicy.outputLabel(gamma, dvProfile, passthrough)
+        val audio = audioOutputLabel()
+        return if (video == null && audio == null) null else OutputInfo(video = video, audio = audio)
+    }
+
+    private fun audioOutputLabel(): String? {
+        val outFormat = getProperty("audio-out-params/format")?.trim().orEmpty()
+        val codec = getProperty("audio-codec-name")?.trim().orEmpty()
+        if (outFormat.isEmpty() && codec.isEmpty()) return null
+        val spdif = outFormat.startsWith("spdif-")
+        val raw = if (spdif) outFormat.removePrefix("spdif-") else codec
+        val name = AudioPassthrough.prettyCodec(raw)
+        if (name.isEmpty()) return null
+        if (spdif) return "$name 直通"
+        val channels = getProperty("audio-out-params/channels")?.trim().orEmpty()
+        return if (channels.isNotEmpty()) "$name 解码 · $channels" else "$name 解码"
     }
 
     override fun selectTrack(kind: TrackKind, trackId: String) {

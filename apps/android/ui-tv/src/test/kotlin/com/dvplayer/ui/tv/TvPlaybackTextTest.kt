@@ -43,6 +43,18 @@ class TvPlaybackTextTest {
     }
 
     @Test
+    fun `实际输出标签带 DV 也点明 Dolby Vision`() {
+        // 播放页现在展示内核实际输出标签（如 DV P5 → SDR / DV P8 → HDR10）。
+        for (label in listOf("DV P5 → SDR", "DV P8 → HDR10", "DV P8 → SDR")) {
+            val spec = TvSpec(kernel = "mpv", resolution = null, dynamicRange = label, note = null)
+            val text = noVideoExplanation(spec, "hevc")
+            assertTrue("$label 要按 DV 片源解释", text.contains("Dolby Vision"))
+        }
+        val hdr = TvSpec(kernel = "mpv", resolution = null, dynamicRange = "HDR10 → SDR", note = null)
+        assertFalse(noVideoExplanation(hdr, "hevc").contains("Dolby Vision"))
+    }
+
+    @Test
     fun `不断言解码器显示不了画面`() {
         // 旧文案的归因断言：没证实就不说。noVideo 只表示「视频没出」。
         assertFalse(noVideoExplanation(dvSpec, "hevc").contains("解码器显示不了画面"))

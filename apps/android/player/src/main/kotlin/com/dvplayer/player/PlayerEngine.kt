@@ -75,6 +75,12 @@ interface PlayerEngine : AutoCloseable {
      */
     fun hardwareDecode(): Boolean? = null
 
+    /**
+     * 内核此刻的实际输出（播放页信息层 / 规格 chips 用）：实际动态范围与音频
+     * 输出（直通 / 解码）。拿不到或还没解出参数时返回 null 或字段为 null。
+     */
+    fun outputInfo(): OutputInfo? = null
+
     fun setListener(listener: Listener?)
 
     fun interface Listener {
@@ -82,6 +88,14 @@ interface PlayerEngine : AutoCloseable {
         fun onPlayerEvent(event: PlayerEvent)
     }
 }
+
+/** 内核实际输出快照（见 [PlayerEngine.outputInfo]）。 */
+data class OutputInfo(
+    /** 实际视频输出，如 `HDR10` / `DV P8 → HDR10` / `HLG → SDR` / `SDR`。 */
+    val video: String? = null,
+    /** 实际音频输出，如 `EAC3 直通` / `EAC3 解码 · 5.1`。 */
+    val audio: String? = null,
+)
 
 enum class EngineId { MPV, MEDIA3 }
 

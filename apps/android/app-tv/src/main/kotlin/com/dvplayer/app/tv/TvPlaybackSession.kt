@@ -1,7 +1,6 @@
 package com.dvplayer.app.tv
 
 import android.content.Context
-import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
@@ -9,7 +8,10 @@ import androidx.media3.common.util.UnstableApi
 import com.dvplayer.core.MediaInfo
 import com.dvplayer.core.PlaySource
 import com.dvplayer.data.DvRepository
+import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.TrackLabels
+import com.dvplayer.player.AudioOutputProbe
+import com.dvplayer.player.DisplayHdrProbe
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.PlayerEngine
@@ -53,6 +55,8 @@ class TvPlaybackSession(
     private val allowSelfSigned: Boolean,
     /** 起播 stall 一次性回调：播放页据此重建会话切软解；null 表示不挂兜底。 */
     private val onStallFallback: (() -> Unit)? = null,
+    /** Media3 播放失败时一次性回调：播放页据此改用 mpv 重建会话；null 表示不回退。 */
+    private val onEngineFallback: (() -> Unit)? = null,
     /** 本会话是否软解兜底重建实例（[com.dvplayer.player.mpv.MpvPlayer.forceSoftDecode]）。 */
     private val forceSoftDecode: Boolean = false,
     /**
@@ -71,6 +75,7 @@ class TvPlaybackSession(
     }
 
     private val appContext = context.applicationContext
+    private val prefs = PlaybackPrefs(appContext)
     private val memory = PlaybackMemory(appContext)
     private val reportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -113,6 +118,20 @@ class TvPlaybackSession(
     /** Media3 出过视频尺寸 = 解码器出过帧；黑屏看门狗靠它判断。 */
     @Volatile private var videoSizeSeen = false
 
+    /** 实际输出（HDR / DV / 音频直通）节流读取：mpv 每次读几个属性，1s 一次够用。 */
+    @Volatile private var lastOutputPollAtMs = 0L
+
+    private fun refreshOutput(force: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastOutputPollAtMs < 1_000) return
+        lastOutputPollAtMs = now
+        val info = runCatching { engine.outputInfo() }.getOrNull() ?: return
+        val current = _state.value
+        if (info.video != current.outputVideo || info.audio != current.outputAudio) {
+            _state.value = current.copy(outputVideo = info.video, outputAudio = info.audio)
+        }
+    }
+
     /**
      * mpv 的真实出帧信号：视频输出（`vo-configured`）已创建并配置成功，且解码帧
      * 尺寸已知（video-params，即 [MpvPlayer.videoSize]）。两者任一缺失都当
@@ -137,7 +156,15 @@ class TvPlaybackSession(
 
     val engine: PlayerEngine = when (engineId) {
         // TV 骨架暂未接「缓存时长」设置：固定 512MB 预算（等价旧行为）。
-        EngineId.MEDIA3 -> Media3Player(appContext, 512L * 1024 * 1024)
+        // 音频直通 / 隧道播放 / 音频焦点走 TV 设置与会话口径（见下）。
+        EngineId.MEDIA3 -> Media3Player(
+            appContext,
+            512L * 1024 * 1024,
+            audioPassthrough = prefs.audioPassthrough,
+            enableTunneling = true,
+            handleAudioFocus = true,
+            hdrPassthrough = prefs.hdrPassthrough,
+        )
         EngineId.MPV -> MpvPlayer()
     }
 
@@ -192,21 +219,22 @@ class TvPlaybackSession(
             // 播完停最后一帧，别 unload 文件（同手机端）。
             engine.setProperty("keep-open", "yes")
             engine.setCacheSizeMb(512)
-            val displayManager = appContext.getSystemService(Context.DISPLAY_SERVICE)
-                as? android.hardware.display.DisplayManager
-            // hdrCapabilities / desiredMaxLuminance 要 API 24：显式守卫（lint NewApi
-            // 认 SDK_INT 比较，认不出 runCatching 兜底）；runCatching 留作 binder
-            // 异常兜底。24 以下拿不到峰值亮度，按无 HDR 处理（-1）。
-            val peakNits: Float? =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    runCatching {
-                        displayManager?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
-                            ?.hdrCapabilities?.desiredMaxLuminance?.toFloat()
-                    }.getOrNull()
-                } else {
-                    null
-                }
-            engine.displayHdrPeakNits = peakNits ?: -1f
+            // 显示端 HDR 能力：类型（HDR10 / HLG / DV）+ 峰值亮度 + 平台 DV 解码器。
+            // 显式 SDK_INT 守卫在 DisplayHdrProbe 里（API 24 才有 hdrCapabilities；
+            // 低版本返回空类型，判定退回峰值口径）。
+            val hdr = DisplayHdrProbe.probe(appContext)
+            engine.displayHdrPeakNits = hdr.peakNits
+            engine.displayHdrTypes = hdr.types
+            engine.displayHdrTypesKnown = hdr.typesKnown
+            engine.hdrPassthroughEnabled = prefs.hdrPassthrough
+            // 音频直通：按设备声明的编码生成 audio-spdif（AC3/EAC3/DTS/DTS-HD/TrueHD），
+            // 必须在 load 之前设；输出端不支持时 mpv 自动回落解码。
+            engine.setAudioPassthrough(
+                prefs.audioPassthrough,
+                AudioOutputProbe.passthroughEncodings(appContext),
+            )
+            // 起播前按显示能力预判 HDR：不支持 / 已关闭就在首帧前定 SDR，消掉直出窗口。
+            engine.preDecideHdrOutput()
             engine.setDolbyVisionProfile(dvProfile)
             if (source.headers.isNotEmpty()) {
                 val fields = source.headers.joinToString(",") { "${it.name}: ${it.value}" }
@@ -425,6 +453,9 @@ class TvPlaybackSession(
                     bufferedMs = maxOf(s.bufferedMs, position),
                 )
                 reportProgress(position, duration)
+                // 实际输出（HDR / DV 直出或降级、音频直通 / 解码）：起播后 gamma /
+                // 音轨参数就绪才会变，按 1s 节流补到界面状态。
+                refreshOutput(force = false)
             }
 
             is PlayerEvent.Tracks -> {
@@ -468,10 +499,20 @@ class TvPlaybackSession(
                     videoCodec = event.tracks.firstOrNull { it.kind == TrackKind.VIDEO }?.codec
                         ?: _state.value.videoCodec,
                 )
+                // 切音轨 / 轨道就绪后立即刷新音频输出标签（直通 / 解码）。
+                refreshOutput(force = true)
             }
 
             is PlayerEvent.Error -> {
                 Log.w(TAG, "播放失败：${event.message}")
+                val fallback = onEngineFallback
+                if (fallback != null && !closed) {
+                    // 跨内核兜底只做一次（Media3 → mpv）：DV 直出 / HDR10+ 路由到
+                    // Media3 后平台解码器起不来时，mpv 至少还能按 BL 兼容层播。
+                    Log.i(TAG, "Media3 播放失败，回退 mpv 重试")
+                    fallback()
+                    return
+                }
                 if (_error.value == null) {
                     _error.value = event.message
                     _state.value = _state.value.copy(paused = true)

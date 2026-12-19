@@ -308,6 +308,7 @@ fun TvPlaybackScreen(
                             state.videoCodec?.let { SpecPill(it) }
                             spec?.resolution?.let { SpecPill(it) }
                             spec?.dynamicRange?.let { SpecPill(it) }
+                            spec?.degradation?.let { SpecPill(it) }
                             spec?.note?.let { SpecPill(it) }
                         }
                     }
@@ -372,9 +373,8 @@ fun TvPlaybackScreen(
             }
         }
 
-        // 起播加载层。直播流时长恒为 0，不能拿 durationMs==0 当「还在缓冲」
-        // （否则直播画面上永远压着一层「正在起播…」）；直播的等待由 buffering
-        // 信号驱动中间的小胶囊。
+        // 起播加载层：等内核报 started（或时长已知）才收。直播 / 无时长流
+        // 时长恒为 0，不能只看 durationMs（否则起播连接期没有任何加载提示）。
         val startupLoading = loadingNow
         if (error == null) {
             AnimatedVisibility(
@@ -441,9 +441,11 @@ fun TvPlaybackScreen(
                         .ifBlank { "—" },
                 )
                 infoRow("音轨", state.audios.firstOrNull { it.selected }?.title ?: "—")
+                spec?.audioOutput?.let { infoRow("音频输出", it) }
                 infoRow("字幕", state.subtitles.count { it.selected }.let { if (it > 0) "开" else "关" } +
                     " / ${state.subtitles.size} 条")
-                spec?.note?.let { infoRow("降级", it) }
+                spec?.degradation?.let { infoRow("降级", it) }
+                spec?.note?.let { infoRow("说明", it) }
             }
         }
     }
@@ -692,7 +694,8 @@ internal fun noVideoExplanation(spec: TvSpec?, videoCodec: String?): String {
         spec?.resolution?.trim()?.takeIf { it.isNotEmpty() },
     ).joinToString(" · ")
     val desc = if (facts.isEmpty()) "" else "（$facts）"
-    return if (spec?.dynamicRange == "Dolby Vision") {
+    val range = spec?.dynamicRange.orEmpty()
+    return if (range.contains("DV") || range.contains("Dolby Vision")) {
         "Dolby Vision 片源$desc：这台设备没有出画面。" +
             "可换非 Dolby Vision 片源，或换支持 Dolby Vision 的设备。"
     } else {

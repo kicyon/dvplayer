@@ -15,6 +15,10 @@ import androidx.compose.runtime.setValue
  *   实际预算 = min(MB 硬上限, 估算码率 × 分钟数)，见 [com.dvplayer.player.CacheBudget]。
  * - 「播完自动下一集」：播放页在内核报 `ended` 后自动切到选集里的下一集。
  * - 「HDR10+ 切 Media3」：关掉后路由即使探测到 ST2094-40 也留在 mpv。
+ * - 「HDR 直出」：关掉后 HDR10 / HLG / DV 一律 SDR tone mapping（默认开：
+ *   显示端支持对应 HDR 类型就直出，不支持自动降 SDR）。
+ * - 「音频直通」：AC3 / EAC3 / DTS / DTS-HD / TrueHD 原样送功放（mpv
+ *   `audio-spdif`；设备不支持时自动回落解码），默认开。
  *
  * 改动在下一次新建播放会话时生效（播放中进不了设置页，所以不用热切换），
  * 只有自动下一集是播放页进入时读一次。
@@ -27,6 +31,8 @@ class PlaybackPrefs(context: Context) {
         private const val KEY_CACHE_MINUTES = "cache_minutes"
         private const val KEY_AUTO_NEXT = "auto_next"
         private const val KEY_HDR10_PLUS_TO_MEDIA3 = "hdr10plus_to_media3"
+        private const val KEY_HDR_PASSTHROUGH = "hdr_passthrough"
+        private const val KEY_AUDIO_PASSTHROUGH = "audio_passthrough"
         const val DEFAULT_BUFFER_MB = 512
 
         /**
@@ -40,6 +46,12 @@ class PlaybackPrefs(context: Context) {
 
         /** 默认把 HDR10+ 交给 Media3（平台解码器才能送动态元数据）。 */
         const val DEFAULT_HDR10_PLUS_TO_MEDIA3 = true
+
+        /** 默认允许 HDR 直出（显示端不支持时自动降 SDR）。 */
+        const val DEFAULT_HDR_PASSTHROUGH = true
+
+        /** 默认允许音频直通（设备 / 输出端不支持时自动回落解码）。 */
+        const val DEFAULT_AUDIO_PASSTHROUGH = true
 
         val BufferOptions = listOf(256, 512, 1024, 2048, 4096)
 
@@ -82,6 +94,18 @@ class PlaybackPrefs(context: Context) {
     )
         private set
 
+    /** HDR 直出总开关；关掉后一律 SDR tone mapping。改动下一次播放会话生效。 */
+    var hdrPassthrough by mutableStateOf(
+        sp.getBoolean(KEY_HDR_PASSTHROUGH, DEFAULT_HDR_PASSTHROUGH),
+    )
+        private set
+
+    /** 音频直通开关（AC3 / EAC3 / DTS / DTS-HD / TrueHD）。改动下一次播放会话生效。 */
+    var audioPassthrough by mutableStateOf(
+        sp.getBoolean(KEY_AUDIO_PASSTHROUGH, DEFAULT_AUDIO_PASSTHROUGH),
+    )
+        private set
+
     fun chooseBuffer(mb: Int) {
         val value = mb.coerceIn(128, 8192)
         bufferSizeMb = value
@@ -102,5 +126,15 @@ class PlaybackPrefs(context: Context) {
     fun chooseHdr10PlusToMedia3(enabled: Boolean) {
         hdr10PlusToMedia3 = enabled
         sp.edit().putBoolean(KEY_HDR10_PLUS_TO_MEDIA3, enabled).apply()
+    }
+
+    fun chooseHdrPassthrough(enabled: Boolean) {
+        hdrPassthrough = enabled
+        sp.edit().putBoolean(KEY_HDR_PASSTHROUGH, enabled).apply()
+    }
+
+    fun chooseAudioPassthrough(enabled: Boolean) {
+        audioPassthrough = enabled
+        sp.edit().putBoolean(KEY_AUDIO_PASSTHROUGH, enabled).apply()
     }
 }

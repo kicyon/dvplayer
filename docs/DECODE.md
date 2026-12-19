@@ -170,18 +170,22 @@ scp -i ~/.ssh/dvplayer_win -r wucl@<测试机-ip>:D:/dvplayer/out/decode3 out/
 | 能力 | mpv 路径 | Media3 路径 | 默认 |
 | --- | --- | --- | --- |
 | HEVC / H.264 硬解 | `hwdec=mediacodec` | MediaCodec | mpv |
-| HDR10 / HLG | 壳设 dataspace / colorMode，待真屏验收 | 平台原生 | Media3（设备支持时） |
+| HDR10 / HLG | 显示端声明对应类型（或类型未知峰值 ≥ 1000 nit）且「HDR 直出」开 → 直出；否则 SDR tone map | 平台原生 | 按 `HdrOutputPolicy` |
 | HDR10+ | 只在 tone-map 侧消费动态元数据 | 平台透传 | Media3 |
-| DV P8 | gpu-next 整形，输出待验 | 设备 DV 直通 | 有 DV 解码器 → Media3 |
-| DV P5 | libplacebo 整形，SDR 颜色正确 | 绿紫 / 无解码器 | mpv |
-| DV P7 | 整形后输出，双层拿不到 | BL 回退 | mpv |
-| DTS / DTS-HD | FFmpeg 解码 | 需 FFmpeg 音频扩展 | mpv |
-| TrueHD | FFmpeg 解码 | 需 FFmpeg 音频扩展 | mpv（软解） |
-| Atmos | 仅直通保留对象元数据 | 仅直通 | 直通走 Media3 |
+| DV P8 | 显示端 HDR10 → BL 按 HDR10 直出；否则 SDR | 真 DV 设备（显示端 DV + 解码器、无代理）P8 直出 | TV：真 DV 设备 → Media3；否则 mpv |
+| DV P5 | 恒 SDR（IPTPQc2 无兼容层）；带代理留 mpv SDR | 无 DV 能力时只播 BL（标签 `DV P5 → 只播 BL`）；真 DV 设备直出（`DV P5 直出`） | TV：无 DV 能力 → Media3 只播 BL；真 DV 设备 → Media3 |
+| DV P7 | 双层拿不到 EL；显示端 HDR10 → BL 按 HDR10 直出，否则 SDR | BL 回退 | mpv |
+| DTS / DTS-HD | FFmpeg 解码；TV「音频直通」开时按设备声明 `audio-spdif` 直通，不支持回落解码 | 需 FFmpeg 音频扩展；设备支持则 AudioSink 旁路直通 | TV：直通优先（开关可关） |
+| TrueHD | 同上（FFmpeg 解码 / `audio-spdif` 直通） | 同上 | TV：直通优先（开关可关） |
+| Atmos | 仅直通保留对象元数据（EAC3-JOC 走 EAC3 直通） | 仅直通 | TV：直通优先 |
 | PGS / SRT | 自带 | 自带 | mpv |
 | ASS / SSA | 自带 + MKV 内嵌字体 | 只显示基础文本 | mpv |
-| ISO / BDMV | 原生 libbluray | 不支持 | mpv |
-| 4K60 渲染吞吐 | 待测（gpu-next + 整形） | 待测（tunneling） | 按 `DeviceProfile` |
+| ISO / BDMV | 原生 libbluray（DV 原盘留 mpv） | 不支持 | mpv |
+| 4K60 渲染吞吐 | 待测（gpu-next + 整形） | 待测（TV 开启 tunneling，设备支持时） | 按 `DeviceProfile` |
 
-待设备补验：DV 电视 / TV 盒子上的 P5 / P8 观感、tunneling、HDMI → AVR 直通、
-24p 帧率匹配、后台 / PiP 音频。
+TV 播放页显示内核实际输出（`MpvPlayer.outputInfo` 以 `target-colorspace-hint` /
+`audio-out-params/format` 为准，Media3 以选中轨 + AudioCapabilities 推断）；
+直通失败自动回落解码，UI 显示实际「直通 / 解码」而非文件声称格式。
+
+待设备补验：DV 电视 / TV 盒子上的 P5 / P8 观感与 DV 元数据直出、tunneling、
+HDMI → AVR 的 AC3 / EAC3 / DTS-HD / TrueHD 直通、24p 帧率匹配、后台 / PiP 音频。

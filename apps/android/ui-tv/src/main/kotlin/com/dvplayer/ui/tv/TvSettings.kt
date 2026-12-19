@@ -75,7 +75,8 @@ import kotlinx.coroutines.withContext
  * - 发现：豆瓣 / TMDB 发现页的外部服务配置（TMDB Key / 代理、
  *   MoviePilot 地址 / Token，同手机侧 DiscoverSettingsCard 的字段），
  *   输入走 [TvKeyboard] 弹层（[TvInputDialog]）；
- * - 播放：默认内核（只读）、缓存时长、播放缓冲、HDR10+ 切 Media3、播完自动下一集；
+ * - 播放：默认内核（只读）、缓存时长、播放缓冲、HDR10+ 切 Media3、HDR 直出、
+ *   音频直通、播完自动下一集；
  * - 外观：主题色（TV 恒深色，没有主题深浅；自定义色只给「恢复默认」，
  *   RGB 滑块编辑器是手机侧的）；
  * - 关于：版本 / 核心 / 检查更新（TV 版本线，Target.Tv）。
@@ -338,6 +339,18 @@ fun TvSettingsScreen(
                     "HDR10+ 切 Media3",
                     hint = "关掉后探测到 HDR10+ 也留在 mpv",
                     trailing = { TvSwitch(playback.hdr10PlusToMedia3) { playback.chooseHdr10PlusToMedia3(it) } },
+                )
+                TvSettingRow(
+                    DvGlyph.Media,
+                    "HDR 直出",
+                    hint = "显示端支持 HDR10 / HLG 就直出；关掉一律 SDR",
+                    trailing = { TvSwitch(playback.hdrPassthrough) { playback.chooseHdrPassthrough(it) } },
+                )
+                TvSettingRow(
+                    DvGlyph.Audio,
+                    "音频直通",
+                    hint = "AC3 / EAC3 / DTS-HD / TrueHD 原样送功放；不支持时自动解码",
+                    trailing = { TvSwitch(playback.audioPassthrough) { playback.chooseAudioPassthrough(it) } },
                 )
                 TvSettingRow(
                     DvGlyph.Play,

@@ -103,8 +103,38 @@ DV 必须排在 HDR10+ 之前：P7 的 SEI 会被 HDR10+ 探针误认成 ST2094-
 本地文件先探 DV，再用 `Hdr10PlusProbe` 解 12 帧看输出格式里有没有
 `hdr10-plus-info`。
 
-运行时失败跨内核重试一次（只 Media3 → mpv，Intent 带 `fallback=1`），不来回踢皮球；
-用户手动指定优先。
+**TV 端覆盖（`TvRoutePolicy`，2026-12-19）**：非 DV 与手机同规则；DV 按设备能力、
+片源与「HDR 直出」开关再分（`TvPlaybackActivity` 在 `EngineRouter` 之后调用）：
+
+- 原盘（`disc=true`）留 mpv（`DV 原盘 → mpv 整形`）。
+- 设备真能输出 DV（显示端声明 `DOLBY_VISION` 且平台有 `video/dolby-vision` 解码器）、
+  无代理、P5 / P8、且「HDR 直出」开启，且解码器覆盖该片源 profile（profile 未知时
+  退回「有任意 DV 解码器」）：改交 Media3，让平台解码器把 DV 交给显示端（实际输出
+  标签 `DV P5/P8 直出`，由 Media3 `outputInfo` 回报）。mpv 的 EGL 路径写不了 DV
+  元数据；P7 双轨始终留 mpv。
+- 解码器明确不覆盖该片源 profile（如设备只有 P5 解码器、片源是 P8）：不算该
+  profile 的真 DV 设备——P8 留 mpv（BL 当 HDR10 兼容层），P5 不再按「无 DV 能力」
+  交 Media3 只播 BL，同样留 mpv SDR 呈现（`Media3Player.outputInfo` 按同一份
+  解码器 profile 能力回报，不会误报 `DV Px 直出`）。
+- 关闭「HDR 直出」时：真 DV 设备的 P5 / P8 不再切 Media3，P5 / P8 留 mpv 走 SDR；
+  同时 HDR10+ 源也不再切 Media3（`hdr10PlusToMedia3 && hdrPassthrough`），避免
+  Media3 侧没有强制 SDR 手段。
+- 没有 DV 能力（显示端不支持 DV 或平台无任何 DV 解码器）、无代理、P5：仍交 Media3
+  只播 BL（`DV P5 → 只播 BL`，老设备 mpv P5 链路黑屏的既有兜底）；实际输出由
+  Media3 `outputInfo` 回报，路由不再重复写同文案 note。
+- P7 / P8 留 mpv：BL 是 HDR10 兼容层，显示端支持 HDR10 且「HDR 直出」开启时按
+  HDR10 直出，否则 SDR（实际输出由播放页动态范围标签回报，不再重复写 note）。
+- 带代理的源不切 Media3（默认 HttpDataSource 不走代理）：P5 留 mpv SDR
+  （`DV P5 → SDR（需代理）`）。
+
+`Media3Player.outputInfo()` 按显示端能力快照与「HDR 直出」开关回报实际输出：
+DV 片在无 DV 能力时 `DV P5 → 只播 BL`、关闭 HDR 直出时 `DV P5/P8 → SDR`；
+HDR10 / HLG 在开关关闭或显示端不支持时标 `HDR10 → SDR` / `HLG → SDR`，不按文件
+声称格式直出。
+
+运行时失败跨内核回退一次（只 Media3 → mpv，不来回踢皮球）：TV 端由
+`TvPlaybackSession` 在 Media3 报错时回调播放页，用 mpv 重建会话，规格行显示
+「Media3 失败 → 回退 mpv」；手机侧仍走 Intent `fallback=1`。用户手动指定优先。
 
 ### 3.3 切换
 
@@ -385,6 +415,20 @@ load 前读容器帧率，切完模式等 400ms 再 load；mkv 的帧率在 EBML
   什么时候回退由 A7 路由按 `DeviceProfile` 判，现在只是验证页开关。
 - 帧率匹配目前只在验证页；正式实现要挪进播放器控制器，并处理 VFR。
 
+**TV 端显示能力判定与「HDR 直出」开关（2026-12-19）**：`:player` 的
+`DisplayHdrProbe` 读 `Display.hdrCapabilities`（API 24+，API 23 退回空类型 + 峰值
+口径）与 `MediaCodecList` 的 `video/dolby-vision`；`HdrOutputPolicy` 统一决策：
+
+- 显示端声明了 `HDR10` / `HLG` 类型即视为能直出对应 HDR，**不再要求峰值 ≥ 1000
+  nit**；拿不到类型声明（手机 / 老设备）才退回旧峰值门槛（保持手机行为）。
+- `hdrEnabled=false`（TV 设置「HDR 直出」关闭）一律 SDR tone mapping。
+- DV：P5 恒 SDR（IPTPQc2 无兼容层）；P7 / P8 在 HDR10 显示端按 HDR10 直出
+  （`passthrough=true`，native 自动清 BL-only 补偿），否则 SDR。
+- 起播前 `preDecideHdrOutput()` 按显示能力先置 SDR 消掉首帧直出窗口；`MpvPlayer`
+  的实际输出标签取 `video-params/gamma` + native 实际生效的
+  `target-colorspace-hint`（`yes` 才是真直出），播放页规格行显示实际输出
+  （如 `DV P8 → HDR10` / `DV P5 → SDR` / `HDR10 → SDR`），不显示文件声称格式。
+
 ### 7.4 Dolby Vision
 
 `:player` 的 `DolbyVisionProbe` 在文件头 1MB / 尾 2MB 找 `dvcC` / `dvvC` 与紧随其后的
@@ -535,6 +579,13 @@ mpv 与 Media3 两条路径 `screencap` 的六条彩条中心色几乎相同。
 4K P5 软解在骁龙 8 Gen 1 上能跑满 24p，不需要「只降级不软解」的兜底；低端机以后
 按 `dumpsys media.codec` 的 DV 解码器能力再分流。
 
+**TV 端 DV 输出（2026-12-19）**：路由见 §3.2 `TvRoutePolicy`；显示端判定与
+`HdrOutputPolicy` 见 §7.3。TV 上真 DV 设备（显示端 DV + 平台解码器、无代理）的
+P5 / P8 改走 Media3 平台解码器直出；P5 无 DV 能力时 Media3 只播 BL（`DV P5 → 只播
+BL`）；P7 / P8 留 mpv，显示端支持 HDR10 时 BL 按 HDR10 直出（`DV P8 → HDR10`），
+否则 SDR + BL-only 补偿（`DV P8 → SDR`）；带代理的 P5 留 mpv SDR（需代理）。手机端
+保持 `RoutingPolicy` 原规则与既有峰值口径。
+
 ### 7.4.1 HDR 直出的设备前提（模拟器上暴露的真 bug）
 
 `target-colorspace-hint=yes` 是「把 PQ 原样交给显示端」，要求显示端**真的接住
@@ -622,7 +673,14 @@ mpv `nv12 · mediacodec-copy`、`mode 6 @ 120Hz`，启动掉 3 帧后不再增�
   TrueHD 5.1 样片直接交给 Media3 能播，mpv 侧也正常——这台机器不需要自建 FFmpeg
   音频扩展；缺 `audio/ffmpeg` 的低端盒子才需要，按 `DeviceProfile.audioCodecs` 判。
 - **tunneling**：手机 `MediaCodec` 没有 `FEATURE_TunneledPlayback`，等 TV / 盒子
-  （B3 / A11）验。
+  （B3 / A11）验。TV 会话现在以 `enableTunneling=true` 打开
+  `DefaultTrackSelector.Parameters.setTunnelingEnabled(true)`，设备与解码器都声明
+  支持时由系统同一时钟走隧道播放，不支持时自动不启用。
+- **TV 音频直通 / 解码**：TV 设置新增「音频直通」开关（默认开）与「HDR 直出」开关
+  （默认开）。Media3 侧 AudioSink 按输出设备声明的编码自动旁路 AC3 / EAC3 /
+  DTS / DTS-HD / TrueHD，设备没有对应解码器也能出声；关掉直通时 `Media3Player`
+  用 `DecodeOnlyAudioSink` 包一层，强制压缩音轨走解码。TV 会话同时接管音频焦点
+  （`handleAudioFocus=true`，手机仍由 `PlaybackAudioControl` 管）。
 - **PGS**：内嵌 PGS 由 `PgsParser` 出位图 cue，`SubtitleView` 正常显示。
 - **外部 `.sup`**：`PgsParser` 只认 Matroska 载荷，裸 `.sup` 每段前还有 13 字节
   `PG` 头，整文件喂进去会越界。新增 `SupSubtitleParser` 按 `.sup` 分段拆，复用
@@ -2337,3 +2395,54 @@ core/ 重编，版本串核验一致）。
   立即关旧会话；手机 `produceState` 换键先清回 Loading；TV 媒体库加载失败
   OK / 播放键可重试（`ui.retryLoad` + `loadAttempt`）；内核切换等新内核
   `started` 后再收「正在切换内核…」，同片长不再误超时回滚。
+
+### 10.8 TV 端 HDR / DV / 音频直通补齐（2026-12-19）
+
+目标：TV 端按设备能力直通/降级 HDR10、HLG、Dolby Vision 与压缩音频，UI 显示内核
+实际输出而不是文件声称格式。
+
+- **`:player` 纯策略**（JVM 单测钉住）：
+  - `HdrOutputPolicy`：显示端声明 HDR10 / HLG 即直出；`typesKnown` 区分「探测成功
+    但显示端明确不支持任何 HDR」与「API 23 / 探测失败拿不到类型」，后者退回峰值
+    ≥ 1000 nit；`hdrEnabled=false` 强制 SDR；DV P5 恒 SDR；DV P7 / P8 在 HDR10 显示端
+    按 HDR10 直出，否则 SDR。`outputLabel` 由实际 gamma + `target-colorspace-hint`
+    生成 `HDR10` / `HLG` / `DV P8 → HDR10` / `DV P5 → SDR` / `HDR10 → SDR` / `SDR`。
+  - `AudioPassthrough.mpvSpdif`：关闭返回空；设备声明了直通编码就取交集
+    （`ac3` / `eac3`（含 JOC）/ `dts` / `dts-hd` / `truehd`）；设备未声明任何直通
+    编码时返回全量 `ac3,eac3,dts,dts-hd,truehd` 尽力尝试，mpv 不支持时自动回落解码。
+  - `DisplayHdrProbe`：API 24 守卫读 `Display.hdrCapabilities`（类型 + 峰值）并扫
+    `MediaCodecList` 的 `video/dolby-vision`（硬件解码器优先，排除别名）
+    `CodecProfileLevel.DolbyVisionProfile*` 归并出解码器覆盖的 DV profile 集合
+    （`dvDecoderProfiles`；`dvProfileOf` 按 AOSP `Utils.cpp` / `Codec2Mapper` /
+    Media3 `MediaCodecUtil.dolbyVisionStringToProfile` 官方表：DvheDtr=P4、
+    DvheStn=P5、DvheDth=P6、DvheDtb=P7、DvheSt=P8、DvavSe=P9、Dvav110=P10，
+    老旧 dvhe.der/den/dvav.per/pen 返回 null，单测钉住）；`typesKnown` 明确探测
+    结果；`AudioOutputProbe` 读全部输出设备的 `AudioDeviceInfo.getEncodings()`
+    （`ENCODING_DOLBY_TRUEHD` / `E_AC3_JOC` / `AC4` 按 API 25 / 28 守卫）。
+  - `TvRoutePolicy`：见 §3.2（含「HDR 直出」开关参与路由与 Media3 标签口径）。
+- **引擎**：
+  - `PlayerEngine.OutputInfo(video, audio)` + `outputInfo()`；`MpvPlayer` 新增
+    `displayHdrTypes` / `hdrPassthroughEnabled` / `setAudioPassthrough()`，输出标签
+    用 `video-params/gamma` + `target-colorspace-hint` + `audio-out-params/format`
+    （`spdif-*` 判真直通）+ `audio-codec-name`；`load()` 重置片源状态后会重新应用
+    起播前探测到的 DV profile（重试路径同样保留）。`applyDolbyVisionRendering` /
+    `maybeDecideHdrOutput` / `preDecideHdrOutput` 统一走 `HdrOutputPolicy`。
+  - `Media3Player` 新增 `audioPassthrough` / `enableTunneling` / `handleAudioFocus` /
+    `hdrPassthrough` 参数与 `DecodeOnlyAudioSink` 包装、解码器回退、`outputInfo()`
+    推断（DV 片按显示端 `canOutputDv(profile)`（`dvCapable` + 解码器 profile 覆盖）、
+    `hdrPassthrough` 与 codec profile 回报 `DV P5 直出` / `DV P5 → 只播 BL` /
+    `DV P5 → SDR`，不把文件声称的 Dolby Vision 当实际输出）。
+- **TV 会话 / UI**：`PlaybackPrefs` 新增 `hdrPassthrough` / `audioPassthrough`
+  （默认均开）；`TvPlaybackSession` 读偏好与探测结果设置 mpv / Media3，状态按 1s
+  节流补 `outputVideo` / `outputAudio`，Media3 失败时回调播放页回退 mpv 一次；
+  `TvPlaybackActivity` 接 `TvRoutePolicy` 与 `hdrPassthrough` 路由；
+  播放页规格行优先显示实际输出，信息层加「音频输出」行；`TvSpec` 拆出 `degradation`
+  （降级，信息层「降级」行 / 规格 chip）与 `note`（非降级说明，信息层「说明」行 /
+  规格 chip），原盘说明与软件解码重试提示归「说明」，代理降级与 Media3 回退归
+  「降级」；黑屏解释兼容 `DV` / `Dolby Vision` 标签；设置页播放组在 HDR10+ 之后
+  加「HDR 直出」「音频直通」两开关。
+- **验证**：`:player:testDebugUnitTest`（新增 `HdrOutputPolicyTest` /
+  `AudioPassthroughTest` / `TvRoutePolicyTest`）、`:ui-tv` 设置 / 播放文本单测通过；
+  `:player` / `:player-mpv` / `:player-media3` 编译通过。**未在真机 TV 盒子 +
+  HDR 电视 + AVR 上验证实际 HDMI 直通 / DV 元数据 / 音频直通**（本机无设备且无
+  native `.so` 产物），直通失败均由内核回落解码，实际状态以播放页输出标签为准。

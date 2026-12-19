@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceView
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -19,13 +20,21 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.dvplayer.player.AudioPassthrough
 import com.dvplayer.player.ChapterInfo
+import com.dvplayer.player.DisplayHdr
+import com.dvplayer.player.DisplayHdrProbe
 import com.dvplayer.player.EngineId
+import com.dvplayer.player.OutputInfo
 import com.dvplayer.player.PlaybackState
 import com.dvplayer.player.PlayerEngine
 import com.dvplayer.player.PlayerEvent
@@ -54,9 +63,29 @@ class Media3Player(
      * 切内核 / 换集会新建会话，按最新元数据重算预算。
      */
     bufferBytes: Long = 512L * 1024 * 1024,
+    /**
+     * 音频直通开关（TV 设置「音频直通」）。默认 true：Media3 的 AudioSink 按
+     * 当前输出设备声明的编码自动直通 AC3 / EAC3 / DTS / DTS-HD / TrueHD，
+     * 设备没有对应解码器时也能出声；false 时包一层 sink 禁止旁路、强制解码。
+     */
+    private val audioPassthrough: Boolean = true,
+    /**
+     * 隧道播放（Android TV）：设备和解码器都声明支持时，音视频交给系统同一
+     * 时钟（tunneled playback），动态元数据 / 音画同步更稳；不支持时自动不启用。
+     */
+    enableTunneling: Boolean = false,
+    /**
+     * 自己接管音频焦点（TV 会话没有独立的焦点控制；手机侧有
+     * PlaybackAudioControl，保持 false 避免双重处理）。
+     */
+    handleAudioFocus: Boolean = false,
+    /** 用户设置里的「HDR 直出」；关闭时输出标签按 SDR 回报，不再声称文件 HDR 格式。 */
+    private val hdrPassthrough: Boolean = true,
 ) : PlayerEngine {
 
     override val id: EngineId = EngineId.MEDIA3
+
+    private val appContext = context.applicationContext
 
     /**
      * HTTP(S) 数据源。WebDAV / 局域网 NAS 需要认证时把 Authorization 头挂在
@@ -71,7 +100,39 @@ class Media3Player(
      */
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSource)
 
+    /**
+     * 渲染器工厂：
+     * - 解码器回退打开：硬解失败时自动换下一个解码器（TV 盒子上兼容性更好）；
+     * - 「音频直通」关闭时给 AudioSink 包一层，禁止压缩格式旁路直通、强制走
+     *   解码（设备没有解码器时会报错，由用户重新打开直通）。
+     */
+    private val renderersFactory: DefaultRenderersFactory =
+        object : DefaultRenderersFactory(appContext) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink? {
+                val sink = super.buildAudioSink(
+                    context,
+                    enableFloatOutput,
+                    enableAudioTrackPlaybackParams,
+                ) ?: return null
+                return if (audioPassthrough) sink else DecodeOnlyAudioSink(sink)
+            }
+        }.setEnableDecoderFallback(true)
+
+    private val trackSelector = DefaultTrackSelector(appContext).apply {
+        setParameters(
+            buildUponParameters()
+                .setTunnelingEnabled(enableTunneling)
+                .build(),
+        )
+    }
+
     private val player: ExoPlayer = ExoPlayer.Builder(context)
+        .setRenderersFactory(renderersFactory)
+        .setTrackSelector(trackSelector)
         // 裸 .sup 需要自己的解析器；其余格式仍交给 Media3 默认实现。
         .setMediaSourceFactory(
             DefaultMediaSourceFactory(dataSourceFactory)
@@ -84,8 +145,24 @@ class Media3Player(
                 .setTargetBufferBytes(bufferBytes.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
                 .build(),
         )
+        .apply {
+            if (handleAudioFocus) {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                        .build(),
+                    true,
+                )
+            }
+        }
         .build()
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** 显示端能力快照（懒加载一次）；拿不到时全按未知，标签保守降级。 */
+    private val displayHdr: DisplayHdr by lazy {
+        runCatching { DisplayHdrProbe.probe(appContext) }.getOrElse { DisplayHdr() }
+    }
 
     private var listener: PlayerEngine.Listener? = null
     private var surfaceView: SurfaceView? = null
@@ -451,6 +528,77 @@ class Media3Player(
         return !software
     }
 
+    /**
+     * 实际输出标签（信息层用）：
+     * - 视频：`videoFormat` 的 MIME / colorTransfer（DV / HDR10 / HLG / SDR）；
+     *   Media3 不解 DV 元数据，走平台解码器直接交给显示端。
+     * - 音频：当前选中音轨编码 + 按输出设备能力判断直通 / 解码（与 AudioSink
+     *   的旁路判断同源：`AudioCapabilities.isPassthroughPlaybackSupported`）。
+     */
+    override fun outputInfo(): OutputInfo? {
+        val video = videoOutputLabel()
+        val audio = audioOutputLabel()
+        return if (video == null && audio == null) null else OutputInfo(video = video, audio = audio)
+    }
+
+    private fun videoOutputLabel(): String? {
+        val format = videoFormat ?: return null
+        val transfer = format.colorInfo?.colorTransfer
+        val codecs = format.codecs?.trim()?.lowercase().orEmpty()
+        val isDolbyVision = format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION ||
+            codecs.startsWith("dvhe.") || codecs.startsWith("dvh1.") || codecs.startsWith("dvav.")
+        return when {
+            isDolbyVision -> {
+                val profile = dvProfileOf(codecs)
+                val tag = if (profile != null) "DV P$profile" else "DV"
+                when {
+                    // 没有该 profile 的 DV 显示 / 解码能力：平台只解 BL，别把文件声称的
+                    // Dolby Vision 当实际输出。
+                    profile != null && !displayHdr.canOutputDv(profile) -> "$tag → 只播 BL"
+                    profile == null && !displayHdr.dvCapable -> "$tag → 只播 BL"
+                    !hdrPassthrough -> "$tag → SDR"
+                    profile != null -> "$tag 直出"
+                    else -> "Dolby Vision"
+                }
+            }
+            transfer == C.COLOR_TRANSFER_ST2084 ->
+                if (hdrPassthrough && displayHdr.hdr10Capable) "HDR10" else "HDR10 → SDR"
+            transfer == C.COLOR_TRANSFER_HLG ->
+                if (hdrPassthrough && displayHdr.hlgCapable) "HLG" else "HLG → SDR"
+            else -> "SDR"
+        }
+    }
+
+    /** 从 `dvhe.05.06` / `dvh1.08.06` / `dvav.09.06` 取 DV profile。 */
+    private fun dvProfileOf(codecs: String): Int? {
+        val parts = codecs.split('.')
+        if (parts.size < 2 || !parts[0].startsWith("dv")) return null
+        return parts[1].toIntOrNull()
+    }
+
+    private fun audioOutputLabel(): String? {
+        val tracks = player.currentTracks
+        val group = tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO } ?: return null
+        val index = (0 until group.length).firstOrNull { group.isTrackSelected(it) } ?: return null
+        val format = group.getTrackFormat(index)
+        val raw = format.sampleMimeType ?: format.codecs ?: return null
+        val name = when (raw) {
+            MimeTypes.AUDIO_AC3 -> "AC3"
+            MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC -> "EAC3"
+            MimeTypes.AUDIO_DTS -> "DTS"
+            MimeTypes.AUDIO_DTS_HD -> "DTS-HD"
+            MimeTypes.AUDIO_TRUEHD -> "TrueHD"
+            MimeTypes.AUDIO_AAC -> "AAC"
+            MimeTypes.AUDIO_FLAC -> "FLAC"
+            MimeTypes.AUDIO_OPUS -> "Opus"
+            else -> AudioPassthrough.prettyCodec(raw.substringAfter('/'))
+        }
+        val passthrough = audioPassthrough && runCatching {
+            AudioCapabilities.getCapabilities(appContext).isPassthroughPlaybackSupported(format)
+        }.getOrDefault(false)
+        return if (passthrough) "$name 直通" else "$name 解码"
+    }
+
     override fun setListener(listener: PlayerEngine.Listener?) {
         this.listener = listener
         if (listener != null && !polling) {
@@ -508,5 +656,40 @@ class Media3Player(
 
     private companion object {
         const val TAG = "DvMedia3"
+    }
+}
+
+/**
+ * 禁止音频直通的 AudioSink 包装：用户关掉「音频直通」时，让压缩格式
+ * （AC3 / EAC3 / DTS / DTS-HD / TrueHD）不再旁路直通，强制 MediaCodec 解码。
+ *
+ * Media3 的旁路判定在 `MediaCodecAudioRenderer.shouldUseBypass` →
+ * `AudioSink.supportsFormat`；sink 自带的 AudioCapabilities 会随输出设备
+ * 热更新（AudioCapabilitiesReceiver），没法在构造时关掉，所以包一层最直接。
+ */
+@UnstableApi
+private class DecodeOnlyAudioSink(private val delegate: AudioSink) : AudioSink by delegate {
+
+    override fun supportsFormat(format: Format): Boolean =
+        if (isCompressedAudio(format)) false else delegate.supportsFormat(format)
+
+    override fun getFormatSupport(format: Format): Int {
+        val support = delegate.getFormatSupport(format)
+        return if (isCompressedAudio(format) && support == AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {
+            AudioSink.SINK_FORMAT_SUPPORTED_WITH_TRANSCODING
+        } else {
+            support
+        }
+    }
+
+    private fun isCompressedAudio(format: Format): Boolean = when (format.sampleMimeType) {
+        MimeTypes.AUDIO_AC3,
+        MimeTypes.AUDIO_E_AC3,
+        MimeTypes.AUDIO_E_AC3_JOC,
+        MimeTypes.AUDIO_DTS,
+        MimeTypes.AUDIO_DTS_HD,
+        MimeTypes.AUDIO_TRUEHD,
+        -> true
+        else -> false
     }
 }
