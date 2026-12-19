@@ -249,10 +249,14 @@ HTTP 状态码；登录请求被反代重定向（http → https）时还会追�
   （`ChromeTop`）以上，矮窗口里占满可用高度，不压控制条。
   单击画面空白 = 收菜单 / 面板 + **切换控件显隐**：控件正显示时单击，延迟到双击
   窗口过期（`SurfaceChromeHideDelayMs = SurfaceDoubleClickMs + 150`）再隐藏——期间
-  来了第二下就算双击，隐藏被取消，单击不会抢在双击前面；控件被单击藏起后暂停
-  「鼠标移动唤出」（`_chromeSleeping`），下一次点击画面 / 按键才恢复，否则鼠标
-  一动控件又跟出来，和「单击隐藏」打架。闲置到点自动隐藏不走这套，鼠标移动照常
-  唤出。**1 秒内双击**才暂停 / 播放
+  来了第二下就算双击，隐藏被取消，单击不会抢在双击前面。控件被单击藏起后
+  （`_chromeSleeping`）鼠标移动不再整屏唤出，而是**按位置分区唤出**：到顶部
+  （`TopBarHeight + 16`，片名 / 状态 + 右上置顶 / 最小化 / 最大化 / 关闭）只亮顶部组，
+  到右侧中间带（约 96px 宽）只亮截图 / 选集，到底部（`ChromeTop - 16` 以下）只亮
+  底部控制条；移到中心空白只恢复指针，离开触发区对应组淡出。鼠标移动时指针始终
+  可见，5 秒无操作后连同已唤出的分区一起收起；下一次点击画面 / 按键才全量显示三组。
+  闲置到点自动隐藏走同一套分区唤出。盘内菜单 / 打开黑底期间窗口按钮保持可见可点。
+  **1 秒内双击**才暂停 / 播放
   （`SurfaceDoubleClickMs = 1000`，自己记时间戳，不用系统 500ms 的 `ClickCount`）。
   双击不再切全屏，全屏走 F11 / 全屏按钮。回归：`--play-file ... --chrome-shot
   <目录> --play-bounds 1092x614`，日志应有 `chrome shot click-single paused=False`、
@@ -260,12 +264,18 @@ HTTP 状态码；登录请求被反代重定向（http → https）时还会追�
   visible=False`、`submenu ... open=True root=True`、`click-panel ... subtitle=Collapsed`，
   以及 `panel ... panelBottom < chromeTop`；`--play-input <目录>` 日志应有
   `double-click paused=True`、`single-click hide chrome=False sleeping=True`、
-  `hover-after-hide chrome=False`、`single-click show chrome=True ... pausedUnchanged=True`。
+  `hover-after-hide chrome=False sleeping=True hover=None cursorHidden=False`、
+  `hover-bottom ... hover=Bottom top=0 right=0 bottom=1`、`hover-right ... hover=Right
+  right=1`、`hover-top ... hover=Top top=1`、`hover-leave ... hover=None top=0 right=0
+  bottom=0`、`single-click show chrome=True ... pausedUnchanged=True`。
   控制台会话锁屏时合成鼠标事件进不来、`--play-input` 会整条失败（截图是锁屏界面）；
   这种时候用 `--play-click-probe <目录>`——进程内模拟探针，直接调真实 MouseUp 的
   同一条判定入口 `HandleSurfaceClickUp`，不走 SendInput，锁屏也能跑；日志应有
-  `probe single-click hide chrome=False sleeping=True`、`probe hover-after-hide
-  chrome=False`、`probe single-click show chrome=True`、`probe double-click paused=True`、
+  `probe single-click hide chrome=False sleeping=True`、`probe hover-center ...
+  hover=None cursorHidden=False`、`probe hover-bottom ... hover=Bottom ... bottom=1`、
+  `probe hover-right ... hover=Right ... right=1`、`probe hover-top ... hover=Top ...
+  top=1`、`probe hover-leave ... hover=None ... top=0 right=0 bottom=0`、
+  `probe single-click show chrome=True`、`probe double-click paused=True`、
   `probe slow-double-click ... toggled=True chrome=True`，截图 `probe-shown.png`
   （控件在）/ `probe-hidden.png`（控件全隐）。
 - **续播取较长的进度**：电影 / 视频在同一部片的其它源或 Trakt 上看得更多时，按

@@ -218,15 +218,21 @@ public partial class PlayWindow : Window
     private bool _chromeVisible = true;
 
     /// <summary>
-    /// 控制条当前（或正在淡去的）透明度目标：0 / 1。
+    /// 控制条整体（全量显示 / 隐藏）的透明度目标：0 / 1。
     ///
     /// 鼠标在画面上移动会不停叫 <see cref="ShowChrome"/>：目标没变时不能再起一次
     /// 180ms 淡入，否则缓动曲线被反复拉回起点，看起来一顿一顿（尤其是淡入）。
     /// </summary>
     private double _chromeTargetOpacity = 1;
 
-    /// <summary>壳控件的命中测试状态：没变化就不重复写，免得每次 MouseMove 都翻一遍。</summary>
-    private bool _chromeHitTest = true;
+    /// <summary>
+    /// 三个分区各自（Top / Right / Bottom）的透明度目标。隐藏状态下鼠标移动到某区时，
+    /// 只有该区目标变 1；全量显示 / 隐藏时三个一起变。
+    /// </summary>
+    private readonly double[] _partTargetOpacity = { 1, 1, 1 };
+
+    /// <summary>隐藏状态下当前被鼠标位置唤出的分区（None = 鼠标在空白区）。</summary>
+    private ChromePart _chromeHoverParts;
 
     /// <summary>自检用：淡入 / 淡出真正起了几次、被去重跳过几次。</summary>
     private int _chromeFadeStarts;
@@ -432,6 +438,25 @@ public partial class PlayWindow : Window
     private Rect _dragBounds;
     private const double TopBarHeight = 48;
 
+    /// <summary>隐藏后分区唤出的触发区：顶部 / 底部各留一点容差，右侧按中间带宽度。</summary>
+    private const double ChromeHoverTopSlop = 16;
+    private const double ChromeHoverBottomSlop = 16;
+    private const double ChromeHoverRightWidth = 96;
+
+    /// <summary>
+    /// 壳控件分组：隐藏后鼠标移动到对应区域只唤出该组。
+    /// 顶部 = 渐变 + 片名 / 状态 + 窗口按钮，右侧 = 截图 / 选集，底部 = 控制条。
+    /// </summary>
+    [Flags]
+    private enum ChromePart
+    {
+        None = 0,
+        Top = 1,
+        Right = 2,
+        Bottom = 4,
+        All = Top | Right | Bottom,
+    }
+
     private enum DragKind
     {
         None,
@@ -463,9 +488,9 @@ public partial class PlayWindow : Window
     private DispatcherTimer? _chromeHideGate;
 
     /// <summary>
-    /// 控件被单击藏起来了：暂停「鼠标移动唤出」，直到下一次显式交互（点击画面 /
-    /// 按键）才恢复。否则单击刚藏好，鼠标一动控件又跟出来，两个行为打架。
-    /// 闲置到点自动隐藏不走这里——那是常态隐藏，鼠标移动照常唤出。
+    /// 控件是单击藏起来的（区别于闲置到点自动隐藏）：藏起后鼠标移动只在
+    /// 顶部 / 右侧 / 底部触发区里分区唤出对应控件，不再整屏唤出；下一次点击画面 /
+    /// 按键才恢复全量显示。
     /// </summary>
     private bool _chromeSleeping;
 
@@ -2010,14 +2035,14 @@ public partial class PlayWindow : Window
 
         if (_chromeSleeping)
         {
-            // 控件是上一次单击藏起来的（鼠标移动不唤出）：这次点击就是显式交互，
-            // 唤出控件并恢复鼠标移动唤出。
+            // 控件是上一次单击藏起来的（鼠标移动只按位置分区唤出）：这次点击就是
+            // 显式交互，全量唤出控件并恢复鼠标移动全量唤出。
             _chromeSleeping = false;
             ShowChrome();
         }
         else if (!_chromeVisible)
         {
-            // 控件闲置收起了：这次点击唤出（鼠标移动唤出保持原样）。
+            // 控件闲置 / 分区藏起：这次点击全量唤出。
             ShowChrome();
         }
         else
@@ -2060,10 +2085,11 @@ public partial class PlayWindow : Window
         CloseOpenMenu();
         CloseSidePanels();
 
+        _hideTimer.Stop();
         _chromeVisible = false;
         AnimateChrome(0);
-        // 单击藏起后暂停鼠标移动唤出：否则鼠标一动控件又出来，和「单击隐藏」打架。
-        // 下一次显式交互（点击画面 / 按键）解除。
+        // 单击藏起：之后鼠标移动只按位置分区唤出（顶部 / 右侧 / 底部），
+        // 不再整屏唤出；下一次点击画面 / 按键恢复全量显示。
         _chromeSleeping = true;
     }
 
@@ -7897,6 +7923,11 @@ public partial class PlayWindow : Window
             _hideTimer.Stop();
             _chromeVisible = false;
             SetChromeOpacity(0);
+            // 窗口按钮不属于壳的浮层：盘菜单里也要留着关窗 / 最小化 / 最大化，
+            // 所以单独把四个按钮压回可见（命中测试在 RefreshChromeHitTest 里按
+            // `_discMenuKeyForward` 保持打开）。
+            SetCaptionButtonsOpacity(1);
+            RefreshChromeHitTest();
             // 盘菜单接管画面：单击隐藏状态一并清掉，菜单收起后按正常状态恢复。
             CancelSurfaceChromeHide();
             _chromeSleeping = false;
@@ -7904,7 +7935,6 @@ public partial class PlayWindow : Window
             // 透明不等于点不到：WPF 里 Opacity=0 的元素照样参与命中测试。
             // 底部控制条就压在盘的菜单条上，点 CHAPTERS / SETUP 会命中
             // 看不见的字幕按钮，菜单反而收不到这次点击。
-            SetChromeHitTest(false);
             // 已经弹出来的壳菜单（字幕 / 音轨）也收掉，菜单期间点不掉它。
             CloseOpenMenu();
             // 选集 / 媒体信息 / 字幕样式 / 弹幕面板会浮在菜单上，而且已经点不到，一起收掉。
@@ -7944,7 +7974,6 @@ public partial class PlayWindow : Window
 
         _discMenuKeyForward = false;
         Trace.Write("disc menu active=false (菜单已收起)");
-        SetChromeHitTest(true);
         ShowChrome();
         _ = BindPlayingDiscTitleAsync();
     }
@@ -8105,47 +8134,135 @@ public partial class PlayWindow : Window
             return;
         }
 
+        var point = e.GetPosition(this);
+
         // 盘内菜单：鼠标位置就是按钮高亮（libbluray 的 IG 命中），
         // 不给壳的控制条。坐标系是 0..1 的画面相对位置。
         if (_discMenuKeyForward)
         {
-            var pos = DiscPos(e.GetPosition(this));
+            var pos = DiscPos(point);
             _ipc?.Command("discnav", "mouse-move", pos.X, pos.Y);
             Cursor = Cursors.Arrow;
             return;
         }
 
-        // 单击把控件藏起来之后，鼠标移动不再唤出：等下一次显式交互（点击 / 按键）
-        // 解除，否则鼠标刚动控件就跟着出来，和「单击隐藏」打架。
-        SurfaceMouseMoveWake();
-        UpdateCursor(e.GetPosition(this));
+        SurfaceMouseMoveWake(point);
+        UpdateCursor(point);
     }
 
     /// <summary>
-    /// 鼠标移动唤出控件：单击隐藏后（<see cref="_chromeSleeping"/>）暂停唤出，
-    /// 直到下一次显式交互（点击画面 / 按键）解除。巡检探针与 OnMouseMove 共用。
+    /// 鼠标移动时的控件唤出：全量可见时重置隐藏计时；隐藏时按位置分区唤出
+    /// （顶部 / 右侧 / 底部各自触发区），鼠标在中心空白区只恢复指针、不弹控件。
+    /// 巡检探针与 OnMouseMove 共用。
     /// </summary>
-    private void SurfaceMouseMoveWake()
+    private void SurfaceMouseMoveWake(Point point)
     {
-        if (!_chromeSleeping)
+        if (_chromeVisible)
         {
             ShowChrome();
-        }
-    }
-
-    /// <summary>鼠标贴近四边就换成改大小的光标。</summary>
-    private void UpdateCursor(Point point)
-    {
-        // 打开 / 切集时控制条藏着，但窗口还能拖、四边还能改大小：
-        // 光标不能跟着控制条一起消失，否则鼠标移上去像不见了。
-        // 全屏里切集也一样——这时候顶上没有控制条可露，更不能把指针藏掉。
-        var opening = !_ready;
-        if (!opening && !_chromeVisible)
-        {
-            Cursor = Cursors.None;
             return;
         }
 
+        if (!_ready)
+        {
+            return;
+        }
+
+        UpdateChromeHover(point);
+        ResetHideTimer();
+    }
+
+    /// <summary>隐藏状态下按鼠标位置只唤出命中的分区；离开触发区的那组淡出。</summary>
+    private void UpdateChromeHover(Point point)
+    {
+        var part = DetectChromeHoverPart(point);
+        if (part == _chromeHoverParts)
+        {
+            return;
+        }
+
+        _chromeHoverParts = part;
+        foreach (var candidate in ChromeParts)
+        {
+            var show = (part & candidate) != 0;
+            if (show)
+            {
+                AnimateChromePart(candidate, 1);
+            }
+            else if (_partTargetOpacity[PartIndex(candidate)] > 0.001)
+            {
+                AnimateChromePart(candidate, 0);
+            }
+        }
+    }
+
+    /// <summary>收起当前被鼠标位置唤出的分区（闲置到点 / 鼠标离开触发区）。</summary>
+    private void HideChromeHoverParts()
+    {
+        if (_chromeHoverParts == ChromePart.None)
+        {
+            return;
+        }
+
+        _chromeHoverParts = ChromePart.None;
+        foreach (var part in ChromeParts)
+        {
+            if (_partTargetOpacity[PartIndex(part)] > 0.001)
+            {
+                AnimateChromePart(part, 0);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 隐藏状态下鼠标落在哪个分区：顶部整宽一条（片名 + 窗口按钮），底部整宽一条
+    /// （控制条胶囊上沿往上留容差），中间右侧一条（截图 / 选集）。顶部 / 底部优先，
+    /// 所以右上角只会唤出顶部组，不会同时弹出右侧圆钮。
+    /// </summary>
+    private ChromePart DetectChromeHoverPart(Point point)
+    {
+        if (!_ready || _discMenuKeyForward)
+        {
+            return ChromePart.None;
+        }
+
+        var width = ActualWidth;
+        var height = ActualHeight;
+        if (width <= 0 || height <= 0)
+        {
+            return ChromePart.None;
+        }
+
+        var topZoneBottom = Math.Max(TopBarHeight, TopBar.ActualHeight) + ChromeHoverTopSlop;
+        if (point.Y <= topZoneBottom)
+        {
+            return ChromePart.Top;
+        }
+
+        var chromeTop = ChromeTop;
+        var bottomZoneTop = chromeTop > 0 && chromeTop < height
+            ? chromeTop - ChromeHoverBottomSlop
+            : height - 120;
+        if (point.Y >= bottomZoneTop)
+        {
+            return ChromePart.Bottom;
+        }
+
+        var rightZoneWidth = Math.Max(ChromeHoverRightWidth, RightActions.ActualWidth + 48);
+        if (point.X >= width - rightZoneWidth)
+        {
+            return ChromePart.Right;
+        }
+
+        return ChromePart.None;
+    }
+
+    /// <summary>
+    /// 鼠标贴近四边就换成改大小的光标；移动时指针必须看得见（包括控件藏起后），
+    /// 指针闲置到点由 OnHideTick 收起。打开 / 切集期间同样按位置显示箭头 / 改大小光标。
+    /// </summary>
+    private void UpdateCursor(Point point)
+    {
         Cursor = HitEdge(point) switch
         {
             DragKind.Left or DragKind.Right => Cursors.SizeWE,
@@ -8172,6 +8289,8 @@ public partial class PlayWindow : Window
         }
 
         _chromeVisible = true;
+        _chromeSleeping = false;
+        _chromeHoverParts = ChromePart.None;
         AnimateChrome(1);
         ResetHideTimer();
     }
@@ -8204,11 +8323,21 @@ public partial class PlayWindow : Window
 
         // 打开 / 切集期间也保留顶栏（片名 + 右上角窗口按钮）：黑屏上总得能
         // 最小化 / 最大化 / 关窗，鼠标也有箭头可点。底部控制条仍然等首帧。
-        TopBar.Opacity = 1;
-        TopScrim.Opacity = 1;
-        TopInfo.Opacity = 1;
-        TopStatus.Opacity = 1;
+        ShowOpeningTopBar();
         Cursor = Cursors.Arrow;
+    }
+
+    /// <summary>打开 / 切集黑底期间只保留顶部组（片名 / 状态 / 窗口按钮），其余组收起。</summary>
+    private void ShowOpeningTopBar()
+    {
+        TopBar.Opacity = 1;
+        foreach (var element in PartElements(ChromePart.Top))
+        {
+            element.BeginAnimation(OpacityProperty, null);
+            element.Opacity = 1;
+        }
+        _partTargetOpacity[PartIndex(ChromePart.Top)] = 1;
+        RefreshChromeHitTest();
     }
 
     private void StartSpinner()
@@ -8385,13 +8514,59 @@ public partial class PlayWindow : Window
     }
 
     /// <summary>
-    /// 控制条包含的控件：菜单期间这些要收掉。
-    ///
-    /// 右上角最小化 / 最大化 / 关闭**不在这里**：窗口按钮属于系统窗口装饰，
-    /// 不管播到哪一步都得能点，否则全屏菜单里想关窗只能按 Esc。
+    /// 壳控件的三个分区。隐藏后鼠标移动到对应区域只唤出对应组；全量显示 / 隐藏时
+    /// 三组一起淡入 / 淡出。
     /// </summary>
-    private FrameworkElement[] ChromeElements =>
-        new FrameworkElement[] { TopScrim, TopInfo, TopStatus, Chrome, RightActions };
+    private static readonly ChromePart[] ChromeParts =
+    {
+        ChromePart.Top,
+        ChromePart.Right,
+        ChromePart.Bottom,
+    };
+
+    /// <summary>顶部组还包含右上角窗口按钮：隐藏时一起收，鼠标到顶部再一起出来。</summary>
+    private FrameworkElement[] PartElements(ChromePart part) => part switch
+    {
+        ChromePart.Top => new FrameworkElement[]
+        {
+            TopScrim, TopInfo, TopStatus,
+            PinButton, MinimizeButton, MaximizeButton, CloseCaptionButton,
+        },
+        ChromePart.Right => new FrameworkElement[] { RightActions },
+        ChromePart.Bottom => new FrameworkElement[] { Chrome },
+        _ => Array.Empty<FrameworkElement>(),
+    };
+
+    /// <summary>全部壳元素（SetChromeOpacity 直接压透明度时用）。</summary>
+    private FrameworkElement[] AllChromeElements => new FrameworkElement[]
+    {
+        TopScrim, TopInfo, TopStatus, Chrome, RightActions,
+        PinButton, MinimizeButton, MaximizeButton, CloseCaptionButton,
+    };
+
+    private static int PartIndex(ChromePart part) => part switch
+    {
+        ChromePart.Top => 0,
+        ChromePart.Right => 1,
+        ChromePart.Bottom => 2,
+        _ => 0,
+    };
+
+    private bool IsPartShown(ChromePart part) =>
+        _partTargetOpacity[PartIndex(part)] > 0.5;
+
+    /// <summary>右上角窗口按钮单独压透明度（盘内菜单期间保持可见可点）。</summary>
+    private void SetCaptionButtonsOpacity(double opacity)
+    {
+        foreach (var button in new[]
+                 {
+                     PinButton, MinimizeButton, MaximizeButton, CloseCaptionButton,
+                 })
+        {
+            button.BeginAnimation(OpacityProperty, null);
+            button.Opacity = opacity;
+        }
+    }
 
     private void AnimateChrome(double target)
     {
@@ -8406,28 +8581,11 @@ public partial class PlayWindow : Window
         }
 
         _chromeTargetOpacity = next;
-        _chromeFadeStarts++;
+        _chromeHoverParts = ChromePart.None;
 
-        var settled = false;
-        var fade = new DoubleAnimation(next, TimeSpan.FromMilliseconds(180))
+        foreach (var part in ChromeParts)
         {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
-        };
-        fade.Completed += (_, _) =>
-        {
-            // 4 个元素共用一条时间线，Completed 会各报一次；静态值只落一次。
-            if (settled)
-            {
-                return;
-            }
-
-            settled = true;
-            SettleChromeOpacity(next);
-        };
-
-        foreach (var element in ChromeElements)
-        {
-            element.BeginAnimation(OpacityProperty, fade);
+            AnimateChromePart(part, next);
         }
 
         // 鼠标点过控制条按钮（比如「下一集」）后按钮还留着键盘焦点，焦点环画在
@@ -8454,10 +8612,6 @@ public partial class PlayWindow : Window
             }
         }
 
-        // 淡出后控件看不见，但 WPF 里 Opacity=0 照样接鼠标：不收命中测试
-        // 就会出现「点画面底部反而弹出音轨 / 字幕菜单」。
-        SetChromeHitTest(next > 0);
-
         // 盘内菜单期间光标要一直看得见：用户是靠它指菜单按钮的。
         Cursor = (next > 0 || !_ready || _discMenuKeyForward)
             ? Cursors.Arrow
@@ -8465,16 +8619,64 @@ public partial class PlayWindow : Window
     }
 
     /// <summary>
-    /// 淡入 / 淡出走完后把透明度落成静态值：HoldEnd 的动画时钟一直挂在属性上，
-    /// 既压着后面的静态赋值，也让分层窗口多算一帧。
+    /// 单个分区淡入 / 淡出：目标没变就跳过（鼠标在区内移动不会反复拉回缓动起点）；
+    /// 淡出走完把透明度落成静态值，并同步该区的命中测试。
     /// </summary>
-    private void SettleChromeOpacity(double value)
+    private void AnimateChromePart(ChromePart part, double target)
     {
-        foreach (var element in ChromeElements)
+        var next = target > 0.5 ? 1 : 0;
+        var index = PartIndex(part);
+        if (Math.Abs(_partTargetOpacity[index] - next) < 0.001)
         {
-            element.BeginAnimation(OpacityProperty, null);
-            element.Opacity = value;
+            _chromeFadeSkips++;
+            return;
         }
+
+        _partTargetOpacity[index] = next;
+        _chromeFadeStarts++;
+
+        var elements = PartElements(part);
+        var settled = false;
+        var fade = new DoubleAnimation(next, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
+        };
+        fade.Completed += (_, _) =>
+        {
+            // 中途目标又被改了（比如鼠标很快划过两个分区）：旧动画的 Completed
+            // 不能把静态值落成旧目标。
+            if (settled || Math.Abs(_partTargetOpacity[index] - next) > 0.001)
+            {
+                return;
+            }
+
+            settled = true;
+            foreach (var element in elements)
+            {
+                element.BeginAnimation(OpacityProperty, null);
+                element.Opacity = next;
+            }
+        };
+
+        foreach (var element in elements)
+        {
+            element.BeginAnimation(OpacityProperty, fade);
+        }
+
+        if (next <= 0)
+        {
+            if (part == ChromePart.Bottom)
+            {
+                HideSeekHover();
+            }
+
+            if (IsActive)
+            {
+                ParkChromeFocus();
+            }
+        }
+
+        RefreshChromeHitTest();
     }
 
     /// <summary>
@@ -8547,27 +8749,38 @@ public partial class PlayWindow : Window
     }
 
     /// <summary>
-    /// 壳控件（底部控制条、右侧按钮、片名、面板）是否接受鼠标。
-    /// 盘内菜单期间要关掉：它们只是被设成透明，WPF 里照样能点到，
-    /// 会抢走菜单按钮的点击。右上角三个窗口按钮不在这个列表里。
+    /// 按各分区当前是否显示来同步壳控件的命中测试：透明不等于点不到，不关掉
+    /// 隐藏组的命中测试会出现「点画面底部反而弹出音轨 / 字幕菜单」，也会抢走盘内
+    /// 菜单按钮的点击。
+    ///
+    /// 右上角窗口按钮例外：打开黑底 / 盘内菜单期间保持可点（否则全屏菜单里想关窗
+    /// 只能按 Esc）；正常播放时跟顶部组一起显隐。
     /// </summary>
-    private void SetChromeHitTest(bool enabled)
+    private void RefreshChromeHitTest()
     {
-        if (_chromeHitTest == enabled)
-        {
-            // 值没变就别翻一遍：鼠标移动会把这条路径叫得很勤。
-            return;
-        }
+        var shell = _ready && !_discMenuKeyForward;
+        var topShown = IsPartShown(ChromePart.Top);
+        var rightShown = IsPartShown(ChromePart.Right);
+        var bottomShown = IsPartShown(ChromePart.Bottom);
 
-        _chromeHitTest = enabled;
-        foreach (var element in new FrameworkElement[]
-                 {
-                     Chrome, RightActions, TopInfo, TopStatus,
-                     EpisodePanel, MediaInfoPanel, SkipOutroButton,
-                 })
-        {
-            element.IsHitTestVisible = enabled;
-        }
+        TopInfo.IsHitTestVisible = shell && topShown;
+        TopStatus.IsHitTestVisible = shell && topShown;
+        Chrome.IsHitTestVisible = shell && bottomShown;
+        RightActions.IsHitTestVisible = shell && rightShown;
+
+        var captionHit = !_ready || _discMenuKeyForward || (shell && topShown);
+        PinButton.IsHitTestVisible = captionHit;
+        MinimizeButton.IsHitTestVisible = captionHit;
+        MaximizeButton.IsHitTestVisible = captionHit;
+        CloseCaptionButton.IsHitTestVisible = captionHit;
+
+        // 面板 / 跳过片尾只在全量控件可见时接受鼠标（原来跟 SetChromeHitTest 一起翻）。
+        var panels = shell && _chromeVisible;
+        EpisodePanel.IsHitTestVisible = panels;
+        MediaInfoPanel.IsHitTestVisible = panels;
+        SubtitleStylePanel.IsHitTestVisible = panels;
+        DanmakuPanel.IsHitTestVisible = panels;
+        SkipOutroButton.IsHitTestVisible = panels;
 
         // 顶部渐变本来就只是装饰，任何时候都不拦点击。
         TopScrim.IsHitTestVisible = false;
@@ -8581,9 +8794,15 @@ public partial class PlayWindow : Window
         }
         // 直接压透明度时把目标同步掉，免得后面 ShowChrome 看到「目标已经是 1」
         // 就跳过淡入，停在 0 上一直不出现。
-        _chromeTargetOpacity = opacity <= 0 ? 0 : 1;
+        var next = opacity <= 0 ? 0 : 1;
+        _chromeTargetOpacity = next;
+        _chromeHoverParts = ChromePart.None;
+        for (var i = 0; i < _partTargetOpacity.Length; i++)
+        {
+            _partTargetOpacity[i] = next;
+        }
 
-        foreach (var element in ChromeElements)
+        foreach (var element in AllChromeElements)
         {
             // 淡入 / 淡出的动画会 HoldEnd，直接改 Opacity 会被动画压住。
             element.BeginAnimation(OpacityProperty, null);
@@ -8597,7 +8816,7 @@ public partial class PlayWindow : Window
             ParkChromeFocus();
         }
 
-        SetChromeHitTest(opacity > 0);
+        RefreshChromeHitTest();
 
         Cursor = (opacity > 0 || !_ready || _discMenuKeyForward)
             ? Cursors.Arrow
@@ -8619,6 +8838,18 @@ public partial class PlayWindow : Window
         if (ChromeInteractionActive)
         {
             ResetHideTimer();
+            return;
+        }
+
+        if (!_chromeVisible)
+        {
+            // 控件本来藏着（单击隐藏 / 闲置隐藏 / 分区唤出中）：闲置到点只收掉
+            // 被鼠标位置唤出的分区和指针，不重复走全量隐藏。
+            HideChromeHoverParts();
+            if (_ready && !_discMenuKeyForward)
+            {
+                Cursor = Cursors.None;
+            }
             return;
         }
 
@@ -8726,6 +8957,9 @@ public partial class PlayWindow : Window
         OpeningCover.Visibility = Visibility.Visible;
         LoadingPanel.Visibility = Visibility.Collapsed;
         SetChromeOpacity(0);
+        // 窗口按钮不属于壳的浮层：错误面板里也得能关窗 / 最小化 / 最大化。
+        SetCaptionButtonsOpacity(1);
+        RefreshChromeHitTest();
         Overlay.Visibility = Visibility.Collapsed;
         ErrorRetryButton.Visibility = _closed ? Visibility.Collapsed : Visibility.Visible;
         ErrorText.Text = message;
@@ -8822,9 +9056,12 @@ public partial class PlayWindow : Window
     public void ShowChromeForShot()
     {
         _ready = true;
+        CancelSurfaceChromeHide();
         _chromeVisible = true;
         _chromeSleeping = false;
+        _chromeHoverParts = ChromePart.None;
         AnimateChrome(1);
+        RefreshChromeHitTest();
         ResetHideTimer();
     }
 
@@ -9030,8 +9267,9 @@ public partial class PlayWindow : Window
         Trace.Write($"input test seek {seekFrom:0} -> {_position:0} " +
                     $"(target {Seek.Maximum * 0.7:0})");
 
-        // 5) 单击画面正中：等双击窗口过期后控件应隐藏；鼠标移动不唤出
-        //    （单击藏起后暂停自动唤出）；再单击一下控件回来，且这一单击不切暂停。
+        // 5) 单击画面正中：等双击窗口过期后控件应隐藏；隐藏后鼠标移动只按位置
+        //    分区唤出（中心空白不弹控件、指针恢复），再单击一下控件全量回来，
+        //    且这一单击不切暂停。
         ShowChrome();
         await Task.Delay(400);
         MoveCursor(ActualWidth / 2, ActualHeight / 2);
@@ -9053,7 +9291,42 @@ public partial class PlayWindow : Window
             MoveCursor(ActualWidth / 2 - 100 + i * 40, ActualHeight / 2);
             await Task.Delay(60);
         }
-        Trace.Write($"input test hover-after-hide chrome={_chromeVisible} sleeping={_chromeSleeping}");
+        Trace.Write($"input test hover-after-hide chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} cursorHidden={Cursor == Cursors.None}");
+
+        // 隐藏后按位置分区唤出：底部只亮底部组，右侧只亮右侧组，顶部只亮顶部组，
+        // 回到中心空白全部收起；指针始终跟着鼠标出现。
+        var bottomPick = ChromeGlass.TranslatePoint(
+            new Point(ChromeGlass.ActualWidth / 2, ChromeGlass.ActualHeight / 2), this);
+        MoveCursor(bottomPick.X, bottomPick.Y);
+        await Task.Delay(260);
+        Trace.Write($"input test hover-bottom chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
+
+        var rightPick = RightActions.TranslatePoint(
+            new Point(RightActions.ActualWidth / 2, RightActions.ActualHeight / 2), this);
+        MoveCursor(rightPick.X, rightPick.Y);
+        await Task.Delay(260);
+        Trace.Write($"input test hover-right chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
+
+        MoveCursor(ActualWidth / 2, 10);
+        await Task.Delay(260);
+        Trace.Write($"input test hover-top chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
+
+        MoveCursor(ActualWidth / 2, ActualHeight / 2);
+        await Task.Delay(260);
+        Trace.Write($"input test hover-leave chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
 
         var pausedBeforeShow = _paused;
         Click();
@@ -9068,9 +9341,10 @@ public partial class PlayWindow : Window
 
     /// <summary>
     /// 巡检用：不走 SendInput，直接调真实 MouseUp 同一条判定入口
-    /// <see cref="HandleSurfaceClickUp"/>，验证单击隐藏 / 唤出、双击暂停、
-    /// 隐藏后鼠标移动不唤出、慢双击不被单击抢先隐藏。控制台会话锁屏时
-    /// 合成鼠标事件进不来（--play-input 会全失败），探针不受影响。
+    /// <see cref="HandleSurfaceClickUp"/>，验证单击隐藏 / 全量唤出、双击暂停、
+    /// 隐藏后鼠标移动只按位置分区唤出（中心空白只恢复指针）、慢双击不被单击抢先
+    /// 隐藏。控制台会话锁屏时合成鼠标事件进不来（--play-input 会全失败），
+    /// 探针不受影响。
     /// </summary>
     public async Task RunSurfaceClickProbeAsync(string? shotDir = null)
     {
@@ -9088,7 +9362,12 @@ public partial class PlayWindow : Window
         _lastSurfaceClickTick = 0;
         HandleSurfaceClickUp(center);
         Trace.Write($"probe click-single scheduled chrome={_chromeVisible}");
-        await Task.Delay(SurfaceChromeHideDelayMs + 400);
+        // 待隐藏期间鼠标轻微移动 / 移开（真实单击几乎都会发生）：不能把待执行的
+        // 隐藏取消掉，否则单击永远不会收起控件。
+        await Task.Delay(200);
+        SurfaceMouseMoveWake(center);
+        UpdateCursor(center);
+        await Task.Delay(SurfaceChromeHideDelayMs + 200);
         Trace.Write($"probe single-click hide chrome={_chromeVisible} sleeping={_chromeSleeping} " +
                     $"pausedUnchanged={_paused == paused0}");
         if (shotDir is not null)
@@ -9097,17 +9376,57 @@ public partial class PlayWindow : Window
             UiCapture.Save(this, Path.Combine(shotDir, "probe-hidden.png"));
         }
 
-        // 2) 隐藏后鼠标移动：不唤出（单击藏起后暂停自动唤出）。
-        SurfaceMouseMoveWake();
-        SurfaceMouseMoveWake();
-        Trace.Write($"probe hover-after-hide chrome={_chromeVisible} sleeping={_chromeSleeping}");
+        // 2) 隐藏后鼠标移动：不整屏唤出，指针必须回来；按位置只亮对应分区。
+        SurfaceMouseMoveWake(center);
+        UpdateCursor(center);
+        Trace.Write($"probe hover-center chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
 
-        // 3) 再单击：控件回来，鼠标移动唤出恢复。
+        var bottomPick = ChromeGlass.TranslatePoint(
+            new Point(ChromeGlass.ActualWidth / 2, ChromeGlass.ActualHeight / 2), this);
+        SurfaceMouseMoveWake(bottomPick);
+        UpdateCursor(bottomPick);
+        await Task.Delay(220);
+        Trace.Write($"probe hover-bottom chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
+
+        var rightPick = RightActions.TranslatePoint(
+            new Point(RightActions.ActualWidth / 2, RightActions.ActualHeight / 2), this);
+        SurfaceMouseMoveWake(rightPick);
+        UpdateCursor(rightPick);
+        await Task.Delay(220);
+        Trace.Write($"probe hover-right chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
+
+        var topPick = new Point(ActualWidth / 2, 10);
+        SurfaceMouseMoveWake(topPick);
+        UpdateCursor(topPick);
+        await Task.Delay(220);
+        Trace.Write($"probe hover-top chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
+
+        SurfaceMouseMoveWake(center);
+        UpdateCursor(center);
+        await Task.Delay(220);
+        Trace.Write($"probe hover-leave chrome={_chromeVisible} sleeping={_chromeSleeping} " +
+                    $"hover={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+                    $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+                    $"cursorHidden={Cursor == Cursors.None}");
+
+        // 3) 再单击：全量唤出控件，鼠标移动唤出恢复。
         _lastSurfaceClickTick = 0;
         HandleSurfaceClickUp(center);
         Trace.Write($"probe single-click show chrome={_chromeVisible} sleeping={_chromeSleeping} " +
                     $"pausedUnchanged={_paused == paused0}");
-        SurfaceMouseMoveWake();
+        SurfaceMouseMoveWake(center);
         if (shotDir is not null)
         {
             await Task.Delay(450); // 等淡入走完再拍
@@ -9600,7 +9919,10 @@ public partial class PlayWindow : Window
         var menuOpen = _openMenu is { IsOpen: true };
         var cursor = GetCursorPos(out var p) ? $"{p.X},{p.Y}" : "?";
         return $"visible={_chromeVisible} sleeping={_chromeSleeping} target={_chromeTargetOpacity:0} " +
-               $"opacity={Chrome.Opacity:0.00} fadeStart={_chromeFadeStarts} " +
+               $"parts={_chromeHoverParts} top={_partTargetOpacity[0]:0} " +
+               $"right={_partTargetOpacity[1]:0} bottom={_partTargetOpacity[2]:0} " +
+               $"opacity={Chrome.Opacity:0.00} cursorHidden={Cursor == Cursors.None} " +
+               $"fadeStart={_chromeFadeStarts} " +
                $"fadeSkip={_chromeFadeSkips} " +
                $"episodes={EpisodePanel.Visibility} media={MediaInfoPanel.Visibility} " +
                $"subtitle={SubtitleStylePanel.Visibility} danmaku={DanmakuPanel.Visibility} " +
