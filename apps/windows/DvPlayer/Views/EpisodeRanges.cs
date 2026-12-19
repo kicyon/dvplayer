@@ -105,3 +105,47 @@ internal readonly record struct EpisodeRange(int Season, int From, int To)
 {
     public string Title => Season > 0 ? $"S{Season} {From}-{To}" : $"{From}-{To}";
 }
+
+/// <summary>选中一段后，下方那排选集数字按钮上的一个数字。</summary>
+internal readonly record struct EpisodeNumberButton(int Season, int Episode, bool Active);
+
+/// <summary>
+/// 快捷选集数字按钮：选中一段后，把这一段里真实存在的集号压成普通过序列表。
+/// 纯函数，脱离界面即可验证。
+/// </summary>
+internal static class EpisodeRangeNumbers
+{
+    /// <param name="episodes">(季号, 本季集号) 序列，可乱序、可重复。</param>
+    /// <param name="range">当前选中的一段。</param>
+    /// <param name="activeEpisode">当前选中的集号；不在本段内则没有高亮项。</param>
+    public static IReadOnlyList<EpisodeNumberButton> Build(
+        IEnumerable<(int Season, int Episode)> episodes,
+        EpisodeRange range,
+        int activeEpisode)
+    {
+        return episodes
+            .Where(e => e.Season == range.Season &&
+                        e.Episode > 0 &&
+                        e.Episode >= range.From &&
+                        e.Episode <= range.To)
+            .Select(e => e.Episode)
+            .Distinct()
+            .OrderBy(n => n)
+            .Select(n => new EpisodeNumberButton(range.Season, n, n == activeEpisode))
+            .ToList();
+    }
+
+    /// <summary>点数字按钮后应该让第几个序号高亮：当前集，否则段内第一集；没有可选项返回 0。</summary>
+    public static int ActiveOrdinal(IReadOnlyList<EpisodeNumberButton> buttons)
+    {
+        for (var i = 0; i < buttons.Count; i++)
+        {
+            if (buttons[i].Active)
+            {
+                return i + 1;
+            }
+        }
+
+        return buttons.Count > 0 ? 1 : 0;
+    }
+}

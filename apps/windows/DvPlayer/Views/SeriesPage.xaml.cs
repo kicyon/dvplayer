@@ -70,6 +70,18 @@ public partial class SeriesPage : Page, ITopBarScrollAware
     private bool _rangePicked;
     private readonly List<EpisodeRangeChip> _rangeChips = new();
 
+    /// <summary>当前选中的区间（选中段后，下方数字按钮行按它铺）；null = 还没选段。</summary>
+    private EpisodeRangeChip? _selectedRange;
+
+    /// <summary>
+    /// 再点一次已选中的段把数字行收起来了：区间高亮仍停在 <see cref="_collapsedRange"/> 上，
+    /// 滚动 / 点集卡不会自动把数字行铺回来；直到用户另点分段或数字按钮 / 点别的段展开。
+    /// </summary>
+    private EpisodeRangeChip? _collapsedRange;
+
+    /// <summary>选中区间下方那排数字按钮的数据。</summary>
+    private readonly List<EpisodeNumberButton> _rangeNumbers = new();
+
     /// <summary>补页和「跳段」共用：同一时间只拉一页，别两边各拉一遍。</summary>
     private readonly SemaphoreSlim _fillGate = new(1, 1);
 
@@ -309,6 +321,16 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         _rangeChips.FirstOrDefault(c => c.From == from) is { } chip
             ? JumpToRangeAsync(chip)
             : Task.CompletedTask;
+
+    /// <summary>截图巡检用：点选中区间下方某个数字按钮（按本季集号）。</summary>
+    public Task ClickRangeNumberForShotAsync(int episode) =>
+        _rangeNumbers.FirstOrDefault(b => b.Episode == episode) is { } button
+            ? ClickRangeNumberAsync(button)
+            : Task.CompletedTask;
+
+    /// <summary>截图巡检用：选中区间下方当前铺出的数字。</summary>
+    public IReadOnlyList<int> RangeNumbersForShot() =>
+        _rangeNumbers.Select(b => b.Episode).ToList();
 
     /// <summary>截图巡检用：把选集行滚到某一季某一集（跨季边界核对用）。</summary>
     public bool JumpToEpisodeForShot(int season, int episode)
@@ -855,6 +877,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         _activeSeason = 0;
         _activeEpisode = 0;
         _rangePicked = false;
+        _collapsedRange = null;
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var query = _crossSeason ? CrossSeasonQuery() : null;
@@ -1091,6 +1114,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             _activeSeason = 0;
             _activeEpisode = 0;
             _rangePicked = false;
+            _collapsedRange = null;
             EpisodeSection.Visibility = Visibility.Collapsed;
 
             if (_episodesError is not null)
@@ -1351,35 +1375,143 @@ public partial class SeriesPage : Page, ITopBarScrollAware
                 IsActiveRange(range.Season, range.From, range.To)));
         }
 
+        // 没手动点段、也没收起：高亮段 = 当前集所在段，数字行跟 _selectedRange 走。
+        var previous = _selectedRange;
+        var wasCollapsed = _collapsedRange is not null;
+        var target = _collapsedRange is not null || _rangeChips.Count == 0
+            ? null
+            : _rangePicked && previous is { } wanted
+                ? _rangeChips.FirstOrDefault(c =>
+                    c.SeasonNumber == wanted.SeasonNumber &&
+                    c.From == wanted.From &&
+                    c.To == wanted.To)
+                : _rangeChips.FirstOrDefault(c => c.Active);
+
+        var unchanged = wasCollapsed == (_collapsedRange is not null) &&
+                        previous is { } old && target is { } next &&
+                        old.SeasonNumber == next.SeasonNumber &&
+                        old.From == next.From &&
+                        old.To == next.To;
+
         RangeRow.Visibility = _rangeChips.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         RangeRow.ItemsSource = null;
         RangeRow.ItemsSource = _rangeChips;
+
+        if (unchanged && target is not null)
+        {
+            RefreshRangeNumberActive();
+        }
+        else
+        {
+            _selectedRange = target;
+            BuildRangeNumbers();
+        }
+    }
+
+    /// <summary>只刷数字按钮的当前集高亮，不重建整行。</summary>
+    private void RefreshRangeNumberActive()
+    {
+        if (_selectedRange is not { } selected)
+        {
+            // 手动收起 / 清掉了数字行：保留
+            if (RangeNumberRow.Visibility != Visibility.Collapsed)
+            {
+                HideRangeNumbers();
+            }
+            return;
+        }
+
+        // 只有当前集落在这段（同季）才点亮它，否则都不点亮（和 BuildRangeNumbers 同口径）。
+        // 点数字按钮会先把当前集同步成那一集再刷。
+        var currentEpisode = _activeSeason == selected.SeasonNumber &&
+                             _activeEpisode >= selected.From &&
+                             _activeEpisode <= selected.To
+            ? _activeEpisode
+            : -1;
+
+        var changed = false;
+        for (var i = 0; i < _rangeNumbers.Count; i++)
+        {
+            var want = _rangeNumbers[i].Season == selected.SeasonNumber &&
+                       _rangeNumbers[i].Episode == currentEpisode;
+            if (_rangeNumbers[i].Active != want)
+            {
+                _rangeNumbers[i] = _rangeNumbers[i] with { Active = want };
+                changed = true;
+            }
+        }
+
+        if (!changed)
+        {
+            return;
+        }
+
+        RangeNumberRow.ItemsSource = null;
+        RangeNumberRow.ItemsSource = _rangeNumbers;
+    }
+
+    /// <summary>按当前选中的区间重铺下方数字按钮。没选段（整季不足 20 集 / 还没选）就收起来。</summary>
+    private void BuildRangeNumbers()
+    {
+        _rangeNumbers.Clear();
+
+        if (_selectedRange is { } range)
+        {
+            // 当前集落在这段（同季）才点亮；高亮被锁在别的段时数字行没有点亮项。
+            var active = _activeSeason == range.SeasonNumber &&
+                         _activeEpisode >= range.From &&
+                         _activeEpisode <= range.To
+                ? _activeEpisode
+                : 0;
+            _rangeNumbers.AddRange(EpisodeRangeNumbers.Build(
+                _episodeTiles.Select(t => (t.SeasonNumber, t.EpisodeNumber)),
+                new EpisodeRange(range.SeasonNumber, range.From, range.To),
+                active));
+        }
+
+        RangeNumberRow.Visibility = _rangeNumbers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        RangeNumberRow.ItemsSource = null;
+        RangeNumberRow.ItemsSource = _rangeNumbers;
     }
 
     /// <summary>收掉段按钮行：整页重渲染时先清掉旧段，完成后才重建。</summary>
     private void HideRangeChips()
     {
         _rangeChips.Clear();
+        _rangePicked = false;
+        _selectedRange = null;
+        _collapsedRange = null;
         RangeRow.ItemsSource = null;
         RangeRow.Visibility = Visibility.Collapsed;
+        HideRangeNumbers();
+    }
+
+    private void HideRangeNumbers()
+    {
+        _rangeNumbers.Clear();
+        RangeNumberRow.ItemsSource = null;
+        RangeNumberRow.Visibility = Visibility.Collapsed;
     }
 
     private bool IsActiveRange(int seasonNumber, int from, int to)
     {
-        // 点过段就用点的那段（季号 0 也有效）；没点过跟续播点所在的季。
-        int season;
-        int episode;
-        if (_rangePicked)
+        // 手动收起后高亮仍停在收起的那一段（数字行收着，高亮不跟着点集卡 / 滚动跑）；
+        // 点段期间高亮停在点的那段；其余情况跟当前集
+        // （_activeSeason / _activeEpisode，点数字按钮、滚动、点集卡都会更新它）。
+        if (_collapsedRange is { } collapsed)
         {
-            season = _activeSeason;
-            episode = _activeEpisode;
-        }
-        else
-        {
-            season = _activeSeason > 0 ? _activeSeason : _resumeSeason;
-            episode = _activeSeason > 0 ? _activeEpisode : _resumeEpisode;
+            return seasonNumber == collapsed.SeasonNumber &&
+                   collapsed.From >= from && collapsed.From <= to;
         }
 
+        if (_rangePicked && _selectedRange is { } picked)
+        {
+            return seasonNumber == picked.SeasonNumber &&
+                   picked.From >= from && picked.From <= to;
+        }
+
+        var season = _activeSeason > 0 ? _activeSeason : _resumeSeason;
+        var episode = _activeSeason > 0 ? _activeEpisode : _resumeEpisode;
         return season == seasonNumber && episode >= from && episode <= to;
     }
 
@@ -1390,8 +1522,100 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             return;
         }
 
+        // 再点已选中的段 = 收起；再点已收起的段 = 展开（不跳走、不重置当前集）。
+        if (_collapsedRange is { } collapsed && SameRange(collapsed, chip))
+        {
+            e.Handled = true;
+            _collapsedRange = null;
+            _selectedRange = _rangeChips.FirstOrDefault(c => SameRange(c, chip));
+            _rangePicked = true;
+            RefreshRangeSelection();
+            BuildRangeNumbers();
+            return;
+        }
+
+        // 再点已展开的段 = 收起数字按钮行；高亮仍停在这段（IsActiveRange 跟 _collapsedRange），
+        // 直到用户另点数字按钮 / 点别的段展开，不会被滚动或点集卡悄悄铺回来。
+        // 收起不改写 _activeSeason / _activeEpisode：当前集不变，后续同步比较仍按真实当前集算。
+        if (_collapsedRange is null && _selectedRange is { } picked && SameRange(picked, chip))
+        {
+            e.Handled = true;
+            _collapsedRange = chip;
+            _selectedRange = null;
+            RefreshRangeSelection();
+            HideRangeNumbers();
+            return;
+        }
+
         e.Handled = true;
         await JumpToRangeAsync(chip).ConfigureAwait(true);
+    }
+
+    private static bool SameRange(EpisodeRangeChip a, EpisodeRangeChip b) =>
+        a.SeasonNumber == b.SeasonNumber && a.From == b.From && a.To == b.To;
+
+    /// <summary>
+    /// 重刷区间行各段的选中高亮：改 Active，有变化才换 ItemsSource 重建模板（DataTrigger 重算）。
+    /// </summary>
+    private void RefreshRangeSelection()
+    {
+        var changed = false;
+        foreach (var chip in _rangeChips)
+        {
+            var active = IsActiveRange(chip.SeasonNumber, chip.From, chip.To);
+            if (chip.Active != active)
+            {
+                chip.Active = active;
+                changed = true;
+            }
+        }
+
+        if (!changed)
+        {
+            return;
+        }
+
+        // 只重置区间行的 DataContext 没用了：改过 Active 的 chip 对象和容器
+        // 绑的是同一份数据，换回也没用；直接换 ItemsSource 重建区间行高亮。
+        RangeRow.ItemsSource = null;
+        RangeRow.ItemsSource = _rangeChips;
+    }
+
+    /// <summary>点数字按钮：选中那一段，滚到这一集，刷数字行高亮。</summary>
+    private void OnRangeNumberClick(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: EpisodeNumberButton button })
+        {
+            return;
+        }
+
+        e.Handled = true;
+        _ = ClickRangeNumberAsync(button);
+    }
+
+    private Task ClickRangeNumberAsync(EpisodeNumberButton button)
+    {
+        _selectedRange = _rangeChips.FirstOrDefault(c =>
+            c.SeasonNumber == button.Season &&
+            button.Episode >= c.From && button.Episode <= c.To);
+        _activeSeason = button.Season;
+        _activeEpisode = button.Episode;
+        _rangePicked = true;
+        _collapsedRange = null;
+        RefreshRangeSelection();
+        BuildRangeNumbers();
+        return JumpToEpisodeNumberAsync(button.Season, button.Episode);
+    }
+
+    /// <summary>滚到这一季这一集；还没拉到的页先补出来。</summary>
+    private async Task JumpToEpisodeNumberAsync(int season, int episode)
+    {
+        var found = await FindEpisodeTileAsync(season, episode, e => e == episode)
+            .ConfigureAwait(true);
+        if (found is not null)
+        {
+            ScrollEpisodeRowTo(found.Number);
+        }
     }
 
     /// <summary>滚到这一季这一段的第 1 集；还没拉到的页先补出来。</summary>
@@ -1400,33 +1624,50 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         _activeSeason = chip.SeasonNumber;
         _activeEpisode = chip.From;
         _rangePicked = true;
+        _collapsedRange = null;
+        _selectedRange = chip;
         BuildRangeChips();
+        RefreshRangeSelection();
 
+        var target = await FindEpisodeTileAsync(chip.SeasonNumber, chip.From,
+            e => e >= chip.From).ConfigureAwait(true);
+        if (target is not null)
+        {
+            ScrollEpisodeRowTo(target.Number);
+        }
+    }
+
+    /// <summary>
+    /// 在集列表里找本季满足条件的最靠前那一集；没拉到就按页补，服务器 total 偏大 /
+    /// 返回重复页时 tiles 不再增长就停（别原地空转）。
+    /// </summary>
+    private async Task<EpisodeTile?> FindEpisodeTileAsync(
+        int season, int episode, Func<int, bool> matches)
+    {
         var parentId = _episodesParentId;
         if (string.IsNullOrEmpty(parentId))
         {
-            return;
+            return null;
         }
 
         EpisodeTile? target = _episodeTiles.FirstOrDefault(t =>
-            t.SeasonNumber == chip.SeasonNumber && t.EpisodeNumber >= chip.From);
+            t.SeasonNumber == season && matches(t.EpisodeNumber));
 
         while (target is null && _episodesParentId == parentId &&
                _episodeTiles.Count < _episodeTotal)
         {
             var before = _episodeTiles.Count;
-            StatusText.Text = $"正在加载 {chip.Title}…";
+            StatusText.Text = $"正在加载 S{season}E{episode:00}…";
             var need = Math.Min(_episodeTotal, _episodeTiles.Count + EpisodePageSize);
             await EnsureEpisodesAsync(parentId, need).ConfigureAwait(true);
             if (_episodesParentId != parentId)
             {
-                return;
+                return null;
             }
 
             target = _episodeTiles.FirstOrDefault(t =>
-                t.SeasonNumber == chip.SeasonNumber && t.EpisodeNumber >= chip.From);
+                t.SeasonNumber == season && matches(t.EpisodeNumber));
 
-            // 服务器 total 偏大 / 返回重复页时 tiles 不再增长，别原地空转。
             if (target is null && _episodeTiles.Count == before)
             {
                 break;
@@ -1434,10 +1675,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         }
 
         StatusText.Text = string.Empty;
-        if (target is not null)
-        {
-            ScrollEpisodeRowTo(target.Number);
-        }
+        return target;
     }
 
     /// <summary>把选中的那一集标成 active（其余取消），集卡描边跟着选中走。</summary>
@@ -3168,8 +3406,11 @@ public partial class SeriesPage : Page, ITopBarScrollAware
     }
 
     /// <summary>
-    /// 区间 chip / 季选择器的高亮同步到某一集卡：横向滚动和单击选中共用，
-    /// 让两处高亮跟同一个「当前位置」走，不与续播 / 点段位置脱节。
+    /// 当前集变了（横向滚动 / 集卡单击共用）：季选择器的高亮同步到 tile 所在的季。
+    /// 没手动锁定时区间高亮与数字行都跟当前集所在段（换段重建高亮与数字行）。
+    /// 手动点段锁定期间：同段滚动只换数字按钮的当前集高亮（区间高亮停在点的段）；
+    /// 滚到别段或跨段点集卡则解除点段锁定、换回当前集所在段。
+    /// 手动收起段期间：区间高亮停在收起段、数字行不自动弹回来，只同步季选择器。
     /// </summary>
     private void SyncActivePosition(EpisodeTile? tile)
     {
@@ -3194,13 +3435,51 @@ public partial class SeriesPage : Page, ITopBarScrollAware
 
         if (_rangeChips.Count > 0)
         {
-            var activeChip = _rangeChips.FirstOrDefault(c => c.Active);
-            var nextChip = _rangeChips.FirstOrDefault(c =>
+            if (_collapsedRange is not null)
+            {
+                // 收起期间：区间高亮停在收起段、数字行不弹；只有季选择器跟着当前集走。
+                return;
+            }
+            else if (!_rangePicked)
+            {
+                // 没手动锁定时区间高亮 = 当前集所在段（IsActiveRange 按 _activeEpisode 算），
+                // 数字行跟 _selectedRange 走：换段重建高亮与数字行，同段只刷数字高亮。
+                var nextChip = _rangeChips.FirstOrDefault(c =>
+                    c.SeasonNumber == tile.SeasonNumber &&
+                    tile.EpisodeNumber >= c.From && tile.EpisodeNumber <= c.To);
+                if (!ReferenceEquals(_selectedRange, nextChip))
+                {
+                    _selectedRange = nextChip;
+                    RefreshRangeSelection();
+                    BuildRangeNumbers();
+                }
+                else
+                {
+                    RefreshRangeNumberActive();
+                }
+            }
+            else
+            {
+        // 手动点段后滚动到同段内别的集：只换数字按钮的当前集高亮；点数字按钮也会从
+        // ClickRangeNumberAsync 同步 _activeEpisode 后走到这里。
+        var selected = _selectedRange;
+        if (selected is not null &&
+            selected.SeasonNumber == tile.SeasonNumber &&
+            tile.EpisodeNumber >= selected.From &&
+            tile.EpisodeNumber <= selected.To)
+        {
+            RefreshRangeNumberActive();
+        }
+        else
+        {
+            // 滚到别段 / 跨段点集卡：解除手动锁定，高亮回当前集所在段，数字行换当前段。
+            _rangePicked = false;
+            _selectedRange = _rangeChips.FirstOrDefault(c =>
                 c.SeasonNumber == tile.SeasonNumber &&
                 tile.EpisodeNumber >= c.From && tile.EpisodeNumber <= c.To);
-            if (!ReferenceEquals(activeChip, nextChip))
-            {
-                BuildRangeChips();
+            RefreshRangeSelection();
+            BuildRangeNumbers();
+        }
             }
         }
     }
@@ -4027,7 +4306,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         public int From { get; }
         public int To { get; }
         public string Title { get; }
-        public bool Active { get; }
+        public bool Active { get; set; }
     }
 
     private sealed class SeasonChip
