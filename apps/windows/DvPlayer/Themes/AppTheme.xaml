@@ -876,21 +876,33 @@
     </Setter>
   </Style>
 
-  <!-- 音量条：比进度条细，拇指也小一点，免得抢视线 -->
+  <!-- 音量条：比进度条细，拇指也小一点，免得抢视线；圆点左侧已调音量用主题色，右侧保留默认轨道浅灰 -->
   <Style x:Key="VolumeBar" TargetType="Slider">
     <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}" />
     <Setter Property="Height" Value="16" />
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="Slider">
-          <Grid VerticalAlignment="Center">
-            <Border Height="3" CornerRadius="1.5" Background="#33FFFFFF" />
+          <Grid VerticalAlignment="Center" Background="Transparent">
+            <Border x:Name="VolumeTrack" Height="3" CornerRadius="1.5" Background="#33FFFFFF" />
+            <!-- 显式画左侧已调音量段：绑轨道宽度和当前占比，不依赖 RepeatButton 模板绘制。 -->
+            <Border Height="3" CornerRadius="1.5" HorizontalAlignment="Left"
+                    Background="{DynamicResource AccentBrush}">
+              <Border.Width>
+                <MultiBinding Converter="{StaticResource SliderFillConverter}">
+                  <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="Value" />
+                  <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="Minimum" />
+                  <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="Maximum" />
+                  <Binding ElementName="VolumeTrack" Path="ActualWidth" />
+                </MultiBinding>
+              </Border.Width>
+            </Border>
             <Track x:Name="PART_Track">
               <Track.DecreaseRepeatButton>
                 <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
                   <RepeatButton.Template>
                     <ControlTemplate TargetType="RepeatButton">
-                      <Border Height="3" CornerRadius="1.5" Background="#E6FFFFFF" />
+                      <Border Height="16" Background="Transparent" />
                     </ControlTemplate>
                   </RepeatButton.Template>
                 </RepeatButton>
@@ -899,7 +911,7 @@
                 <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
                   <RepeatButton.Template>
                     <ControlTemplate TargetType="RepeatButton">
-                      <Border Height="3" Background="Transparent" />
+                      <Border Height="16" Background="Transparent" />
                     </ControlTemplate>
                   </RepeatButton.Template>
                 </RepeatButton>
