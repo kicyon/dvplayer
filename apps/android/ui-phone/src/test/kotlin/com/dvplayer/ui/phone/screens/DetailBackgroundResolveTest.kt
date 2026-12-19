@@ -111,4 +111,54 @@ class DetailBackgroundResolveTest {
         val seasons = listOf(season("s1", backdrop = "season1-backdrop"))
         assertEquals("season1-backdrop", resolveDetailBackground(null, seasons, "s1"))
     }
+
+    @Test
+    fun phone_uses_portrait_poster_and_falls_back_to_backdrop() {
+        val d = detail(backdrop = "series-backdrop", poster = "series-poster")
+        val seasons = listOf(
+            season("s1", backdrop = null, poster = "season1-poster"),
+            season("s2", backdrop = "season2-backdrop", poster = "season2-poster"),
+        )
+        // 手机竖屏：竖版海报优先，选中季有竖版海报时切季跟着换季海报。
+        assertEquals("season2-poster", resolveDetailHero(d, seasons, "s2", tablet = false))
+        assertEquals("season1-poster", resolveDetailHero(d, seasons, "s1", tablet = false))
+        // 季没有竖版海报：用剧级海报，季横版图不会盖过剧级海报。
+        val dNoSeasonPoster = detail(backdrop = "series-backdrop", poster = "series-poster")
+        val noSeasonPoster = listOf(season("s2", backdrop = "season2-backdrop", poster = null))
+        assertEquals("series-poster", resolveDetailHero(dNoSeasonPoster, noSeasonPoster, "s2", tablet = false))
+        // 没海报：横版图兜底（与 resolveDetailBackground 同口径；季若有竖版海报仍优先）。
+        val noPoster = detail(backdrop = "series-backdrop", poster = null)
+        val noPosterSeasons = listOf(
+            season("s1", backdrop = null),
+            season("s2", backdrop = "season2-backdrop"),
+        )
+        assertEquals("season2-backdrop", resolveDetailHero(noPoster, noPosterSeasons, "s2", tablet = false))
+        assertEquals("series-backdrop", resolveDetailHero(noPoster, noPosterSeasons, "s1", tablet = false))
+        // 剧级没海报、选中季只有竖版海报：用季竖版海报，不落季横版图。
+        val seasonPosterOnly = listOf(season("s2", backdrop = "season2-backdrop", poster = "season2-poster"))
+        assertEquals("season2-poster", resolveDetailHero(noPoster, seasonPosterOnly, "s2", tablet = false))
+        // 什么图都没有：不铺背景。
+        assertNull(resolveDetailHero(detail(backdrop = null, poster = " "), emptyList(), null, tablet = false))
+    }
+
+    @Test
+    fun tablet_uses_backdrop_like_background_resolve() {
+        val d = detail(backdrop = "series-backdrop", poster = "series-poster")
+        val seasons = listOf(
+            season("s1", backdrop = null, poster = "season1-poster"),
+            season("s2", backdrop = "season2-backdrop", poster = "season2-poster"),
+        )
+        assertEquals("season2-backdrop", resolveDetailHero(d, seasons, "s2", tablet = true))
+        assertEquals("series-backdrop", resolveDetailHero(d, seasons, "s1", tablet = true))
+        // 全无横版图：落海报兜底。
+        val posterOnly = detail(backdrop = null, poster = "series-poster")
+        assertEquals("series-poster", resolveDetailHero(posterOnly, seasons, "s1", tablet = true))
+        // 与 resolveDetailBackground 逐项一致。
+        for (s in listOf<String?>("s1", "s2", "missing", null)) {
+            assertEquals(
+                resolveDetailBackground(d, seasons, s),
+                resolveDetailHero(d, seasons, s, tablet = true),
+            )
+        }
+    }
 }

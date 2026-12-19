@@ -358,10 +358,11 @@ private fun DetailBody(
     }
 
     // 没有剧照 / 海报的条目（本地文件、源没刮到图）：没有底图也没有毛玻璃，
-    // 正文直接从顶上排。有没有图与背景同一派生（[resolveDetailBackground]），
+    // 正文直接从顶上排。有没有图与背景同一派生（[resolveDetailHero]），
     // 详情还没回来时先按有图算，免得首帧先塌下去再撑开。
+    // 手机用竖版图（海报）、平板用横版图（backdrop）：见 resolveDetailHero。
     val hasHero = detail?.let {
-        !resolveDetailBackground(it, seasons, selectedSeasonId).isNullOrBlank()
+        !resolveDetailHero(it, seasons, selectedSeasonId, twoColumn).isNullOrBlank()
     } ?: true
     // 手机背景是一张预合成位图（清晰顶随内容上移 + 融合带 +
     // 糊场延续，见 PosterFieldBackdrop）铺满滚动内容 + 保色相 scrim；hero
@@ -389,13 +390,14 @@ private fun DetailBody(
     }
     // 整页氛围色：从背景图提主色，把整页滚动内容的纯白 / 纯黑底换成氛围
     // wash（见 ambientWashBrush）；无图条目取不到色 → null，回纯色底，不强加氛围。
-    // 背景图派生（[resolveDetailBackground]）：选中的季有自己的横版图（backdrop）
-    // 才换季图，没有就保持剧级现状（剧 backdrop ?? 海报兜底）——手机 / 平板
-    // 同一口径，与桌面端对齐。进入详情也跟随初始选中季：首帧仍是剧级图，
-    // 季数组到位且初始季有图时一次交叉淡化到季图（背景层旧图保持到新图就绪，
-    // 见 PosterFieldBackdrop / HeroBackdrop）。手机预合成场的清晰顶支持横图：
-    // 图高不足时融合带整条上移落进图内（见 posterField），不会跳过带子硬切。
-    val heroPath = resolveDetailBackground(d, seasons, selectedSeasonId)
+    // 背景图派生（[resolveDetailHero]）：手机用竖版图（海报）、平板用横版图
+    // （backdrop）。平板口径与桌面端对齐（选中季横版图 → 剧级横版图 → 海报
+    // 兜底）；手机竖屏铺满宽度是海报比例，清晰区不再只剩横图那一条。进入
+    // 详情也跟随初始选中季：首帧仍是剧级图，季数组到位且初始季有图时一次
+    // 交叉淡化到季图（背景层旧图保持到新图就绪，见 PosterFieldBackdrop /
+    // HeroBackdrop）。手机预合成场的清晰顶支持竖图：图高不足时融合带整条
+    // 上移落进图内（见 posterField），不会跳过带子硬切。
+    val heroPath = resolveDetailHero(d, seasons, selectedSeasonId, twoColumn)
     // 氛围色这里只给平板双栏的 wash 用；手机侧 wash 主色在 PosterFieldBackdrop
     // 内取样（糊场已废，手机背景不再是预糊场层），不在这里重复取样。
     val ambient = if (twoColumn) rememberAmbientColor(repo, heroPath) else null
@@ -1798,6 +1800,32 @@ internal fun resolveDetailBackground(
     season?.backdropPath?.takeIf { it.isNotBlank() }?.let { return it }
     detail?.backdropPath?.takeIf { it.isNotBlank() }?.let { return it }
     return detail?.posterPath?.takeIf { it.isNotBlank() }
+}
+
+/**
+ * 详情页 hero 图派生（按设备形态）：
+ *
+ * - 手机（竖屏单栏）：竖版图（海报）。选中季有竖版海报就用季海报（切季
+ *   跟着换），没有再取剧级海报；两者都没有才落横版图兜底
+ *   （[resolveDetailBackground]：季横版图 → 剧级横版图）。竖屏下横版图
+ *   铺满宽度后太矮、清晰区只剩窄窄一条，所以竖版优先；
+ * - 平板（双栏）：横版图（backdrop），保持 [resolveDetailBackground] 口径
+ *   （选中季横版图 → 剧级横版图 → 海报兜底），与桌面端对齐。
+ *
+ * [tablet] 由调用方按窗口尺寸类（`DvWindow.medium`）决定，纯函数便于单测。
+ */
+internal fun resolveDetailHero(
+    detail: MediaDetail?,
+    seasons: List<MediaItem>,
+    seasonId: String?,
+    tablet: Boolean,
+): String? {
+    if (tablet) return resolveDetailBackground(detail, seasons, seasonId)
+    val season = seasonId?.takeIf { it.isNotBlank() }
+        ?.let { id -> seasons.firstOrNull { it.id == id } }
+    return season?.posterPath?.takeIf { it.isNotBlank() }
+        ?: detail?.posterPath?.takeIf { it.isNotBlank() }
+        ?: resolveDetailBackground(detail, seasons, seasonId)
 }
 
 /**
