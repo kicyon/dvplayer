@@ -312,13 +312,11 @@ fi
 chmod -R u+rwX "$APP"
 find "$FRAMEWORKS" -type f -name '*.dylib' -exec chmod 755 {} +
 
-# 签名：必须自内向外——先 Frameworks 里的 dylib，再整个 .app。
-# 直接 `codesign "DV Player.app"` 会报 `code object is not signed at all`
-# （内层 dylib 还没签），以前用 `|| true` 吞掉了，结果成品其实没签。
-IDENTITY="${SIGN_IDENTITY:--}"
-echo "-- 签名：${IDENTITY}"
-codesign --force --sign "$IDENTITY" --options runtime --timestamp=none \
-    "$FRAMEWORKS/"*.dylib
-codesign --force --sign "$IDENTITY" --options runtime --timestamp=none "$APP"
+# 签名：必须自内向外——先 Frameworks 里的 dylib，再整个 .app（由
+# packaging/macos-sign.sh 统一处理）。SIGN_IDENTITY 为空/「-」时是 ad-hoc 自签；
+# 配了 Developer ID Application 时带 hardened runtime + 时间戳真签。
+# 不再用 `--timestamp=none` 配合证书，也不再用 `|| true` 吞掉失败
+# （以前吞掉了，结果成品其实没签）。
+"$ROOT/apps/macos/packaging/macos-sign.sh" sign-app "$APP"
 
 echo "已生成：$APP"

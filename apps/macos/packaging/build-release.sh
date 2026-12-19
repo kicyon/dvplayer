@@ -17,7 +17,8 @@
 # 签名：默认 ad-hoc（codesign --sign -）。没有公证证书，别人首次打开要
 # 右键「打开」或在「系统设置 → 隐私与安全性」里放行。
 # 有开发者证书时用 SIGN_IDENTITY="Developer ID Application: xxx" 指定，
-# 再自己跑 notarytool（脚本不碰凭据）。
+# 再配公证凭据（APPLE_API_KEY_P8/ID/ISSUER 或 APPLE_APP_SPECIFIC_PASSWORD），
+# 脚本会签 dmg 并提交 notarytool 公证、staple 票据（逻辑在 macos-sign.sh）。
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -39,7 +40,7 @@ while [[ $# -gt 0 ]]; do
         -SkipZip)   SKIP_ZIP=1; shift ;;
         -Version)   VERSION="$2"; shift 2 ;;
         -OutputDir) OUT_DIR="$2"; shift 2 ;;
-        -h|--help)  sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,22p' "$0"; exit 0 ;;
         *) echo "未知参数：$1" >&2; exit 1 ;;
     esac
 done
@@ -74,14 +75,11 @@ chmod -R u+rwX "$APP"
 find "$APP/Contents/Frameworks" -type f -name '*.dylib' -exec chmod 755 {} +
 
 # —— 2. 签名 ——
-# 必须自内向外签：先 Frameworks 里的 dylib，再整个 .app。先签外层会让
-# 内层改动失效（`code object is not signed at all`）。
-SIGN_IDENTITY="${SIGN_IDENTITY:--}"
-echo "-- 签名：${SIGN_IDENTITY}"
-codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp=none \
-    "$APP/Contents/Frameworks/"*.dylib
-codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp=none "$APP"
-codesign --verify --deep --strict --verbose=2 "$APP"
+# 必须在打包前：build.sh 已经签过一遍（dylib + .app），这里重签是因为
+# 上面刚改了 Info.plist 的版本号，签名要覆盖最终内容。ad-hoc / Developer ID
+# 的差异由 macos-sign.sh 统一处理。
+SIGN_TOOL="$APPDIR/packaging/macos-sign.sh"
+"$SIGN_TOOL" sign-app "$APP"
 
 # —— 3. 打包 ——
 BASE="DvPlayer-$VERSION-macos-$ARCH"
@@ -90,7 +88,6 @@ BASE="DvPlayer-$VERSION-macos-$ARCH"
 # 统一在退出时清掉。
 STAGES=()
 # `"${STAGES[@]:-}"` 在 macOS 自带的 bash 3.2 上会被当成**一个字面词**展开，
-# 于是 for 只跑一次、d 是空串，`[[ -n "" ]]` 判假 → cleanup 返回 1。
 # 而 EXIT trap 的返回码会盖掉脚本末尾的 `exit 0`，整个打包步骤就变成失败
 # （产物其实已经生成好了）。用 `${STAGES[@]+"${STAGES[@]}"}`：bash 3.2 与
 # 5.x 都正确，数组为空时也不触发 set -u；结尾再 return 0 兜底。
@@ -111,16 +108,10 @@ stage_app() {
     printf '%s' "$dir"
 }
 
-# zip：`ditto` 才能保住符号链接、扩展属性和代码签名（zip 命令会破坏签名）。
-if [[ $SKIP_ZIP -eq 0 ]]; then
-    ZIP="$OUT/$BASE.zip"
-    rm -f "$ZIP"
-    echo "-- zip → $ZIP"
-    ZDIR="$(stage_app)"
-    ditto -c -k --sequesterRsrc --keepParent "$ZDIR/DV Player.app" "$ZIP"
-fi
-
 # DMG：.app + 指向 /Applications 的软链，拖进去就是安装。
+# 先建 DMG，因为公证是整份 dmg 提交一次（里面的 .app 一并审核），
+# Accepted 后再 staple：dmg 本身，以及原始 $APP（zip 里那份）和
+# DMG 目录里的那份 .app。两份 .app 都带票据，放在哪都能离线打开。
 if [[ $SKIP_DMG -eq 0 ]]; then
     DMG="$OUT/$BASE.dmg"
     echo "-- dmg → $DMG"
@@ -130,6 +121,27 @@ if [[ $SKIP_DMG -eq 0 ]]; then
     rm -f "$DMG"
     hdiutil create -quiet -volname "DV Player $VERSION" \
         -srcfolder "$DDIR" -ov -format UDZO "$DMG"
+
+    # 配了 Developer ID 时给 dmg 本身签名（可公证的前提）。
+    "$SIGN_TOOL" sign-dmg "$DMG"
+
+    # 公证并钉票：staple 目标 = dmg、原始 $APP（给 zip 用）、DMG 内的 .app。
+    "$SIGN_TOOL" notarize "$DMG" "$APP" "$DDIR/DV Player.app"
+fi
+
+# zip：`ditto` 才能保住符号链接、扩展属性和代码签名（zip 命令会破坏签名）。
+if [[ $SKIP_ZIP -eq 0 ]]; then
+    # 只出 zip（-SkipDmg）时没提交过 dmg，单独公证 $APP 并钉票。
+    if [[ $SKIP_DMG -ne 0 ]]; then
+        "$SIGN_TOOL" notarize-app "$APP" "$APP"
+    fi
+    ZIP="$OUT/$BASE.zip"
+    rm -f "$ZIP"
+    echo "-- zip → $ZIP"
+    ZDIR="$(stage_app)"
+    # 此时 $APP 已经钉好公证票据（若配置了证书），ditto 连同 _CodeSignature
+    # 一起复制进 ZDIR 的 .app，zip 解出来的 app 离线也能通过 Gatekeeper。
+    ditto -c -k --sequesterRsrc --keepParent "$ZDIR/DV Player.app" "$ZIP"
 fi
 
 echo

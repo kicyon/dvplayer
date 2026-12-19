@@ -24,6 +24,16 @@ run-name: macOS ${{ inputs.arch || 'both' }}${{ inputs.release_tag != '' && form
 # 触发：
 #   - 手动（Actions → macOS → Run workflow），可选只编一种架构
 #   - 打 tag（v*）时自动出两种架构并附到 Release
+#
+# 签名 / 公证（和 yetone/magpie-releases 的 macOS job 同款思路）：
+#   - Secrets 配了 MAC_CERTIFICATE_P12（base64 的 .p12，含 Developer ID
+#     Application 证书和私钥）+ MAC_CERTIFICATE_PASSWORD：导入临时 keychain，
+#     带 hardened runtime + 时间戳真签，dmg 签名后提交 notarytool，Accepted
+#     后把票据 staple 到 dmg 和 .app 上；
+#   - 公证凭据二选一：APPLE_API_KEY_P8 / APPLE_API_KEY_ID / APPLE_API_ISSUER，
+#     或 APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID；
+#   - 没配证书就回退 ad-hoc 自签（不公证），用户首次打开要右键「打开」或
+#     `xattr -dr com.apple.quarantine`；工作流会给出 warning 提醒补配。
 
 on:
   workflow_dispatch:
@@ -158,6 +168,50 @@ jobs:
       - name: 检出源码
         uses: actions/checkout@v4
 
+      - name: 探测 macOS 签名凭据
+        id: signing
+        env:
+          P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+        run: |
+          set -euo pipefail
+          # 和 magpie-releases 同款：配了 Developer ID 证书就真签 + 公证；
+          # 没配就回退 ad-hoc 自签（用户首次打开要右键「打开」）。
+          if [[ -n "$P12" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::MAC_CERTIFICATE_P12 未配置：macOS 产物将是 ad-hoc 自签、不公证，用户首次打开会被 Gatekeeper 拦，需要右键「打开」或清 quarantine。"
+          fi
+
+      - name: 导入 macOS Developer ID 证书
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$RUNNER_TEMP/certificate.p12"
+
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "::error::MAC_CERTIFICATE_P12 里没有 Developer ID Application 身份"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+            exit 1
+          fi
+          echo "签名身份：$IDENTITY"
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
       - name: 报告运行环境
         run: |
           set -euo pipefail
@@ -287,6 +341,13 @@ jobs:
           # 没配的话设置页会显示 Client ID 输入框，让用户填自己的应用。
           DVPLAYER_TRAKT_CLIENT_ID: ${{ secrets.DVPLAYER_TRAKT_CLIENT_ID }}
           DVPLAYER_TRAKT_CLIENT_SECRET: ${{ secrets.DVPLAYER_TRAKT_CLIENT_SECRET }}
+          # 公证凭据：没配时 macos-sign.sh 会给 ::notice 并跳过公证（仍会用证书签名）。
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           # 不要用 `ARGS=(); ... "${ARGS[@]}"`：macOS 自带的 /bin/bash 是 3.2，
@@ -376,6 +437,23 @@ jobs:
 
           codesign --verify --deep --strict --verbose=2 "$APP"
 
+          # 有 Developer ID 证书时，确认签名是正式身份且（若配了公证凭据）
+          # 公证票据已钉进 app；ad-hoc 时只打印提示。
+          if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+            codesign -dv --verbose=2 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier|flags|Identifier' || true
+            if xcrun stapler validate "$APP" >/dev/null 2>&1; then
+              echo "公证票据已钉入 app"
+            elif [[ -n "${APPLE_API_KEY_P8:-}" || -n "${APPLE_ID:-}" ]]; then
+              echo "::error::配了公证凭据但 app 没有钉上公证票据"
+              BAD=1
+            fi
+            if [[ -n "${APPLE_API_KEY_P8:-}" || -n "${APPLE_ID:-}" ]]; then
+              spctl --assess --type execute --verbose=2 "$APP" || true
+            fi
+          else
+            echo "::notice::ad-hoc 签名（SIGN_IDENTITY 未设置）"
+          fi
+
           # 包内只读文件会让用户清 quarantine 的 `xattr -dr` 报 Errno 13。
           # 依赖栈现在自己编（755），这里兜底，防止以后又拷进只读文件。
           if find "$APP" -type f ! -perm -u+w | grep -q .; then
@@ -389,11 +467,23 @@ jobs:
           exit $BAD
 
       - name: 启动冒烟测试
+        env:
+          # 校验 dmg 是否带公证票据时用（没配时跳过校验）。
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
         run: |
           set -euo pipefail
           DMG=$(ls out/release/*.dmg | head -1)
           MP=$(hdiutil attach "$DMG" -nobrowse -readonly | grep -o '/Volumes/.*' | tail -1)
           APP="$MP/DV Player.app"
+
+          if [[ -n "$APPLE_API_KEY_P8" || -n "$APPLE_ID" ]]; then
+            # 配了公证凭据：dmg 必须带公证票据，否则用户首次打开会被拦。
+            xcrun stapler validate "$DMG" || { echo "::error::dmg 没有钉上公证票据"; exit 1; }
+            spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG" || true
+          else
+            echo "::notice::未配置公证凭据，跳过 dmg 公证票据校验"
+          fi
 
           # 用自检入口：打开首页、截一张图、退出。
           # 能走到截图就说明 SwiftUI 起来了、libmpv 也加载了。
@@ -413,6 +503,10 @@ jobs:
             exit 1
           fi
           echo "冒烟测试通过，截图 $(du -h "$OUT" | cut -f1)"
+
+      - name: 清理签名 keychain
+        if: always() && steps.signing.outputs.enabled == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
