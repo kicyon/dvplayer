@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "dvplayer-media"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "dvplayer-media-jni"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "dvplayer-media",
  "jni",
