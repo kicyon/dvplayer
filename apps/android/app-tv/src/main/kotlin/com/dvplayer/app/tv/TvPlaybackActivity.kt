@@ -152,6 +152,9 @@ class TvPlaybackActivity : ComponentActivity() {
         }
         ui.live = live != null
         val itemId = intent.getStringExtra("item").orEmpty()
+        // 播放页设置（HDR 直出 / 音频直通 / 自动连播）：Activity 持有一个 PlaybackPrefs
+        // 实例，读与写都走它（新建实例的 mutableState 互不共享，界面不会刷新）。
+        val playbackPrefs = PlaybackPrefs(applicationContext)
         setContent {
             // 强调色跟着设置走（和 TvApp / 详情页同款约定）。
             DvTheme(darkTheme = true, accent = AppearancePrefs.accentOf(this)) {
@@ -179,15 +182,15 @@ class TvPlaybackActivity : ComponentActivity() {
                     onSetSpeed = { speed -> sessionRef?.setSpeed(speed) },
                     onSetAspect = { mode -> sessionRef?.setAspectMode(mode) },
                     onToggleHdrPassthrough = { enabled ->
-                        PlaybackPrefs(this).chooseHdrPassthrough(enabled)
+                        playbackPrefs.chooseHdrPassthrough(enabled)
                     },
                     onToggleAudioPassthrough = { enabled ->
-                        PlaybackPrefs(this).chooseAudioPassthrough(enabled)
+                        playbackPrefs.chooseAudioPassthrough(enabled)
                     },
                     onToggleAutoNext = { enabled ->
-                        PlaybackPrefs(this).chooseAutoNext(enabled)
+                        playbackPrefs.chooseAutoNext(enabled)
                     },
-                    onToggleDecodeMode = { software -> sessionRef?.setSoftwareDecode(software) },
+                    playbackPrefs = playbackPrefs,
                 )
             }
         }
@@ -356,7 +359,7 @@ private fun TvPlaybackRoute(
     onToggleHdrPassthrough: (Boolean) -> Unit = {},
     onToggleAudioPassthrough: (Boolean) -> Unit = {},
     onToggleAutoNext: (Boolean) -> Unit = {},
-    onToggleDecodeMode: (Boolean) -> Unit = {},
+    playbackPrefs: PlaybackPrefs? = null,
 ) {
     val context = LocalContext.current
     if (live != null) {
@@ -378,7 +381,7 @@ private fun TvPlaybackRoute(
             onToggleHdrPassthrough = onToggleHdrPassthrough,
             onToggleAudioPassthrough = onToggleAudioPassthrough,
             onToggleAutoNext = onToggleAutoNext,
-            onToggleDecodeMode = onToggleDecodeMode,
+            playbackPrefs = playbackPrefs,
         )
         return
     }
@@ -480,7 +483,7 @@ private fun TvPlaybackRoute(
                 onToggleHdrPassthrough = onToggleHdrPassthrough,
                 onToggleAudioPassthrough = onToggleAudioPassthrough,
                 onToggleAutoNext = onToggleAutoNext,
-                onToggleDecodeMode = onToggleDecodeMode,
+                playbackPrefs = playbackPrefs,
             )
         }
     }
@@ -507,7 +510,7 @@ private fun ReadyPlayback(
     onToggleHdrPassthrough: (Boolean) -> Unit = {},
     onToggleAudioPassthrough: (Boolean) -> Unit = {},
     onToggleAutoNext: (Boolean) -> Unit = {},
-    onToggleDecodeMode: (Boolean) -> Unit = {},
+    playbackPrefs: PlaybackPrefs? = null,
 ) {
     // Media3 失败回退 mpv 的计数：起播 / 解码出错时递增，会话按 mpv 重建一次
     // （手机侧 PlaybackController.recovery 同口径，只 Media3 → mpv，不循环）。
@@ -721,14 +724,10 @@ private fun ReadyPlayback(
                 onSetAspect(mode)
             },
             aspectMode = ui.aspectMode,
-            settings = playbackSettings(ui, spec),
+            settings = playbackSettings(ui, spec, playbackPrefs),
             onToggleHdrPassthrough = onToggleHdrPassthrough,
             onToggleAudioPassthrough = onToggleAudioPassthrough,
             onToggleAutoNext = onToggleAutoNext,
-            onToggleDecodeMode = { software ->
-                ui.softwareDecode = software
-                onToggleDecodeMode(software)
-            },
             video = {
                 // AndroidView 的 factory 只跑一次：换集后 session 变了要连 View 一起换。
                 key(session) {
@@ -764,7 +763,7 @@ private fun DirectPlayback(
     onToggleHdrPassthrough: (Boolean) -> Unit = {},
     onToggleAudioPassthrough: (Boolean) -> Unit = {},
     onToggleAutoNext: (Boolean) -> Unit = {},
-    onToggleDecodeMode: (Boolean) -> Unit = {},
+    playbackPrefs: PlaybackPrefs? = null,
 ) {
     val context = LocalContext.current
     // 会话构造仍要一个仓库实例（直播路径不碰它）：与主界面共用 holder。
@@ -892,14 +891,10 @@ private fun DirectPlayback(
         },
         aspectMode = ui.aspectMode,
         // 直播直链走 mpv：解码方式可热切。
-        settings = playbackSettings(ui, null),
+        settings = playbackSettings(ui, null, playbackPrefs),
         onToggleHdrPassthrough = onToggleHdrPassthrough,
         onToggleAudioPassthrough = onToggleAudioPassthrough,
         onToggleAutoNext = onToggleAutoNext,
-        onToggleDecodeMode = { software ->
-            ui.softwareDecode = software
-            onToggleDecodeMode(software)
-        },
         video = {
             key(session) {
                 AndroidView(factory = { surfaceView }, modifier = Modifier.fillMaxSize())
@@ -916,13 +911,19 @@ internal fun fpsLabel(fps: Double): String =
 
 /** 设置面板的开关键值（从 PlaybackPrefs 读当前值；解码方式看内核能力）。 */
 @Composable
-private fun playbackSettings(ui: TvPlaybackUi, spec: TvSpec?): TvPlaybackSettings {
+private fun playbackSettings(
+    ui: TvPlaybackUi,
+    spec: TvSpec?,
+    prefs: PlaybackPrefs?,
+): TvPlaybackSettings {
     val context = LocalContext.current
-    val prefs = remember(context) { PlaybackPrefs(context.applicationContext) }
+    // 读同一个 PlaybackPrefs 实例（Activity 传入）：它里面的 mutableState 才会在
+    // choose* 之后触发重组；这里新建实例只会读到旧值。
+    val shared = prefs ?: remember(context) { PlaybackPrefs(context.applicationContext) }
     return TvPlaybackSettings(
-        hdrPassthrough = prefs.hdrPassthrough,
-        audioPassthrough = prefs.audioPassthrough,
-        autoNext = prefs.autoNext,
+        hdrPassthrough = shared.hdrPassthrough,
+        audioPassthrough = shared.audioPassthrough,
+        autoNext = shared.autoNext,
         hardwareDecode = !ui.softwareDecode,
         // 解码方式热切只有 mpv 支持（Media3 走平台解码器）；拿不到 spec 时按 mpv 默认放行。
         decodeSwitchable = spec?.kernel == null || spec.kernel == "mpv",

@@ -1,6 +1,8 @@
 package com.dvplayer.ui.tv
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.onNodeWithText
@@ -83,6 +85,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         episodes: List<TvEpisode> = emptyList(),
         spec: TvSpec? = null,
         settings: TvPlaybackSettings = TvPlaybackSettings.Default,
+        settingsState: State<TvPlaybackSettings>? = null,
     ) {
         val uiState = ui ?: visibleUi()
         val repo = FakeDvRepo(context)
@@ -110,7 +113,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                         onSelectTrack = { kind, id -> trackCalls += kind to id },
                         onSetSpeed = { speedCalls += it },
                         onSetAspect = { aspectCalls += it },
-                        settings = settings,
+                        settings = settingsState?.value ?: settings,
                         onToggleHdrPassthrough = { hdrCalls += it },
                         onToggleAudioPassthrough = { audioPassCalls += it },
                         onToggleAutoNext = { autoNextCalls += it },
@@ -258,7 +261,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("画面比例").assertExists()
         compose.onNodeWithText("适应").assertExists()
         compose.onNodeWithText("16:9").assertExists()
-        compose.onNodeWithText("当前解码 · hev1").assertExists()
+        compose.onNodeWithText("当前解码 · 硬解 · hev1").assertExists()
         compose.onNodeWithText("16:9").performClick()
         assertEquals(listOf("16:9"), aspectCalls)
     }
@@ -281,9 +284,8 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     @Test
     fun `settings tab toggles passthrough options and decode mode`() {
         val ui = visibleUi()
-        render(
-            ui = ui,
-            settings = TvPlaybackSettings(
+        val state = mutableStateOf(
+            TvPlaybackSettings(
                 hdrPassthrough = true,
                 audioPassthrough = true,
                 autoNext = false,
@@ -291,6 +293,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                 decodeSwitchable = true,
             ),
         )
+        render(ui = ui, settingsState = state)
         compose.onNodeWithText("设置").performClick()
         settle()
         assertEquals(TvPlaybackTab.SETTINGS, ui.activeTab)
@@ -298,8 +301,16 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("音频直通").assertExists()
         compose.onNodeWithText("自动连播").assertExists()
         compose.onNodeWithText("解码方式").assertExists()
+        // 每次回调模拟 Activity 写回：settings 状态更新，行刷新、第二次点击得到反向值。
         compose.onNodeWithText("HDR 直出").performClick()
         assertEquals(listOf(false), hdrCalls)
+        state.value = state.value.copy(hdrPassthrough = false)
+        settle()
+        compose.onNodeWithText("关闭（一律 SDR）").assertExists()
+        compose.onNodeWithText("HDR 直出").performClick()
+        assertEquals(listOf(false, true), hdrCalls)
+        state.value = state.value.copy(hdrPassthrough = true)
+        settle()
         compose.onNodeWithText("音频直通").performClick()
         assertEquals(listOf(false), audioPassCalls)
         // 自动连播 / 解码方式在面板最下面（滚动容器限高 300dp）：滚到可见再点。
@@ -313,6 +324,23 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNode(hasText("解码方式") and hasClickAction()).performClick()
         settle()
         assertEquals(listOf(false), decodeCalls)
+    }
+
+    @Test
+    fun `decode mode row is inert when the kernel cannot switch decode`() {
+        val ui = visibleUi()
+        render(
+            ui = ui,
+            settings = TvPlaybackSettings(
+                hardwareDecode = true,
+                decodeSwitchable = false,
+            ),
+        )
+        compose.onNodeWithText("设置").performClick()
+        settle()
+        compose.onNode(hasText("解码方式") and hasClickAction()).performScrollTo().performClick()
+        settle()
+        assertTrue(decodeCalls.isEmpty())
     }
 
     // ------------------------------------------------------------ 选集
@@ -640,6 +668,42 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.mainClock.advanceTimeBy(4_600)
         advanceFrames()
         compose.onNodeWithText("后退 10s").assertExists()
+    }
+
+    @Test
+    fun `panel open stays put past the fade window`() {
+        val ui = visibleUi().apply { openPanel(TvPlaybackTab.SETTINGS) }
+        render(ui = ui)
+        compose.mainClock.advanceTimeBy(4_600)
+        advanceFrames()
+        assertTrue(ui.controlsVisible)
+        assertTrue(ui.panelOpen)
+        compose.onNodeWithText("HDR 直出").assertExists()
+    }
+
+    @Test
+    fun `focus bar transition frame does not start the fade timer`() {
+        val ui = visibleUi().apply { focusBarRequested = true }
+        render(ui = ui)
+        compose.mainClock.advanceTimeBy(4_600)
+        advanceFrames()
+        assertTrue(ui.controlsVisible)
+    }
+
+    @Test
+    fun `tab row hint follows real tag row focus not panel content`() {
+        val ui = visibleUi().apply {
+            openPanel(TvPlaybackTab.ORIGINAL)
+            panelContentFocused = true
+            tagRowFocused = false
+        }
+        render(ui = ui)
+        compose.onNodeWithText("OK 确认 · ←→ 选值 · ↑ 回标签行 · BACK 隐藏控制条").assertExists()
+        // 焦点自然移到标签行（胶囊 onFocusChanged 置真，不是请求标记）：提示行随之切到标签行口径。
+        ui.panelContentFocused = false
+        ui.tagRowFocused = true
+        settle()
+        compose.onNodeWithText("OK 切标签 · ←→ 移焦 · ↓ 进内容 · ↑ 回控制条 · BACK 隐藏控制条").assertExists()
     }
 
     @Test

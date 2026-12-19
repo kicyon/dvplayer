@@ -101,7 +101,16 @@ internal fun routeTvKey(
 
         KeyEvent.KEYCODE_DPAD_DOWN -> {
             // 面板 / 抽屉里 ↓ 交给焦点系统（选项行 / 季胶囊 → 剧集行移焦）。
-            if (ui.drawerOpen || ui.panelOpen) return false
+            if (ui.drawerOpen) return false
+            if (ui.panelOpen) {
+                // 选集标签内容 = 剧集抽屉：抽屉收起后在面板里再按 ↓ / MENU 直接重新拉开并聚焦抽屉，
+                // 否则面板是标签行 + 空内容区，没有可移动焦点的目标。
+                if (ui.activeTab == TvPlaybackTab.EPISODES) {
+                    enterPanel(ui)
+                    return true
+                }
+                return false
+            }
             if (!ui.controlsVisible) {
                 // 第一次 ↓：唤出控制条并把焦点送进第一颗胶囊。
                 ui.controlsVisible = true
@@ -119,21 +128,25 @@ internal fun routeTvKey(
         }
 
         KeyEvent.KEYCODE_DPAD_UP -> {
-            // ↑ 不唤出控制条（非控制态什么都不做）；控制层开着时：
-            // 面板内容 → 收起面板回控制条（焦点回第一颗胶囊）；
-            // 面板标签行（面板开着、焦点在标签行）→ 收起面板回控制条；
-            // 控制条胶囊行 → 无操作（不隐藏控制条）。
+            // ↑ 不唤出控制条（非控制态什么都不做）；控制层开着时逐层收：
+            // 面板内容 → 标签行 → 控制条。焦点在控制条胶囊行时无操作（不隐藏）。
             if (!ui.controlsVisible) return true
             if (ui.drawerOpen) {
-                // 抽屉（选集标签）↑ 收起回控制条。
+                // 抽屉（选集标签）↑ 收起回标签行（面板保留，焦点落当前标签胶囊）。
+                ui.drawerOpen = false
+                ui.panelFocused = false
+                ui.barFocused = false
+                ui.focusTabRow()
+            } else if (ui.panelOpen && ui.tagRowFocused) {
+                // 已在标签行：收起面板，焦点回控制条。
                 ui.closePanel()
                 ui.barFocused = false
                 ui.focusBarRequested = true
             } else if (ui.panelOpen) {
-                // 面板内容 / 标签行 ↑ 都收起面板回控制条。
-                ui.closePanel()
+                // 面板内容：先回标签行（面板不关）。
+                ui.panelFocused = false
                 ui.barFocused = false
-                ui.focusBarRequested = true
+                ui.focusTabRow()
             }
             // 控制条自身上按 ↑：不隐藏、不改变焦点。
             return true
@@ -143,6 +156,11 @@ internal fun routeTvKey(
             // 控制层 / 面板 / 抽屉开着且焦点在里面：交给焦点系统移焦 / 切标签。
             if (ui.drawerOpen || ui.panelOpen || ui.barFocused) {
                 return false
+            }
+            // 控制条可见但焦点不在任何处（刚唤出 / 回控制条的过渡帧）：补送焦点，别当 seek。
+            if (ui.controlsVisible) {
+                ui.focusBarRequested = true
+                return true
             }
             if (controls == null) return false
             // 直播直链没有时长语义：seek 键吃掉不做任何事。
@@ -209,7 +227,19 @@ private fun enterPanel(ui: TvPlaybackUi) {
     if (!ui.panelOpen) {
         val first = if (!ui.live && ui.episodesAvailable) TvPlaybackTab.EPISODES else TvPlaybackTab.ORIGINAL
         ui.openPanel(first)
+    } else if (ui.activeTab == TvPlaybackTab.EPISODES) {
+        // 选集标签的内容是剧集抽屉（TvControlPanel 在 EPISODES 下不渲染内容项）：
+        // 重新拉开抽屉并把焦点落回抽屉内的当前集 / 季胶囊（TvEpisodeDrawer 自己监听 focusTick）。
+        ui.drawerOpen = true
+        ui.tagRowFocused = false
+        ui.panelContentFocused = false
+        ui.panelOnTabRowRequest = false
+        ui.panelFocusTick++
     } else {
+        // 面板已开：把焦点重新落到当前标签内容第一项（标签行 / 内容区都可能持有焦点）。
+        ui.drawerOpen = false
+        ui.tagRowFocused = false
+        ui.panelOnTabRowRequest = false
         ui.panelFocusTick++
     }
     ui.barFocused = false

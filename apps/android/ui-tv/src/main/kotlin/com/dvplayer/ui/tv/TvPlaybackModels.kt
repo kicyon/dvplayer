@@ -89,24 +89,83 @@ class TvPlaybackUi {
     /** 控制条第一颗胶囊「播放」的焦点请求器。 */
     val barFocusRequester = FocusRequester()
 
-    /** 标签行里某个标签的请求器；面板内容第一项也会挂它，面板打开时落焦点。 */
+    /** 标签行里某个标签的请求器：面板打开 / 切标签 / 面板 ↑ 回标签行时落焦点。 */
     val tabRequesters: Map<TvPlaybackTab, FocusRequester> =
         TvPlaybackTab.entries.associateWith { FocusRequester() }
+
+    /** 面板内容区第一项的请求器（与标签行分开，避免同一 FocusRequester 挂两个节点）。 */
+    val panelFirstRequesters: Map<TvPlaybackTab, FocusRequester> =
+        TvPlaybackTab.entries.associateWith { FocusRequester() }
+
+    /**
+     * 真实焦点是否在标签行：标签胶囊获得焦点时置真、失焦时清假（[TvPlaybackScreen] 的
+     * TvTabRow 回调），不依赖请求标记；面板 ↑ 回标签行 / 标签行 ←→ 切标签都据此。
+     */
+    var tagRowFocused by mutableStateOf(false)
+
+    /** 面板内容区（非标签行）是否持有焦点（↑ 回标签行 / 标签行 ↑ 收起面板的判断）。 */
+    var panelContentFocused by mutableStateOf(false)
+
+    /**
+     * 是否请求把焦点落进标签行而不是内容第一项：只由 [focusTabRow] / [foldDrawerToTabRow]
+     * 置位，屏幕层 LaunchedEffect 落焦时消费清零。它是请求标记；真实焦点状态看 [tagRowFocused]
+     * （标签胶囊 onFocusChanged 回调维护）与 [panelContentFocused]。
+     */
+    var panelOnTabRowRequest by mutableStateOf(false)
 
     /** 展开面板的标签页（选集 = 抽屉；其它 = 标签行 + 内容区），并同步清掉信息层。 */
     fun openPanel(tab: TvPlaybackTab) {
         activeTab = tab
         panelOpen = true
         panelFocused = false
+        tagRowFocused = false
+        panelContentFocused = false
+        panelOnTabRowRequest = false
         panelFocusTick++
         infoOpen = false
         drawerOpen = tab == TvPlaybackTab.EPISODES
+    }
+
+    /**
+     * 标签行 → 标签：只切 activeTab（面板内容随之换），焦点留在标签行不动
+     * （不增 panelFocusTick，免得抢走标签行焦点）。
+     */
+    fun selectTab(tab: TvPlaybackTab) {
+        activeTab = tab
+        infoOpen = false
+        drawerOpen = tab == TvPlaybackTab.EPISODES
+        // 标签行内 ←→ 切标签：焦点仍在标签行不动（不增 panelFocusTick、不抢标签行焦点）。
+        tagRowFocused = true
+        panelContentFocused = false
+        panelFocused = false
+        // 切到选集 = 抽屉展开（TvEpisodeDrawer 随 drawerOpen 显隐，自己落焦点）。
+    }
+
+    /** 面板 ↑ 回标签行：把焦点落到当前标签胶囊，不动 activeTab。 */
+    fun focusTabRow() {
+        tagRowFocused = true
+        panelContentFocused = false
+        panelFocused = false
+        panelOnTabRowRequest = true
+        panelFocusTick++
+    }
+
+    /** 选集抽屉 ↑ 收起回标签行：抽屉关掉、面板留着，焦点落当前标签胶囊（面板不关）。 */
+    fun foldDrawerToTabRow() {
+        drawerOpen = false
+        panelFocused = false
+        tagRowFocused = true
+        panelOnTabRowRequest = true
+        panelFocusTick++
     }
 
     /** 收起面板（↑ 回控制条 / 标签行）。 */
     fun closePanel() {
         panelOpen = false
         panelFocused = false
+        tagRowFocused = false
+        panelContentFocused = false
+        panelOnTabRowRequest = false
         drawerOpen = false
     }
 
@@ -120,6 +179,9 @@ class TvPlaybackUi {
         controlsVisible = false
         barFocused = false
         panelFocused = false
+        tagRowFocused = false
+        panelContentFocused = false
+        panelOnTabRowRequest = false
         panelOpen = false
         drawerOpen = false
         infoOpen = false

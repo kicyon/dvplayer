@@ -148,9 +148,13 @@ fun TvPlaybackScreen(
         ui.drawerOpen,
         ui.panelOpen,
         ui.barFocused,
+        ui.focusBarRequested,
     ) {
         if (!ui.controlsVisible || error != null) return@LaunchedEffect
         if (ui.barFocused || ui.panelOpen || ui.drawerOpen || loadingNow) return@LaunchedEffect
+        // 正在把焦点送进控制条的过渡帧（选完轨 / 换集 / 面板收起后回控制条）也不淡出；
+        // focusBarRequested 在 keys 里：请求被消费（成功或失败）后计时重新从 0 起算。
+        if (ui.focusBarRequested) return@LaunchedEffect
         delay(4500)
         if (!ui.barFocused && !ui.panelOpen && !ui.drawerOpen && !loadingNow) {
             ui.closeControls()
@@ -171,25 +175,41 @@ fun TvPlaybackScreen(
             ui.barFocused = true
         }.onFailure { ui.barFocused = false }
     }
-    // 面板打开 / 切标签：把焦点落进活动标签的内容第一项（默认第一个标签页「原画」）。
-    // 选集标签 = 剧集抽屉，由 TvEpisodeDrawer 自己落焦点（当前集 / 季胶囊）。
-    // 用 panelFocusTick 计数触发：同一标签重开（从控制条再按 ↓）也要重新拉焦点。
-    // 只有 ↓ / MENU / 屏上点标签会自增 tick（以面板内容第一项为准）；标签行 ←→ 移焦
-    // 只切 activeTab 不动 tick（以当前焦点标签为准），免得抢走焦点循环。
+    // 面板打开 / 切标签 / 面板 ↑ 回标签行：把焦点落进对应位置。
+    // - 选集标签 = 剧集抽屉，由 TvEpisodeDrawer 自己落焦点（当前集 / 季胶囊）；
+    // - tagRowFocused = true 时落当前标签胶囊（面板内容 ↑ 回标签行）；
+    // - 否则落活动标签内容的第一项（默认第一个标签页「原画」）。
+    // 标签行内 ←→ 只切 activeTab（selectTab，不增 tick），焦点留在标签行。
     LaunchedEffect(ui.panelFocusTick) {
         if (!ui.panelOpen || ui.drawerOpen || loadingNow) return@LaunchedEffect
         if (!ui.controlsVisible) return@LaunchedEffect
         // 等标签行和内容区组合完再拿焦点（首帧前 requestFocus 会落空）。
         withFrameNanos { }
         withFrameNanos { }
-        val requester = ui.tabRequesters[ui.activeTab] ?: return@LaunchedEffect
+        val toTabRow = ui.panelOnTabRowRequest
+        ui.panelOnTabRowRequest = false
+        val requester = if (toTabRow) {
+            ui.tabRequesters[ui.activeTab]
+        } else {
+            ui.panelFirstRequesters[ui.activeTab]
+        } ?: return@LaunchedEffect
         runCatching {
             requester.requestFocus()
             ui.barFocused = true
-            ui.panelFocused = true
+            // 真实焦点标记由目标节点的 onFocusChanged 回调置位；请求阶段先按去向标，保证连续按键不误判。
+            if (toTabRow) {
+                ui.tagRowFocused = true
+                ui.panelContentFocused = false
+            } else {
+                ui.panelContentFocused = true
+                ui.tagRowFocused = false
+            }
+            ui.panelFocused = !toTabRow
         }.onFailure {
             ui.barFocused = false
             ui.panelFocused = false
+            ui.tagRowFocused = false
+            ui.panelContentFocused = false
         }
     }
     // 面板关闭时清掉面板焦点标记（↑ 回控制条 / BACK 隐藏）。
@@ -268,7 +288,7 @@ fun TvPlaybackScreen(
                     .fillMaxWidth()
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)))),
             ) {
-                if (ui.panelOpen && ui.activeTab == TvPlaybackTab.EPISODES) {
+                if (ui.panelOpen && ui.activeTab == TvPlaybackTab.EPISODES && ui.drawerOpen) {
                     // 选集标签：标签行 + 剧集抽屉（季胶囊 + 剧集卡横滑）。
                     Column(
                         Modifier
@@ -276,12 +296,24 @@ fun TvPlaybackScreen(
                             .background(PanelScrim),
                     ) {
                         Box(Modifier.padding(horizontal = TvSafeEdgePadding, vertical = 12.dp)) {
-                            TvTabRow(ui = ui, onSelect = { tab -> ui.openPanel(tab) })
+                            TvTabRow(
+                                ui = ui,
+                                onSelect = { tab ->
+                                    // 选集标签：正在看抽屉时再点「选集」= 收起抽屉回标签行；
+                                    // 其它标签 = 切到该标签内容。
+                                    if (tab == TvPlaybackTab.EPISODES && ui.drawerOpen) {
+                                        ui.foldDrawerToTabRow()
+                                    } else {
+                                        ui.selectTab(tab)
+                                    }
+                                },
+                            )
                         }
                         TvEpisodeDrawer(
                             seasons = seasons,
                             activeSeason = activeSeason,
                             episodes = episodes,
+                            focusTick = ui.panelFocusTick,
                             onSeason = onSeasonSelect,
                             onPlayEpisode = onPlayEpisode,
                         )
@@ -294,7 +326,7 @@ fun TvPlaybackScreen(
                             .background(PanelScrim)
                             .padding(horizontal = TvSafeEdgePadding, vertical = 12.dp),
                     ) {
-                        TvTabRow(ui = ui, onSelect = { tab -> ui.openPanel(tab) })
+                        TvTabRow(ui = ui, onSelect = { tab -> ui.selectTab(tab) })
                         Spacer(Modifier.height(12.dp))
                         TvControlPanel(
                             ui = ui,
@@ -392,7 +424,8 @@ fun TvPlaybackScreen(
                         Text(
                             // 屏上按键提示随键位走（任意键不唤出、↑ 不唤出；↓ / MENU 唤出）。
                             when {
-                                ui.panelOpen && ui.drawerOpen -> "OK 换集 · ←→ 移焦 · ↑ 收起面板 · BACK 隐藏控制条"
+                                ui.panelOpen && ui.drawerOpen -> "OK 换集 · ←→ 移焦 · ↑ 收抽屉回标签行 · BACK 隐藏控制条"
+                                ui.panelOpen && ui.tagRowFocused -> "OK 切标签 · ←→ 移焦 · ↓ 进内容 · ↑ 回控制条 · BACK 隐藏控制条"
                                 ui.panelOpen -> "OK 确认 · ←→ 选值 · ↑ 回标签行 · BACK 隐藏控制条"
                                 ui.barFocused -> "OK 确认 · ←→ 移焦 · ↑ 不隐藏 · BACK 隐藏控制条"
                                 ui.live -> "OK 播放/暂停 · ↓/MENU 控制条 · 媒体键 播放/停止"
@@ -679,7 +712,16 @@ private fun TvTabRow(
                 selected = ui.activeTab == tab,
                 focusRequester = ui.tabRequesters[tab],
                 onFocusedChange = { focused ->
-                    if (focused) ui.barFocused = true
+                    if (focused) {
+                        ui.barFocused = true
+                        // 真实焦点在标签行（焦点回调维护）：↑ 据此收起面板回控制条。
+                        ui.tagRowFocused = true
+                        ui.panelContentFocused = false
+                        ui.panelFocused = false
+                    } else if (ui.tagRowFocused && ui.panelOpen) {
+                        // 标签胶囊失焦（焦点去了内容区 / 控制条）：清标签行标记。
+                        ui.tagRowFocused = false
+                    }
                 },
                 onClick = { onSelect(tab) },
             )
@@ -726,7 +768,7 @@ private fun TvTabChip(
 
 /**
  * 控制面板内容区：按 [TvPlaybackUi.activeTab] 渲染对应内容（选集走剧集抽屉，这里
- * 不渲染）。每个内容区的第一项挂上 [TvPlaybackUi.tabRequesters] 里该标签的请求器：
+ * 不渲染）。每个内容区的第一项挂上 [TvPlaybackUi.panelFirstRequesters] 里该标签的请求器：
  * 面板打开 / 切标签时屏幕层的 LaunchedEffect 让焦点落进第一项（默认选中第一个标签页）。
  */
 @Composable
@@ -751,6 +793,7 @@ private fun TvControlPanel(
             state = state,
             spec = spec,
             aspectMode = aspectMode,
+            settings = settings,
             onSetAspect = onSetAspect,
         )
         TvPlaybackTab.SUBTITLE -> TrackListPanel(
@@ -823,9 +866,10 @@ private fun VideoQualityPanel(
     state: TvPlaybackState,
     spec: TvSpec?,
     aspectMode: String,
+    settings: TvPlaybackSettings,
     onSetAspect: (String) -> Unit,
 ) {
-    val first = ui.tabRequesters[TvPlaybackTab.ORIGINAL]
+    val first = ui.panelFirstRequesters[TvPlaybackTab.ORIGINAL]
     PanelColumn {
         PanelHintText(
             "画质由当前片源与内核解码能力决定；TV 端不做转码。" +
@@ -841,7 +885,9 @@ private fun VideoQualityPanel(
         }
         if (state.videoCodec != null) {
             PanelSectionLabel("画质")
-            PanelOptionRow(label = "当前解码 · ${state.videoCodec}", selected = true) {}
+            // 「画质」行展示实际解码方式 + 编码：硬解 / 软解 + hev1，别只露编码让人误会。
+            val decodeMode = if (settings.hardwareDecode) "硬解" else "软解"
+            PanelOptionRow(label = "当前解码 · $decodeMode · ${state.videoCodec}", selected = true) {}
         }
     }
 }
@@ -857,7 +903,7 @@ private fun TrackListPanel(
     offSelected: Boolean,
     onSelect: (String?) -> Unit,
 ) {
-    val first = ui.tabRequesters[tab]
+    val first = ui.panelFirstRequesters[tab]
     var pending = true
     PanelColumn {
         if (showOff) {
@@ -903,7 +949,7 @@ private fun SpeedPanel(
     onPick: (Float) -> Unit,
     onReset: () -> Unit,
 ) {
-    val first = ui.tabRequesters[TvPlaybackTab.SPEED]
+    val first = ui.panelFirstRequesters[TvPlaybackTab.SPEED]
     PanelColumn {
         TvSpeedOptions.forEachIndexed { index, speed ->
             val selected = kotlin.math.abs(current - speed) < 0.01f
@@ -932,7 +978,7 @@ private fun SettingsPanel(
     onToggleAutoNext: (Boolean) -> Unit,
     onToggleDecodeMode: (Boolean) -> Unit,
 ) {
-    val first = ui.tabRequesters[TvPlaybackTab.SETTINGS]
+    val first = ui.panelFirstRequesters[TvPlaybackTab.SETTINGS]
     PanelColumn {
         // 飞牛口径：左侧菜单 + 右侧子选项；TV 端用纵向开关行，每行即时生效并落盘。
         PanelSectionLabel("播放")
@@ -957,10 +1003,12 @@ private fun SettingsPanel(
             checked = settings.autoNext,
         ) { onToggleAutoNext(!settings.autoNext) }
         PanelSectionLabel("高级")
+        val decodeHint = if (settings.decodeSwitchable) "OK 切换" else "当前内核不可切"
         PanelToggleRow(
             label = "解码方式",
-            value = "当前：${if (settings.hardwareDecode) "硬解优先" else "软件解码"}（OK 切换）",
+            value = "当前：${if (settings.hardwareDecode) "硬解优先" else "软件解码"}（$decodeHint）",
             checked = settings.hardwareDecode,
+            enabled = settings.decodeSwitchable,
         ) { if (settings.decodeSwitchable) onToggleDecodeMode(!settings.hardwareDecode) }
         spec?.let { s ->
             PanelHintText(
@@ -1063,7 +1111,8 @@ private fun PanelOptionRow(
 private fun PanelToggleRow(
     label: String,
     value: String,
-    checked: Boolean,
+    checked: Boolean = true,
+    enabled: Boolean = true,
     firstFocusRequester: FocusRequester? = null,
     onToggle: () -> Unit,
 ) {
@@ -1077,22 +1126,33 @@ private fun PanelToggleRow(
             .fillMaxWidth()
             .heightIn(min = 44.dp)
             .onFocusChanged { focused = it.isFocused }
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onToggle)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onToggle,
+            )
             .tvFocusRing(focused, shape)
             .background(if (focused) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.06f), shape)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val contentAlpha = if (enabled) 1f else 0.45f
+        val valueColor = when {
+            !enabled -> Color.White.copy(alpha = 0.45f)
+            checked -> palette.accentInk
+            else -> Color.White.copy(alpha = 0.7f)
+        }
         Column(Modifier.weight(1f)) {
             Text(
                 label,
-                color = Color.White,
+                color = Color.White.copy(alpha = contentAlpha),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
             )
             Text(
                 value,
-                color = if (checked) palette.accentInk else Color.White.copy(alpha = 0.7f),
+                color = valueColor,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1218,6 +1278,7 @@ private fun TvEpisodeDrawer(
     seasons: List<TvSeason>,
     activeSeason: Int,
     episodes: List<TvEpisode>,
+    focusTick: Int,
     onSeason: (Int) -> Unit,
     onPlayEpisode: (String) -> Unit,
 ) {
@@ -1227,7 +1288,8 @@ private fun TvEpisodeDrawer(
     val multiSeason = seasons.size > 1
     // 抽屉内容只在打开时组合：单季滚到当前集再拿焦点；多季焦点先给季胶囊
     // （不然遥控器够不着换季），↓ 才进剧集行。换季后重落当前季胶囊。
-    LaunchedEffect(multiSeason, activeSeason, episodes) {
+    // focusTick：面板已开时再按 ↓ / MENU 重新把焦点落回抽屉（enterPanel 递增）。
+    LaunchedEffect(multiSeason, activeSeason, episodes, focusTick) {
         withFrameNanos { }
         if (multiSeason) {
             runCatching { seasonRequesters.getOrNull(activeSeason)?.requestFocus() }
