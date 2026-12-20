@@ -915,12 +915,17 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         let key = event.keyCode
 
         // 面板 / 菜单打开时，键盘归面板；Esc 仍用来关面板。
+        // 但回车 / F 是壳的全屏快捷键，面板开着也要能切：回车只切全屏，不收面板；
+        // Esc 先收面板，再按 Esc 才退全屏 / 关窗。和 Windows 的 Esc 层级同一口径
+        // （面板 → 菜单 → 退全屏 → 关窗）。
         if session.panel != .none {
             if key == 53 {
                 session.panel = .none
                 return true
             }
-            return false
+            if key != 36 && key != 76 && key != 3 {
+                return false
+            }
         }
 
         // Cmd / Ctrl / Option 组合是系统菜单、输入法、辅助功能在用，别抢。
@@ -932,15 +937,30 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
         // 按键是显式交互：解除单击隐藏带来的「鼠标移动不唤出」。
         session.surfaceKeyInteraction()
 
-        // 焦点在输入框 / 音量滑块上时，空格和方向键归控件
-        // （以前 Space 一律暂停，滑块调不动，按钮也按不了）。
-        if Self.isTextOrSlider(window?.firstResponder) {
-            return false
+        // 焦点在输入框（弹幕搜索等）时按键归控件：回车 / Esc 不切全屏也不关窗。
+        // 面板里的搜索框打开时（弹幕搜索）Esc 只收面板；面板已收但焦点还残留在
+        // 输入框上时，Esc 不吞，落到下面的壳退出键（和 Windows stale-esc 同一口径）。
+        // 焦点在音量滑块上时，空格和方向键归滑块（以前 Space 一律暂停，
+        // 滑块调不动）；但 Esc / 回车 / F 是全屏和退出快捷键，滑块不该吞掉。
+        if Self.isTextInput(window?.firstResponder) {
+            if key != 53 {
+                return false
+            }
+
+            if session.panel != .none {
+                session.panel = .none
+                return true
+            }
         }
 
         // 盘内菜单在显示：方向键 / 回车归 libbluray 的按钮导航。
+        // Esc 不转发：它始终是壳的退出键（全屏中退全屏，否则关窗）。
         if session.discMenuActive, forwardDiscMenuKey(key) {
             return true
+        }
+
+        if window?.firstResponder is NSSlider && (key == 49 || (123...126).contains(key)) {
+            return false
         }
 
         let shift = flags.contains(.shift)
@@ -998,13 +1018,17 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate {
             case 123: action = "left"
             case 124: action = "right"
             case 36, 76: action = "select"
-            case 53: action = "prev"
             default: action = nil
         }
 
         guard let action else { return false }
         session.mpv.discNav(action)
         return true
+    }
+
+    /// 输入框：焦点在这里时按键归输入法 / 控件（弹幕搜索等）。
+    private static func isTextInput(_ responder: NSResponder?) -> Bool {
+        responder is NSTextView || responder is NSTextField
     }
 
     /// 焦点是不是在能自己用空格 / 方向键的控件上。

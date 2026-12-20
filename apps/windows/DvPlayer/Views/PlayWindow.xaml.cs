@@ -1804,7 +1804,9 @@ public partial class PlayWindow : Window
     {
         // E922 = 最大化，E923 = 还原。
         MaximizeGlyph.Text = _maximized || _fullscreen ? "\uE923" : "\uE922";
-        MaximizeButton.ToolTip = _maximized || _fullscreen ? "还原窗口" : "最大化";
+        MaximizeButton.ToolTip = _maximized || _fullscreen
+            ? (_fullscreen && !_maximized ? "退出全屏（回车 / Esc）" : "还原窗口")
+            : "最大化（回车进全屏）";
     }
 
     /// <summary>当前显示器的工作区（去掉任务栏），换算成 DIP。</summary>
@@ -1835,8 +1837,8 @@ public partial class PlayWindow : Window
         // E740 = 进全屏，E73F = 退出全屏。
         FullscreenGlyph.Text = _fullscreen ? "\uE73F" : "\uE740";
         FullscreenButton.ToolTip = _fullscreen
-            ? "退出全屏（F11 / Esc）"
-            : "全屏（F11）";
+            ? "退出全屏（F11 / 回车 / Esc）"
+            : "全屏（F11 / 回车）";
 
         UpdateMaximizeGlyph();
     }
@@ -1932,7 +1934,7 @@ public partial class PlayWindow : Window
 
     /// <summary>
     /// 画面双击（1 秒内两下）：出画后暂停 / 播放；打开 / 切集阶段（黑底 + 顶栏）
-    /// 按 Windows 习惯最大化 / 还原。双击不再切全屏——全屏走全屏按钮 / F11。
+    /// 按 Windows 习惯最大化 / 还原。双击不再切全屏——全屏走全屏按钮 / F11 / 回车。
     /// </summary>
     private void OnSurfaceDoubleClick()
     {
@@ -5301,7 +5303,7 @@ public partial class PlayWindow : Window
         }
 
         choices.Add(MenuEntry.Separator);
-        choices.Add(MenuEntry.Item(_fullscreen ? "退出全屏" : "全屏", _fullscreen, ToggleFullscreen));
+        choices.Add(MenuEntry.Item(_fullscreen ? "退出全屏（回车）" : "全屏（回车）", _fullscreen, ToggleFullscreen));
         choices.Add(MenuEntry.Item(
             _hardwareDecode ? "硬解码：开（HW / GPU）" : "硬解码：关（软解）",
             _hardwareDecode,
@@ -5475,7 +5477,18 @@ public partial class PlayWindow : Window
             {
                 _openMenu = null;
             }
+
+            // 菜单被点外面 / 点菜单项关掉时，焦点跟着 Popup 走了：前台收回浮层，
+            // 否则随后按 Esc / 回车（全屏切换）会落在主窗口上，播放窗收不到。
+            RestorePlaybackFocus();
         };
+
+        // 菜单 Popup 是独立窗口：焦点落在菜单项上时按键不会冒泡到浮层窗口的
+        // PreviewKeyDown，Esc 只关 Popup、到不了 OnKeyDown，全屏就退不掉。
+        // 所以菜单开着时在这里接管 Esc / F11 / 回车：
+        // - Esc：先收菜单，下一次 Esc 才退全屏 / 关窗；
+        // - F11 / 回车：收菜单并切全屏（菜单开着按回车不误触菜单项）。
+        menu.PreviewKeyDown += (_, e) => OnOpenMenuKeyDown(menu, e);
 
         _pendingMenuOpen = Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
         {
@@ -5505,8 +5518,86 @@ public partial class PlayWindow : Window
         }
     }
 
+    /// <summary>
+    /// 壳菜单（Popup）开着时的快捷键。Popup 是独立窗口，焦点在菜单项上时
+    /// 按键到不了浮层窗口的 PreviewKeyDown，这里补上，免得 Esc / 回车全屏失灵。
+    /// Esc：菜单开着时第一下只收菜单（和右侧面板一致）；菜单收了再按才退全屏 / 关窗。
+    /// F11 / 回车：收菜单并切全屏（菜单开着按回车不误触菜单项）。
+    /// </summary>
+    private void OnOpenMenuKeyDown(ContextMenu menu, KeyEventArgs e)
+    {
+        var key = ResolveKey(e);
+        if (key is not (Key.Escape or Key.F11 or Key.Enter))
+        {
+            return;
+        }
+
+        e.Handled = true;
+
+        switch (key)
+        {
+            case Key.Escape:
+                // 菜单开着时第一下只收菜单（和右侧面板一致）；收完焦点回浮层，
+                // 下一次 Esc 才退全屏 / 关窗（走浮层自己的 OnKeyDown）。
+                CloseOpenMenu();
+                RestorePlaybackFocus();
+                break;
+
+            case Key.F11:
+            case Key.Enter:
+                CloseOpenMenu();
+                ToggleFullscreen();
+                RestorePlaybackFocus();
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Esc 的最后一层：全屏中先退全屏（不关窗），本来就不在全屏才关窗。
+    /// 顶部最大化 / 底部全屏按钮进的全屏都标记在 <c>_fullscreen</c> 上，
+    /// 这里无需再问窗口状态。
+    /// </summary>
+    private void ExitFullscreenOrClose()
+    {
+        if (_fullscreen)
+        {
+            ExitFullscreen();
+        }
+        else
+        {
+            Close();
+        }
+    }
+
     /// <summary>当前打开的壳菜单（字幕 / 音轨 / 倍速…），没开就是 null。</summary>
     private ContextMenu? _openMenu;
+
+    /// <summary>
+    /// 菜单 / Popup 关掉后把前台和键盘焦点收回播放浮层（焦点在视频层就拉回浮层）。
+    /// 菜单项点完也会走到这里：Popup 抢走的焦点不还回来，下一次 Esc / 回车会
+    /// 落到主窗口上，播放窗的快捷键就全哑了。
+    /// </summary>
+    private void RestorePlaybackFocus()
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (_closed || !IsVisible)
+            {
+                return;
+            }
+
+            var surfaceActive = _surface is not null && _surface.IsActive;
+            if (!IsActive && !surfaceActive)
+            {
+                Activate();
+            }
+
+            if (IsActive)
+            {
+                ParkChromeFocus();
+            }
+        }));
+    }
 
     /// <summary>排在这一轮输入事件之后才打开的菜单（见 <see cref="ShowMenu"/>）。</summary>
     private DispatcherOperation? _pendingMenuOpen;
@@ -7781,16 +7872,103 @@ public partial class PlayWindow : Window
         Trace.Write("play close fade-out");
     }
 
+    /// <summary>
+    /// Windows 层的真实虚键码（WM_KEYDOWN / WM_SYSKEYDOWN 的 wParam）。
+    /// 中文输入法激活时，WPF 的 <see cref="KeyEventArgs.Key"/> 常被报成
+    /// <see cref="Key.ImeProcessed"/> / <see cref="Key.System"/>（Esc 取消输入法组合时
+    /// 尤其如此），只看 e.Key 会把回车 / Esc / F11 漏掉。用虚键码兜底。
+    /// </summary>
+    private static int VirtualKeyOf(KeyEventArgs e) => e switch
+    {
+        { Key: Key.ImeProcessed } => KeyInterop.VirtualKeyFromKey(e.ImeProcessedKey),
+        { Key: Key.System } => KeyInterop.VirtualKeyFromKey(e.SystemKey),
+        _ => KeyInterop.VirtualKeyFromKey(e.Key),
+    };
+
+    /// <summary>把输入法 / 系统键解码到快捷键关心的那几个 <see cref="Key"/> 上。</summary>
+    private static Key CanonicalKey(KeyEventArgs e) => VirtualKeyOf(e) switch
+    {
+        0x0D => Key.Enter, // VK_RETURN
+        0x1B => Key.Escape, // VK_ESCAPE
+        0x7A => Key.F11, // VK_F11
+        0x09 => Key.Tab, // VK_TAB
+        VK_LEFT => Key.Left,
+        VK_RIGHT => Key.Right,
+        0x26 => Key.Up, // VK_UP
+        0x28 => Key.Down, // VK_DOWN
+        0x20 => Key.Space, // VK_SPACE
+        0x21 => Key.PageUp, // VK_PRIOR
+        0x22 => Key.PageDown, // VK_NEXT
+        0x4D => Key.M, // VK_M
+        0x08 => Key.Back, // VK_BACK
+        _ => e.Key,
+    };
+
+    /// <summary>
+    /// 焦点在输入框 / 下拉框里时，按键归控件：弹幕面板里的搜索框输入「m」不能切静音，
+    /// 回车不能切全屏；只有 Esc 例外（收面板）。和 macOS <c>isTextInput</c> 同一口径。
+    /// </summary>
+    private static bool IsTextInputFocused() => Keyboard.FocusedElement switch
+    {
+        TextBoxBase => true,
+        ComboBox => true,
+        _ => false,
+    };
+
+    /// <summary>
+    /// 解码当前按键：输入法激活时 e.Key 可能只是 ImeProcessed / System，
+    /// 所以以虚键码为准；虚键码不在快捷键表里时才回退 e.Key（输入法组合键等）。
+    /// 用户在等桌面端快捷键时输入法常是激活态，这里漏一个键就会表现为
+    /// 「按回车没反应 / Esc 退出全屏不动」。
+    /// </summary>
+    private static Key ResolveKey(KeyEventArgs e) => CanonicalKey(e);
+
     private void OnKeyDown(object sender, KeyEventArgs e)
     {
+        var key = ResolveKey(e);
+
         // 盘内菜单：方向键 / 回车 / 鼠标都归 libbluray 的按钮导航，
         // 壳的快捷键（空格暂停、左右 seek、回车全屏）在这期间全部让路。
-        if (_discMenuKeyForward && ForwardDiscMenuKey(e))
+        // Esc 例外：不转发给盘内菜单，始终是壳的退出键（有面板 / 菜单先收它们，
+        // 再退全屏，最后关窗），否则盘内菜单期间 Esc 退不了全屏也关不了窗。
+        if (_discMenuKeyForward && ForwardDiscMenuKey(e, key))
         {
             return;
         }
 
-        switch (e.Key)
+        // 焦点在输入框 / 下拉框（弹幕搜索、自定义下拉等）：字符输入归控件，
+        // 只有 Esc 例外——收面板；面板没收掉（焦点残留在已收起的控件上）时
+        // 继续往下走 Esc 的退全屏 / 关窗，别被吞掉。和 macOS isTextInput 同一口径。
+        if (IsTextInputFocused())
+        {
+            if (key != Key.Escape)
+            {
+                return;
+            }
+
+            if (CloseSidePanels())
+            {
+                RestorePlaybackFocus();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        // Ctrl / Alt 组合不是壳的快捷键：Alt+Enter 是系统菜单 / 窗口动作，不是全屏；
+        // 输入法组合键里出来的 Alt+字母也别当成空格 / M。Shift 仍放行（←/→ 大步 seek）。
+        // 输入法激活（ImeProcessed / System）时按键常带 Alt（输入法进程键），
+        // 用户按的 Esc / 回车 / F11 解码后仍是全屏快捷键，放行；只拦 Alt+空格 / Alt+M
+        // 这类字符键。
+        var modifiers = Keyboard.Modifiers;
+        if (modifiers.HasFlag(ModifierKeys.Control) || modifiers.HasFlag(ModifierKeys.Alt))
+        {
+            if (key is not (Key.Escape or Key.Enter or Key.F11))
+            {
+                return;
+            }
+        }
+
+        switch (key)
         {
             case Key.Space:
                 TogglePause();
@@ -7825,26 +8003,33 @@ public partial class PlayWindow : Window
                 break;
 
             case Key.Escape:
-                if (EpisodePanel.Visibility == Visibility.Visible ||
-                    MediaInfoPanel.Visibility == Visibility.Visible ||
-                    SubtitleStylePanel.Visibility == Visibility.Visible ||
-                    DanmakuPanel.Visibility == Visibility.Visible)
+                if (CloseSidePanels())
                 {
-                    EpisodePanel.Visibility = Visibility.Collapsed;
-                    MediaInfoPanel.Visibility = Visibility.Collapsed;
-                    SubtitleStylePanel.Visibility = Visibility.Collapsed;
-                    DanmakuPanel.Visibility = Visibility.Collapsed;
                     break;
                 }
 
-                if (_fullscreen)
+                if (_openMenu is { IsOpen: true } || _pendingMenuOpen is not null)
                 {
-                    ExitFullscreen();
+                    CloseOpenMenu();
+                    RestorePlaybackFocus();
                     break;
                 }
 
-                Close();
+                // 盘内菜单的 Esc 归壳退出（不转发给 discnav，见 ForwardDiscMenuKey）。
+                // 底部全屏按钮 / 右上角最大化（出画后）走同一条路：全屏中按 Esc
+                // 一定先退全屏；只有本来就不在全屏时才关窗。
+                ExitFullscreenOrClose();
                 break;
+
+            case Key.Back:
+                // 盘内菜单里 Backspace 仍当「上一级」转发（ForwardDiscMenuKey）；
+                // 正常播放时不做事（别让误触 Backspace 退出全屏或关窗）。
+                if (_discMenuKeyForward)
+                {
+                    ForwardDiscMenuKey(e, key);
+                }
+
+                return;
 
             case Key.F11:
                 ToggleFullscreen();
@@ -7868,16 +8053,15 @@ public partial class PlayWindow : Window
     /// 把一次按键交给 mpv 的 `discnav`（libbluray 的 HDMV 按钮导航）。
     /// 返回 true 表示这次按键已经被菜单吃掉，壳不要再处理。
     /// </summary>
-    private bool ForwardDiscMenuKey(KeyEventArgs e)
+    private bool ForwardDiscMenuKey(KeyEventArgs e, Key key)
     {
-        var action = e.Key switch
+        var action = key switch
         {
             Key.Up => "up",
             Key.Down => "down",
             Key.Left => "left",
             Key.Right => "right",
             Key.Enter => "select",
-            Key.Escape => "prev",
             Key.Back => "prev",
             _ => null,
         };
@@ -8936,13 +9120,19 @@ public partial class PlayWindow : Window
                cursor.Y >= topLeft.Y && cursor.Y <= topLeft.Y + element.ActualHeight;
     }
 
-    /// <summary>收起右侧四个面板（空闲时跟着控制条一起收）。</summary>
-    private void CloseSidePanels()
+    /// <summary>收起右侧四个面板（空闲时跟着控制条一起收）。返回是否真的收了面板。</summary>
+    private bool CloseSidePanels()
     {
+        var any = EpisodePanel.Visibility == Visibility.Visible ||
+                  MediaInfoPanel.Visibility == Visibility.Visible ||
+                  SubtitleStylePanel.Visibility == Visibility.Visible ||
+                  DanmakuPanel.Visibility == Visibility.Visible;
+
         EpisodePanel.Visibility = Visibility.Collapsed;
         MediaInfoPanel.Visibility = Visibility.Collapsed;
         SubtitleStylePanel.Visibility = Visibility.Collapsed;
         DanmakuPanel.Visibility = Visibility.Collapsed;
+        return any;
     }
 
     private void ShowError(string message)
@@ -8967,8 +9157,12 @@ public partial class PlayWindow : Window
         ErrorPanel.Visibility = Visibility.Visible;
 
         // 错误面板是最后一道操作口：顶栏藏掉了，至少窗口还能关（Esc / 关闭按钮）。
+        // 注意不能 Focus() 窗口本身：WPF 的 Window 是焦点域，会按 FocusManager 把
+        // 逻辑焦点还给上次那个按钮（焦点环 / 键盘 ToolTip 会浮在黑底上）。
+        // 和 HideChrome 同一条路：停在 Root 上，按键仍冒泡到 PreviewKeyDown。
         Cursor = Cursors.Arrow;
-        Focus();
+        ParkChromeFocus();
+        Activate();
     }
 
     /// <summary>
@@ -9617,6 +9811,105 @@ public partial class PlayWindow : Window
         {
             _surface.Activated += OnSurfaceActivated;
         }
+    }
+
+    /// <summary>
+    /// 巡检用：真实键盘事件验证全屏快捷键：
+    /// 回车进全屏 → Esc 退全屏（不关窗）→ 回车进全屏 → 回车退全屏 → F11 进 / 退全屏；
+    /// 面板开着时 Esc 先收面板不退全屏；菜单开着时 Esc 只收菜单；最后全屏中 Esc 退全屏、再 Esc 关窗。
+    /// 结果写 player.log，供回归核对。
+    /// </summary>
+    public async Task RunFullscreenKeyTestAsync()
+    {
+        BringToFrontForShot();
+        await Task.Delay(600);
+        ShowChromeForShot();
+        await Task.Delay(300);
+
+        async Task TapAsync(int vk, string label)
+        {
+            keybd_event((byte)vk, 0, 0, UIntPtr.Zero);
+            keybd_event((byte)vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            await Task.Delay(700);
+            Trace.Write($"fullscreen key {label} fullscreen={_fullscreen} closed={_closed} " +
+                        $"shown={IsShownForShot} focus={Keyboard.FocusedElement?.GetType().Name ?? "null"}");
+        }
+
+        // 1) 回车 -> 全屏
+        await TapAsync(0x0D, "enter-on");
+        // 2) Esc -> 退全屏，窗口还在
+        await TapAsync(0x1B, "esc-exit");
+        // 3) 回车 -> 再进全屏
+        await TapAsync(0x0D, "enter-on-2");
+        // 4) 回车 -> 退出全屏
+        await TapAsync(0x0D, "enter-off");
+        // 5) F11 -> 进全屏
+        await TapAsync(0x7A, "f11-on");
+        // 6) F11 -> 退出全屏
+        await TapAsync(0x7A, "f11-off");
+
+        // 7) 面板开着时 Esc 只收面板，不退全屏；面板开着时回车仍能切全屏 / 退全屏
+        await TapAsync(0x0D, "enter-on-3");
+        ShowEpisodesForShot();
+        await Task.Delay(400);
+        Trace.Write($"fullscreen key panel-open episodes={EpisodePanel.Visibility} fullscreen={_fullscreen}");
+        await TapAsync(0x0D, "panel-enter-off");
+        Trace.Write($"fullscreen key panel-enter-off-check fullscreen={_fullscreen} " +
+                    $"episodes={EpisodePanel.Visibility}");
+        await TapAsync(0x0D, "panel-enter-on");
+        Trace.Write($"fullscreen key panel-enter-on-check fullscreen={_fullscreen} " +
+                    $"episodes={EpisodePanel.Visibility}");
+        await TapAsync(0x1B, "esc-panel");
+        Trace.Write($"fullscreen key panel-closed episodes={EpisodePanel.Visibility} fullscreen={_fullscreen}");
+
+        // 7b) 弹幕搜索框聚焦时：回车 / Esc 不切全屏，Esc 只收面板
+        OpenDanmakuPanelForShot();
+        await Task.Delay(400);
+        DanmakuSearchTitleBox.Focus();
+        await Task.Delay(200);
+        Trace.Write($"fullscreen key text-focus focused={Keyboard.FocusedElement is TextBoxBase} " +
+                    $"fullscreen={_fullscreen} panel={DanmakuPanel.Visibility}");
+        await TapAsync(0x0D, "text-enter");
+        await TapAsync(0x1B, "text-esc");
+        Trace.Write($"fullscreen key text-after fullscreen={_fullscreen} closed={_closed} " +
+                    $"panel={DanmakuPanel.Visibility} focused={Keyboard.FocusedElement?.GetType().Name ?? "null"}");
+
+        // 7c) 面板已收但焦点还残留在搜索框上：Esc 不能被输入框吞掉，要继续退全屏。
+        // 先把弹幕面板重新打开再手动收起，模拟「面板关了但焦点还留在框里」。
+        OpenDanmakuPanelForShot();
+        await Task.Delay(300);
+        DanmakuSearchTitleBox.Focus();
+        await Task.Delay(200);
+        DanmakuPanel.Visibility = Visibility.Collapsed;
+        Trace.Write($"fullscreen key stale-focus focused={Keyboard.FocusedElement is TextBoxBase} " +
+                    $"fullscreen={_fullscreen} panel={DanmakuPanel.Visibility}");
+        await TapAsync(0x1B, "stale-esc");
+        Trace.Write($"fullscreen key stale-after fullscreen={_fullscreen} closed={_closed}");
+
+        // 回全屏，供后面菜单 / 最后两下 Esc 用
+        await TapAsync(0x0D, "reenter-on");
+        Trace.Write($"fullscreen key reenter-on-check fullscreen={_fullscreen} closed={_closed}");
+
+        CloseSidePanels();
+        ParkChromeFocus();
+        await Task.Delay(200);
+
+        // 8) 菜单开着时 Esc 只收菜单，不退全屏
+        if (OpenMoreMenuForShot() is { } menu)
+        {
+            await Task.Delay(600);
+            Trace.Write($"fullscreen key menu-open isOpen={menu.IsOpen} fullscreen={_fullscreen}");
+            keybd_event(0x1B, 0, 0, UIntPtr.Zero);
+            keybd_event(0x1B, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+            await Task.Delay(700);
+            Trace.Write($"fullscreen key menu-esc isOpen={menu.IsOpen} fullscreen={_fullscreen} " +
+                        $"openMenu={(_openMenu is not null)} shown={IsShownForShot}");
+        }
+
+        // 9) 全屏中 Esc -> 退全屏（不关窗）；再 Esc -> 关窗
+        Trace.Write($"fullscreen key before-esc-exit fullscreen={_fullscreen} closed={_closed}");
+        await TapAsync(0x1B, "after-esc-exit");
+        await TapAsync(0x1B, "after-esc-close");
     }
 
     /// <summary>

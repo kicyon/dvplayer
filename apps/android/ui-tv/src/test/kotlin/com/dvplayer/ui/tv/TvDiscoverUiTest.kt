@@ -8,7 +8,9 @@ import androidx.compose.ui.test.performClick
 import com.dvplayer.core.MediaItem
 import com.dvplayer.core.SearchResult
 import com.dvplayer.data.DiscoverPrefs
+import com.dvplayer.data.discover.DiscoverApi
 import com.dvplayer.data.discover.DiscoverStore
+import com.dvplayer.data.discover.FeedResult
 import com.dvplayer.design.DvTheme
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
@@ -31,8 +33,8 @@ import org.robolectric.annotation.GraphicsMode
  *   结果如何都是空 → 确定性断言空态与 TMDB 引导；
  * - 资料页用 TMDB 条目：未填 Key 时 detail 在 API 层短路报错、零网络 →
  *   确定性断言「资料没取全」错误行；
- * - 刷新态断言点击后加载态立即可见（loading 在抓取挂起前同步置位），尾部
- *   等直连请求跑完，超时放宽。
+ * - 刷新态用 [DiscoverStore] 的抓取入口注入闸门假数据源：点击后加载态同步上屏，
+ *   放行闸门后加载退场，零真实外网。
  *
  * 匹配走 [FakeDvRepo] 的 search 口：matchAll / matchNow 都在 IO 线程跑，
  * 落点时机用 [awaitUi] 收敛，不靠帧数赌。
@@ -49,6 +51,7 @@ class TvDiscoverUiTest : TvScreenTestBase() {
     private lateinit var prefs: DiscoverPrefs
     private lateinit var repo: FakeDvRepo
     private lateinit var store: DiscoverStore
+    private var feedLoader: (suspend (DiscoverPrefs) -> FeedResult)? = null
     private var openedId: String? = null
 
     @Before
@@ -68,7 +71,7 @@ class TvDiscoverUiTest : TvScreenTestBase() {
 
     private fun render() {
         // store 在构造时读当天缓存——必须在 seedDiscoverCache 之后建。
-        store = DiscoverStore(context, repo)
+        store = DiscoverStore(context, repo, feedLoader ?: DiscoverApi::loadFeed)
         compose.setContent {
             CompositionLocalProvider(LocalDvRepo provides repo) {
                 DvTheme(darkTheme = true) {
@@ -207,6 +210,9 @@ class TvDiscoverUiTest : TvScreenTestBase() {
 
     @Test
     fun `refresh button shows the loading state and restores after the fetch`() {
+        // 假数据源挂在闸门上：不碰真实外网，加载态可确定性控制。
+        val gate = CompletableDeferred<FeedResult>()
+        feedLoader = { gate.await() }
         seedDiscoverCache(context, movieCacheJson())
         render()
         compose.onNodeWithText("刷新").performClick()
@@ -214,8 +220,9 @@ class TvDiscoverUiTest : TvScreenTestBase() {
         // loading 在抓取挂起前同步置位：点击后加载态立即可见。
         compose.onNodeWithText("刷新中…").assertExists()
         compose.onNodeWithText("刷新").assertDoesNotExist()
-        // 等直连请求跑完（代理属性拦不住）：加载退场、按钮还原。
-        awaitUi(15_000) {
+        // 放行闸门：加载退场、按钮还原。
+        gate.complete(FeedResult(emptyMap(), null))
+        awaitUi {
             compose.onAllNodes(hasText("刷新中…")).fetchSemanticsNodes().isEmpty()
         }
         compose.onNodeWithText("刷新").assertExists()

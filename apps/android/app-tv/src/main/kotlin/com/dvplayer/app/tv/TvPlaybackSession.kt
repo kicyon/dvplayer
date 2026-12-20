@@ -106,6 +106,36 @@ class TvPlaybackSession(
         commandQueue.offer(Runnable { block() })
     }
 
+    // ---- 重开（切解码方式 / 重试）时要恢复的播放偏好（都在命令线程写、命令线程读） ----
+    /** 当前倍速；0f = 没设置过（走内核默认）。重开 load 后补回去。 */
+    @Volatile private var speedPreference = 0f
+    /** 当前画面比例（空串 = 适应）；重开 load 后补回去。 */
+    @Volatile private var aspectPreference = ""
+    /** 当前字幕轨（"no" = 关）；null = 没选过。重开 load 后补回去。 */
+    @Volatile private var subtitlePreference: String? = null
+    /** 当前音频轨；null = 没选过。重开 load 后补回去。 */
+    @Volatile private var audioPreference: String? = null
+    /**
+     * 重开后等待轨道表就绪再补一次字幕 / 音轨选择：load 之后立刻 selectTrack 时
+     * mpv 还没解析完轨道，会落空；onEvent(Tracks) 到达时补一次。
+     */
+    @Volatile private var restoreTracksPending = false
+
+    /** load 之后把倍速 / 比例 / 字幕 / 音轨补回去（新开的 mpv 实例和 Media3 都会丢这些）。 */
+    private fun applyPlaybackPreferences() {
+        if (engine !is MpvPlayer) return
+        if (speedPreference > 0f) engine.setSpeed(speedPreference)
+        if (aspectPreference.isNotEmpty()) {
+            when (aspectPreference) {
+                "fill" -> engine.setAspect(keepAspect = false, panscan = 1f, aspectOverride = "")
+                else -> engine.setAspect(keepAspect = true, panscan = 0f, aspectOverride = aspectPreference)
+            }
+        }
+        subtitlePreference?.let { engine.selectTrack(TrackKind.SUB, it) }
+        audioPreference?.let { engine.selectTrack(TrackKind.AUDIO, it) }
+        if (subtitlePreference != null || audioPreference != null) restoreTracksPending = true
+    }
+
     /** 进度上报节流用的单调时钟。 */
     @Volatile private var lastReportAtMs = 0L
     @Volatile private var lastReportedMs = -1L
@@ -330,6 +360,7 @@ class TvPlaybackSession(
         postCommand {
             engine.load(source.url)
             engine.play()
+            applyPlaybackPreferences()
         }
     }
 
@@ -350,19 +381,82 @@ class TvPlaybackSession(
         // 独立游标会跟面板选中脱节，直接读 state 才不跳错轨。
         val current = audios.indexOfFirst { it.selected }
         val next = audios[(if (current < 0) 0 else current + 1) % audios.size]
-        postCommand { engine.selectTrack(TrackKind.AUDIO, next.id) }
+        postCommand {
+            audioPreference = next.id
+            engine.selectTrack(TrackKind.AUDIO, next.id)
+        }
         return true
     }
 
-    fun selectTrack(kind: TrackKind, id: String) =
-        postCommand { engine.selectTrack(kind, id) }
+    fun selectTrack(kind: TrackKind, id: String) = postCommand {
+        when (kind) {
+            TrackKind.AUDIO -> audioPreference = id
+            TrackKind.SUB -> subtitlePreference = id
+            else -> Unit
+        }
+        engine.selectTrack(kind, id)
+    }
+
+    /** 倍速（1f / 1.25f / 1.5f / 2f / 0.5f）；走命令队列，不阻塞主线程。 */
+    fun setSpeed(speed: Float) = postCommand {
+        speedPreference = speed
+        engine.setSpeed(speed)
+    }
+
+    /**
+     * 画面比例（空串 = 适应；"16:9" / "4:3" / "fill" = 拉伸填满）。
+     * 走 [PlayerEngine.setAspect]：keepAspect 由比例模式决定。
+     */
+    fun setAspectMode(mode: String) = postCommand {
+        aspectPreference = mode
+        when (mode) {
+            "" -> engine.setAspect(keepAspect = true, panscan = 0f, aspectOverride = "")
+            "fill" -> engine.setAspect(keepAspect = false, panscan = 1f, aspectOverride = "")
+            else -> engine.setAspect(keepAspect = true, panscan = 0f, aspectOverride = mode)
+        }
+    }
+
+    /**
+     * 设置面板切解码方式：软解用 mpv 的 forceSoftDecode（起播前切 hwdec=no），
+     * 硬件解码则重新 load 让内核按默认硬解起播。Media3 不支持热切：返回 false
+     * （调用方据此不改界面状态）。
+     */
+    fun setSoftwareDecode(software: Boolean): Boolean {
+        if (engine !is MpvPlayer) return false
+        postCommand {
+            val mpv = engine as? MpvPlayer ?: return@postCommand
+            val resumeMs = lastPositionMs
+            mpv.forceSoftDecode = software
+            // 重开时沿用 retry 的续播口径：把上次位置记成 pendingSeekMs，等首帧事件后由
+            // onEvent 的 pendingSeek 路径定位（直接在这里 seekTo 会被 load 的异步起播冲掉）。
+            pendingSeekMs = resumeMs
+            // 复位进度上报节流：重开从 0 起播，避免被上一次的节流窗口吞掉新位置。
+            lastReportedMs = -1L
+            // 清掉错误层：错误状态里切解码要能重新起播；回到起播加载态（与 retry 同口径）。
+            _error.value = null
+            _state.value = _state.value.copy(
+                paused = false,
+                ended = false,
+                buffering = true,
+                started = false,
+            )
+            // 重开前内核里的倍速 / 比例 / 轨道偏好要补回去，否则视觉上全丢。
+            engine.load(source.url)
+            engine.play()
+            applyPlaybackPreferences()
+        }
+        return true
+    }
 
     /** 字幕开 / 关：有选中的就关（`no`），没选中的就开第一条。 */
     fun toggleSubtitle(): Boolean {
         val subs = _state.value.subtitles
         if (subs.isEmpty()) return false
         val target = if (subs.any { it.selected }) "no" else subs.first().id
-        postCommand { engine.selectTrack(TrackKind.SUB, target) }
+        postCommand {
+            subtitlePreference = target
+            engine.selectTrack(TrackKind.SUB, target)
+        }
         return true
     }
 
@@ -430,10 +524,14 @@ class TvPlaybackSession(
         when (event) {
             is PlayerEvent.State -> {
                 val s = event.state
-                if (pendingSeekMs > 0 && s.durationMs > 0) {
-                    val target = if (pendingSeekMs >= s.durationMs - 5_000) 0L else pendingSeekMs
-                    engine.seekTo(target)
-                    lastReportedMs = target
+                val resumeTarget = resumeSeekTarget(
+                    pendingMs = pendingSeekMs,
+                    positionMs = s.positionMs,
+                    durationMs = s.durationMs,
+                )
+                if (resumeTarget != null) {
+                    engine.seekTo(resumeTarget)
+                    lastReportedMs = resumeTarget
                     lastReportAtMs = SystemClock.elapsedRealtime()
                     pendingSeekMs = 0
                 }
@@ -459,6 +557,12 @@ class TvPlaybackSession(
             }
 
             is PlayerEvent.Tracks -> {
+                // 重开（切解码 / 重试）后轨道表才就绪：把之前选的字幕 / 音轨补回去。
+                if (restoreTracksPending) {
+                    restoreTracksPending = false
+                    subtitlePreference?.let { engine.selectTrack(TrackKind.SUB, it) }
+                    audioPreference?.let { engine.selectTrack(TrackKind.AUDIO, it) }
+                }
                 // 原盘 remux 的轨只有容器标题、lang 为空：按轨序用服务器表补缺
                 // （和手机端 / 桌面端同一套逻辑）。
                 val serverAudios = mediaInfo?.audios.orEmpty()
@@ -522,4 +626,24 @@ class TvPlaybackSession(
             is PlayerEvent.Log -> Unit
         }
     }
+}
+
+/** 续播 seek 判定：旧实例还在重载过渡期上报旧位置时的安全余量。 */
+private const val RESUME_FRESH_MARGIN_MS = 1_500L
+
+/**
+ * reload（重试 / 解码热切）后续播 seek 的落点判定（null = 还不能 seek）。
+ *
+ * 旧内核实例在 `loadfile` 完成前仍会继续上报旧位置（≈ pending），如果第一帧带时长的
+ * State 就消费 pending 并 seek，seek 会落在旧文件 / 未完成的 loadfile 上被吞掉，新
+ * 实例随后从 0 起播。必须等新实例的位置明显回到续播点之前（从 0 附近起播）再 seek；
+ * 距片尾 5s 内按从头播处理（与原口径一致）。
+ */
+internal fun resumeSeekTarget(pendingMs: Long, positionMs: Long, durationMs: Long): Long? {
+    if (pendingMs <= 0 || durationMs <= 0) return null
+    val target = if (pendingMs >= durationMs - 5_000) 0L else pendingMs
+    if (target > RESUME_FRESH_MARGIN_MS && positionMs >= target - RESUME_FRESH_MARGIN_MS) {
+        return null
+    }
+    return target
 }

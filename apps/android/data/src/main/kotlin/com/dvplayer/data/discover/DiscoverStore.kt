@@ -25,6 +25,8 @@ import java.util.Locale
 class DiscoverStore(
     context: Context,
     private val repo: DvRepository,
+    /** 榜单抓取入口：默认走 [DiscoverApi.loadFeed]；测试注入假数据源避免真实外网。 */
+    private val loadFeed: suspend (DiscoverPrefs) -> FeedResult = DiscoverApi::loadFeed,
 ) {
     private val cacheFile = File(context.applicationContext.filesDir, "discover_daily.json")
     private val json = Json { ignoreUnknownKeys = true }
@@ -58,7 +60,7 @@ class DiscoverStore(
             return
         }
         loading = true
-        val result = DiscoverApi.loadFeed(prefs)
+        val result = loadFeed(prefs)
         val keepSubscribed = feed.subscribedIds
         val keepMatched = feed.matchedIds
         val items = result.sections.map { (section, list) ->

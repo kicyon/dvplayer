@@ -360,6 +360,10 @@ struct DetailPage: View {
         }
         // 续播集可能在后面的分页里：集数变多就再试一次定位。
         .onChange(of: episodes.count) { _ in autoJumpToResumeIfNeeded() }
+        // 手动点了别的集（集卡单击）：区间高亮回到当前集所在段，
+        // 之前点段留下的「手动锁定 / 收起」取消（和 Windows SyncActivePosition 同口径）。
+        .onChange(of: selectedEpisodeId) { _ in syncRangeToSelection() }
+
         // 播放窗关了：服务端已经改了续播点 / 已观看，本地快照是播放前的。
         // 不清就重取，「继续观看」还指着播放前那一集（Windows 的
         // `RefreshAfterPlaybackAsync` 做的是同一件事）。
@@ -369,10 +373,16 @@ struct DetailPage: View {
             dropCache()
             if let played = note.object as? String,
                episodes.contains(where: { $0.id == played }) {
+                if selectedEpisodeId != played { programmaticSelection = played }
                 selectedEpisodeId = played
             }
             NSLog("[Detail] 播放关闭 跟随选中=%@ played=%@",
                   selectedEpisodeId ?? "-", (note.object as? String) ?? "-")
+            // 播放返回：区间回自动态，跟刚播的那集所在段走（同 Windows 刷新口径）。
+            // 这是程序性刷新，用户可接受回自动段；programmaticSelection 只抵消
+            // onChange 那次「跟着选中集清锁定」的副作用，不阻止这里主动复位。
+            collapsedRangeStart = 0
+            selectedRangeStart = 0
             Task { await load() }
         }
         // 自检：`DVPLAYER_DETAIL_PLAY=<秒>` 详情读完后真的点一次「播放」，
@@ -759,6 +769,11 @@ struct DetailPage: View {
                 episodeRangeChips
             }
 
+            // 选中一段后，下方铺出这一段里的集数按钮，方便直接点数字选集。
+            if !rangeNumbers.isEmpty {
+                rangeNumberChips
+            }
+
             HorizontalRow(items: episodes, itemWidth: 314, spacing: 18,
                           jumpID: jumpEpisodeID, jumpToken: jumpToken) { row in
                 EpisodeCard(episode: row, active: row.id == selectedEpisodeId) {
@@ -801,8 +816,16 @@ struct DetailPage: View {
 
     /// 选中一集：高亮移过去，媒体信息 / 时长 / 音轨字幕偏好跟着它重取。
     /// 已选中的不重复取。
-    private func selectEpisode(_ id: String) {
+    private func selectEpisode(_ id: String, syncingRange: Bool = true) {
         guard selectedEpisodeId != id else { return }
+        if syncingRange {
+            // 用户点了集卡：区间回自动段（高亮跟当前集所在段走）。
+            collapsedRangeStart = 0
+            selectedRangeStart = 0
+        } else {
+            // 数字按钮 / 自检脚本等同段内选集：别让 onChange 冲掉区间的手动锁定 / 收起。
+            programmaticSelection = id
+        }
         selectedEpisodeId = id
         infoVersion &+= 1
         let version = infoVersion
@@ -837,7 +860,12 @@ struct DetailPage: View {
            episodes.contains(where: { $0.id == current }) {
             return
         }
-        selectedEpisodeId = (resumeEpisode ?? episodes.first)?.id
+        // 初始选中是程序性写入：别把手动锁定的区间冲掉。
+        if let initial = (resumeEpisode ?? episodes.first)?.id,
+           initial != selectedEpisodeId {
+            programmaticSelection = initial
+            selectedEpisodeId = initial
+        }
     }
 
     /// 等集列表到位并找到指定集号的那一集；等不到（自检用）返回 nil。
@@ -894,12 +922,138 @@ struct DetailPage: View {
                   active: "\(activeRangeStart)") { id in
             guard let from = Int(id) else { return }
             let to = min(from + episodeRangeSize - 1, max(episodeTotal, from))
+            // 收起后再点同一段 = 展开（不跳走、不重置当前集）。
+            if collapsedRangeStart > 0 && collapsedRangeStart == from {
+                collapsedRangeStart = 0
+                selectedRangeStart = from
+                return
+            }
+            // 再点已选中的段：收起数字按钮行；让点击同一段也能切换。
+            // 收起时高亮仍停在这段（按点段 / 自动段的口径算），不要跳到续播那一段。
+            if collapsedRangeStart == 0 && selectedRangeStart == from {
+                collapsedRangeStart = from
+                return
+            }
             jump(toRange: from, to: to)
+        }
+    }
+
+    /// 上方当前铺出来的那一段（起点）；0 = 没选段 / 收起中。
+    private var activeRangeFrom: Int {
+        if collapsedRangeStart > 0 { return 0 }
+        if selectedRangeStart > 0 { return rangeStart(selectedRangeStart) }
+        return rangeStart(activeEpisodeNumber)
+    }
+
+    /// 数字按钮行：和 Windows 同口径，本段内真实存在的集号升序去重。
+    /// 默认跟高亮段走（续播 / 当前集落在哪段就铺哪段）；点段后跟点的那段；再点同一段收起。
+    private var rangeNumbers: [Int] {
+        let from = activeRangeFrom
+        guard from > 0 else { return [] }
+        let to = from + episodeRangeSize - 1
+        let numbers = Set(episodes.map(\.number).filter { $0 >= from && $0 <= to })
+        // 首屏只拿了一页时本段还没拉到：不凭空造号（服务器可能缺集 / total 不准），
+        // 只铺真正加载到的集号（和 Windows 同口径）；补页到了会自动铺出来。
+        return numbers.sorted()
+    }
+
+    /// 程序性改 selectedEpisodeId（播放关窗刷新）时，跳过一次
+    /// 「跟着选中集回自动段」：不是用户在区间行里的操作，不能冲掉手动锁定或收起。
+    /// 记下这次程序性改成的 id：只有 onChange 真收到同一个 id 才拿来抵消，
+    /// 用户的单击先到就按用户操作处理（不会误吞下一次点击）。
+    @State private var programmaticSelection: String?
+
+    /// 选中集变化（点集卡）：区间高亮回到当前集所在段，
+    /// 之前点段留下的「手动锁定 / 收起」取消（和 Windows SyncActivePosition 同口径）。
+    /// 初始选中 / 播放返回 / 数字按钮这些程序性写入已用 programmaticSelection 抵消。
+    private func syncRangeToSelection() {
+        if let pending = programmaticSelection, pending == selectedEpisodeId {
+            programmaticSelection = nil
+            return
+        }
+        programmaticSelection = nil
+        collapsedRangeStart = 0
+        selectedRangeStart = 0
+    }
+
+    /// 当前高亮的集号：滚动 / 单击选中的集；还没选时跟续播集。
+    private var activeEpisodeNumber: Int {
+        if let id = selectedEpisodeId, let row = episodes.first(where: { $0.id == id }) {
+            return row.number
+        }
+        return resumeEpisode?.number ?? 1
+    }
+
+    private func isRangeNumberActive(_ number: Int) -> Bool {
+        number == activeEpisodeNumber
+    }
+
+    private var rangeNumberChips: some View {
+        FlowLayout(spacing: 8) {
+            ForEach(rangeNumbers, id: \.self) { number in
+                Button {
+                    jumpToEpisodeNumber(number)
+                } label: {
+                    Text("\(number)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(rangeNumberForeground(number))
+                        .frame(minWidth: 46)
+                        .padding(.vertical, 8)
+                        .background(rangeNumberBackground(number),
+                                    in: RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    if hovering {
+                        hoveredRangeNumber = number
+                    } else if hoveredRangeNumber == number {
+                        hoveredRangeNumber = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func rangeNumberForeground(_ number: Int) -> Color {
+        if number == activeEpisodeNumber { return Theme.accentInk }
+        return hoveredRangeNumber == number ? Theme.text : Theme.muted
+    }
+
+    private func rangeNumberBackground(_ number: Int) -> Color {
+        if number == activeEpisodeNumber { return Theme.accentSoft }
+        return hoveredRangeNumber == number ? Theme.surfaceHover : Theme.surface
+    }
+
+    /// 点数字按钮：选中这一集并把它滚出来，区间保持当前段不变。
+    private func jumpToEpisodeNumber(_ number: Int) {
+        lastRequestedEpisodeNumber = number
+        let from = rangeStart(number)
+        let to = min(from + episodeRangeSize - 1, max(episodeTotal, number))
+        // 把数字按钮和集卡选中也一起切到这一集（高亮 / 播放按钮 / 媒体信息跟着走）；
+        // 当前集仍在同一段里，区间高亮不变。
+        if let row = episodes.first(where: { $0.number == number }) {
+            // 当前集在同一段里：保留区间状态（含收起），滚动完不重新展开数字行。
+            selectEpisode(row.id, syncingRange: false)
+        }
+        Task {
+            if !episodes.contains(where: { $0.number == number }) {
+                await ensureEpisodes(through: to)
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            // 快速连点时只有最后一次点击能滚：旧任务晚到不抢 jumpToken。
+            guard number == lastRequestedEpisodeNumber else { return }
+            guard let target = episodes.first(where: { $0.number == number })
+                    ?? episodes.first(where: { $0.number >= from && $0.number <= to }) else { return }
+            NSLog("[Detail] range number jump E%d -> E%d", number, target.number)
+            jumpEpisodeID = target.id
+            jumpToken += 1
         }
     }
 
     /// 点某一段：先把这一段拉出来，再让选集行滚到这段的第 1 集。
     private func jump(toRange from: Int, to: Int) {
+        lastRequestedEpisodeNumber = 0
+        collapsedRangeStart = 0
         selectedRangeStart = from
         let need = min(to, episodeTotal)
 
@@ -910,7 +1064,8 @@ struct DetailPage: View {
 
             // 等一帧让新卡片进视图，ScrollViewReader 才找得到目标 id。
             try? await Task.sleep(nanoseconds: 120_000_000)
-            guard let target = episodes.first(where: { $0.number >= from }) else { return }
+            guard let target = episodes.first(where: { $0.number >= from && $0.number <= to })
+                    ?? episodes.first(where: { $0.number >= from }) else { return }
             NSLog("[Detail] range jump %d-%d -> E%d", from, to, target.number)
             jumpEpisodeID = target.id
             jumpToken += 1
@@ -1839,6 +1994,10 @@ struct DetailPage: View {
     private let episodeRangeSize = 30
     @State private var selectedRangeStart = 0
 
+    /// 再点一次已选中的段把数字行收起来了（>0 = 收起的那段起点）：
+    /// 别让滚动 / 重建又自动把它铺回来（和 Windows 的 _rangeCollapsed 同口径）。
+    @State private var collapsedRangeStart = 0
+
     /// 让 HorizontalRow 滚到某一集：换 token 触发，id 是目标卡。
     @State private var jumpEpisodeID: String?
     @State private var jumpToken = 0
@@ -1851,6 +2010,15 @@ struct DetailPage: View {
 
     /// 截图巡检：DVPLAYER_RANGE=31 就自动点一次这一段。
     @State private var rangeShotDone = false
+
+    /// 截图巡检：DVPLAYER_RANGE_NUMBER=203 先点段再点数字按钮。
+    @State private var rangeNumberShotDone = false
+
+    /// 最近一次点数字按钮的集号（0 = 非数字按钮跳转）：120ms 延迟后的旧任务靠它让位。
+    @State private var lastRequestedEpisodeNumber = 0
+
+    /// 鼠标悬停的数字按钮（nil = 没悬停）：和 Windows 的 IsMouseOver 对齐。
+    @State private var hoveredRangeNumber: Int?
 
     /// 进来后已经自动滚到续播集：只做一次，别把用户手动滚的位置拽回去。
     @State private var didAutoJumpResume = false
@@ -1910,10 +2078,12 @@ struct DetailPage: View {
             traktProgress = nil
             crossEpisodeProgress = nil
             selectedRangeStart = 0
+            collapsedRangeStart = 0
             jumpEpisodeID = nil
             jumpToken += 1
             didAutoJumpResume = false
             rangeShotDone = false
+            rangeNumberShotDone = false
             playerPlaylistPending = false
         }
 
@@ -1954,6 +2124,7 @@ struct DetailPage: View {
                 Task { await loadCrossSourceEpisodeProgress(version: version) }
                 autoJumpToResumeIfNeeded()
                 autoRangeShotIfNeeded()
+                autoRangeNumberShotIfNeeded()
                 return
             }
         }
@@ -2044,6 +2215,7 @@ struct DetailPage: View {
         saveCache()
         autoJumpToResumeIfNeeded()
         autoRangeShotIfNeeded()
+        autoRangeNumberShotIfNeeded()
     }
 
     /// 「继续观看」的记录只带季 id（飞牛只给 parent_guid），进到的是季详情：
@@ -2188,6 +2360,7 @@ struct DetailPage: View {
         let version = loadVersion
         seasonId = season
         selectedRangeStart = 0
+        collapsedRangeStart = 0
         didAutoJumpResume = false
         // 上一季还没跑完的补页请求作废（旧 fill 自己会因为 seasonId 变了退出）。
         fillPending = nil
@@ -2223,6 +2396,23 @@ struct DetailPage: View {
             try? await Task.sleep(nanoseconds: 900_000_000)
             let to = min(from + episodeRangeSize - 1, max(episodeTotal, from))
             jump(toRange: from, to: to)
+        }
+    }
+
+    /// 截图巡检：`DVPLAYER_RANGE_NUMBER=203` 先选中 201-210 段，再点数字按钮 203，
+    /// 验证数字行铺出、点数字滚到并选中该集。
+    private func autoRangeNumberShotIfNeeded() {
+        guard let raw = ProcessInfo.processInfo.environment["DVPLAYER_RANGE_NUMBER"],
+              let number = Int(raw), number > 0, !rangeNumberShotDone else { return }
+
+        rangeNumberShotDone = true
+        Task {
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            let from = rangeStart(number)
+            let to = min(from + episodeRangeSize - 1, max(episodeTotal, from))
+            jump(toRange: from, to: to)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            jumpToEpisodeNumber(number)
         }
     }
 

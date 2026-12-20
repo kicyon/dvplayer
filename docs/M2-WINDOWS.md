@@ -235,7 +235,8 @@ HTTP 状态码；登录请求被反代重定向（http → https）时还会追�
 - **最大化 = 真正全屏**：出画后点右上角最大化进的是全屏，不是
   「铺满工作区」：窗口改成整块显示器（含任务栏区域），浮层和视频层一起置顶，并用
   `ITaskbarList2.MarkFullscreenWindow` 通知系统；全屏里右上角的最小化 / 最大化 /
-  关闭收掉，退出用 Esc / F11 / 底部全屏按钮。窗口在前台时任务栏让位
+  关闭收掉，退出用回车 / F11 / Esc / 底部全屏按钮（菜单开着时 Esc 先收菜单，
+  再退全屏，最后关窗）。窗口在前台时任务栏让位
   （`WindowFromPoint` 打在任务栏位置命中的是播放窗），退回窗口态后任务栏和右上角
   按钮都回来。打开阶段（黑底）最大化仍只铺满工作区；从那里再进全屏时，退出全屏
   会还原到最大化之前那次的大小（而不是停在铺满工作区、标记却写着「最大化」）。
@@ -245,6 +246,15 @@ HTTP 状态码；登录请求被反代重定向（http → https）时还会追�
   `fullscreen cover covered=True`、`exit fullscreen ... bounds=<窗口宽高>`、
   `windowed cover covered=False`；同目录的 `play-fullscreen.png` 没有窗口按钮，
   `play-windowed.png` 有。
+  键盘回归：`--play-file <样片> --play-fullscreen-keys <目录>`（真实 `keybd_event`），
+  日志应有 `fullscreen key enter-on fullscreen=True`、`esc-exit fullscreen=False closed=False`、
+  `enter-off`、`f11-on` / `f11-off`、`panel-enter-check`（面板开着时回车仍能切全屏）、
+  `panel-closed ... fullscreen=True`、`text-enter` / `text-esc`（输入框聚焦时不动全屏、
+  Esc 只收面板）、`stale-after fullscreen=False`（面板已收但焦点残留搜索框时 Esc 仍退全屏）、
+  `menu-esc ... isOpen=False fullscreen=True`、最后 `after-esc-exit fullscreen=False` 与
+  `after-esc-close ... closed=True`。输入法激活时 WPF 会把按键报成 `ImeProcessed` / `System`，
+  `OnKeyDown` 用虚键码（`VirtualKeyOf`）解码，不能只看 `e.Key`；菜单 Popup 是独立窗口，
+  开着时也在 `OnOpenMenuKeyDown` 里接管 Esc / F11 / 回车。
 - **控制条 / 面板 / 菜单一起收**：5 秒没操作就淡出，鼠标停在控制条、顶栏、右侧
   截图 / 选集、右侧任一开着的面板、或者壳的菜单（含二级子菜单）上都算「还在操作」，
   计时器重置，不收起。真空闲时把开着的菜单和右侧四个面板一起收掉，再淡出控制条

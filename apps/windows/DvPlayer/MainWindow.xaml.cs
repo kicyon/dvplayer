@@ -736,6 +736,18 @@ public partial class MainWindow : FluentWindow
                 await filePlayer.RunChapterProbeAsync(chapterDir);
                 await Task.Delay(300);
             }
+            else if (ArgumentAfter("--play-fullscreen-keys") is { Length: > 0 })
+            {
+                // 回车 / Esc / F11 全屏快捷键回归：真实键盘事件，结果写 player.log。
+                await Task.Delay(9000);
+                filePlayer.BringToFrontForShot();
+                await Task.Delay(600);
+                await filePlayer.RunFullscreenKeyTestAsync();
+                await Task.Delay(500);
+                filePlayer.Close();
+                Close();
+                return;
+            }
             else if (ArgumentAfter("--play-check") is { Length: > 0 } fileCheckDir)
             {
                 await RunPlayCheckAsync(null, fileCheckDir, filePlayer);

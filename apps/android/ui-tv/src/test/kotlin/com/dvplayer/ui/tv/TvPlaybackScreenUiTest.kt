@@ -1,9 +1,13 @@
 package com.dvplayer.ui.tv
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.dvplayer.design.DvTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,10 +20,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * 播放屏（[TvPlaybackScreen]，仅 Compose 层）的交互覆盖：控制条胶囊的
- * 回调契约（seek / 暂停 / 选集 / 音轨 / 字幕 / 信息开合）、轨道与字幕面板、
- * 选集抽屉（季胶囊 / 剧集卡 / 已看完角标）、信息层（随控制层淡出）、
- * 黑屏解释层、起播加载层、错误层、控制层 4.5s 淡出与按键重现、seek 提示自清。
+ * 播放屏（[TvPlaybackScreen]，仅 Compose 层）的交互覆盖：控制层初始隐藏、↓ / MENU
+ * 唤出控制条后的胶囊回调（seek / 暂停 / 选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息）、
+ * 标签行 + 各内容面板（原画 / 字幕 / 音轨 / 倍速 / 设置）、选集抽屉（季胶囊 / 剧集卡 /
+ * 已看完角标）、信息层（随控制层淡出）、黑屏解释层、起播加载层、错误层、4.5s 淡出、
+ * seek 提示自清。
  *
  * 视频槽传空内容（SurfaceView 在 app-tv 的设备回归域），TvPlaybackUi /
  * 状态全部显式注入；[FakeDvRepo] 只供 SourceBadge 读 configs。键位路由
@@ -37,6 +42,12 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     private val seasonCalls = mutableListOf<Int>()
     private val playedEpisodeCalls = mutableListOf<String>()
     private val trackCalls = mutableListOf<Pair<TvTrackPanelKind, String?>>()
+    private val speedCalls = mutableListOf<Float>()
+    private val aspectCalls = mutableListOf<String>()
+    private val hdrCalls = mutableListOf<Boolean>()
+    private val audioPassCalls = mutableListOf<Boolean>()
+    private val autoNextCalls = mutableListOf<Boolean>()
+    private val decodeCalls = mutableListOf<Boolean>()
 
     @Before
     fun setUp() {
@@ -48,29 +59,42 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         seasonCalls.clear()
         playedEpisodeCalls.clear()
         trackCalls.clear()
+        speedCalls.clear()
+        aspectCalls.clear()
+        hdrCalls.clear()
+        audioPassCalls.clear()
+        autoNextCalls.clear()
+        decodeCalls.clear()
     }
 
+    /** 新键位：控制层初始隐藏，测控制条 / 面板时把控制条唤出来（controlsVisible = true）。 */
+    private fun visibleUi() = TvPlaybackUi().apply { controlsVisible = true }
+
     private fun render(
-        ui: TvPlaybackUi = TvPlaybackUi(),
+        ui: TvPlaybackUi? = null,
         title: String = "某片",
         sourceId: String = "",
         state: TvPlaybackState = TvPlaybackState(
             positionMs = 90_000,
             durationMs = 2_700_000,
+            started = true,
         ),
         error: String? = null,
         seasons: List<TvSeason> = emptyList(),
         activeSeason: Int = 0,
         episodes: List<TvEpisode> = emptyList(),
         spec: TvSpec? = null,
+        settings: TvPlaybackSettings = TvPlaybackSettings.Default,
+        settingsState: State<TvPlaybackSettings>? = null,
     ) {
+        val uiState = ui ?: visibleUi()
         val repo = FakeDvRepo(context)
         if (sourceId.isNotBlank()) repo.seedSource(sourceId, "源一")
         compose.setContent {
             CompositionLocalProvider(LocalDvRepo provides repo) {
                 DvTheme(darkTheme = true) {
                     TvPlaybackScreen(
-                        ui = ui,
+                        ui = uiState,
                         title = title,
                         sourceId = sourceId,
                         state = state,
@@ -87,6 +111,13 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                         onPlayEpisode = { playedEpisodeCalls += it },
                         spec = spec,
                         onSelectTrack = { kind, id -> trackCalls += kind to id },
+                        onSetSpeed = { speedCalls += it },
+                        onSetAspect = { aspectCalls += it },
+                        settings = settingsState?.value ?: settings,
+                        onToggleHdrPassthrough = { hdrCalls += it },
+                        onToggleAudioPassthrough = { audioPassCalls += it },
+                        onToggleAutoNext = { autoNextCalls += it },
+                        onToggleDecodeMode = { decodeCalls += it },
                     ) { /* 视频槽：设备域，测试传空。 */ }
                 }
             }
@@ -99,6 +130,25 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
             expected,
             compose.onAllNodes(hasText(text)).fetchSemanticsNodes().size,
         )
+    }
+
+    // ------------------------------------------------------------ 初始隐藏
+
+    @Test
+    fun `controls start hidden and only appear after a wake key`() {
+        val ui = TvPlaybackUi()
+        render(ui = ui)
+        // 初始隐藏：标题 / 胶囊 / 时间都不在屏上。
+        compose.onNodeWithText("后退 10s").assertDoesNotExist()
+        compose.onNodeWithText("某片").assertDoesNotExist()
+        compose.onNodeWithText("播放").assertDoesNotExist()
+        // ↓ / MENU 唤出（这里直接翻 controlsVisible，等价于路由结果）。
+        ui.controlsVisible = true
+        settle()
+        advanceFrames()
+        compose.onNodeWithText("某片").assertExists()
+        compose.onNodeWithText("后退 10s").assertExists()
+        compose.onNodeWithText("播放").assertExists()
     }
 
     // ------------------------------------------------------------ 控制条
@@ -114,20 +164,21 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         // paused 缺省 true → 传输钮是「播放」。
         compose.onNodeWithText("播放").assertExists()
         compose.onNodeWithText("前进 10s").assertExists()
-        compose.onNodeWithText("音轨 —").assertExists()
-        compose.onNodeWithText("字幕 关").assertExists()
+        compose.onNodeWithText("原画").assertExists()
+        compose.onNodeWithText("字幕").assertExists()
+        compose.onNodeWithText("音轨").assertExists()
+        compose.onNodeWithText("1.0×").assertExists()
+        compose.onNodeWithText("设置").assertExists()
         compose.onNodeWithText("信息").assertExists()
         // 无选集（episodesAvailable 缺省 false）：选集胶囊不出，别摆死胶囊。
         compose.onNodeWithText("选集").assertDoesNotExist()
-        compose.onNodeWithText("OK 播放/暂停 · ←/→ 快进/快退（长按加速）· ↑↓/MENU 控制条")
+        compose.onNodeWithText("OK 播放/暂停 · ←/→ 快进/快退（长按加速）· ↓/MENU 控制条")
             .assertExists()
-        // 时长已知：不起播加载层。
-        compose.onNodeWithText("正在起播…").assertDoesNotExist()
     }
 
     @Test
     fun `pause chip label follows state and click toggles`() {
-        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000, paused = false))
+        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000, paused = false, started = true))
         compose.onNodeWithText("暂停").assertExists()
         compose.onNodeWithText("暂停").performClick()
         assertEquals(1, pauseCalls)
@@ -141,79 +192,162 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         assertEquals(listOf(-10_000L, 10_000L), seekCalls)
     }
 
+    // ------------------------------------------------------------ 面板：标签行 + 内容
+
     @Test
-    fun `audio chip opens the track panel when tracks exist`() {
-        val ui = TvPlaybackUi()
+    fun `audio chip opens the tab panel with audio tracks`() {
+        val ui = visibleUi()
         render(
             ui = ui,
             state = TvPlaybackState(
                 positionMs = 0,
                 durationMs = 60_000,
+                started = true,
                 audios = listOf(
                     TvTrack("a1", "国语音轨", selected = true),
                     TvTrack("a2", "英语音轨", selected = false),
                 ),
             ),
         )
-        compose.onNodeWithText("音轨 国语音轨").assertExists()
-        compose.onNodeWithText("音轨 国语音轨").performClick()
+        compose.onNodeWithText("音轨").performClick()
         settle()
-        assertEquals(TvTrackPanelKind.AUDIO, ui.trackPanel)
-        // 面板顶掉控制条（让位，别叠在一起）。
-        advanceFrames()
-        compose.onNodeWithText("后退 10s").assertDoesNotExist()
-        // 面板内容：标题 + 两条轨道。
-        compose.onNodeWithText("音轨").assertExists()
+        assertTrue(ui.panelOpen)
+        assertEquals(TvPlaybackTab.AUDIO, ui.activeTab)
+        // 标签行出现 + 面板内容有两条音轨。
         compose.onNodeWithText("英语音轨").assertExists()
-        // 选轨：回调带面板种类与轨道 id。
+        compose.onNodeWithText("原画").assertExists()
+        // 选轨：回调带轨道 id，面板收起回到控制条。
         compose.onNodeWithText("英语音轨").performClick()
         assertEquals(listOf(TvTrackPanelKind.AUDIO to "a2"), trackCalls)
+        settle()
+        assertFalse(ui.panelOpen)
     }
 
     @Test
-    fun `audio chip cycles when there are no tracks`() {
-        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000))
-        compose.onNodeWithText("音轨 —").performClick()
-        assertEquals(1, cycleAudioCalls)
-    }
-
-    @Test
-    fun `subtitle chip opens the panel with an off row`() {
-        val ui = TvPlaybackUi()
+    fun `subtitle panel has an off row and closes after selecting`() {
+        val ui = visibleUi()
         render(
             ui = ui,
             state = TvPlaybackState(
                 positionMs = 0,
                 durationMs = 60_000,
+                started = true,
                 subtitles = listOf(
                     TvTrack("s1", "中文", selected = true),
                     TvTrack("s2", "英文", selected = false),
                 ),
             ),
         )
-        // 有选中字幕 → 胶囊是「字幕 开」。
-        compose.onNodeWithText("字幕 开").assertExists()
-        compose.onNodeWithText("字幕 开").performClick()
+        compose.onNodeWithText("字幕").performClick()
         settle()
-        assertEquals(TvTrackPanelKind.SUBTITLE, ui.trackPanel)
-        advanceFrames()
-        compose.onNodeWithText("字幕").assertExists()
-        // 面板多一行「关」；点它交 null。
+        assertEquals(TvPlaybackTab.SUBTITLE, ui.activeTab)
+        compose.onNodeWithText("英文").assertExists()
+        // 字幕面板多一行「关」；点它交 null。
         compose.onNodeWithText("关").performClick()
         assertEquals(listOf(TvTrackPanelKind.SUBTITLE to null), trackCalls)
     }
 
     @Test
-    fun `subtitle chip toggles directly when there are no tracks`() {
-        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000))
-        compose.onNodeWithText("字幕 关").performClick()
-        assertEquals(1, toggleSubtitleCalls)
+    fun `original tab shows aspect options and quality source`() {
+        val ui = visibleUi()
+        render(
+            ui = ui,
+            state = TvPlaybackState(positionMs = 0, durationMs = 60_000, started = true, videoCodec = "hev1"),
+            spec = TvSpec(kernel = "mpv", resolution = "3840×2160", dynamicRange = "HDR10", note = null),
+        )
+        compose.onNodeWithText("原画").performClick()
+        settle()
+        assertEquals(TvPlaybackTab.ORIGINAL, ui.activeTab)
+        compose.onNodeWithText("画面比例").assertExists()
+        compose.onNodeWithText("适应").assertExists()
+        compose.onNodeWithText("16:9").assertExists()
+        compose.onNodeWithText("当前解码 · 硬解 · hev1").assertExists()
+        compose.onNodeWithText("16:9").performClick()
+        assertEquals(listOf("16:9"), aspectCalls)
     }
 
     @Test
+    fun `speed tab sets speed and restores original`() {
+        val ui = visibleUi()
+        render(ui = ui)
+        compose.onNodeWithText("1.0×").performClick()
+        settle()
+        assertEquals(TvPlaybackTab.SPEED, ui.activeTab)
+        compose.onNodeWithText("1.5×").assertExists()
+        compose.onNodeWithText("2.0×").assertExists()
+        compose.onNodeWithText("0.5×").assertExists()
+        compose.onNodeWithText("1.5×").performClick()
+        assertEquals(listOf(1.5f), speedCalls)
+        assertEquals(1.5f, ui.speed)
+    }
+
+    @Test
+    fun `settings tab toggles passthrough options and decode mode`() {
+        val ui = visibleUi()
+        val state = mutableStateOf(
+            TvPlaybackSettings(
+                hdrPassthrough = true,
+                audioPassthrough = true,
+                autoNext = false,
+                hardwareDecode = true,
+                decodeSwitchable = true,
+            ),
+        )
+        render(ui = ui, settingsState = state)
+        compose.onNodeWithText("设置").performClick()
+        settle()
+        assertEquals(TvPlaybackTab.SETTINGS, ui.activeTab)
+        compose.onNodeWithText("HDR 直出").assertExists()
+        compose.onNodeWithText("音频直通").assertExists()
+        compose.onNodeWithText("自动连播").assertExists()
+        compose.onNodeWithText("解码方式").assertExists()
+        // 每次回调模拟 Activity 写回：settings 状态更新，行刷新、第二次点击得到反向值。
+        compose.onNodeWithText("HDR 直出").performClick()
+        assertEquals(listOf(false), hdrCalls)
+        state.value = state.value.copy(hdrPassthrough = false)
+        settle()
+        compose.onNodeWithText("关闭（一律 SDR）").assertExists()
+        compose.onNodeWithText("HDR 直出").performClick()
+        assertEquals(listOf(false, true), hdrCalls)
+        state.value = state.value.copy(hdrPassthrough = true)
+        settle()
+        compose.onNodeWithText("音频直通").performClick()
+        assertEquals(listOf(false), audioPassCalls)
+        // 自动连播 / 解码方式在面板最下面（滚动容器限高 300dp）：滚到可见再点。
+        compose.onNodeWithText("自动连播").performScrollTo()
+        compose.onNodeWithText("自动连播").performClick()
+        settle()
+        assertEquals(listOf(true), autoNextCalls)
+        // 「解码方式」行在面板最底（滚动容器限高 300dp）：滚到可见后整行点击。
+        // Row 的 onClick 闭包捕获组合时的 settings（hardwareDecode=true）→ 回调 false。
+        compose.onNodeWithText("解码方式").performScrollTo()
+        compose.onNode(hasText("解码方式") and hasClickAction()).performClick()
+        settle()
+        assertEquals(listOf(false), decodeCalls)
+    }
+
+    @Test
+    fun `decode mode row is inert when the kernel cannot switch decode`() {
+        val ui = visibleUi()
+        render(
+            ui = ui,
+            settings = TvPlaybackSettings(
+                hardwareDecode = true,
+                decodeSwitchable = false,
+            ),
+        )
+        compose.onNodeWithText("设置").performClick()
+        settle()
+        compose.onNode(hasText("解码方式") and hasClickAction()).performScrollTo().performClick()
+        settle()
+        assertTrue(decodeCalls.isEmpty())
+    }
+
+    // ------------------------------------------------------------ 选集
+
+    @Test
     fun `episode chip opens the drawer when episodes are available`() {
-        // 选集胶囊：有选集才出，OK 激活开抽屉（两段式 ↓ 已删）。
-        val ui = TvPlaybackUi().apply { episodesAvailable = true }
+        val ui = visibleUi().apply { episodesAvailable = true }
         render(
             ui = ui,
             episodes = listOf(
@@ -224,12 +358,14 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("选集").performClick()
         settle()
         assertTrue(ui.drawerOpen)
+        assertTrue(ui.panelOpen)
+        assertEquals(TvPlaybackTab.EPISODES, ui.activeTab)
     }
 
     @Test
     fun `episode chip stays away on live even with episodes`() {
         // 直播没有选集：即使 episodesAvailable 为真也不出胶囊。
-        val ui = TvPlaybackUi().apply {
+        val ui = visibleUi().apply {
             live = true
             episodesAvailable = true
         }
@@ -244,7 +380,8 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         render(
             state = TvPlaybackState(
                 positionMs = 0,
-                durationMs = 60_000,
+                durationMs = 90_000,
+                started = true,
                 videoCodec = "hev1",
             ),
             spec = TvSpec(
@@ -265,12 +402,13 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `info chip opens the info layer with the session fields`() {
-        val ui = TvPlaybackUi()
+        val ui = visibleUi()
         render(
             ui = ui,
             state = TvPlaybackState(
                 positionMs = 0,
                 durationMs = 60_000,
+                started = true,
                 videoCodec = "hev1",
                 audios = listOf(TvTrack("a1", "国语音轨", selected = true)),
                 subtitles = listOf(
@@ -308,10 +446,10 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `info layer puts degradation under the degradation row`() {
-        val ui = TvPlaybackUi()
+        val ui = visibleUi()
         render(
             ui = ui,
-            state = TvPlaybackState(positionMs = 0, durationMs = 60_000),
+            state = TvPlaybackState(positionMs = 0, durationMs = 60_000, started = true),
             spec = TvSpec(
                 kernel = "mpv",
                 resolution = "3840×2160",
@@ -331,8 +469,8 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `info layer shows dashes when nothing is known`() {
-        val ui = TvPlaybackUi()
-        render(ui = ui, state = TvPlaybackState(positionMs = 0, durationMs = 60_000))
+        val ui = visibleUi()
+        render(ui = ui, state = TvPlaybackState(positionMs = 0, durationMs = 60_000, started = true))
         ui.infoOpen = true
         settle()
         advanceFrames()
@@ -347,13 +485,14 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     @Test
     fun `info panel closes together with the control bar on fade`() {
         // 信息面板并入控制层：控制条淡出时一起收，不再单独悬在屏上。
-        val ui = TvPlaybackUi()
+        val ui = visibleUi()
         render(ui = ui)
         compose.onNodeWithText("信息").performClick()
         settle()
         assertTrue(ui.infoOpen)
         compose.mainClock.advanceTimeBy(4_600)
         advanceFrames()
+        assertFalse(ui.controlsVisible)
         assertFalse(ui.infoOpen)
         compose.onNodeWithText("关 / 0 条").assertDoesNotExist()
     }
@@ -362,7 +501,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `episode drawer replaces the bar and plays an episode`() {
-        val ui = TvPlaybackUi()
+        val ui = visibleUi().apply { activeTab = TvPlaybackTab.EPISODES }
         render(
             ui = ui,
             episodes = listOf(
@@ -370,10 +509,11 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                 TvEpisode(id = "e2", title = "第 2 集", image = null, current = true),
             ),
         )
+        ui.panelOpen = true
         ui.drawerOpen = true
         settle()
         advanceFrames()
-        // 抽屉开着时控制条让位。
+        // 抽屉（选集标签）开着时下面胶囊行让位。
         compose.onNodeWithText("后退 10s").assertDoesNotExist()
         compose.onNodeWithText("第 1 集").assertExists()
         compose.onNodeWithText("第 2 集").assertExists()
@@ -387,13 +527,14 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `multi season drawer shows season chips and selects`() {
-        val ui = TvPlaybackUi()
+        val ui = visibleUi().apply { activeTab = TvPlaybackTab.EPISODES }
         render(
             ui = ui,
             seasons = listOf(TvSeason(id = "1", title = "第一季"), TvSeason(id = "2", title = "第二季")),
             activeSeason = 0,
             episodes = listOf(TvEpisode(id = "e1", title = "第 1 集", image = null, current = true)),
         )
+        ui.panelOpen = true
         ui.drawerOpen = true
         settle()
         advanceFrames()
@@ -406,8 +547,9 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `drawer without episodes hints instead of an empty list`() {
-        val ui = TvPlaybackUi()
+        val ui = visibleUi().apply { activeTab = TvPlaybackTab.EPISODES }
         render(ui = ui)
+        ui.panelOpen = true
         ui.drawerOpen = true
         settle()
         advanceFrames()
@@ -416,7 +558,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `finished episode shows the finished badge and not the progress bar`() {
-        val ui = TvPlaybackUi()
+        val ui = visibleUi().apply { activeTab = TvPlaybackTab.EPISODES }
         render(
             ui = ui,
             episodes = listOf(
@@ -424,6 +566,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                 TvEpisode(id = "e2", title = "第 2 集", image = null, current = true, progress = 0.4f),
             ),
         )
+        ui.panelOpen = true
         ui.drawerOpen = true
         settle()
         advanceFrames()
@@ -443,6 +586,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
             state = TvPlaybackState(
                 positionMs = 0,
                 durationMs = 60_000,
+                started = true,
                 noVideo = true,
                 videoCodec = "dvh1",
             ),
@@ -462,8 +606,9 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `no video hint is hidden while the drawer is open`() {
-        val ui = TvPlaybackUi()
-        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000, noVideo = true))
+        val ui = visibleUi().apply { activeTab = TvPlaybackTab.EPISODES }
+        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000, started = true, noVideo = true), ui = ui)
+        ui.panelOpen = true
         ui.drawerOpen = true
         settle()
         advanceFrames()
@@ -472,7 +617,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `loading layer shows until the duration is known`() {
-        render(state = TvPlaybackState(positionMs = 0, durationMs = 0))
+        render(ui = TvPlaybackUi(), state = TvPlaybackState(positionMs = 0, durationMs = 0))
         compose.onNodeWithText("正在起播…").assertExists()
     }
 
@@ -491,11 +636,11 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("正在起播…").assertDoesNotExist()
     }
 
-    // ------------------------------------------------------------ 淡出 / 重现 / seek 提示
+    // ------------------------------------------------------------ 淡出 / 活跃键 / seek 提示
 
     @Test
-    fun `controls fade out after 4_5s idle and return on a new key`() {
-        val ui = TvPlaybackUi()
+    fun `controls fade out after 4_5s idle and other keys do not wake them`() {
+        val ui = visibleUi()
         render(ui = ui)
         compose.onNodeWithText("后退 10s").assertExists()
         // 4.5s 无操作 + 淡出动画走完。
@@ -503,20 +648,98 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         advanceFrames()
         compose.onNodeWithText("后退 10s").assertDoesNotExist()
         compose.onNodeWithText("某片").assertDoesNotExist()
-        // 有按键（tick 自增）：控制层重现。
+        assertFalse(ui.controlsVisible)
+        // 其它键（tick 自增）不再唤出控制层。
         ui.controlsTick += 1
+        settle()
+        advanceFrames()
+        compose.onNodeWithText("后退 10s").assertDoesNotExist()
+        // 只有 ↓ / MENU 唤出（控制条可见性置真）。
+        ui.controlsVisible = true
         settle()
         advanceFrames()
         compose.onNodeWithText("后退 10s").assertExists()
     }
 
     @Test
+    fun `focus bar request consumes flag and enters bar focus after a frame`() {
+        val ui = TvPlaybackUi()
+        render(ui = ui)
+        settle()
+        // 第一次 ↓：唤出控制层，同时请求把焦点送进播放/暂停胶囊（路由结果）。
+        ui.controlsVisible = true
+        ui.focusBarRequested = true
+        settle()
+        advanceFrames()
+        // Robolectric 触摸模式下 clickable 胶囊不可真实聚焦（requestFocus 静默落空），
+        // 这里断言请求已在等帧后消费并走成功路径；真焦点落点由真盒清单验证。
+        assertFalse("focusBarRequested 应在等帧后被消费", ui.focusBarRequested)
+        assertTrue("请求执行后应标记控制条聚焦", ui.barFocused)
+        compose.onNodeWithText("OK 确认 · ←→ 移焦 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
+    }
+
+    @Test
     fun `controls stay put while the bar holds focus`() {
-        val ui = TvPlaybackUi().apply { barFocused = true }
+        val ui = visibleUi().apply { barFocused = true }
         render(ui = ui)
         compose.mainClock.advanceTimeBy(4_600)
         advanceFrames()
         compose.onNodeWithText("后退 10s").assertExists()
+    }
+
+    @Test
+    fun `panel open stays put past the fade window`() {
+        val ui = visibleUi().apply { openPanel(TvPlaybackTab.SETTINGS) }
+        render(ui = ui)
+        compose.mainClock.advanceTimeBy(4_600)
+        advanceFrames()
+        assertTrue(ui.controlsVisible)
+        assertTrue(ui.panelOpen)
+        compose.onNodeWithText("HDR 直出").assertExists()
+    }
+
+    @Test
+    fun `focus bar transition frame does not start the fade timer`() {
+        val ui = visibleUi().apply { focusBarRequested = true }
+        render(ui = ui)
+        compose.mainClock.advanceTimeBy(4_600)
+        advanceFrames()
+        assertTrue(ui.controlsVisible)
+    }
+
+    @Test
+    fun `tab row hint follows real tag row focus not panel content`() {
+        val ui = visibleUi().apply {
+            openPanel(TvPlaybackTab.ORIGINAL)
+            panelContentFocused = true
+            tagRowFocused = false
+        }
+        render(ui = ui)
+        compose.onNodeWithText("OK 确认 · ←→ 选值 · ↑ 回标签行 · BACK 隐藏控制条").assertExists()
+        // 焦点自然移到标签行（胶囊 onFocusChanged 置真，不是请求标记）：提示行随之切到标签行口径。
+        ui.panelContentFocused = false
+        ui.tagRowFocused = true
+        settle()
+        compose.onNodeWithText("OK 切标签 · ←→ 移焦 · ↓ 进内容 · ↑ 回控制条 · BACK 隐藏控制条").assertExists()
+    }
+
+    @Test
+    fun `selectTab across drawer and panel branches re-requests tab row focus`() {
+        // 选集抽屉 → 普通面板：标签行换分支重建，需重新请求落焦。
+        val cross = TvPlaybackUi().apply { openPanel(TvPlaybackTab.EPISODES) }
+        cross.panelOnTabRowRequest = false
+        val before = cross.panelFocusTick
+        cross.selectTab(TvPlaybackTab.ORIGINAL)
+        assertEquals(before + 1, cross.panelFocusTick)
+        assertTrue(cross.panelOnTabRowRequest)
+
+        // 普通面板内切标签：同一分支，焦点留在标签行不动。
+        val same = TvPlaybackUi().apply { openPanel(TvPlaybackTab.ORIGINAL) }
+        same.panelOnTabRowRequest = false
+        val tick = same.panelFocusTick
+        same.selectTab(TvPlaybackTab.SUBTITLE)
+        assertEquals(tick, same.panelFocusTick)
+        assertFalse(same.panelOnTabRowRequest)
     }
 
     @Test
@@ -533,7 +756,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `live hides seek chips and shows the live marker`() {
-        val ui = TvPlaybackUi().apply { live = true }
+        val ui = visibleUi().apply { live = true }
         render(
             ui = ui,
             title = "CCTV-1 综合",
@@ -546,7 +769,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("前进 10s").assertDoesNotExist()
         // 键位提示换成直播口径（无 ←→ seek；选集胶囊也不出）。
         compose
-            .onNodeWithText("OK 播放/暂停 · ↑↓/MENU 控制条 · 媒体键 播放/停止")
+            .onNodeWithText("OK 播放/暂停 · ↓/MENU 控制条 · 媒体键 播放/停止")
             .assertExists()
         compose.onNodeWithText("选集").assertDoesNotExist()
         // 已起播（started=true）后直播时长恒为 0 也不压起播加载层。
@@ -555,7 +778,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `live shows the startup pill until playback has started`() {
-        val ui = TvPlaybackUi().apply { live = true }
+        val ui = visibleUi().apply { live = true }
         render(
             ui = ui,
             state = TvPlaybackState(positionMs = 0, durationMs = 0, paused = false, started = false),
@@ -566,7 +789,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `live buffering after start shows the small buffering pill`() {
-        val ui = TvPlaybackUi().apply { live = true }
+        val ui = visibleUi().apply { live = true }
         render(
             ui = ui,
             state = TvPlaybackState(
@@ -603,21 +826,21 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
 
     @Test
     fun `live with focused bar shows the bar hint without episodes`() {
-        val ui = TvPlaybackUi().apply {
+        val ui = visibleUi().apply {
             live = true
             barFocused = true
         }
         render(
             ui = ui,
-            state = TvPlaybackState(positionMs = 0, durationMs = 0),
+            state = TvPlaybackState(positionMs = 0, durationMs = 0, started = true),
         )
-        compose.onNodeWithText("OK 激活 · ←→ 移焦 · ↑ 退出控制条").assertExists()
+        compose.onNodeWithText("OK 确认 · ←→ 移焦 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
     }
 
     @Test
     fun `non live keeps the startup overlay at zero duration`() {
         // 对照组：普通条目时长未知时照旧压「正在起播…」。
-        render(state = TvPlaybackState(positionMs = 0, durationMs = 0))
+        render(ui = TvPlaybackUi(), state = TvPlaybackState(positionMs = 0, durationMs = 0))
         compose.onNodeWithText("正在起播…").assertExists()
     }
 }

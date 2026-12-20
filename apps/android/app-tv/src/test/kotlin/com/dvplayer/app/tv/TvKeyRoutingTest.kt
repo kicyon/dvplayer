@@ -2,6 +2,7 @@ package com.dvplayer.app.tv
 
 import android.view.KeyEvent
 import com.dvplayer.ui.tv.TvEpisode
+import com.dvplayer.ui.tv.TvPlaybackTab
 import com.dvplayer.ui.tv.TvPlaybackUi
 import com.dvplayer.ui.tv.TvTrackPanelKind
 import org.junit.Assert.assertEquals
@@ -12,10 +13,10 @@ import org.junit.Test
 
 /**
  * 播放页键路由判定的单测：逐条钉住遥控器键语义——OK 让位 / 重试 / 暂停、
- * ↑↓ / MENU 唤出控制栏（不暂停、不切音轨）、↑ 收起抽屉 / 面板、←→ seek ±10s
- * 与长按阶梯加速、物理媒体键（播放暂停 / 快进快退 / 停止 / 上下集）、
- * 会话缺失时的让位、非 ACTION_DOWN 放行。键语义或判定顺序的任何变化
- * 都先在这里红。
+ * ↓ / MENU 唤出控制条、↑ 不唤出，控制条内再按 ↓ 进控制面板（默认选中第一项）、
+ * 面板内 ↑ 收起回控制条、BACK 由 Activity 处理、←→ seek ±10s 与长按阶梯加速、
+ * 物理媒体键（播放暂停 / 快进快退 / 停止 / 上下集）、会话缺失时的让位、
+ * 非 ACTION_DOWN 放行。键语义或判定顺序的任何变化都先在这里红。
  */
 class TvKeyRoutingTest {
 
@@ -49,7 +50,7 @@ class TvKeyRoutingTest {
 
     @Test
     fun `OK 在面板开着时放行`() {
-        val ui = TvPlaybackUi().apply { trackPanel = TvTrackPanelKind.AUDIO }
+        val ui = TvPlaybackUi().apply { panelOpen = true }
         val controls = FakeControls()
         assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_CENTER, ui, controls))
         assertTrue(controls.calls.isEmpty())
@@ -94,12 +95,13 @@ class TvKeyRoutingTest {
     }
 
     @Test
-    fun `OK 暂停的同时唤出控制条`() {
-        // OK = 暂停 + 显示控制条：显示靠 controlsTick（任何键都加），
-        // 屏幕层据此让控制层重现。
+    fun `OK 暂停不唤出控制条`() {
+        // 新键位：OK 只切暂停，不唤出控制层（只有 ↓ / MENU 唤出）。
         val ui = TvPlaybackUi().apply { controlsVisible = false }
         val controls = FakeControls()
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_CENTER, ui, controls))
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.focusBarRequested)
         assertEquals(1, ui.controlsTick)
     }
 
@@ -107,7 +109,6 @@ class TvKeyRoutingTest {
 
     @Test
     fun `MENU 唤出控制栏且消费`() {
-        // MENU 职责并入控制栏：不再单独开合信息层，行为与 ↑↓ 统一。
         val ui = TvPlaybackUi()
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_MENU, ui, null))
         assertTrue(ui.focusBarRequested)
@@ -117,24 +118,25 @@ class TvKeyRoutingTest {
 
     @Test
     fun `唤出控制条的键同步翻 controlsVisible`() {
-        // 竞态回归：focusBarRequested 的消费（requestFocus）与淡出计时同轮跑，
-        // controlsVisible 若等 LaunchedEffect 异步翻旗，淡出后第一下 ↑ 时胶囊
-        // 还没组合、requestFocus 落空、焦点进不了条。三个唤出键都必须在
-        // routeTvKey 返回前同步置真。
-        val up = TvPlaybackUi()
-        routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, up, null)
-        assertTrue(up.controlsVisible)
+        // 竞态回归：controlsVisible 必须在 routeTvKey 返回前同步置真，
+        // 不能等 LaunchedEffect 异步翻旗；↑ 不再唤出。
         val downUi = TvPlaybackUi()
         routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, downUi, null)
         assertTrue(downUi.controlsVisible)
         val menu = TvPlaybackUi()
         routeTvKey(down, KeyEvent.KEYCODE_MENU, menu, null)
         assertTrue(menu.controlsVisible)
-        // 收抽屉 / 收面板回条的两个分支同样要翻回来（抽屉开着时条被让位隐藏）。
-        val drawer = TvPlaybackUi().apply { drawerOpen = true }
+        // 收抽屉 / 收面板回条的两个分支同样要翻回来（控制条保持可见）。
+        val drawer = TvPlaybackUi().apply {
+            controlsVisible = true
+            drawerOpen = true
+        }
         routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, drawer, null)
         assertTrue(drawer.controlsVisible)
-        val panel = TvPlaybackUi().apply { trackPanel = TvTrackPanelKind.AUDIO }
+        val panel = TvPlaybackUi().apply {
+            controlsVisible = true
+            panelOpen = true
+        }
         routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, panel, null)
         assertTrue(panel.controlsVisible)
     }
@@ -153,7 +155,10 @@ class TvKeyRoutingTest {
     fun `DOWN 在抽屉或面板开着时放行`() {
         val drawerUi = TvPlaybackUi().apply { drawerOpen = true }
         assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, drawerUi, FakeControls()))
-        val panelUi = TvPlaybackUi().apply { trackPanel = TvTrackPanelKind.SUBTITLE }
+        val panelUi = TvPlaybackUi().apply {
+            panelOpen = true
+            panelFocused = true
+        }
         assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, panelUi, FakeControls()))
     }
 
@@ -163,79 +168,201 @@ class TvKeyRoutingTest {
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
         assertTrue(ui.focusBarRequested)
         assertTrue(ui.controlsVisible)
+        assertFalse(ui.panelOpen)
     }
 
     @Test
-    fun `条内再按 DOWN 不再开选集抽屉`() {
-        // 两段式（条内 ↓ 开选集）已删：抽屉只走控制条「选集」胶囊。
-        val ui = TvPlaybackUi().apply {
-            episodesAvailable = true
+    fun `控制条内再按 DOWN 进入控制面板默认第一个标签`() {
+        // 没有选集 → 第一个标签页是「原画」；有选集 → 第一个是「选集」（剧集抽屉）。
+        val plain = TvPlaybackUi().apply {
+            controlsVisible = true
             barFocused = true
         }
-        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
-        assertFalse(ui.drawerOpen)
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, plain, FakeControls()))
+        assertTrue(plain.panelOpen)
+        assertEquals(com.dvplayer.ui.tv.TvPlaybackTab.ORIGINAL, plain.activeTab)
+        assertTrue(plain.panelFocused)
+        assertFalse(plain.barFocused)
+        assertFalse(plain.drawerOpen)
+
+        val episodic = TvPlaybackUi().apply {
+            controlsVisible = true
+            barFocused = true
+            episodesAvailable = true
+        }
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, episodic, FakeControls()))
+        assertTrue(episodic.panelOpen)
+        assertEquals(com.dvplayer.ui.tv.TvPlaybackTab.EPISODES, episodic.activeTab)
+        assertTrue(episodic.drawerOpen)
     }
 
     @Test
-    fun `连按两次 DOWN 也不开选集抽屉`() {
+    fun `连按两次 DOWN 进面板且每次自增焦点请求`() {
         val ui = TvPlaybackUi().apply { episodesAvailable = true }
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
+        assertEquals(0, ui.panelFocusTick)
+        // 模拟屏幕层把焦点落进控制条。
+        ui.focusBarRequested = false
+        ui.barFocused = true
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
-        assertFalse(ui.drawerOpen)
+        assertTrue(ui.panelOpen)
+        assertEquals(1, ui.panelFocusTick)
+        assertTrue(ui.panelFocused)
     }
 
     // ------------------------------------------------------------ ↑ 键
 
     @Test
-    fun `UP 先收抽屉且焦点回控制条`() {
-        // 抽屉从控制条里打开时 barFocused 还挂着 true：必须先判抽屉。
+    fun `UP 在非控制态不唤出控制条也不碰会话`() {
+        val ui = TvPlaybackUi()
+        val controls = FakeControls()
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.focusBarRequested)
+        assertTrue(controls.calls.isEmpty())
+    }
+
+    @Test
+    fun `UP 在抽屉里收起回标签行`() {
         val ui = TvPlaybackUi().apply {
-            drawerOpen = true
-            barFocused = true
+            controlsVisible = true
+            openPanel(TvPlaybackTab.EPISODES)
+            panelFocused = true
         }
         val controls = FakeControls()
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
+        // 面板保留（回到标签行），抽屉收起；焦点请求落标签行、不是控制条。
+        assertTrue(ui.panelOpen)
         assertFalse(ui.drawerOpen)
-        assertFalse(ui.barFocused)
-        assertTrue(ui.focusBarRequested)
+        assertTrue(ui.tagRowFocused)
+        assertEquals(2, ui.panelFocusTick)
+        assertFalse(ui.focusBarRequested)
+        assertTrue(ui.controlsVisible)
         assertTrue("收抽屉这一步不该碰会话", controls.calls.isEmpty())
     }
 
     @Test
-    fun `UP 收面板且焦点回控制条`() {
-        val ui = TvPlaybackUi().apply { trackPanel = TvTrackPanelKind.AUDIO }
+    fun `UP 在面板里先回标签行不动面板`() {
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            panelOpen = true
+            activeTab = TvPlaybackTab.ORIGINAL
+            panelFocused = true
+            tagRowFocused = false
+        }
         val controls = FakeControls()
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
-        assertNull(ui.trackPanel)
-        assertFalse(ui.barFocused)
+        assertTrue(ui.panelOpen)
+        assertTrue(ui.tagRowFocused)
+        assertEquals(1, ui.panelFocusTick)
+        assertFalse(ui.focusBarRequested)
+        assertTrue(ui.controlsVisible)
+        assertTrue(controls.calls.isEmpty())
+    }
+
+    @Test
+    fun `UP 在标签行收起面板后不残留标签行标记`() {
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            panelOpen = true
+            activeTab = TvPlaybackTab.ORIGINAL
+            tagRowFocused = true
+            panelContentFocused = false
+        }
+        val controls = FakeControls()
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
+        // 在标签行按一次 ↑ 就收起面板回控制条（不能停在标签行要按两次）。
+        assertFalse(ui.panelOpen)
+        assertFalse(ui.tagRowFocused)
         assertTrue(ui.focusBarRequested)
         assertTrue(controls.calls.isEmpty())
     }
 
     @Test
-    fun `UP 在条焦点时退出控制条`() {
-        val ui = TvPlaybackUi().apply { barFocused = true }
+    fun `DOWN 在 EPISODES 标签且抽屉已收起时重新拉开抽屉`() {
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            episodesAvailable = true
+            openPanel(TvPlaybackTab.EPISODES)
+            // 抽屉 ↑ 收起回标签行后的状态：面板开着、activeTab=EPISODES、抽屉关。
+            foldDrawerToTabRow()
+        }
         val controls = FakeControls()
-        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
-        assertFalse(ui.barFocused)
+        val tickBefore = ui.panelFocusTick
+        // 面板开着但标签内容就是抽屉：↓ / MENU 必须重新拉开抽屉并聚焦，不能放行给空的焦点系统。
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, controls))
+        assertTrue(ui.drawerOpen)
+        assertTrue(ui.panelOpen)
+        assertEquals(TvPlaybackTab.EPISODES, ui.activeTab)
+        assertEquals(tickBefore + 1, ui.panelFocusTick)
+        assertFalse(ui.tagRowFocused)
+        assertTrue(ui.panelFocused)
+
+        val menuUi = TvPlaybackUi().apply {
+            controlsVisible = true
+            episodesAvailable = true
+            openPanel(TvPlaybackTab.EPISODES)
+            foldDrawerToTabRow()
+        }
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_MENU, menuUi, controls))
+        assertTrue(menuUi.drawerOpen)
+        assertTrue(menuUi.panelOpen)
         assertTrue(controls.calls.isEmpty())
     }
 
     @Test
-    fun `UP 在什么都没开时唤出控制栏且不切音轨`() {
-        // 官方 peek 口径：↑ 唤出控件预览 / 控制栏；切音轨收回「音轨」胶囊。
-        val ui = TvPlaybackUi()
+    fun `panel open on episodes tab keeps drawer when DOWN re-enters panel`() {
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            episodesAvailable = true
+            openPanel(TvPlaybackTab.EPISODES)
+            barFocused = true
+        }
         val controls = FakeControls()
-        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
-        assertTrue(ui.focusBarRequested)
-        assertTrue("↑ 不再碰会话（不切音轨 / 不暂停）", controls.calls.isEmpty())
+        // 抽屉开着时 ↓ 交给焦点系统移焦；抽屉收起后在面板里再按 ↓ 才走「重新拉开抽屉」（见上一条）。
+        assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, controls))
+        assertTrue(ui.drawerOpen)
+        assertTrue(ui.panelOpen)
+        assertEquals(TvPlaybackTab.EPISODES, ui.activeTab)
     }
 
     @Test
-    fun `UP 在会话缺失时仍消费键`() {
-        val ui = TvPlaybackUi()
-        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, null))
+    fun `UP 在标签行收起面板且焦点回控制条`() {
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            panelOpen = true
+            tagRowFocused = true
+            panelFocused = false
+        }
+        val controls = FakeControls()
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
+        assertFalse(ui.panelOpen)
+        assertFalse(ui.tagRowFocused)
+        assertFalse(ui.panelFocused)
         assertTrue(ui.focusBarRequested)
+        assertTrue(ui.controlsVisible)
+        assertTrue(controls.calls.isEmpty())
+    }
+
+    @Test
+    fun `UP 在控制条焦点时不隐藏控制条`() {
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            barFocused = true
+        }
+        val controls = FakeControls()
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
+        assertTrue(ui.controlsVisible)
+        assertTrue(ui.barFocused)
+        assertTrue(controls.calls.isEmpty())
+    }
+
+    @Test
+    fun `UP 在控制条可见但焦点不在任何处时保持显示`() {
+        val ui = TvPlaybackUi().apply { controlsVisible = true }
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, FakeControls()))
+        assertTrue(ui.controlsVisible)
+        assertFalse(ui.focusBarRequested)
     }
 
     // ------------------------------------------------------------ ←→ 键
@@ -247,6 +374,7 @@ class TvKeyRoutingTest {
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_RIGHT, ui, controls))
         assertEquals(listOf("seekTo:75000"), controls.calls)
         assertEquals("快进 10s", ui.seekHint)
+        assertFalse(ui.controlsVisible)
     }
 
     @Test
@@ -324,7 +452,7 @@ class TvKeyRoutingTest {
     fun `左右键在抽屉面板条焦点或会话缺失时放行`() {
         val drawerUi = TvPlaybackUi().apply { drawerOpen = true }
         assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_LEFT, drawerUi, FakeControls()))
-        val panelUi = TvPlaybackUi().apply { trackPanel = TvTrackPanelKind.AUDIO }
+        val panelUi = TvPlaybackUi().apply { panelOpen = true }
         assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_RIGHT, panelUi, FakeControls()))
         val barUi = TvPlaybackUi().apply { barFocused = true }
         assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_LEFT, barUi, FakeControls()))
@@ -339,6 +467,7 @@ class TvKeyRoutingTest {
         val controls = FakeControls()
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, ui, controls))
         assertEquals(listOf("togglePause"), controls.calls)
+        assertFalse(ui.controlsVisible)
     }
 
     @Test
@@ -437,6 +566,7 @@ class TvKeyRoutingTest {
         assertFalse(routeTvKey(down, KeyEvent.KEYCODE_BACK, ui, controls))
         assertEquals(1, ui.controlsTick)
         assertTrue(controls.calls.isEmpty())
+        assertFalse(ui.controlsVisible)
     }
 
     @Test
@@ -445,6 +575,20 @@ class TvKeyRoutingTest {
         routeTvKey(down, KeyEvent.KEYCODE_BACK, ui, null)
         routeTvKey(down, KeyEvent.KEYCODE_MENU, ui, null)
         assertEquals(2, ui.controlsTick)
+    }
+
+    @Test
+    fun `任意其它键都不唤出控制层`() {
+        val ui = TvPlaybackUi()
+        routeTvKey(down, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, ui, FakeControls())
+        routeTvKey(down, KeyEvent.KEYCODE_DPAD_CENTER, ui, FakeControls())
+        routeTvKey(down, KeyEvent.KEYCODE_DPAD_RIGHT, ui, FakeControls(positionMs = 1_000))
+        routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, FakeControls())
+        routeTvKey(down, KeyEvent.KEYCODE_VOLUME_UP, ui, FakeControls())
+        routeTvKey(down, KeyEvent.KEYCODE_INFO, ui, FakeControls())
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.focusBarRequested)
+        assertFalse(ui.panelOpen)
     }
 
     // ------------------------------------------------------------ 直播直链（seek 禁用）
@@ -495,26 +639,29 @@ class TvKeyRoutingTest {
     }
 
     @Test
-    fun `直播下 UP 唤出控制栏 MENU 同`() {
-        // 直播也一样：↑ 不切音轨，只唤控制栏；MENU 同。
+    fun `直播下 UP 不唤出 MENU 唤出`() {
         val ui = TvPlaybackUi().apply { live = true }
         val controls = FakeControls()
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
-        assertTrue(ui.focusBarRequested)
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.focusBarRequested)
         assertTrue(controls.calls.isEmpty())
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_MENU, ui, controls))
+        assertTrue(ui.controlsVisible)
         assertTrue(ui.focusBarRequested)
     }
 
     @Test
-    fun `直播下 DOWN 送焦点进控制条但不开选集抽屉`() {
-        // 直播无选集（episodesAvailable 恒 false）：两段式已删，怎么按都不开。
+    fun `直播下 DOWN 送焦点进控制条且再按进面板但不进选集抽屉`() {
+        // 直播无选集（episodesAvailable 恒 false）：再按 ↓ 进面板，第一个标签页是「原画」。
         val ui = TvPlaybackUi().apply { live = true }
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
         assertTrue(ui.focusBarRequested)
         assertFalse(ui.drawerOpen)
         ui.barFocused = true
         assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
+        assertTrue(ui.panelOpen)
+        assertEquals(com.dvplayer.ui.tv.TvPlaybackTab.ORIGINAL, ui.activeTab)
         assertFalse(ui.drawerOpen)
     }
 
