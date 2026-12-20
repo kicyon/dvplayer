@@ -163,13 +163,27 @@ fun TvPlaybackScreen(
     // Activity 请求把焦点送进控制条第一颗胶囊：等组合完再要焦点。
     LaunchedEffect(ui.focusBarRequested, ui.controlsVisible, loadingNow) {
         if (!ui.focusBarRequested) return@LaunchedEffect
-        ui.focusBarRequested = false
         // 加载期间按 ↓ 只是唤出壳，请求不带进真正起播后的控制条（否则一进播放页
         // 焦点已经落在胶囊上，第一次 OK 变成激活胶囊而不是暂停 / 面板）。
-        if (loadingNow || !ui.controlsVisible) return@LaunchedEffect
+        if (loadingNow || !ui.controlsVisible) {
+            ui.focusBarRequested = false
+            return@LaunchedEffect
+        }
         // 面板 / 抽屉已开就别抢焦点。
-        if (ui.drawerOpen || ui.panelOpen) return@LaunchedEffect
+        if (ui.drawerOpen || ui.panelOpen) {
+            ui.focusBarRequested = false
+            return@LaunchedEffect
+        }
         withFrameNanos { }
+        // 请求标记不能在 withFrameNanos 之前消费：它同时是本 effect 的 key，提前置假
+        // 会触发重组合把本协程在挂起处取消，requestFocus 永远执行不到。
+        // 等帧期间 controlsVisible / loadingNow 变了的话，本 effect 已按新 key 重启；
+        // drawerOpen / panelOpen 变了则在这里兜底。
+        if (!ui.focusBarRequested || !ui.controlsVisible || loadingNow || ui.drawerOpen || ui.panelOpen) {
+            ui.focusBarRequested = false
+            return@LaunchedEffect
+        }
+        ui.focusBarRequested = false
         runCatching {
             ui.barFocusRequester.requestFocus()
             ui.barFocused = true

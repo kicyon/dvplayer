@@ -524,10 +524,14 @@ class TvPlaybackSession(
         when (event) {
             is PlayerEvent.State -> {
                 val s = event.state
-                if (pendingSeekMs > 0 && s.durationMs > 0) {
-                    val target = if (pendingSeekMs >= s.durationMs - 5_000) 0L else pendingSeekMs
-                    engine.seekTo(target)
-                    lastReportedMs = target
+                val resumeTarget = resumeSeekTarget(
+                    pendingMs = pendingSeekMs,
+                    positionMs = s.positionMs,
+                    durationMs = s.durationMs,
+                )
+                if (resumeTarget != null) {
+                    engine.seekTo(resumeTarget)
+                    lastReportedMs = resumeTarget
                     lastReportAtMs = SystemClock.elapsedRealtime()
                     pendingSeekMs = 0
                 }
@@ -622,4 +626,24 @@ class TvPlaybackSession(
             is PlayerEvent.Log -> Unit
         }
     }
+}
+
+/** 续播 seek 判定：旧实例还在重载过渡期上报旧位置时的安全余量。 */
+private const val RESUME_FRESH_MARGIN_MS = 1_500L
+
+/**
+ * reload（重试 / 解码热切）后续播 seek 的落点判定（null = 还不能 seek）。
+ *
+ * 旧内核实例在 `loadfile` 完成前仍会继续上报旧位置（≈ pending），如果第一帧带时长的
+ * State 就消费 pending 并 seek，seek 会落在旧文件 / 未完成的 loadfile 上被吞掉，新
+ * 实例随后从 0 起播。必须等新实例的位置明显回到续播点之前（从 0 附近起播）再 seek；
+ * 距片尾 5s 内按从头播处理（与原口径一致）。
+ */
+internal fun resumeSeekTarget(pendingMs: Long, positionMs: Long, durationMs: Long): Long? {
+    if (pendingMs <= 0 || durationMs <= 0) return null
+    val target = if (pendingMs >= durationMs - 5_000) 0L else pendingMs
+    if (target > RESUME_FRESH_MARGIN_MS && positionMs >= target - RESUME_FRESH_MARGIN_MS) {
+        return null
+    }
+    return target
 }

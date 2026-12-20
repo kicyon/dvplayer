@@ -485,6 +485,12 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
 
     override fun load(url: String) {
         if (handle == 0L) return
+        // 硬解优先：解码热切切回硬解 / 同一实例重开时，把之前强制设置的 hwdec=no
+        // 恢复默认 auto-safe（否则 load 不会改回，界面显示硬解实际仍在软解）。
+        if (!forceSoftDecode && dvProfile != 5 && getProperty("hwdec") == "no") {
+            val err = setProperty("hwdec", "auto-safe")
+            Log.i(TAG, "硬解优先：恢复默认硬件解码 -> ${err ?: "ok"}")
+        }
         // 软解兜底重建实例：起播前切软解（新引擎没在活锁里，setProperty 不会挂）。
         if (forceSoftDecode && getProperty("hwdec") != "no") {
             val err = setProperty("hwdec", "no")

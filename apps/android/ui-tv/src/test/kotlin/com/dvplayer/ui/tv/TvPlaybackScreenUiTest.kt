@@ -662,6 +662,23 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     }
 
     @Test
+    fun `focus bar request consumes flag and enters bar focus after a frame`() {
+        val ui = TvPlaybackUi()
+        render(ui = ui)
+        settle()
+        // 第一次 ↓：唤出控制层，同时请求把焦点送进播放/暂停胶囊（路由结果）。
+        ui.controlsVisible = true
+        ui.focusBarRequested = true
+        settle()
+        advanceFrames()
+        // Robolectric 触摸模式下 clickable 胶囊不可真实聚焦（requestFocus 静默落空），
+        // 这里断言请求已在等帧后消费并走成功路径；真焦点落点由真盒清单验证。
+        assertFalse("focusBarRequested 应在等帧后被消费", ui.focusBarRequested)
+        assertTrue("请求执行后应标记控制条聚焦", ui.barFocused)
+        compose.onNodeWithText("OK 确认 · ←→ 移焦 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
+    }
+
+    @Test
     fun `controls stay put while the bar holds focus`() {
         val ui = visibleUi().apply { barFocused = true }
         render(ui = ui)
