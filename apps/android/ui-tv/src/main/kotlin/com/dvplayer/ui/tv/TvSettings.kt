@@ -473,14 +473,18 @@ fun TvSettingsScreen(
             symbols = field.symbols,
             secret = field.secret,
             onConfirm = { draft ->
-                when (field) {
+                val saved = when (field) {
                     TvDiscoverField.TmdbKey -> discoverPrefs.saveTmdb(draft, discoverPrefs.tmdbProxy)
                     TvDiscoverField.TmdbProxy -> discoverPrefs.saveTmdb(discoverPrefs.tmdbApiKey, draft)
                     TvDiscoverField.PilotUrl -> discoverPrefs.savePilot(draft, discoverPrefs.moviePilotToken)
                     TvDiscoverField.PilotToken -> discoverPrefs.savePilot(discoverPrefs.moviePilotUrl, draft)
                 }
-                Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
-                discoverField = null
+                Toast.makeText(
+                    context,
+                    if (saved) "已保存" else "保存失败，请检查系统安全存储",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                if (saved) discoverField = null
             },
             onDismiss = { discoverField = null },
         )

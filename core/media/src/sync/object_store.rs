@@ -645,8 +645,6 @@ pub fn cache_put(
     }
     let dir = sync_dir(data_dir).join(CACHE_DIR);
     fs::create_dir_all(&dir).map_err(|_| SyncError::internal("无法创建对象缓存目录"))?;
-    let path = dir.join(object_id);
-    state::write_atomic(&path, bytes)?;
     let index_path = sync_dir(data_dir).join(CACHE_INDEX_FILE);
     let mut index: CacheIndex = read_json(&index_path);
     if let Some(limit) = max_bytes.filter(|limit| *limit > 0) {
@@ -655,6 +653,11 @@ pub fn cache_put(
     if index.max_bytes == 0 {
         index.max_bytes = DEFAULT_CACHE_BYTES;
     }
+    if bytes.len() as u64 > index.max_bytes {
+        return Err(SyncError::too_large("对象超过缓存上限"));
+    }
+    let path = dir.join(object_id);
+    state::write_atomic(&path, bytes)?;
     index.seq = index.seq.saturating_add(1);
     index.objects.insert(
         object_id.to_owned(),

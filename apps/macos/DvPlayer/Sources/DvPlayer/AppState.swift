@@ -989,7 +989,7 @@ final class AppState: ObservableObject {
         // 网盘凭据进 Keychain，普通配置里只留账号名。
         if cloud, let credential = config.credential, !credential.isEmpty {
             guard CloudCredentialStore.save(sourceId: config.id, credential: credential) else {
-                showToast("凭据写入 Keychain 失败，请检查系统权限后重试")
+                showToast("凭据写入本机存储失败，请检查权限后重试")
                 return false
             }
         }

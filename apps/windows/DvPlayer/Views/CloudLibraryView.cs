@@ -464,6 +464,7 @@ internal sealed class CloudLibraryView : DockPanel
     private string? _series;
     private JsonElement[] _roots = [];
     private bool _busy, _loaded, _suppressSearch, _resettingFilters, _wasRunning, _more;
+    private bool _catalogDirty;
     private long _lastScraped = -1;
     private readonly HashSet<long> _pulled = [];
     private readonly List<long> _stubs = [];
@@ -826,7 +827,13 @@ internal sealed class CloudLibraryView : DockPanel
 
     private void OnCatalogChanged(object? sender, EventArgs e)
     {
-        if (IsLoaded) _ = Update(true);
+        if (!IsLoaded) return;
+        if (_busy)
+        {
+            _catalogDirty = true;
+            return;
+        }
+        _ = Update(true);
     }
 
     private async Task Update(bool forceReload)
@@ -853,7 +860,15 @@ internal sealed class CloudLibraryView : DockPanel
             _timer.Stop();
             SetScanStatus("", ex.Message, "DangerBrush", "\uE783");
         }
-        finally { _busy = false; }
+        finally
+        {
+            _busy = false;
+            if (_catalogDirty)
+            {
+                _catalogDirty = false;
+                if (IsLoaded) _ = Update(true);
+            }
+        }
     }
 
     private void SetScanStatus(string glyph, string text, string brush, string fallbackGlyph)

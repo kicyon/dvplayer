@@ -110,6 +110,9 @@ public sealed class AppServices
     /// <summary>库封面拼贴偏好变了：首页库卡按新风格重绘，不重连源。</summary>
     public event EventHandler? LibraryCoversChanged;
 
+    /// <summary>同步应用了首页媒体库顺序 / 别名 / 隐藏配置：首页据此重载。</summary>
+    public event EventHandler? HomeLibrariesChanged;
+
     public void NotifyCatalogChanged()
     {
         var handler = CatalogChanged;
@@ -124,6 +127,17 @@ public sealed class AppServices
     public void NotifyLibraryCoversChanged()
     {
         var handler = LibraryCoversChanged;
+        if (handler is null) return;
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+            dispatcher.BeginInvoke(() => handler.Invoke(this, EventArgs.Empty));
+        else
+            handler.Invoke(this, EventArgs.Empty);
+    }
+
+    public void NotifyHomeLibrariesChanged()
+    {
+        var handler = HomeLibrariesChanged;
         if (handler is null) return;
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
         if (dispatcher is not null && !dispatcher.CheckAccess())

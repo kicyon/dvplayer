@@ -639,6 +639,17 @@ fun CloudScrapeModeDialog(
         Triple("posters", "仅刷新海报", "只更新海报，不修改文字资料"),
         Triple("force", "强制重新识别并刮削", "重新匹配未锁定作品；保留锁定的匹配和海报"),
     )
+    fun start(mode: String) {
+        error = null
+        scope.launch {
+            runCatchingNoCancellation { repo.catalog.scrape(libraryId, mode, node) }
+                .onSuccess {
+                    Toast.makeText(context, "已开始刮削", Toast.LENGTH_SHORT).show()
+                    onStarted()
+                }
+                .onFailure { error = it.message }
+        }
+    }
     CloudSheet(title = if (node == null) "刮削媒体库" else "刮削目录", onDismiss = onDismiss) {
         Text(
             if (node == null) "整个媒体库" else node.name,
@@ -654,15 +665,7 @@ fun CloudScrapeModeDialog(
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(DvRadius.Control)).background(p.surfaceAlt)
                     .clickableNoRipple {
-                        scope.launch {
-                            error = null
-                            runCatchingNoCancellation { repo.catalog.scrape(libraryId, mode, node) }
-                                .onSuccess {
-                                    Toast.makeText(context, "已开始刮削", Toast.LENGTH_SHORT).show()
-                                    onStarted()
-                                }
-                                .onFailure { error = it.message }
-                        }
+                        if (mode == "force") confirmForce = true else start(mode)
                     }.padding(12.dp),
             ) {
                 Text(title, style = DvType.Body, fontWeight = FontWeight.SemiBold, color = p.text)
@@ -677,7 +680,12 @@ fun CloudScrapeModeDialog(
             containerColor = p.surface,
             title = { Text("强制刮削", style = DvType.SectionTitle, color = p.text) },
             text = { Text("将重新匹配未锁定的作品，保留锁定的匹配和海报。继续吗？", style = DvType.Caption, color = p.muted) },
-            confirmButton = { TextButton(onClick = { confirmForce = false }) { Text("继续") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmForce = false
+                    start("force")
+                }) { Text("继续") }
+            },
             dismissButton = { TextButton(onClick = { confirmForce = false }) { Text("取消") } },
         )
     }
@@ -862,6 +870,7 @@ fun CloudScrapePreferencesEditor(
                         runCatchingNoCancellation {
                             if (libraryId == null) {
                                 repo.scrapePrefs.update(prefsJson())
+                                repo.notifyLocalCatalogChange()
                             } else {
                                 repo.catalog.savePreferences(
                                     id = libraryId,
@@ -1001,13 +1010,18 @@ fun CloudMatchDialog(
     fun apply(unlock: Boolean = false) {
         if (busy) return
         val selected = chosen
+        val posterPath = selected?.path?.takeIf { it.isNotBlank() }
         val tmdb = when {
-            postersOnly -> tmdbText.trim().toLongOrNull() ?: selected?.id?.takeIf { it > 0 } ?: chosenOpenTmdb
+            postersOnly -> selected?.id?.takeIf { it > 0 } ?: tmdbText.trim().toLongOrNull() ?: chosenOpenTmdb
             selected?.id?.takeIf { it > 0 } != null -> selected!!.id
             else -> chosenOpenTmdb ?: tmdbText.trim().toLongOrNull()
         }
         if (!unlock && tmdb == null) {
-            status = if (postersOnly) "请选择海报或填写 TMDB ID" else "请选择匹配结果"
+            status = if (postersOnly) "请选择一张海报或填写 TMDB ID" else "请选择匹配结果"
+            statusError = true; return
+        }
+        if (!unlock && postersOnly && posterPath == null) {
+            status = "请先选择一张海报"
             statusError = true; return
         }
         busy = true
@@ -1020,7 +1034,7 @@ fun CloudMatchDialog(
                         revision = row.revision,
                         kind = kind(),
                         tmdb = tmdb,
-                        path = if (unlock) null else imagePath.takeIf { it.isNotBlank() } ?: selected?.path.orEmpty(),
+                        path = if (unlock) null else posterPath,
                         wholeGroup = wholeGroup,
                     )
                 } else {
@@ -1103,7 +1117,7 @@ fun CloudMatchDialog(
                     .clickableNoRipple {
                         chosen = hit
                         chosenOpenTmdb = hit.id.takeIf { it > 0 } ?: chosenOpenTmdb
-                        if (postersOnly && tmdbText.isBlank()) tmdbText = hit.id.toString()
+                        if (postersOnly && hit.id > 0) tmdbText = hit.id.toString()
                         val path = if (postersOnly) hit.path else hit.posterPath
                         scope.launch { previewPath(path) }
                     }
@@ -1152,7 +1166,11 @@ fun CloudMatchDialog(
             CloudButton(
                 text = if (postersOnly) "使用并锁定海报" else "确认匹配",
                 primary = true,
-                enabled = !busy && candidates.isNotEmpty(),
+                enabled = !busy && if (postersOnly) {
+                    chosen?.path?.isNotBlank() == true
+                } else {
+                    chosen != null || tmdbText.trim().toLongOrNull()?.let { it > 0 } == true
+                },
                 onClick = { apply() },
             )
         }

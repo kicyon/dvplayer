@@ -30,6 +30,10 @@ const V2_OBJECT_GRACE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const V2_OPERATION_REQUEST_BUDGET: usize = 256;
 /// 旧 blob 找回是首次升级的一次性尽力尝试；独立预算，不占用同步请求额度。
 const V2_RECOVERY_REQUEST_BUDGET: usize = 128;
+/// 换口令需要逐对象重加密（2 请求/对象）并重写域/清单；单独放宽并预检上限，
+/// 避免大对象库在中途耗尽预算后留下半轮换状态。
+const V2_PASSPHRASE_REQUEST_BUDGET: usize = 16_384;
+const V2_PASSPHRASE_MAX_OBJECTS: usize = 4_000;
 const KEY_AAD: &[u8] = b"dvplayer-sync-v2:key";
 const ENV_HEADER_LEN: usize = 16;
 const DOMAIN_NAMES: [&str; 3] = ["core", "watch", "catalog"];
@@ -170,21 +174,37 @@ impl V2Engine {
         let dir = data_dir.join("sync").join("v2");
         fs::create_dir_all(&dir).map_err(|_| SyncError::internal("无法创建同步目录"))?;
         let path = dir.join(V2_STATE_FILE);
+        let mut dirty = false;
         let mut state = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => V2State::default(),
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(state) => state,
+                Err(_) => {
+                    dirty = true;
+                    V2State::default()
+                }
+            },
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    dirty = true;
+                }
+                V2State::default()
+            }
         };
         if state.schema == 0 {
             state.schema = 2;
+            dirty = true;
         }
         if state.schema > 2 {
             return Err(SyncError::new(ErrorCode::UnsupportedVersion, "同步状态来自更新版本"));
         }
         if state.device_id.is_empty() {
             state.device_id = state::new_device_id();
+            dirty = true;
         }
-        let mut engine = Self { data_dir: data_dir.to_path_buf(), dir, state };
-        engine.persist()?;
+        let engine = Self { data_dir: data_dir.to_path_buf(), dir, state };
+        if dirty {
+            engine.persist()?;
+        }
         Ok(engine)
     }
 
@@ -639,8 +659,8 @@ fn resolve_v2_remote(state: &V2Engine, input: &RemoteInput) -> V2RemoteState {
     V2RemoteState {
         base_url: if input.base_url.trim().is_empty() { state.state.remote.base_url.clone() } else { input.base_url.trim().to_owned() },
         username: if input.username.is_empty() { state.state.remote.username.clone() } else { input.username.clone() },
-        allow_http: input.allow_http || state.state.remote.allow_http,
-        allow_self_signed: input.allow_self_signed || state.state.remote.allow_self_signed,
+        allow_http: input.allow_http.unwrap_or(state.state.remote.allow_http),
+        allow_self_signed: input.allow_self_signed.unwrap_or(state.state.remote.allow_self_signed),
     }
 }
 
@@ -893,6 +913,11 @@ fn sync_once(engine: &mut V2Engine, request: &V2SyncRequest, now: i64) -> Result
         }
     }
 
+    let catalog_dirty_at_start = if catalog_selected {
+        catalog_sync::dirty_snapshot(&engine.data_dir)
+    } else {
+        None
+    };
     if catalog_selected {
         let id_for = |bytes: &[u8]| object_id(&namespace, bytes);
         if let Some(snapshot) = catalog_sync::export_with(&engine.data_dir, Some(&id_for))? {
@@ -1113,9 +1138,10 @@ fn sync_once(engine: &mut V2Engine, request: &V2SyncRequest, now: i64) -> Result
 
     let mut catalog_changed = false;
     if catalog_selected && section_enabled(&enabled, "cloudAuth") {
-        if let Some(cloud_auth) = local_sections_input.get("cloudAuth") {
+        if let Some(cloud_auth) = merged_all.get("cloudAuth") {
+            let merged_cloud_auth = cloud_auth.to_json();
             catalog_changed =
-                catalog_sync::bind_accounts_from_cloud_auth(&engine.data_dir, cloud_auth)? > 0;
+                catalog_sync::bind_accounts_from_cloud_auth(&engine.data_dir, &merged_cloud_auth)? > 0;
         }
     }
     let writer = Writer {
@@ -1148,7 +1174,10 @@ fn sync_once(engine: &mut V2Engine, request: &V2SyncRequest, now: i64) -> Result
         engine.clear_backoff();
         engine.persist()?;
         if catalog_selected {
-            let _ = catalog_sync::take_dirty(&engine.data_dir);
+            let _ = catalog_sync::take_dirty_if_same(
+                &engine.data_dir,
+                catalog_dirty_at_start.as_deref(),
+            );
         }
         return Ok(SyncOutcome {
             status: "noChanges".to_owned(),
@@ -1247,6 +1276,15 @@ fn sync_once(engine: &mut V2Engine, request: &V2SyncRequest, now: i64) -> Result
         manifest.domains.insert(domain.clone(), entry);
         new_domain_states.insert(domain.clone(), V2DomainState { generation, blob: hash });
     }
+    // 先构造并校验加密包，再写远端 manifest；避免 manifest 已推进后因包过大
+    // 等本地错误导致下一次同步永久卡死。
+    let new_epoch = engine.state.last_epoch.max(previous_manifest.as_ref().map(|m| m.domains.values().map(|d| d.generation).max().unwrap_or(0)).unwrap_or(0)).saturating_add(1).max(1);
+    let mut package = PlainPackage::new(new_epoch, writer, now, sections_to_payload(&merged_all));
+    package.seal_with_limit(V2_PACKAGE_MAX)?;
+    let plain_package = package.to_json_with_limit(V2_PACKAGE_MAX)?;
+    let (nonce, cipher) = crypto::encrypt(&keys, &header_aad(package.epoch), &plain_package)?;
+    let package_envelope = encode_envelope(package.epoch, &nonce, &cipher);
+
     let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| SyncError::internal("manifest 序列化失败"))?;
     if previous_manifest.is_some() {
         let condition = manifest_condition(&client, previous_etag.as_deref());
@@ -1281,15 +1319,9 @@ fn sync_once(engine: &mut V2Engine, request: &V2SyncRequest, now: i64) -> Result
         return Err(SyncError::new(ErrorCode::Conflict, "manifest 写后校验不一致"));
     }
 
-    let new_epoch = engine.state.last_epoch.max(previous_manifest.as_ref().map(|m| m.domains.values().map(|d| d.generation).max().unwrap_or(0)).unwrap_or(0)).saturating_add(1).max(1);
     let new_domain_states: BTreeMap<String, V2DomainState> = manifest.domains.iter()
         .map(|(name, entry)| (name.clone(), V2DomainState { generation: entry.generation, blob: entry.sha256.clone() }))
         .collect();
-    let mut package = PlainPackage::new(new_epoch, writer, now, sections_to_payload(&merged_all));
-    package.seal_with_limit(V2_PACKAGE_MAX)?;
-    let plain_package = package.to_json_with_limit(V2_PACKAGE_MAX)?;
-    let (nonce, cipher) = crypto::encrypt(&keys, &header_aad(package.epoch), &plain_package)?;
-    let package_envelope = encode_envelope(package.epoch, &nonce, &cipher);
 
     let pending = V2Pending {
         package_id: package.package_id.clone(),
@@ -1320,7 +1352,10 @@ fn sync_once(engine: &mut V2Engine, request: &V2SyncRequest, now: i64) -> Result
                 catalog_changed = true;
             }
         }
-        let _ = catalog_sync::take_dirty(&engine.data_dir);
+        let _ = catalog_sync::take_dirty_if_same(
+            &engine.data_dir,
+            catalog_dirty_at_start.as_deref(),
+        );
     }
     if watch_selected {
         if let Some(section) = merged_all.get("watch") {
@@ -1360,7 +1395,13 @@ impl V2Engine {
         if !request.degraded.is_empty() {
             return Err(SyncError::new(ErrorCode::LocalDegraded, "部分本机配置读取失败，拒绝同步"));
         }
-        let mode = if request.manual { "manual".to_owned() } else if request.mode.trim().is_empty() { "auto".to_owned() } else { request.mode.trim().to_owned() };
+        let mode = if !request.mode.trim().is_empty() {
+            request.mode.trim().to_owned()
+        } else if request.manual {
+            "manual".to_owned()
+        } else {
+            "auto".to_owned()
+        };
         let mut adjusted = V2SyncRequest {
             remote: request.remote.clone(),
             passphrase: request.passphrase.clone(),
@@ -1497,24 +1538,29 @@ impl V2Engine {
         let (_, namespace, _, _) = open_remote_keys(&mut client, &payload.passphrase)?;
         let limit = payload.max_items.unwrap_or(16).clamp(1, 64);
         let mut uploaded = Vec::new();
+        let mut dropped = 0usize;
         for item in items.into_iter().take(limit) {
             let Some(path) = object_store::queue_local_file(&self.data_dir, &item.path) else {
                 object_store::remove_from_queue(&self.data_dir, &item.sha256);
+                dropped += 1;
                 continue;
             };
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(_) => {
                     object_store::remove_from_queue(&self.data_dir, &item.sha256);
+                    dropped += 1;
                     continue;
                 }
             };
             if bytes.len() != item.size as usize || sha256_hex(&bytes) != item.sha256 {
                 object_store::remove_from_queue(&self.data_dir, &item.sha256);
+                dropped += 1;
                 continue;
             }
             if bytes.len() > V2_OBJECT_MAX || bytes.is_empty() {
                 object_store::remove_from_queue(&self.data_dir, &item.sha256);
+                dropped += 1;
                 continue;
             }
             let id = object_id(&namespace, &bytes);
@@ -1525,8 +1571,16 @@ impl V2Engine {
                 put = client.put_with_dirs(&rel, &body, PutCondition::None, true)?;
             }
             if put.status == 412 {
-                if client.get_optional(&rel, V2_OBJECT_MAX + 4096).ok().flatten().is_none() {
-                    put = client.put_with_dirs(&rel, &body, PutCondition::None, true)?;
+                match client.get_optional(&rel, V2_OBJECT_MAX + 4096)? {
+                    Some(existing) => {
+                        let existing_plain = open_object(&namespace, &id, &existing.body)?;
+                        if object_id(&namespace, &existing_plain) != id {
+                            return Err(SyncError::remote_corrupt("对象内容与哈希不一致"));
+                        }
+                    }
+                    None => {
+                        put = client.put_with_dirs(&rel, &body, PutCondition::None, true)?;
+                    }
                 }
             }
             if !matches!(put.status, 200 | 201 | 204 | 412) {
@@ -1545,8 +1599,13 @@ impl V2Engine {
             object_store::mark_uploaded(&self.data_dir, &item, &info)?;
             uploaded.push(json!({"objectId": id, "sha256": item.sha256, "size": item.size}));
         }
+        if dropped > 0 {
+            // 被丢弃的对象引用已经写进远端 catalog;标脏让下一次同步去掉悬空引用。
+            catalog_sync::mark_dirty(&self.data_dir, "object-flush-dropped");
+        }
         Ok(json!({
             "uploaded": uploaded.len(),
+            "dropped": dropped,
             "remaining": object_store::queue_len(&self.data_dir),
             "objects": uploaded,
         }))
@@ -1610,7 +1669,7 @@ impl V2Engine {
             remote.allow_http,
             remote.allow_self_signed,
             1,
-            1024,
+            V2_PASSPHRASE_REQUEST_BUDGET,
         )?;
         let (old_keys, old_ns, manifest, file) =
             open_remote_keys(&mut client, &payload.passphrase)?;
@@ -1639,43 +1698,70 @@ impl V2Engine {
         let mut mapping = BTreeMap::new();
         let mut old_objects = Vec::new();
         let mut new_objects = std::collections::BTreeSet::new();
+        let mut object_entries = Vec::new();
         match client.propfind(V2_OBJECTS_DIR, 1) {
             Ok(listing) => {
                 for entry in listing.entries {
                     let path = entry.href.split('?').next().unwrap_or("");
                     let name = path.rsplit('/').next().unwrap_or("");
-                    if name.len() != 64 || !is_sha256_hex(name) {
-                        continue;
+                    if name.len() == 64 && is_sha256_hex(name) {
+                        object_entries.push((name.to_owned(), format!("{V2_OBJECTS_DIR}/{name}")));
                     }
-                    let rel = format!("{V2_OBJECTS_DIR}/{name}");
-                    let held = client.get(&rel, V2_OBJECT_MAX + 4096)?;
-                    let plain = open_object(&old_ns, name, &held.body)?;
-                    if object_id(&old_ns, &plain) != name {
-                        return Err(SyncError::remote_corrupt("对象哈希不一致"));
-                    }
-                    let new_id = object_id(&new_ns, &plain);
-                    let body = seal_object(&new_ns, &new_id, &plain)?;
-                    let new_rel = format!("{V2_OBJECTS_DIR}/{new_id}");
-                    let mut put = client.put_with_dirs(&new_rel, &body, PutCondition::IfNoneMatchStar, true)?;
-                    if matches!(put.status, 400 | 405 | 428 | 501) {
-                        put = client.put_with_dirs(&new_rel, &body, PutCondition::None, true)?;
-                    }
-                    if put.status == 412
-                        && client.get_optional(&new_rel, V2_OBJECT_MAX + 4096).ok().flatten().is_none()
-                    {
-                        put = client.put_with_dirs(&new_rel, &body, PutCondition::None, true)?;
-                    }
-                    if !matches!(put.status, 200 | 201 | 204 | 412) {
-                        return Err(SyncError::new(ErrorCode::Unreachable, "重新加密对象失败"));
-                    }
-                    mapping.insert(name.to_owned(), new_id.clone());
-                    old_objects.push(rel);
-                    new_objects.insert(new_id);
                 }
             }
             Err(error) if error.code == ErrorCode::RemoteMissing => {}
             Err(error) => return Err(error),
         }
+        if object_entries.len() > V2_PASSPHRASE_MAX_OBJECTS {
+            return Err(SyncError::too_large("同步对象数量超过口令轮换上限，远端未修改"));
+        }
+        for (name, rel) in object_entries {
+            let held = client.get(&rel, V2_OBJECT_MAX + 4096)?;
+            let plain = open_object(&old_ns, &name, &held.body)?;
+            if object_id(&old_ns, &plain) != name {
+                return Err(SyncError::remote_corrupt("对象哈希不一致"));
+            }
+            let new_id = object_id(&new_ns, &plain);
+            let body = seal_object(&new_ns, &new_id, &plain)?;
+            let new_rel = format!("{V2_OBJECTS_DIR}/{new_id}");
+            let mut put = client.put_with_dirs(&new_rel, &body, PutCondition::IfNoneMatchStar, true)?;
+            if matches!(put.status, 400 | 405 | 428 | 501) {
+                put = client.put_with_dirs(&new_rel, &body, PutCondition::None, true)?;
+            }
+            if put.status == 412 {
+                match client.get_optional(&new_rel, V2_OBJECT_MAX + 4096)? {
+                    Some(existing) => {
+                        let existing_plain = open_object(&new_ns, &new_id, &existing.body)?;
+                        if object_id(&new_ns, &existing_plain) != new_id {
+                            return Err(SyncError::remote_corrupt("重新加密对象内容不一致"));
+                        }
+                    }
+                    None => {
+                        put = client.put_with_dirs(&new_rel, &body, PutCondition::None, true)?;
+                    }
+                }
+            }
+            if !matches!(put.status, 200 | 201 | 204 | 412) {
+                return Err(SyncError::new(ErrorCode::Unreachable, "重新加密对象失败"));
+            }
+            mapping.insert(name, new_id.clone());
+            old_objects.push(rel);
+            new_objects.insert(new_id);
+        }
+        // 在切换远端 manifest 前先构造并校验用新钥匙加密的本地基线，避免
+        // 大基线超过包上限时远端已换钥匙而本地 last.dvpkg 仍无法更新。
+        let rotated_last = if let Some(mut package) = local_baseline {
+            for value in package.sections.values_mut() {
+                object_store::replace_object_ids_value(value, &mapping);
+            }
+            package.seal_with_limit(V2_PACKAGE_MAX)?;
+            let plain = package.to_json_with_limit(V2_PACKAGE_MAX)?;
+            let (nonce, cipher) = crypto::encrypt(&new_keys, &header_aad(package.epoch), &plain)?;
+            Some((encode_envelope(package.epoch, &nonce, &cipher),
+                  section_states(&sections_from_package(&package))))
+        } else {
+            None
+        };
 
         let mut old_domain_paths = std::collections::BTreeSet::new();
         let mut new_domain_paths = std::collections::BTreeSet::new();
@@ -1776,15 +1862,9 @@ impl V2Engine {
 
         catalog_sync::remap_object_refs(&self.data_dir, &mapping)?;
         object_store::apply_object_id_remap(&self.data_dir, &mapping)?;
-        if let Some(mut package) = local_baseline {
-            for value in package.sections.values_mut() {
-                object_store::replace_object_ids_value(value, &mapping);
-            }
-            package.seal()?;
-            let plain = package.to_json()?;
-            let (nonce, cipher) = crypto::encrypt(&new_keys, &header_aad(package.epoch), &plain)?;
-            state::write_atomic(&self.last_path(), &encode_envelope(package.epoch, &nonce, &cipher))?;
-            self.state.sections = section_states(&sections_from_package(&package));
+        if let Some((envelope, sections)) = rotated_last {
+            state::write_atomic(&self.last_path(), &envelope)?;
+            self.state.sections = sections;
         } else {
             self.state.sections.clear();
         }

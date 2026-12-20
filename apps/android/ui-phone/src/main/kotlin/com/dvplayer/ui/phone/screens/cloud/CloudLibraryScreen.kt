@@ -109,9 +109,11 @@ fun CloudLibraryScreen(
     var wallLoading by remember(libraryId) { mutableStateOf(true) }
     var wallError by remember(libraryId) { mutableStateOf<String?>(null) }
     var wallOffset by remember(libraryId) { mutableIntStateOf(0) }
+    var wallRequest by remember(libraryId) { mutableIntStateOf(0) }
     var listPage by remember(libraryId) { mutableStateOf(CatalogListPage()) }
     var listLoading by remember(libraryId) { mutableStateOf(false) }
     var listError by remember(libraryId) { mutableStateOf<String?>(null) }
+    var listRequest by remember(libraryId) { mutableIntStateOf(0) }
     var statusFilter by remember(libraryId) { mutableStateOf("all") }
     var typeFilter by remember(libraryId) { mutableStateOf("all") }
     var search by remember(libraryId) { mutableStateOf("") }
@@ -158,6 +160,7 @@ fun CloudLibraryScreen(
 
     suspend fun loadWall(reset: Boolean) {
         if (!reset && (wallLoading || !wallMore)) return
+        val request = ++wallRequest
         wallLoading = true
         wallError = null
         if (reset) {
@@ -167,7 +170,7 @@ fun CloudLibraryScreen(
             wallErrors = emptyList()
         }
         val start = if (reset) 0 else wallOffset
-        runCatchingNoCancellation {
+        val result = runCatchingNoCancellation {
             repo.discover(
                 query = "",
                 sources = emptyList(),
@@ -175,22 +178,26 @@ fun CloudLibraryScreen(
                 offset = start,
                 limit = LIBRARY_PAGE,
             )
-        }.onSuccess { result ->
+        }
+        if (request != wallRequest) return
+        result.onSuccess { loaded ->
             wallItems = if (reset) {
-                result.items.distinctBy { it.id }
+                loaded.items.distinctBy { it.id }
             } else {
-                (wallItems + result.items).distinctBy { it.id }
+                (wallItems + loaded.items).distinctBy { it.id }
             }
             wallOffset = start + LIBRARY_PAGE
-            wallMore = result.more && result.items.isNotEmpty()
-            wallErrors = result.errors
+            wallMore = loaded.more && loaded.items.isNotEmpty()
+            wallErrors = loaded.errors
         }.onFailure { wallError = it.message }
         wallLoading = false
     }
 
     suspend fun loadList(offset: Int, resetGroup: CatalogListRow? = group) {
+        val request = ++listRequest
         listLoading = true
         listError = null
+        if (offset == 0) listPage = listPage.copy(items = emptyList(), more = false)
         val result = runCatchingNoCancellation {
             repo.catalog.list(
                 id = libraryId,
@@ -202,6 +209,7 @@ fun CloudLibraryScreen(
                 limit = LIBRARY_PAGE,
             )
         }
+        if (request != listRequest) return
         result.onSuccess { page ->
             listPage = page
             listOffset = offset
@@ -209,8 +217,9 @@ fun CloudLibraryScreen(
             val stubs = page.items.filter { row ->
                 !row.missing &&
                     (row.details["stub"] as? JsonPrimitive)?.content == "true" &&
-                    pulledStubs.add(row.asset)
+                    row.asset !in pulledStubs
             }.take(8)
+            stubs.forEach { pulledStubs.add(it.asset) }
             if (stubs.isNotEmpty()) {
                 scope.launch {
                     var changed = false
@@ -221,7 +230,10 @@ fun CloudLibraryScreen(
                     if (changed) listRevision++
                 }
             }
-        }.onFailure { listError = it.message }
+        }.onFailure {
+            listError = it.message
+            if (offset == 0) listPage = listPage.copy(items = emptyList(), more = false)
+        }
         listLoading = false
     }
 
@@ -369,7 +381,7 @@ fun CloudLibraryScreen(
                 if (listLoading && listPage.items.isEmpty() && listError == null) {
                     item { CloudNotice("正在读取媒体库…") }
                 }
-                if (listError != null && listPage.items.isEmpty()) {
+                if (listError != null) {
                     item { CloudNotice("读取失败：$listError", error = true) }
                 }
                 if (!listLoading && listError == null && listPage.items.isEmpty()) {
@@ -454,7 +466,7 @@ fun CloudLibraryScreen(
                 if (wallLoading && wallItems.isEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) { CloudNotice("正在读取媒体库…") }
                 }
-                if (wallError != null && wallItems.isEmpty()) {
+                if (wallError != null) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         CloudNotice("媒体库读取失败：$wallError", error = true)
                     }

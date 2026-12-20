@@ -167,7 +167,7 @@ fun SyncSettingsSection(
                                 if (parsed?.get("ok")?.jsonPrimitive?.booleanOrNull == true) {
                                     passphrase = newPassphrase
                                     newPassphrase = ""
-                                    prefs.update(
+                                    val saved = prefs.update(
                                         remoteUrl = remoteUrl,
                                         username = username,
                                         password = password,
@@ -176,8 +176,13 @@ fun SyncSettingsSection(
                                         allowHttp = allowHttp,
                                         refreshMinutes = refreshMinutes,
                                     )
-                                    statusError = false
-                                    status = "同步口令已更新；其它设备请填写新口令"
+                                    if (!saved) {
+                                        statusError = true
+                                        status = "同步口令已更新，但本机保存失败；请重新填写"
+                                    } else {
+                                        statusError = false
+                                        status = "同步口令已更新；其它设备请填写新口令"
+                                    }
                                 } else {
                                     statusError = true
                                     status = "更新口令失败：" +
@@ -292,16 +297,21 @@ fun SyncSettingsSection(
             SyncActionButton(
                 enabled = syncEnabled,
                 busy = busy,
-                onClick = {
-                    prefs.update(
-                        remoteUrl = remoteUrl,
-                        username = username,
-                        password = password,
-                        passphrase = passphrase,
-                        categories = categories,
-                        allowHttp = allowHttp,
-                        refreshMinutes = refreshMinutes,
-                    )
+                onClick = sync@{
+                    if (!prefs.update(
+                            remoteUrl = remoteUrl,
+                            username = username,
+                            password = password,
+                            passphrase = passphrase,
+                            categories = categories,
+                            allowHttp = allowHttp,
+                            refreshMinutes = refreshMinutes,
+                        )
+                    ) {
+                        statusError = true
+                        status = "保存同步设置失败：安全存储不可用"
+                        return@sync
+                    }
                     busy = true
                     status = null
                     scope.launch {
@@ -311,16 +321,23 @@ fun SyncSettingsSection(
                             put("appVersion", context.packageManager
                                 .getPackageInfo(context.packageName, 0).versionName ?: "")
                         }
-                        val sections = buildSections(
-                            context = context,
-                            repo = repo,
-                            playback = playback,
-                            subtitleStyle = subtitleStyle,
-                            danmaku = danmaku,
-                            homePrefs = homePrefs,
-                            discover = discover,
-                            selected = categories,
-                        )
+                        val sections = runCatching {
+                            buildSections(
+                                context = context,
+                                repo = repo,
+                                playback = playback,
+                                subtitleStyle = subtitleStyle,
+                                danmaku = danmaku,
+                                homePrefs = homePrefs,
+                                discover = discover,
+                                selected = categories,
+                            )
+                        }.getOrElse {
+                            busy = false
+                            statusError = true
+                            status = "读取本机同步数据失败：${it.message ?: "未知错误"}"
+                            return@launch
+                        }
                         val payload = buildJsonObject {
                             put("dataDir", context.filesDir.absolutePath)
                             putJsonObject("remote") {
@@ -400,7 +417,7 @@ fun SyncSettingsSection(
                             )
                         }.getOrElse {
                             statusError = true
-                            status = "同步数据解析失败，未应用远端更改"
+                            status = "应用远端数据失败，未推进同步基线"
                             return@launch
                         }
                         // 应用成功不等于基线推进：核心要 commit 才会把 pending 包
@@ -588,9 +605,7 @@ internal fun buildSections(
         }
         sections["danmaku"] = buildJsonObject {
             put("kind", "value")
-            putJsonObject("data") {
-                put("settings", anyJson(DanmakuSettingsCodec.encode(danmaku.settings)))
-            }
+            put("data", DanmakuSettingsCodec.encodeSync(danmaku.settings))
         }
     }
     if (selected.contains("history")) {
@@ -619,18 +634,35 @@ internal fun applySections(
         ?: return false
     var changed = false
     val dataDir = context.filesDir.absolutePath
+    val specialKinds = setOf("local", "strm", "p115", "quark")
+    fun replaceConfigsIfChanged(next: List<SourceConfig>) {
+        if (next != repo.configs) {
+            repo.replaceSources(next)
+            changed = true
+        }
+    }
     if (selected.contains("servers")) {
         sections["sources"]?.let { section ->
             val remote = decodeSources(section, repo.configs)
-            var kept = repo.configs.filter { it.kind in setOf("local", "strm", "p115", "quark") }
-            remote.forEach { source ->
-                val old = repo.configs.firstOrNull { it.id == source.id }
-                val next = source.copy(dataDir = old?.dataDir ?: dataDir,
-                    proxy = old?.proxy ?: source.proxy)
-                kept = kept.filterNot { it.id == next.id } + next
+                .filter { it.kind !in specialKinds }
+            val byId = remote.associateBy { it.id }
+            val existingIds = repo.configs.mapTo(mutableSetOf()) { it.id }
+            fun update(local: SourceConfig, source: SourceConfig): SourceConfig = source.copy(
+                dataDir = local.dataDir.takeIf { it.isNotBlank() }
+                    ?: source.dataDir.takeIf { it.isNotBlank() }
+                    ?: dataDir,
+                proxy = local.proxy.ifEmpty { source.proxy },
+            )
+            val next = repo.configs.mapNotNull { local ->
+                when {
+                    local.kind in specialKinds -> local
+                    else -> byId[local.id]?.let { source -> update(local, source) }
+                }
+            }.toMutableList()
+            remote.filter { it.id !in existingIds }.forEach { source ->
+                next += update(source, source)
             }
-            repo.replaceSources(kept)
-            changed = true
+            replaceConfigsIfChanged(next)
         }
     }
     if (selected.contains("servers")) {
@@ -638,40 +670,75 @@ internal fun applySections(
             sections["cloudAuth"]?.let { section ->
                 val update = resolveCloudAuth(repo.configs, section) { id -> repo.cloudCredential(id) }
                 if (update != null) {
-                    update.removedIds.forEach { repo.removeCloudCredential(it) }
-                    val local = repo.configs.filter { it.kind != "p115" && it.kind != "quark" }
-                    val cloud = update.keptCloud.map { source ->
-                        if (source.dataDir.isBlank()) source.copy(dataDir = dataDir) else source
+                    val byId = update.keptCloud.associateBy { it.id }
+                    val existingIds = repo.configs
+                        .filter { it.kind == "p115" || it.kind == "quark" }
+                        .mapTo(mutableSetOf()) { it.id }
+                    val next = repo.configs.mapNotNull { local ->
+                        if (local.kind == "p115" || local.kind == "quark") {
+                            byId[local.id]?.let { source ->
+                                source.copy(
+                                    dataDir = local.dataDir.takeIf { it.isNotBlank() }
+                                        ?: source.dataDir.takeIf { it.isNotBlank() }
+                                        ?: dataDir,
+                                )
+                            }
+                        } else local
+                    }.toMutableList()
+                    update.keptCloud
+                        .filter { it.id !in existingIds }
+                        .forEach { source ->
+                            next += source.copy(
+                                dataDir = source.dataDir.takeIf { it.isNotBlank() } ?: dataDir,
+                            )
+                        }
+                    if (next != repo.configs || update.removedIds.isNotEmpty()) {
+                        update.removedIds.forEach { repo.removeCloudCredential(it) }
+                        replaceConfigsIfChanged(next)
                     }
-                    repo.replaceSources(local + cloud)
-                    changed = true
                 }
             }
         }
         sections["strmLibraries"]?.let { section ->
             val remote = decodeSources(section, repo.configs)
-            var kept = repo.configs.filterNot { it.kind == "strm" }
-            remote.forEach { source ->
-                val old = repo.configs.firstOrNull { it.id == source.id }
-                val next = source.copy(kind = "strm", dataDir = old?.dataDir ?: dataDir)
-                kept = kept.filterNot { it.id == next.id } + next
+                .filter { it.kind == "strm" }
+                .map { it.copy(kind = "strm") }
+            val byId = remote.associateBy { it.id }
+            val existingIds = repo.configs
+                .filter { it.kind == "strm" }
+                .mapTo(mutableSetOf()) { it.id }
+            fun update(local: SourceConfig, source: SourceConfig): SourceConfig = source.copy(
+                kind = "strm",
+                dataDir = local.dataDir.takeIf { it.isNotBlank() }
+                    ?: source.dataDir.takeIf { it.isNotBlank() }
+                    ?: dataDir,
+            )
+            val next = repo.configs.mapNotNull { local ->
+                if (local.kind == "strm") byId[local.id]?.let { update(local, it) } else local
+            }.toMutableList()
+            remote.filter { it.id !in existingIds }.forEach { source ->
+                next += update(source, source)
             }
-            repo.replaceSources(kept)
-            changed = true
+            replaceConfigsIfChanged(next)
         }
         sections["services"]?.jsonObject?.get("data")?.jsonObject?.let { data ->
             val tmdbKey = jsonStringField(data, "tmdbApiKey")
             val tmdbProxy = jsonStringField(data, "tmdbProxy")
             if (tmdbKey != null || tmdbProxy != null) {
-                discover.saveTmdb(tmdbKey ?: discover.tmdbApiKey, tmdbProxy ?: discover.tmdbProxy)
+                if (!discover.saveTmdb(tmdbKey ?: discover.tmdbApiKey, tmdbProxy ?: discover.tmdbProxy)) {
+                    throw IllegalStateException("保存 TMDB 设置失败：安全存储不可用")
+                }
             }
             val pilotUrl = jsonStringField(data, "moviePilotUrl")
             val pilotToken = jsonStringField(data, "moviePilotToken")
             if (pilotUrl != null || pilotToken != null) {
-                discover.savePilot(
-                    pilotUrl ?: discover.moviePilotUrl,
-                    pilotToken ?: discover.moviePilotToken,
-                )
+                if (!discover.savePilot(
+                        pilotUrl ?: discover.moviePilotUrl,
+                        pilotToken ?: discover.moviePilotToken,
+                    )
+                ) {
+                    throw IllegalStateException("保存 MoviePilot 设置失败：安全存储不可用")
+                }
             }
         }
     }
@@ -718,17 +785,26 @@ internal fun applySections(
         sections["subtitles"]?.jsonObject?.get("data")?.jsonObject?.get("style")?.jsonObject?.let {
             subtitleStyle.update(SubtitleStyleCodec.decode(it.toAnyMap()))
         }
-        sections["danmaku"]?.jsonObject?.get("data")?.jsonObject?.get("settings")?.jsonObject
-            ?.let { danmaku.update(DanmakuSettingsCodec.decode(it.toAnyMap())) }
+        sections["danmaku"]?.jsonObject?.get("data")?.let {
+            danmaku.update(DanmakuSettingsCodec.decodeSync(it, danmaku.settings))
+        }
     }
     if (selected.contains("history")) {
         sections["history"]?.let {
-            Native.progressSync("""{"op":"apply","dataDir":"$dataDir","section":${it}}""")
+            applyCoreResult(
+                Native.progressSync("""{"op":"apply","dataDir":"$dataDir","section":${it}}"""),
+                "应用观看记录失败",
+            )
+            repo.notifyWatchChanged()
         }
     }
     if (selected.contains("scrapes")) {
         sections["scrapes"]?.let {
-            Native.scrapeSync("""{"op":"apply","dataDir":"$dataDir","section":${it}}""")
+            applyCoreResult(
+                Native.scrapeSync("""{"op":"apply","dataDir":"$dataDir","section":${it}}"""),
+                "应用刮削数据失败",
+            )
+            repo.notifyCatalogChanged()
         }
     }
     return changed
@@ -849,8 +925,24 @@ private fun jsonStringField(data: JsonObject, key: String): String? {
     return runCatching { value.jsonPrimitive.content }.getOrDefault("")
 }
 
-private fun resultData(result: String): JsonElement? =
-    runCatching { syncJson.parseToJsonElement(result).jsonObject["data"] }.getOrNull()
+private fun applyCoreResult(result: String, fallback: String) {
+    val root = runCatching { syncJson.parseToJsonElement(result).jsonObject }.getOrNull()
+    if (root?.get("ok")?.jsonPrimitive?.booleanOrNull != true) {
+        throw IllegalStateException(
+            root?.get("error")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: fallback,
+        )
+    }
+}
+
+private fun resultData(result: String): JsonElement? {
+    val root = runCatching { syncJson.parseToJsonElement(result).jsonObject }.getOrNull()
+    if (root?.get("ok")?.jsonPrimitive?.booleanOrNull != true) {
+        throw IllegalStateException(
+            root?.get("error")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: "核心同步导出失败",
+        )
+    }
+    return root["data"]
+}
 
 private fun anyJson(value: Map<String, Any?>): JsonObject =
     JsonObject(value.mapValues { (_, item) -> primitive(item) })

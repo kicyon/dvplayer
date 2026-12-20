@@ -251,7 +251,7 @@ fn ensure_legacy_migrated_locked(data_dir: &Path, now_ms: i64) -> Result<usize, 
         Ok(entries) => entries,
         Err(_) => return Ok(0),
     };
-    let mut files: Vec<PathBuf> = entries
+    let candidates: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
         .filter(|path| {
@@ -263,31 +263,54 @@ fn ensure_legacy_migrated_locked(data_dir: &Path, now_ms: i64) -> Result<usize, 
                             || name.starts_with("cloud-progress-"))
                 })
         })
-        .filter(|path| {
-            fs::metadata(path)
-                .map(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= 4 * 1024 * 1024)
-                .unwrap_or(false)
-        })
         .collect();
-    if files.is_empty() {
+    if candidates.is_empty() {
         return Ok(0);
+    }
+    let mut files = Vec::new();
+    let mut complete = candidates.len() <= 64;
+    for path in candidates {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 && meta.len() <= 4 * 1024 * 1024 => {
+                files.push(path);
+            }
+            _ => complete = false,
+        }
     }
     files.sort();
     let mut map = load_map(data_dir)?;
     let mut imported = 0usize;
-    for path in files.into_iter().take(64) {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+    for path in files {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            complete = false;
+            continue;
+        };
         let source = name
             .strip_prefix("local-library-progress-")
             .or_else(|| name.strip_prefix("cloud-progress-"))
             .and_then(|rest| rest.strip_suffix(".json"))
             .unwrap_or("");
-        let Ok(bytes) = fs::read(&path) else { continue };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
-        let Some(items) = value.get("items").and_then(Value::as_object) else { continue };
+        let Ok(bytes) = fs::read(&path) else {
+            complete = false;
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            complete = false;
+            continue;
+        };
+        let Some(items) = value.get("items").and_then(Value::as_object) else {
+            complete = false;
+            continue;
+        };
         for (key, entry) in items {
-            if key.is_empty() || key.len() > 1024 { continue; }
-            let Some(entry) = entry.as_object() else { continue; };
+            if key.is_empty() || key.len() > 1024 {
+                complete = false;
+                continue;
+            }
+            let Some(entry) = entry.as_object() else {
+                complete = false;
+                continue;
+            };
             let position = entry.get("position").and_then(Value::as_u64).unwrap_or(0);
             let duration = entry.get("duration").and_then(Value::as_u64).unwrap_or(0);
             let at = entry.get("at").and_then(Value::as_i64).unwrap_or(0);
@@ -314,7 +337,10 @@ fn ensure_legacy_migrated_locked(data_dir: &Path, now_ms: i64) -> Result<usize, 
                 season: entry.get("season").and_then(Value::as_i64).unwrap_or(0).max(0) as u32,
                 episode: entry.get("episode").and_then(Value::as_i64).unwrap_or(0).max(0) as u32,
             };
-            let Ok(record) = record.normalize() else { continue };
+            let Ok(record) = record.normalize() else {
+                complete = false;
+                continue;
+            };
             let id = record.id();
             let replace = map.get(&id).is_none_or(|existing| record.hlc > existing.hlc);
             if replace {
@@ -326,10 +352,15 @@ fn ensure_legacy_migrated_locked(data_dir: &Path, now_ms: i64) -> Result<usize, 
     if imported > 0 {
         save_map(data_dir, &map)?;
     }
-    let marker = serde_json::to_vec(&json!({"version": 1})).map_err(|_| SyncError::internal("迁移标记序列化失败"))?;
-    let dir = data_dir.join("sync");
-    fs::create_dir_all(&dir).map_err(|_| SyncError::internal("无法创建迁移目录"))?;
-    state::write_atomic(&legacy_marker_path(data_dir), &marker)?;
+    // 只有全部候选文件都成功读完并覆盖时才写一次性标记；否则留待下次重试，
+    // 避免临时读取失败 / 超大文件 / 长 key 被永久跳过。
+    if complete {
+        let marker = serde_json::to_vec(&json!({"version": 1}))
+            .map_err(|_| SyncError::internal("迁移标记序列化失败"))?;
+        let dir = data_dir.join("sync");
+        fs::create_dir_all(&dir).map_err(|_| SyncError::internal("无法创建迁移目录"))?;
+        state::write_atomic(&legacy_marker_path(data_dir), &marker)?;
+    }
     Ok(imported)
 }
 

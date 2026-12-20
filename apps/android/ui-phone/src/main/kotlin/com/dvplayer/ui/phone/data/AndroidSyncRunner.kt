@@ -73,16 +73,18 @@ internal suspend fun runAndroidAutoSync(
     if (!scheduleAllowed) return false
     if (followUp) sp.edit().remove("follow_up_at_ms").apply()
 
-    val sections = buildSections(
-        context = context,
-        repo = repo,
-        playback = playback,
-        subtitleStyle = subtitleStyle,
-        danmaku = danmaku,
-        homePrefs = homePrefs,
-        discover = discover,
-        selected = prefs.categories,
-    )
+    val sections = runCatching {
+        buildSections(
+            context = context,
+            repo = repo,
+            playback = playback,
+            subtitleStyle = subtitleStyle,
+            danmaku = danmaku,
+            homePrefs = homePrefs,
+            discover = discover,
+            selected = prefs.categories,
+        )
+    }.getOrNull() ?: return false
     val device = buildJsonObject {
         put("name", android.os.Build.MODEL)
         put("platform", "Android")
@@ -145,7 +147,7 @@ internal suspend fun runAndroidAutoSync(
     val parsed = runCatching { autoSyncJson.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return false
     if (parsed["ok"]?.jsonPrimitive?.booleanOrNull != true) return false
     val data = parsed["data"] as? JsonObject ?: return false
-    val changed = runCatching {
+    val applied = runCatching {
         applySections(
             context = context,
             repo = repo,
@@ -157,7 +159,10 @@ internal suspend fun runAndroidAutoSync(
             packageData = data,
             selected = prefs.categories,
         )
-    }.getOrDefault(false)
+    }
+    // 应用远端分区失败时不能推进基线提交，否则本机旧数据会被当成已合并。
+    if (applied.isFailure) return false
+    val changed = applied.getOrDefault(false)
     val packageId = data["packageId"]?.jsonPrimitive?.content
     if (data["pending"]?.jsonPrimitive?.booleanOrNull == true && !packageId.isNullOrEmpty()) {
         val commit = buildJsonObject {
@@ -205,8 +210,10 @@ internal suspend fun runAndroidObjectFlush(context: Context, prefs: SyncPrefs): 
         Native.syncCall("v2.object.flush", payload.toString())
     }
     return runCatching {
-        autoSyncJson.parseToJsonElement(raw).jsonObject["data"]?.jsonObject
-            ?.get("uploaded")?.jsonPrimitive?.intOrNull ?: 0
+        val data = autoSyncJson.parseToJsonElement(raw).jsonObject["data"]?.jsonObject
+        val uploaded = data?.get("uploaded")?.jsonPrimitive?.intOrNull ?: 0
+        val dropped = data?.get("dropped")?.jsonPrimitive?.intOrNull ?: 0
+        uploaded + dropped
     }.getOrDefault(0)
 }
 

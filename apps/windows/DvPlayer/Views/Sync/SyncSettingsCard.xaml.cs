@@ -90,7 +90,7 @@ public partial class SyncSettingsCard : UserControl
     private bool IsChecked(string id) => _checks.TryGetValue(id, out var check) &&
                                          check.IsChecked == true;
 
-    private static bool IncludesCloudAuth(HashSet<string> selected) =>
+    internal static bool IncludesCloudAuth(HashSet<string> selected) =>
         Categories.Any(category => selected.Contains(category.Id) && category.Sections.Contains("cloudAuth"));
 
     private HashSet<string> Selected() => _checks
@@ -98,7 +98,7 @@ public partial class SyncSettingsCard : UserControl
         .Select(pair => pair.Key)
         .ToHashSet(StringComparer.Ordinal);
 
-    private void SaveFields()
+    private bool SaveFields()
     {
         var settings = AppServices.Instance.Settings;
         settings.SyncRemoteUrl = RemoteUrlBox.Text.Trim();
@@ -108,8 +108,15 @@ public partial class SyncSettingsCard : UserControl
         settings.SyncCategories = Categories.Select(c => c.Id).Where(IsChecked).ToList();
         settings.SyncAllowHttp = AllowHttpBox.IsChecked == true;
         settings.SyncRefreshMinutes = RefreshBox.SelectedIndex switch { 0 => 0, 2 => 2, 3 => 1, _ => 5 };
-        if (!settings.Save() && !string.IsNullOrEmpty(settings.LastSaveError))
-            StatusText.Text = "保存失败：" + settings.LastSaveError;
+        if (!settings.Save())
+        {
+            StatusText.Text = "保存失败：" +
+                              (string.IsNullOrEmpty(settings.LastSaveError)
+                                  ? "无法写入本机设置"
+                                  : settings.LastSaveError);
+            return false;
+        }
+        return true;
     }
 
     private void RefreshScrapeStats()
@@ -145,7 +152,7 @@ public partial class SyncSettingsCard : UserControl
 
     private async void OnTestClick(object sender, RoutedEventArgs e)
     {
-        SaveFields();
+        if (!SaveFields()) return;
         var payload = RemotePayload();
         StatusText.Text = "正在测试…";
         var result = await Task.Run(() => MediaCore.SyncCall("test", payload));
@@ -154,7 +161,7 @@ public partial class SyncSettingsCard : UserControl
 
     private async void OnPassphraseClick(object sender, RoutedEventArgs e)
     {
-        SaveFields();
+        if (!SaveFields()) return;
         var settings = AppServices.Instance.Settings;
         var oldPass = SyncPassphraseBox.Value;
         var newPass = NewPassphraseBox.Value;
@@ -189,7 +196,11 @@ public partial class SyncSettingsCard : UserControl
             }
             SyncPassphraseBox.Value = newPass;
             NewPassphraseBox.Value = "";
-            SaveFields();
+            if (!SaveFields())
+            {
+                StatusText.Text = "同步口令已更新，但本机保存失败；请重新填写";
+                return;
+            }
             StatusText.Text = "同步口令已更新；其它设备请填写新口令";
         }
         catch (Exception ex)
@@ -200,7 +211,7 @@ public partial class SyncSettingsCard : UserControl
 
     private async void OnSyncClick(object sender, RoutedEventArgs e)
     {
-        SaveFields();
+        if (!SaveFields()) return;
         var settings = AppServices.Instance.Settings;
         if (string.IsNullOrWhiteSpace(settings.SyncRemoteUrl) ||
             (settings.SyncPassphrase ?? "").Length < 8)
@@ -230,9 +241,9 @@ public partial class SyncSettingsCard : UserControl
                 return;
             }
             var data = root["data"];
-            var tmdbChanged = ApplyPackage(data?["package"], settings, selected);
+            var applied = ApplyPackage(data?["package"], settings, selected);
             settings.Save();
-            if (tmdbChanged) _ = DailyService.RefreshAsync(force: true);
+            if (applied.TmdbChanged) _ = DailyService.RefreshAsync(force: true);
             var packageId = data?["packageId"]?.GetValue<string>();
             if (data?["pending"]?.GetValue<bool>() == true && !string.IsNullOrEmpty(packageId))
             {
@@ -254,21 +265,27 @@ public partial class SyncSettingsCard : UserControl
             }
             if (selected.Contains("scrapes"))
             {
-                var uploaded = await SyncObjectCache.FlushAsync();
-                if (uploaded > 0)
+                var flushed = await SyncObjectCache.FlushAsync();
+                if (flushed.Uploaded > 0 || flushed.Dropped > 0)
                 {
-                    StatusText.Text = "图片对象已上传，稍后同步元数据…";
+                    StatusText.Text = flushed.Uploaded > 0
+                        ? "图片对象已上传，稍后同步元数据…"
+                        : "部分本地图片已失效，稍后清理远端引用…";
                     SyncAutoRunner.ScheduleLocalChange(35_000);
                 }
             }
             await SyncAutoRunner.MaintainIfDueAsync(settings, selected);
             if (data?["catalogChanged"]?.GetValue<bool>() == true)
                 AppServices.Instance.NotifyCatalogChanged();
-            if (selected.Contains("servers") || selected.Contains("strm"))
+            if (applied.SourcesChanged)
             {
                 await AppServices.Instance.ConnectAllAsync();
             }
-            if (selected.Contains("player")) AppServices.Instance.NotifyLibraryCoversChanged();
+            if (selected.Contains("player"))
+            {
+                AppServices.Instance.NotifyLibraryCoversChanged();
+                AppServices.Instance.NotifyHomeLibrariesChanged();
+            }
             RefreshScrapeStats();
             StatusText.Text = "同步成功";
         }
@@ -515,11 +532,14 @@ public partial class SyncSettingsCard : UserControl
     private static JsonObject ValueSection(JsonNode data) =>
         new() { ["kind"] = "value", ["data"] = data };
 
-    internal static bool ApplyPackage(JsonNode? package, AppSettings settings, HashSet<string> selected)
+    internal readonly record struct ApplyResult(bool TmdbChanged, bool SourcesChanged);
+
+    internal static ApplyResult ApplyPackage(JsonNode? package, AppSettings settings, HashSet<string> selected)
     {
         var tmdbChanged = false;
+        var sourcesChanged = false;
         var sections = package?["sections"] as JsonObject;
-        if (sections is null) return false;
+        if (sections is null) return new ApplyResult(false, false);
         var dir = Path.GetDirectoryName(AppSettings.FilePath) ?? "";
         selected = Categories.Where(category => selected.Contains(category.Id))
             .SelectMany(category => category.Sections)
@@ -533,36 +553,45 @@ public partial class SyncSettingsCard : UserControl
 
         if (selected.Contains("sources") && sections["sources"] is JsonObject section)
         {
-            var kept = settings.Sources.Where(source =>
-                source.Kind is "local" or "strm" or "p115" or "quark").ToList();
-            foreach (var source in DecodeSources(section, settings.Sources))
+            var remote = DecodeSources(section, settings.Sources)
+                .Where(source => source.Kind is not ("local" or "strm" or "p115" or "quark"))
+                .GroupBy(source => source.Id, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Last(), StringComparer.Ordinal);
+            var existingIds = settings.Sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
+            var next = new List<SourceConfig>();
+            foreach (var local in settings.Sources)
             {
-                var old = settings.Sources.FirstOrDefault(item => item.Id == source.Id);
-                var next = old is null ? source with { DataDir = dir } : source with
+                if (local.Kind is "local" or "strm" or "p115" or "quark")
                 {
-                    DataDir = old.DataDir,
-                    Proxy = old.Proxy,
-                };
-                kept.RemoveAll(item => item.Id == next.Id);
-                kept.Add(next);
+                    next.Add(local);
+                }
+                else if (remote.TryGetValue(local.Id, out var source))
+                {
+                    next.Add(source with { DataDir = local.DataDir, Proxy = local.Proxy });
+                }
             }
-            settings.Sources = kept;
+            foreach (var source in remote.Values.Where(source => !existingIds.Contains(source.Id)))
+            {
+                next.Add(source with { DataDir = dir });
+            }
+            if (!next.SequenceEqual(settings.Sources))
+            {
+                settings.Sources = next;
+                sourcesChanged = true;
+            }
         }
         if (selected.Contains("cloudAuth") && sections["cloudAuth"] is JsonObject cloudSection &&
             cloudSection["items"] is JsonArray cloudItems)
         {
-            var present = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var item in cloudItems.OfType<JsonObject>())
-            {
-                if (item["deleted"]?.GetValue<bool>() == true) continue;
-                if (item["id"]?.GetValue<string>() is { Length: > 0 } presentId) present.Add(presentId);
-            }
-            var kept = settings.Sources.Where(source => source.Kind is not ("p115" or "quark")).ToList();
+            var byId = new Dictionary<string, SourceConfig>(StringComparer.Ordinal);
+            var order = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var item in cloudItems.OfType<JsonObject>())
             {
                 var id = item["id"]?.GetValue<string>();
                 if (string.IsNullOrEmpty(id)) continue;
                 if (item["deleted"]?.GetValue<bool>() == true) continue;
+                if (seen.Add(id)) order.Add(id);
                 if (item["data"] is not JsonObject raw) continue;
                 var credential = raw["credential"]?.GetValue<string>();
                 var node = raw.DeepClone().AsObject();
@@ -576,28 +605,68 @@ public partial class SyncSettingsCard : UserControl
                     Proxy = old?.Proxy ?? source.Proxy,
                     Credential = !string.IsNullOrEmpty(credential) ? credential : old?.Credential,
                 };
-                kept.RemoveAll(existing => existing.Id == next.Id);
-                kept.Add(next);
+                byId[id] = next;
             }
-            kept = kept.Where(source => source.Kind is not ("p115" or "quark") || present.Contains(source.Id)).ToList();
-            settings.Sources = kept;
+            var existingIds = settings.Sources
+                .Where(source => source.Kind is "p115" or "quark")
+                .Select(source => source.Id)
+                .ToHashSet(StringComparer.Ordinal);
+            var nextSources = new List<SourceConfig>();
+            foreach (var local in settings.Sources)
+            {
+                if (local.Kind is "p115" or "quark")
+                {
+                    if (byId.TryGetValue(local.Id, out var updated)) nextSources.Add(updated);
+                    else if (seen.Contains(local.Id)) nextSources.Add(local);
+                }
+                else nextSources.Add(local);
+            }
+            foreach (var id in order.Where(id => !existingIds.Contains(id)))
+            {
+                if (byId.TryGetValue(id, out var added)) nextSources.Add(added);
+            }
+            if (!nextSources.SequenceEqual(settings.Sources))
+            {
+                settings.Sources = nextSources;
+                sourcesChanged = true;
+            }
         }
         if (selected.Contains("strmLibraries") && sections["strmLibraries"] is JsonObject strmSection)
         {
-            var kept = settings.Sources.Where(source => source.Kind != "strm").ToList();
-            foreach (var source in DecodeSources(strmSection, settings.Sources))
+            var remote = DecodeSources(strmSection, settings.Sources)
+                .Where(source => source.Kind == "strm")
+                .GroupBy(source => source.Id, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Last(), StringComparer.Ordinal);
+            var existingIds = settings.Sources
+                .Where(source => source.Kind == "strm")
+                .Select(source => source.Id)
+                .ToHashSet(StringComparer.Ordinal);
+            var next = new List<SourceConfig>();
+            foreach (var local in settings.Sources)
             {
-                var old = settings.Sources.FirstOrDefault(item => item.Id == source.Id);
-                var next = source with
+                if (local.Kind == "strm")
                 {
-                    Kind = "strm",
-                    DataDir = old?.DataDir ?? dir,
-                    Proxy = old?.Proxy ?? source.Proxy,
-                };
-                kept.RemoveAll(item => item.Id == next.Id);
-                kept.Add(next);
+                    if (remote.TryGetValue(local.Id, out var source))
+                    {
+                        next.Add(source with
+                        {
+                            Kind = "strm",
+                            DataDir = local.DataDir,
+                            Proxy = local.Proxy,
+                        });
+                    }
+                }
+                else next.Add(local);
             }
-            settings.Sources = kept;
+            foreach (var source in remote.Values.Where(source => !existingIds.Contains(source.Id)))
+            {
+                next.Add(source with { Kind = "strm", DataDir = dir });
+            }
+            if (!next.SequenceEqual(settings.Sources))
+            {
+                settings.Sources = next;
+                sourcesChanged = true;
+            }
         }
         if (selected.Contains("libraries"))
         {
@@ -724,17 +793,18 @@ public partial class SyncSettingsCard : UserControl
                     settings.TraktExpiresAt = null;
                     settings.TraktUsername = null;
                 }
-                else
+                else if (desktopData["traktExpiresAt"] is JsonValue expiresValue &&
+                         expiresValue.TryGetValue<long>(out var expires))
                 {
                     settings.TraktAccessToken = access;
                     settings.TraktRefreshToken = refresh;
-                    settings.TraktExpiresAt = desktopData["traktExpiresAt"] is JsonValue expiresValue &&
-                        expiresValue.TryGetValue<long>(out var expires) ? expires : settings.TraktExpiresAt;
+                    settings.TraktExpiresAt = expires;
                     settings.TraktUsername = CleanText(desktopData["traktUsername"]);
                 }
+                // 凭据缺少过期时间时保持本机旧 token 不动，与 macOS 对齐，避免写入半份状态。
             }
         }
-        return tmdbChanged;
+        return new ApplyResult(tmdbChanged, sourcesChanged);
     }
 
     private static IEnumerable<SourceConfig> DecodeSources(

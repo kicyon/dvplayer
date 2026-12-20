@@ -492,6 +492,10 @@ struct LibrariesPage: View {
                 onOpenLibrary: { id, title in
                     browserOrigin = nil
                     catalogRoute = .wall(id, title)
+                },
+                onManageLibrary: { id, title in
+                    browserOrigin = nil
+                    catalogRoute = .workbench(id, title)
                 }
             )
             .id("cloudhome-\(source.id)")

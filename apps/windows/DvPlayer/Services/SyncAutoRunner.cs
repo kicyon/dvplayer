@@ -25,7 +25,13 @@ internal static class SyncAutoRunner
             {
                 Interlocked.Exchange(ref _localPending, 0);
             }
-            await RunIfDueAsync(false, 30_000, localChange: true).ConfigureAwait(false);
+            // 同步的构造/应用会读写共享 AppSettings，必须回到 UI 线程执行；
+            // 网络与核心调用仍在 RunIfDueAsync 内通过 Task.Run 下放到后台。
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher is not null && !dispatcher.CheckAccess())
+                _ = dispatcher.InvokeAsync(() => RunIfDueAsync(false, 30_000, localChange: true));
+            else
+                _ = RunIfDueAsync(false, 30_000, localChange: true);
         });
     }
 
@@ -93,7 +99,7 @@ internal static class SyncAutoRunner
             var refresh = Math.Max(0, settings.SyncRefreshMinutes ?? 5);
             if (!onOpen && !localChange && refresh == 0) return false;
             var dataDir = Path.GetDirectoryName(AppSettings.FilePath) ?? "";
-            var minIntervalMs = minIntervalOverride ?? (onOpen ? 0 : refresh * 60_000);
+            var minIntervalMs = minIntervalOverride ?? (refresh * 60_000);
             var schedule = JsonNode.Parse(await Task.Run(() => MediaCore.SyncCall("v2.schedule",
                 JsonSerializer.Serialize(new { dataDir, minIntervalMs }))));
             if (schedule?["ok"]?.GetValue<bool>() != true ||
@@ -106,9 +112,9 @@ internal static class SyncAutoRunner
             var root = JsonNode.Parse(raw);
             if (root?["ok"]?.GetValue<bool>() != true) return false;
             var data = root["data"];
-            var tmdbChanged = DvPlayer.Views.Sync.SyncSettingsCard.ApplyPackage(data?["package"], settings, selected);
+            var applied = DvPlayer.Views.Sync.SyncSettingsCard.ApplyPackage(data?["package"], settings, selected);
             settings.Save();
-            if (tmdbChanged) _ = DailyService.RefreshAsync(force: true);
+            if (applied.TmdbChanged) _ = DailyService.RefreshAsync(force: true);
             var packageId = data?["packageId"]?.GetValue<string>();
             if (data?["pending"]?.GetValue<bool>() == true && !string.IsNullOrEmpty(packageId))
             {
@@ -116,21 +122,25 @@ internal static class SyncAutoRunner
                     JsonSerializer.Serialize(new { dataDir, packageId })));
                 if (JsonNode.Parse(commitRaw)?["ok"]?.GetValue<bool>() != true) return false;
             }
-            if (settings.SyncCloudAuthBaselineReset != true)
+            if (DvPlayer.Views.Sync.SyncSettingsCard.IncludesCloudAuth(selected) &&
+                settings.SyncCloudAuthBaselineReset != true)
             {
                 settings.SyncCloudAuthBaselineReset = true;
                 settings.Save();
             }
             if (selected.Contains("scrapes")) {
-                var uploaded = await SyncObjectCache.FlushAsync().ConfigureAwait(false);
-                // 对象本体上传完成后，再同步一次让 catalog 元数据带上对象引用。
-                if (uploaded > 0) ScheduleLocalChange(35_000);
+                var flushed = await SyncObjectCache.FlushAsync().ConfigureAwait(false);
+                // 对象本体上传完成或失效引用被丢弃后，再同步一次让 catalog 元数据对齐。
+                if (flushed.Uploaded > 0 || flushed.Dropped > 0) ScheduleLocalChange(35_000);
             }
             await MaintainIfDueAsync(settings, selected).ConfigureAwait(false);
-            if (selected.Contains("servers"))
+            if (applied.SourcesChanged)
                 await AppServices.Instance.ConnectAllAsync().ConfigureAwait(false);
             if (selected.Contains("player"))
+            {
                 AppServices.Instance.NotifyLibraryCoversChanged();
+                AppServices.Instance.NotifyHomeLibrariesChanged();
+            }
             if (data?["catalogChanged"]?.GetValue<bool>() == true)
                 AppServices.Instance.NotifyCatalogChanged();
             return true;

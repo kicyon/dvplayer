@@ -170,6 +170,7 @@ private fun DetailBody(
     var showVersionMenu by remember(itemId) { mutableStateOf(false) }
     var showVersionPrefs by remember(itemId) { mutableStateOf(false) }
     var playAfterVersionPick by remember(itemId) { mutableStateOf(false) }
+    var playFromStartAfterPick by remember(itemId) { mutableStateOf(false) }
     var detail by remember(itemId) { mutableStateOf<MediaDetail?>(null) }
     var favorite by remember(itemId) { mutableStateOf(false) }
     var watched by remember(itemId) { mutableStateOf(false) }
@@ -250,21 +251,49 @@ private fun DetailBody(
             detail?.playItemId?.takeIf { it == target }
         }
 
-    fun versionDecision(target: String = versionTargetId): Pair<String, Boolean> {
-        val rows = if (target == versionTargetId) sources else emptyList()
-        if (rows.isEmpty()) return target to false
-        val picked = pickedVersionId?.let { id ->
-            rows.firstOrNull { it.itemId == id && it.available }
+    fun startPlay(
+        target: String = versionTargetId,
+        parentId: String? = selectedSeasonId ?: effectiveId,
+        fromStart: Boolean = false,
+        title: String? = null,
+    ) {
+        scope.launch {
+            // 双击的新选集可能还没经过 LaunchedEffect 载入版本列表，按目标现取一次。
+            val rows = if (target == versionTargetId) sources else emptyList()
+            val loaded = if (rows.isNotEmpty()) {
+                rows
+            } else {
+                runCatchingNoCancellation { repo.detailVersions(target, currentOnly) }
+                    .getOrDefault(emptyList())
+            }
+            if (loaded.isEmpty()) {
+                onPlay(target, parentId, fromStart, title)
+                return@launch
+            }
+            val picked = pickedVersionId?.let { id ->
+                loaded.firstOrNull { it.itemId == id && it.available }
+            }
+            val pick = repo.versionPrefs.resolve(
+                rows = loaded,
+                scope = versionScopeFor(target),
+                currentItemId = target,
+                resumeItemId = resumeIdForVersion(target),
+                explicitPick = picked,
+            )
+            if (pick.ask) {
+                sources = loaded
+                playAfterVersionPick = true
+                playFromStartAfterPick = fromStart
+                showVersionMenu = true
+            } else {
+                onPlay(
+                    pick.row.takeIf { it.available }?.itemId ?: target,
+                    parentId,
+                    fromStart,
+                    title,
+                )
+            }
         }
-        val pick = repo.versionPrefs.resolve(
-            rows = rows,
-            scope = versionScopeFor(target),
-            currentItemId = target,
-            resumeItemId = resumeIdForVersion(target),
-            explicitPick = picked,
-        )
-        val id = pick.row.takeIf { it.available }?.itemId ?: target
-        return id to pick.ask
     }
 
     LaunchedEffect(
@@ -712,18 +741,9 @@ private fun DetailBody(
                                         // 播放器第二个参数用来列同一季的选集：传当前季 id，
                                         // 传整部剧 id 会让它永远取第一季（下一集 / 高亮都会坏）。
                                         onClick = {
-                                            val (versionId, ask) = versionDecision()
-                                            if (ask) {
-                                                playAfterVersionPick = true
-                                                showVersionMenu = true
-                                            } else {
-                                                onPlay(
-                                                    versionId,
-                                                    selectedSeasonId ?: effectiveId,
-                                                    false,
-                                                    selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
-                                                )
-                                            }
+                                            startPlay(
+                                                title = selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
+                                            )
                                         },
                                         // 手机定宽：按钮不再随「播放 / 集信息」
                                         // 内容收缩，最宽态也撑得住、居中不跳；平板双栏保持
@@ -783,18 +803,10 @@ private fun DetailBody(
                                             glyph = DvGlyph.Restart,
                                             label = "从头播放",
                                             onClick = {
-                                                val (versionId, ask) = versionDecision()
-                                                if (ask) {
-                                                    playAfterVersionPick = true
-                                                    showVersionMenu = true
-                                                } else {
-                                                    onPlay(
-                                                        versionId,
-                                                        selectedSeasonId ?: effectiveId,
-                                                        true,
-                                                        selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
-                                                    )
-                                                }
+                                                startPlay(
+                                                    fromStart = true,
+                                                    title = selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
+                                                )
                                             },
                                             modifier = Modifier,
                                         )
@@ -951,13 +963,12 @@ private fun DetailBody(
                                                     lastTapEpisodeId = null
                                                     lastTapAt = 0L
                                                     selectedEpisodeId = ep.id
-                                                    val (versionId, ask) = versionDecision(ep.id)
-                                                    if (ask) {
-                                                        playAfterVersionPick = true
-                                                        showVersionMenu = true
-                                                    } else {
-                                                        onPlay(versionId, selectedSeasonId ?: effectiveId, false, ep.title)
-                                                    }
+                                                    startPlay(
+                                                        target = ep.id,
+                                                        parentId = selectedSeasonId ?: effectiveId,
+                                                        fromStart = false,
+                                                        title = ep.title,
+                                                    )
                                                 } else {
                                                     // 单击：只选中（高亮 + 媒体信息切到该集），不再直接起播。
                                                     lastTapEpisodeId = ep.id
@@ -1157,10 +1168,12 @@ private fun DetailBody(
                     showVersionMenu = false
                     if (playAfterVersionPick) {
                         playAfterVersionPick = false
+                        val fromStart = playFromStartAfterPick
+                        playFromStartAfterPick = false
                         onPlay(
                             row.itemId,
                             selectedSeasonId ?: effectiveId,
-                            false,
+                            fromStart,
                             episodes.firstOrNull { it.id == versionTargetId }?.title?.takeIf { it.isNotBlank() }
                                 ?: detail?.title
                                 ?: "",
@@ -1169,11 +1182,14 @@ private fun DetailBody(
                 },
                 onPrefs = {
                     showVersionMenu = false
+                    playAfterVersionPick = false
+                    playFromStartAfterPick = false
                     showVersionPrefs = true
                 },
                 onDismiss = {
                     showVersionMenu = false
                     playAfterVersionPick = false
+                    playFromStartAfterPick = false
                 },
             )
         }

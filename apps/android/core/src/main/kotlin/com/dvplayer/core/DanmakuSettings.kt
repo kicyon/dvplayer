@@ -2,6 +2,16 @@ package com.dvplayer.core
 
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
 
 /**
  * 弹幕的全局设置。三端（macOS / Windows / Android）同一套字段、默认值与范围。
@@ -355,6 +365,142 @@ object DanmakuSettingsCodec {
             KEY_PIP to s.pipDanmaku,
             KEY_KEYWORDS to encodeKeywords(s.blockKeywords),
         )
+    }
+
+    /** 跨端同步格式：与桌面端 DanmakuSettings 的 JSON 同名、同结构（直出字段，列表为 JSON 数组）。 */
+    fun encodeSync(settings: DanmakuSettings): JsonObject {
+        val s = settings.normalized()
+        return buildJsonObject {
+            put("enabled", s.enabled)
+            put("areaPercent", s.areaPercent)
+            put("fontPercent", s.fontPercent)
+            put("speedPercent", s.speedPercent)
+            put("opacityPercent", s.opacityPercent)
+            put("strokeWidth", s.strokeWidth)
+            put("lineSpacingPercent", s.lineSpacingPercent)
+            put("delaySeconds", s.delaySeconds)
+            put("lanes", s.lanes)
+            put("font", s.font.id)
+            put("showFloating", s.showFloating)
+            put("showTop", s.showTop)
+            put("showBottom", s.showBottom)
+            put("convert", s.convert.id)
+            put("fixedToScroll", s.fixedToScroll)
+            put("skipShortVideos", s.skipShortVideos)
+            put("matchYear", s.matchYear)
+            put("saveHistory", s.saveHistory)
+            put(
+                "searchHistory",
+                buildJsonArray {
+                    s.searchHistory.forEach { entry ->
+                        add(
+                            buildJsonObject {
+                                put("title", entry.title)
+                                entry.episode?.let { put("episode", it) }
+                                entry.year?.let { put("year", it) }
+                                entry.episodeId?.let { put("episodeId", it) }
+                            },
+                        )
+                    }
+                },
+            )
+            put(
+                "customSources",
+                buildJsonArray {
+                    s.customSources.forEach { source ->
+                        add(
+                            buildJsonObject {
+                                put("name", source.name)
+                                put("url", source.url)
+                                put("enabled", source.enabled)
+                            },
+                        )
+                    }
+                },
+            )
+            put("sourceUrl", s.sourceUrl)
+            put("pipDanmaku", s.pipDanmaku)
+            put("blockKeywords", buildJsonArray { s.blockKeywords.forEach { add(JsonPrimitive(it)) } })
+        }
+    }
+
+    /** 解析跨端同步格式；缺字段沿用本机值。兼容 0.1.20 曾写出的 { settings: { snake_case } } 旧格式。 */
+    fun decodeSync(element: JsonElement?, current: DanmakuSettings = DanmakuSettings()): DanmakuSettings {
+        val root = element as? JsonObject ?: return current
+        val obj = (root["settings"] as? JsonObject) ?: root
+        fun str(key: String): String? =
+            (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        fun bool(key: String): Boolean? =
+            (obj[key] as? JsonPrimitive)?.booleanOrNull
+        fun int(key: String): Int? =
+            (obj[key] as? JsonPrimitive)?.intOrNull
+        fun keywords(): List<String>? {
+            val value = obj["blockKeywords"] ?: obj["block_keywords"] ?: return null
+            return when (value) {
+                is JsonArray -> value.mapNotNull {
+                    (it as? JsonPrimitive)?.takeIf { primitive -> primitive.isString }?.content
+                }
+                is JsonPrimitive -> decodeKeywords(value.contentOrNull)
+                else -> null
+            }
+        }
+        fun history(): List<DanmakuHistoryEntry>? {
+            val value = obj["searchHistory"] ?: obj["search_history"] ?: return null
+            if (value is JsonPrimitive) return decodeHistory(value.contentOrNull)
+            val array = value as? JsonArray ?: return null
+            return array.mapNotNull { item ->
+                val entry = item as? JsonObject ?: return@mapNotNull null
+                val title = (entry["title"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                DanmakuHistoryEntry(
+                    title = title,
+                    episode = (entry["episode"] as? JsonPrimitive)?.intOrNull,
+                    year = (entry["year"] as? JsonPrimitive)?.intOrNull,
+                    episodeId = (entry["episodeId"] as? JsonPrimitive)?.intOrNull,
+                )
+            }
+        }
+        fun sources(): List<DanmakuSource>? {
+            val value = obj["customSources"] ?: obj["custom_sources"] ?: return null
+            if (value is JsonPrimitive) return decodeSources(value.contentOrNull)
+            val array = value as? JsonArray ?: return null
+            return array.mapNotNull { item ->
+                val source = item as? JsonObject ?: return@mapNotNull null
+                val name = (source["name"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                val url = (source["url"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                DanmakuSource(
+                    name = name,
+                    url = url,
+                    enabled = (source["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true,
+                )
+            }
+        }
+        return DanmakuSettings(
+            enabled = bool("enabled") ?: current.enabled,
+            areaPercent = (int("areaPercent") ?: int("area_percent")) ?: current.areaPercent,
+            fontPercent = (int("fontPercent") ?: int("font_percent")) ?: current.fontPercent,
+            speedPercent = (int("speedPercent") ?: int("speed_percent")) ?: current.speedPercent,
+            opacityPercent = (int("opacityPercent") ?: int("opacity_percent")) ?: current.opacityPercent,
+            strokeWidth = (int("strokeWidth") ?: int("stroke_width")) ?: current.strokeWidth,
+            lineSpacingPercent = (int("lineSpacingPercent") ?: int("line_spacing_percent"))
+                ?: current.lineSpacingPercent,
+            delaySeconds = (int("delaySeconds") ?: int("delay_seconds")) ?: current.delaySeconds,
+            lanes = int("lanes") ?: current.lanes,
+            font = DanmakuFont.fromId(str("font") ?: current.font.id),
+            showFloating = (bool("showFloating") ?: bool("show_floating")) ?: current.showFloating,
+            showTop = (bool("showTop") ?: bool("show_top")) ?: current.showTop,
+            showBottom = (bool("showBottom") ?: bool("show_bottom")) ?: current.showBottom,
+            convert = DanmakuConvert.fromId(str("convert") ?: current.convert.id),
+            fixedToScroll = (bool("fixedToScroll") ?: bool("fixed_to_scroll")) ?: current.fixedToScroll,
+            skipShortVideos = (bool("skipShortVideos") ?: bool("skip_short_videos"))
+                ?: current.skipShortVideos,
+            matchYear = (bool("matchYear") ?: bool("match_year")) ?: current.matchYear,
+            saveHistory = (bool("saveHistory") ?: bool("save_history")) ?: current.saveHistory,
+            searchHistory = history() ?: current.searchHistory,
+            customSources = sources() ?: current.customSources,
+            sourceUrl = str("sourceUrl") ?: str("source_url") ?: current.sourceUrl,
+            pipDanmaku = (bool("pipDanmaku") ?: bool("pip_danmaku")) ?: current.pipDanmaku,
+            blockKeywords = keywords() ?: current.blockKeywords,
+        ).normalized()
     }
 
     /** 列表用最简 JSON，避免为了三条记录引入额外格式。 */

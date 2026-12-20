@@ -337,7 +337,7 @@ public struct AppSettings: Codable, Sendable {
     public func save() -> Bool {
         if let password = syncPassword, !password.isEmpty {
             guard SyncCredentialStore.save(account: "password", value: password) else {
-                NSLog("[DvPlayer] 写入同步密码到 Keychain 失败，未保存配置")
+                NSLog("[DvPlayer] 写入同步密码到本机凭据存储失败，未保存配置")
                 return false
             }
         } else {
@@ -345,7 +345,7 @@ public struct AppSettings: Codable, Sendable {
         }
         if let passphrase = syncPassphrase, !passphrase.isEmpty {
             guard SyncCredentialStore.save(account: "passphrase", value: passphrase) else {
-                NSLog("[DvPlayer] 写入同步口令到 Keychain 失败，未保存配置")
+                NSLog("[DvPlayer] 写入同步口令到本机凭据存储失败，未保存配置")
                 return false
             }
         } else {

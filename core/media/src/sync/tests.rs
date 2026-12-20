@@ -620,8 +620,8 @@ fn request(url: &str, device: &str, mode: &str, sections: BTreeMap<String, Value
             base_url: url.to_owned(),
             username: USER.to_owned(),
             password: Zeroizing::new(PASSWORD.to_owned()),
-            allow_http: true,
-            allow_self_signed: false,
+            allow_http: Some(true),
+            allow_self_signed: Some(false),
         },
         passphrase: Zeroizing::new(PASS.to_owned()),
         device: DeviceInput {
@@ -967,8 +967,8 @@ fn passphrase_change_switches_remote_and_cache() {
                 base_url: url.clone(),
                 username: USER.to_owned(),
                 password: Zeroizing::new(PASSWORD.to_owned()),
-                allow_http: true,
-                allow_self_signed: false,
+                allow_http: Some(true),
+                allow_self_signed: Some(false),
             },
         })
         .unwrap();
@@ -1243,8 +1243,8 @@ fn remote_input_debug_does_not_leak_password() {
         base_url: "https://dav.example.com/dav".to_owned(),
         username: USER.to_owned(),
         password: Zeroizing::new(secret.to_owned()),
-        allow_http: true,
-        allow_self_signed: false,
+        allow_http: Some(true),
+        allow_self_signed: Some(false),
     };
     let text = format!("{input:?}");
     assert!(!text.contains(secret), "Debug 输出不得含明文 password：{text}");

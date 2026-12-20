@@ -20,6 +20,7 @@ struct CloudAccountHomeView: View {
     let onClearRecord: (PlayRecord) -> Void
     let onOpenBrowser: (CatalogNode) -> Void
     let onOpenLibrary: (Int64, String) -> Void
+    let onManageLibrary: (Int64, String) -> Void
 
     @State private var home: CatalogHome?
     @State private var loading = false
@@ -244,7 +245,7 @@ struct CloudAccountHomeView: View {
         .contextMenu {
             Button("打开媒体库") { onOpenLibrary(library.id, title) }
             Button("管理媒体库") {
-                onOpenLibrary(library.id, title)
+                onManageLibrary(library.id, title)
             }
         }
     }

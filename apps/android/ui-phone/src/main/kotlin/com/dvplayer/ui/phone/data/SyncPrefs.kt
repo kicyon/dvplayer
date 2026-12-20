@@ -70,7 +70,12 @@ class SyncPrefs(context: Context) {
         allowHttp: Boolean = this.allowHttp,
         refreshMinutes: Int = this.refreshMinutes,
     ): Boolean {
-        val secretOk = storeSecret(SCOPE_PASSWORD, password) && storeSecret(SCOPE_PASSPHRASE, passphrase)
+        if (!storeSecret(SCOPE_PASSWORD, password)) return false
+        if (!storeSecret(SCOPE_PASSPHRASE, passphrase)) {
+            // 密码已写入而口令失败时把旧密码放回，避免内存与安全存储不一致。
+            storeSecret(SCOPE_PASSWORD, this.password)
+            return false
+        }
         this.remoteUrl = remoteUrl.trim()
         this.username = username
         this.password = password
@@ -78,7 +83,6 @@ class SyncPrefs(context: Context) {
         this.categories = categories
         this.allowHttp = allowHttp
         this.refreshMinutes = refreshMinutes
-        if (!secretOk) return false
         sp.edit()
             .putString(KEY_URL, remoteUrl.trim())
             .putString(KEY_USER, username)

@@ -27,6 +27,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
@@ -464,24 +465,27 @@ class CloudCatalogRepository(
 
     private fun parseCandidates(value: JsonElement): List<CatalogCandidate> {
         val items = value.jsonObject["items"]?.jsonArray ?: JsonArray(emptyList())
+        fun JsonObject.text(key: String): String =
+            (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        fun JsonObject.number(key: String): Double? =
+            (this[key] as? JsonPrimitive)?.doubleOrNull
+        fun JsonObject.integer(key: String): Int? =
+            (this[key] as? JsonPrimitive)?.intOrNull
         return items.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
-            val id = obj["id"]?.jsonPrimitive?.longOrNull ?: 0L
-            val title = obj["title"]?.jsonPrimitive?.content.orEmpty()
-            val year = obj["year"]?.jsonPrimitive?.intOrNull
-            val rating = obj["rating"]?.jsonPrimitive?.doubleOrNull
+            val id = (obj["id"] as? JsonPrimitive)?.longOrNull ?: 0L
             CatalogCandidate(
                 id = id,
-                title = title,
-                originalTitle = obj["originalTitle"]?.jsonPrimitive?.content.orEmpty(),
-                year = year,
-                rating = rating,
-                overview = obj["overview"]?.jsonPrimitive?.content.orEmpty(),
-                posterPath = obj["posterPath"]?.jsonPrimitive?.content.orEmpty(),
-                language = obj["language"]?.jsonPrimitive?.content.orEmpty(),
-                path = obj["path"]?.jsonPrimitive?.content.orEmpty(),
-                width = obj["width"]?.jsonPrimitive?.intOrNull,
-                height = obj["height"]?.jsonPrimitive?.intOrNull,
+                title = obj.text("title"),
+                originalTitle = obj.text("originalTitle"),
+                year = obj.integer("year"),
+                rating = obj.number("rating"),
+                overview = obj.text("overview"),
+                posterPath = obj.text("posterPath"),
+                language = obj.text("language"),
+                path = obj.text("path"),
+                width = obj.integer("width"),
+                height = obj.integer("height"),
             )
         }
     }

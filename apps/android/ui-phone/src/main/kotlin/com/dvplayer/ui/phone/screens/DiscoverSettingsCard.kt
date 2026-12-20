@@ -63,10 +63,14 @@ fun DiscoverSettingsCard(prefs: DiscoverPrefs, onLocalChange: () -> Unit = {}) {
                 text = "保存",
                 glyph = DvGlyph.Check,
                 onClick = {
-                    prefs.saveTmdb(key, proxy)
-                    prefs.savePilot(url, token)
+                    val savedTmdb = prefs.saveTmdb(key, proxy)
+                    val savedPilot = prefs.savePilot(url, token)
                     onLocalChange()
-                    Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        context,
+                        if (savedTmdb && savedPilot) "已保存" else "部分设置保存失败，请检查系统安全存储",
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 },
             )
             SoftButton(

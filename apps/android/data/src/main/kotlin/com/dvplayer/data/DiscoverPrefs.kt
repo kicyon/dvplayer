@@ -24,12 +24,6 @@ class DiscoverPrefs(context: Context) {
         private const val KEY_PILOT_TOKEN = "moviepilot_token"
         private const val SECRET_TMDB_KEY = "tmdb://api_key"
         private const val SECRET_PILOT_TOKEN = "moviepilot://token"
-
-        /**
-         * 安全存储不可用时的进程内兜底（只存内存，绝不回写明文 prefs）。
-         * Robolectric / 个别没有 Keystore 的环境仍能保持同一进程内外观一致。
-         */
-        private val memorySecrets = mutableMapOf<String, String>()
     }
 
     private val appContext = context.applicationContext
@@ -51,51 +45,48 @@ class DiscoverPrefs(context: Context) {
     val tmdbConfigured: Boolean get() = tmdbApiKey.isNotBlank()
     val pilotConfigured: Boolean get() = moviePilotUrl.isNotBlank() && moviePilotToken.isNotBlank()
 
-    fun saveTmdb(apiKey: String, proxy: String) {
-        tmdbApiKey = apiKey.trim()
-        tmdbProxy = proxy.trim()
-        saveSecret(SECRET_TMDB_KEY, tmdbApiKey)
-        // 旧版本可能把 Key 明文写进 SharedPreferences：保存后立即清除，不留副本。
-        sp.edit()
-            .remove(KEY_TMDB_KEY)
-            .putString(KEY_TMDB_PROXY, tmdbProxy)
-            .apply()
+    fun saveTmdb(apiKey: String, proxy: String): Boolean {
+        val key = apiKey.trim()
+        val cleanProxy = proxy.trim()
+        val written = saveSecret(SECRET_TMDB_KEY, key)
+        tmdbApiKey = key
+        tmdbProxy = cleanProxy
+        val edit = sp.edit().putString(KEY_TMDB_PROXY, cleanProxy)
+        // 安全存储写入成功后才清除旧明文；失败时保留旧值，避免重启丢 Key。
+        if (written) edit.remove(KEY_TMDB_KEY)
+        edit.apply()
+        return written
     }
 
     private fun loadSecret(legacyKey: String, secretScope: String): String {
-        memorySecrets[secretScope]?.let { return it }
         val stored = runCatching { credentials.loadSecret(secretScope) }.getOrNull()
-        if (!stored.isNullOrEmpty()) {
-            memorySecrets[secretScope] = stored
-            return stored
-        }
+        if (!stored.isNullOrEmpty()) return stored
         // 旧版本明文迁移：读到后转存安全存储，并从普通偏好移除。
         val legacy = sp.getString(legacyKey, "").orEmpty()
         if (legacy.isNotEmpty()) {
-            saveSecret(secretScope, legacy)
-            sp.edit().remove(legacyKey).apply()
+            if (saveSecret(secretScope, legacy)) sp.edit().remove(legacyKey).apply()
             return legacy
         }
         return ""
     }
 
-    private fun saveSecret(scope: String, value: String) {
+    private fun saveSecret(scope: String, value: String): Boolean {
         if (value.isEmpty()) {
-            memorySecrets.remove(scope)
             runCatching { credentials.removeSecret(scope) }
-            return
+            return true
         }
-        memorySecrets[scope] = value
-        runCatching { credentials.saveSecret(scope, value) }
+        return runCatching { credentials.saveSecret(scope, value) }.getOrDefault(false)
     }
 
-    fun savePilot(url: String, token: String) {
-        moviePilotUrl = url.trim().trimEnd('/')
-        moviePilotToken = token.trim()
-        saveSecret(SECRET_PILOT_TOKEN, moviePilotToken)
-        sp.edit()
-            .putString(KEY_PILOT_URL, moviePilotUrl)
-            .remove(KEY_PILOT_TOKEN)
-            .apply()
+    fun savePilot(url: String, token: String): Boolean {
+        val cleanUrl = url.trim().trimEnd('/')
+        val cleanToken = token.trim()
+        val written = saveSecret(SECRET_PILOT_TOKEN, cleanToken)
+        moviePilotUrl = cleanUrl
+        moviePilotToken = cleanToken
+        val edit = sp.edit().putString(KEY_PILOT_URL, cleanUrl)
+        if (written) edit.remove(KEY_PILOT_TOKEN)
+        edit.apply()
+        return written
     }
 }

@@ -531,11 +531,11 @@ impl HubHandle {
             return;
         }
         let identity = self.read().content_identity(item_id);
-        let duration_ms = duration.max(0) as u64 * 1000;
+        let duration_ms = (duration.max(0) as u64).saturating_mul(1000);
         let record = crate::sync::watch::WatchUpdate {
             content_key: identity.content_key,
             variant_key: crate::sync::watch::variant_for_duration(duration_ms),
-            position_ms: if reset { 0 } else { position.max(0) as u64 * 1000 },
+            position_ms: if reset { 0 } else { (position.max(0) as u64).saturating_mul(1000) },
             duration_ms,
             finished: finished && !reset,
             reset,
@@ -1252,7 +1252,8 @@ pub extern "C" fn dv_hub_report_progress(
         let Some(id) = read_cstr(item_id) else {
             return reply::<()>(Err(MediaError::Other("null item id".into())));
         };
-        let finished = duration > 0 && position.max(0) * 100 >= duration * 95;
+        let finished = duration > 0
+            && position.max(0).saturating_mul(100) >= duration.saturating_mul(95);
         h.record_watch(&id, position, duration, finished, false, finished);
         let result = h.read().report_progress(&id, position, duration);
         reply(result)
@@ -1273,7 +1274,8 @@ pub extern "C" fn dv_hub_report_stopped(
         let Some(id) = read_cstr(item_id) else {
             return reply::<()>(Err(MediaError::Other("null item id".into())));
         };
-        let finished = duration > 0 && position.max(0) * 100 >= duration * 95;
+        let finished = duration > 0
+            && position.max(0).saturating_mul(100) >= duration.saturating_mul(95);
         h.record_watch(&id, position, duration, finished, false, true);
         let result = h.read().report_stopped(&id, position, duration);
         reply(result)

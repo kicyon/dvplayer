@@ -244,6 +244,8 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         _artworkCancellation?.Cancel();
         AppServices.Instance.ConnectionChanged -= OnConnectionChanged;
         AppServices.Instance.LibraryCoversChanged -= OnLibraryCoversChanged;
+        AppServices.Instance.HomeLibrariesChanged -= OnHomeLibrariesChanged;
+        AppServices.Instance.CatalogChanged -= OnCatalogChanged;
         ThemeService.Changed -= OnThemeChanged;
     }
 
@@ -271,6 +273,20 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
 
     private void OnLibraryCoversChanged(object? sender, EventArgs e) =>
         _ = ApplyLibraryArtworkAsync(_artworkPages);
+
+    private void OnHomeLibrariesChanged(object? sender, EventArgs e)
+    {
+        if (!IsLoaded || CatalogHost.Content != null) return;
+        _loaded = false;
+        _loadedSignature = "";
+        OnLoaded(this, new RoutedEventArgs());
+    }
+
+    private void OnCatalogChanged(object? sender, EventArgs e)
+    {
+        if (!IsLoaded || !IsVisible || CatalogHost.Content != null) return;
+        _ = RefreshCatalogHomeAsync();
+    }
 
     private void OnConnectionChanged(object? sender, EventArgs e) =>
         // 登录在后台线程完成，重新拉数据必须回到 UI 线程。
@@ -303,6 +319,10 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         AppServices.Instance.ConnectionChanged += OnConnectionChanged;
         AppServices.Instance.LibraryCoversChanged -= OnLibraryCoversChanged;
         AppServices.Instance.LibraryCoversChanged += OnLibraryCoversChanged;
+        AppServices.Instance.HomeLibrariesChanged -= OnHomeLibrariesChanged;
+        AppServices.Instance.HomeLibrariesChanged += OnHomeLibrariesChanged;
+        AppServices.Instance.CatalogChanged -= OnCatalogChanged;
+        AppServices.Instance.CatalogChanged += OnCatalogChanged;
 
         // 页面常驻（KeepAlive），轮播圆点是 C# 里取的色板笔刷：
         // 每次回到本页都重新钉一次订阅，换外观时把它们重建。
@@ -2529,6 +2549,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         mutate(entries);
         settings.HomeLibraries[library.SourceId] = HomeLibraryConfig.Normalize(libs, entries);
         settings.Save();
+        SyncAutoRunner.ScheduleLocalChange();
 
         ApplyHomeLibraryConfig();
         RebuildManagePanel();
@@ -2764,6 +2785,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         }
 
         settings.Save();
+        SyncAutoRunner.ScheduleLocalChange();
         ApplyHomeLibraryConfig();
         RebuildManagePanel();
         RefreshHome();

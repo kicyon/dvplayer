@@ -443,6 +443,7 @@ private fun TvCloudFiles(
     var nextCursor by remember(sourceId) { mutableStateOf<Long?>(null) }
     var loading by remember(sourceId) { mutableStateOf(false) }
     var error by remember(sourceId) { mutableStateOf<String?>(null) }
+    var loadGeneration by remember(sourceId) { mutableStateOf(0) }
     var refreshTick by remember(sourceId) { mutableStateOf(0) }
     var home by remember(sourceId) { mutableStateOf<CatalogHome?>(null) }
     var selecting by remember(sourceId) { mutableStateOf(false) }
@@ -457,11 +458,14 @@ private fun TvCloudFiles(
     }
 
     suspend fun loadPage(cursor: Long, append: Boolean) {
+        val generation = ++loadGeneration
         loading = true
         error = null
-        runCatchingNoCancellation {
+        val result = runCatchingNoCancellation {
             repo.catalog.page(current, cursor = cursor, limit = 100, sort = sort, descending = descending)
-        }.onSuccess { page ->
+        }
+        if (generation != loadGeneration) return
+        result.onSuccess { page ->
             items = if (append) items + page.nodes else page.nodes
             nextCursor = page.next
         }.onFailure { err ->
@@ -510,14 +514,20 @@ private fun TvCloudFiles(
                 selected.clear()
                 scope.launch {
                     var failure: String? = null
+                    var bound = false
                     for (node in nodes) {
                         runCatchingNoCancellation { repo.catalog.bind(lib.id, node) }
+                            .onSuccess { bound = true }
+                            .onFailure { failure = it.message }
+                    }
+                    if (bound && failure == null) {
+                        runCatchingNoCancellation { repo.catalog.scan(lib.id) }
                             .onFailure { failure = it.message }
                     }
                     refreshTick++
                     Toast.makeText(
                         context,
-                        failure ?: "已添加到「${lib.name}」",
+                        failure ?: "已添加到「${lib.name}」并开始扫描",
                         Toast.LENGTH_SHORT,
                     ).show()
                 }

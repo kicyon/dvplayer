@@ -92,6 +92,11 @@ open class DvRepository(context: Context) {
         catalogRevision++
     }
 
+    /** 远端的观看记录 / 进度应用后通知首页与继续观看重拉。 */
+    fun notifyWatchChanged() {
+        watchedRevision++
+    }
+
     /**
      * 网盘自建媒体库数据层。写操作完成后触发本机已配置的 WebDAV 自动同步
      * （写入同一份 `dv_sync` follow-up 标记 + UI 注入的即时回调），不另建同步。
@@ -101,19 +106,22 @@ open class DvRepository(context: Context) {
             context = appContext,
             configs = { configs },
             scrapePrefs = scrapePrefs,
-            onLocalChange = {
-                notifyCatalogChanged()
-                appContext.getSharedPreferences("dv_sync", Context.MODE_PRIVATE)
-                    .edit()
-                    .putLong("follow_up_at_ms", System.currentTimeMillis())
-                    .apply()
-                onCatalogLocalChange?.invoke()
-            },
+            onLocalChange = { notifyLocalCatalogChange() },
         )
     }
 
     /** UI 层（PhoneApp）注入：目录发生本地变更后唤醒现有自动同步。 */
     var onCatalogLocalChange: (() -> Unit)? = null
+
+    /** 网盘媒体库 / 刮削偏好发生本地变更：刷新界面并安排一次自动同步。 */
+    fun notifyLocalCatalogChange() {
+        notifyCatalogChanged()
+        appContext.getSharedPreferences("dv_sync", Context.MODE_PRIVATE)
+            .edit()
+            .putLong("follow_up_at_ms", System.currentTimeMillis())
+            .apply()
+        onCatalogLocalChange?.invoke()
+    }
 
     /** 源首页首屏磁盘快照（cache-first 先显 + 后台刷新）；见 [SourceHomeStore]。 */
     val homeStore: SourceHomeStore by lazy { SourceHomeStore.forContext(appContext) }
@@ -596,10 +604,10 @@ open class DvRepository(context: Context) {
 
     // ---------------------------------------------------------------- 配置
 
-    /** 同步应用后整表替换（保留排序习惯）。 */
+    /** 同步应用后整表替换；顺序按调用方给出的列表保留，不能按名称重排。 */
     fun replaceSources(next: List<SourceConfig>) {
         store.save(next)
-        configs = store.load().sortedBy { it.name }
+        configs = store.load()
     }
 
     fun addSource(config: SourceConfig, coverOptions: LibraryCollageOptions? = null) {

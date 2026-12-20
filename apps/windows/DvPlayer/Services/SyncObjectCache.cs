@@ -23,13 +23,15 @@ internal static class SyncObjectCache
     private static bool AllowHttp(AppSettings settings) =>
         settings.SyncAllowHttp ?? (settings.SyncRemoteUrl ?? "").StartsWith("http://", StringComparison.OrdinalIgnoreCase);
 
-    internal static Task<int> FlushAsync()
+    internal readonly record struct FlushResult(int Uploaded, int Dropped);
+
+    internal static Task<FlushResult> FlushAsync()
     {
         var settings = AppServices.Instance.Settings;
         if (string.IsNullOrWhiteSpace(settings.SyncRemoteUrl) ||
             (settings.SyncPassphrase ?? "").Length < 8)
         {
-            return Task.FromResult(0);
+            return Task.FromResult(new FlushResult(0, 0));
         }
         return Task.Run(() =>
         {
@@ -53,15 +55,19 @@ internal static class SyncObjectCache
                 using var doc = JsonDocument.Parse(raw);
                 var root = doc.RootElement;
                 if (!root.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True)
-                    return 0;
-                return root.TryGetProperty("data", out var data) &&
-                       data.TryGetProperty("uploaded", out var uploaded)
-                    ? uploaded.GetInt32()
+                    return new FlushResult(0, 0);
+                if (!root.TryGetProperty("data", out var data)) return new FlushResult(0, 0);
+                var uploaded = data.TryGetProperty("uploaded", out var uploadedNode)
+                    ? uploadedNode.GetInt32()
                     : 0;
+                var dropped = data.TryGetProperty("dropped", out var droppedNode)
+                    ? droppedNode.GetInt32()
+                    : 0;
+                return new FlushResult(uploaded, dropped);
             }
             catch
             {
-                return 0;
+                return new FlushResult(0, 0);
             }
         });
     }

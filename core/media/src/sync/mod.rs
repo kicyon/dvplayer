@@ -182,8 +182,9 @@ pub struct RemoteInput {
     /// WebDAV 密码：zeroize 包装类型，Drop 时清零；派生 Debug 只会输出
     /// 包装类型的脱敏形式，不含明文。
     pub password: Zeroizing<String>,
-    pub allow_http: bool,
-    pub allow_self_signed: bool,
+    /// None = 未提供，沿用已保存设置；Some(false) 必须能关闭旧的安全降级开关。
+    pub allow_http: Option<bool>,
+    pub allow_self_signed: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1090,8 +1091,8 @@ fn resolve_remote(state: &SyncState, input: &RemoteInput) -> Result<RemoteEndpoi
         base_url,
         username,
         password: input.password.clone(),
-        allow_http: input.allow_http || state.remote.allow_http,
-        allow_self_signed: input.allow_self_signed || state.remote.allow_self_signed,
+        allow_http: input.allow_http.unwrap_or(state.remote.allow_http),
+        allow_self_signed: input.allow_self_signed.unwrap_or(state.remote.allow_self_signed),
     })
 }
 
@@ -1195,6 +1196,7 @@ fn prepare_local(
         let content_changed = previous.is_none_or(|previous| previous.hash != content_hash);
         let clock_changed = previous.is_none_or(|previous| clock > previous.rev);
         if content_changed || clock_changed {
+            let keep_watch_hlc = name == "watch";
             let base = match previous {
                 Some(previous) => previous.rev.clone().max(clock),
                 None => clock,
@@ -1213,7 +1215,9 @@ fn prepare_local(
                     if let Some(known) = previous.and_then(|previous| previous.items.get(&item.id)) {
                         item.rev = known.rev.clone();
                     }
-                } else {
+                } else if !(keep_watch_hlc && !item.rev.is_zero()) {
+                    // watch::export_section 把每条记录自己的 HLC 放在 item.rev；
+                    // 跨设备进度必须按该 HLC 裁决，不能被本地同步时间覆盖。
                     item.rev = rev.clone();
                 }
             }

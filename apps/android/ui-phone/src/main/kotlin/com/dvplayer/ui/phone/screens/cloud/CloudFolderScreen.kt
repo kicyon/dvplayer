@@ -109,6 +109,7 @@ fun CloudFolderScreen(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var nextCursor by remember { mutableStateOf<Long?>(null) }
+    var loadGeneration by remember { mutableIntStateOf(0) }
     val pageCursors = remember { mutableStateListOf(0L) }
     var sort by remember { mutableStateOf("name") }
     var descending by remember { mutableStateOf(false) }
@@ -141,12 +142,15 @@ fun CloudFolderScreen(
     }
 
     suspend fun fetchPage(cursor: Long, append: Boolean) {
+        val generation = ++loadGeneration
         loading = true
         error = null
         if (!append) items = emptyList()
-        runCatchingNoCancellation {
+        val result = runCatchingNoCancellation {
             repo.catalog.page(current, cursor = cursor, limit = PAGE_LIMIT, sort = sort, descending = descending)
-        }.onSuccess {
+        }
+        if (generation != loadGeneration) return
+        result.onSuccess {
             items = if (append) items + it.nodes else it.nodes
             nextCursor = it.next
         }.onFailure {

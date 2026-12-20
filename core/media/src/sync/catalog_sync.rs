@@ -905,8 +905,16 @@ pub fn apply_section_value_for_device(
             )
             .optional().map_err(|_| SyncError::internal("刮削元数据读取失败"))?;
         if let Some((old_details, old_locked)) = old {
-            if !old_locked && (old_details != details || old_locked != locked) {
-                let has_poster_object = serde_json::from_str::<Value>(&details)
+            // 本机锁定的是海报列；仍要接收远端标题 / 简介 / 背景图等元数据。
+            // 只有双方都锁定时保留本机 poster/posterObject；远端显式解锁则按远端更新。
+            let preserve_poster = old_locked && locked;
+            let next_details = if preserve_poster {
+                merge_locked_meta_details(&old_details, &details)
+            } else {
+                details.clone()
+            };
+            if old_details != next_details || old_locked != locked {
+                let has_poster_object = serde_json::from_str::<Value>(&next_details)
                     .ok()
                     .is_some_and(|value| {
                         value
@@ -915,15 +923,15 @@ pub fn apply_section_value_for_device(
                             .and_then(Value::as_str)
                             .is_some_and(|id| !id.is_empty())
                     });
-                if has_poster_object {
+                if !preserve_poster && has_poster_object {
                     tx.execute(
                         "UPDATE catalog_meta SET details=?,poster_locked=?,poster='' WHERE lib=? AND asset=?",
-                        params![details, locked, local_id, asset_id],
+                        params![next_details, locked, local_id, asset_id],
                     ).map_err(|_| SyncError::internal("刮削元数据更新失败"))?;
                 } else {
                     tx.execute(
                         "UPDATE catalog_meta SET details=?,poster_locked=? WHERE lib=? AND asset=?",
-                        params![details, locked, local_id, asset_id],
+                        params![next_details, locked, local_id, asset_id],
                     ).map_err(|_| SyncError::internal("刮削元数据更新失败"))?;
                 }
                 changed += 1;
@@ -964,6 +972,21 @@ pub fn apply_section_value_for_device(
 
     tx.commit().map_err(|_| SyncError::internal("媒体库同步提交失败"))?;
     Ok(changed)
+}
+
+/// 本地海报锁定时，远端仍可更新其余刮削元数据；保留本机的 poster / posterObject。
+fn merge_locked_meta_details(old_details: &str, remote_details: &str) -> String {
+    let old = serde_json::from_str::<Value>(old_details).ok();
+    let mut next = serde_json::from_str::<Value>(remote_details).unwrap_or_else(|_| json!({}));
+    if let Some(object) = next.as_object_mut() {
+        for key in ["poster", "posterObject"] {
+            object.remove(key);
+            if let Some(value) = old.as_ref().and_then(|old| old.get(key)) {
+                object.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    serde_json::to_string(&next).unwrap_or_else(|_| remote_details.to_owned())
 }
 
 /// 旧版远端快照没有带账号绑定项时，用本机 sync 上报的网盘凭据补齐缺失绑定。
@@ -1044,6 +1067,23 @@ pub fn mark_dirty(data_dir: &Path, reason: &str) {
     if let Ok(bytes) = serde_json::to_vec(&value) {
         let _ = state::write_atomic(&path, &bytes);
     }
+}
+
+/// 读取当前待同步标记原始字节，供同步开始时留快照。
+pub(crate) fn dirty_snapshot(data_dir: &Path) -> Option<Vec<u8>> {
+    std::fs::read(data_dir.join("sync").join("catalog-dirty.json")).ok()
+}
+
+/// 仅当标记仍是同步开始时看到的那一份才清除，避免吞掉同步期间新写入的 dirty。
+pub(crate) fn take_dirty_if_same(data_dir: &Path, snapshot: Option<&[u8]>) -> Option<Value> {
+    let snapshot = snapshot?;
+    let path = data_dir.join("sync").join("catalog-dirty.json");
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes != snapshot {
+        return None;
+    }
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// 取出并清除待同步标记。

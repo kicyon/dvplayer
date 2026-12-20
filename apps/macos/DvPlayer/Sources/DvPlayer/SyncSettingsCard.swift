@@ -162,7 +162,8 @@ struct SyncSettingsCard: View {
         refreshScrapeStats()
     }
 
-    private func saveFields() {
+    @discardableResult
+    private func saveFields() -> Bool {
         state.settings.syncRemoteUrl = remoteURL.trimmingCharacters(in: .whitespaces)
         state.settings.syncUsername = username
         state.settings.syncPassword = password
@@ -172,8 +173,10 @@ struct SyncSettingsCard: View {
         state.settings.syncAllowHttp = allowHttp
         if !state.settings.save() {
             statusIsError = true
-            status = "设置保存失败，请检查 Keychain 权限"
+            status = "设置保存失败，请检查本机凭据存储权限"
+            return false
         }
+        return true
     }
 
     private func refreshScrapeStats() {
@@ -196,7 +199,7 @@ struct SyncSettingsCard: View {
     }
 
     private func changePassphrase() {
-        saveFields()
+        guard saveFields() else { return }
         let settings = state.settings
         var payload = SyncCatalog.remotePayload(settings: settings)
         payload["newPassphrase"] = newPassphrase
@@ -209,9 +212,13 @@ struct SyncSettingsCard: View {
                 if result["ok"] as? Bool == true {
                     passphrase = newPassphrase
                     newPassphrase = ""
-                    saveFields()
-                    statusIsError = false
-                    status = "同步口令已更新；其它设备请填写新口令"
+                    if saveFields() {
+                        statusIsError = false
+                        status = "同步口令已更新；其它设备请填写新口令"
+                    } else {
+                        statusIsError = true
+                        status = "同步口令已更新，但本机保存失败；请重新填写"
+                    }
                 } else {
                     statusIsError = true
                     status = "更新口令失败：" + (result["error"] as? String ?? "未知错误")
@@ -221,7 +228,7 @@ struct SyncSettingsCard: View {
     }
 
     private func test() {
-        saveFields()
+        guard saveFields() else { return }
         busy = true
         status = nil
         let payload = SyncCatalog.remotePayload(settings: state.settings)
@@ -237,7 +244,7 @@ struct SyncSettingsCard: View {
     }
 
     private func runSync() {
-        saveFields()
+        guard saveFields() else { return }
         let settings = state.settings
         let categoriesSnapshot = categories
         busy = true
@@ -390,7 +397,7 @@ enum SyncCatalog {
         "libraries": ["home", "collage"],
         "preferences": ["pageSize", "showResolution", "scrapePreferences"],
         "playback": ["resumePlayback", "prefetchNextEpisode", "libraryShuffle", "videoAspect"],
-        "subtitles": ["style", "languages"],
+        "subtitles": ["style"],
         "danmaku": [],
         "history": [],
         "scrapes": [],
@@ -425,7 +432,8 @@ enum SyncCatalog {
         let result = SyncBridge.sync(op: "v2.object.flush", payload: payload)
         guard result["ok"] as? Bool == true,
               let data = result["data"] as? [String: Any] else { return 0 }
-        return data["uploaded"] as? Int ?? 0
+        // 上传成功或丢弃了失效引用都需要一次后续同步;后者用来清掉远端悬空引用。
+        return (data["uploaded"] as? Int ?? 0) + (data["dropped"] as? Int ?? 0)
     }
 
     /// 每周最多一次的域/对象垃圾回收；未勾选刮削时跳过对象 GC，避免误删引用。
@@ -512,7 +520,6 @@ enum SyncCatalog {
             if let style = SyncBridge.object(settings.effectiveSubtitleStyle) {
                 subtitles["style"] = style
             }
-            if let languages = settings.subtitleLanguages { subtitles["languages"] = languages }
             sections["subtitles"] = ["kind": "value", "data": subtitles]
 
             if let danmaku = SyncBridge.object(settings.effectiveDanmaku) {
@@ -594,77 +601,125 @@ enum SyncCatalog {
         let dir = AppSettings.directory.path
 
         if categories.contains("sources"), let section = sections["sources"] {
-            let remote = decodeSourceList(section, local: settings.sources)
-            var kept = settings.sources.filter { $0.isFolderKind || $0.kind == "p115" || $0.kind == "quark" }
-            for var source in remote {
+            let decoded = decodeSourceList(section, local: settings.sources)
+                .filter { !$0.isFolderKind && $0.kind != "p115" && $0.kind != "quark" }
+            var remoteById: [String: SourceConfig] = [:]
+            for var source in decoded {
                 if let old = settings.sources.first(where: { $0.id == source.id }) {
                     source.dataDir = old.dataDir
                     source.proxy = old.proxy
                 } else {
                     source.dataDir = dir
                 }
-                kept.removeAll { $0.id == source.id }
-                kept.append(source)
+                remoteById[source.id] = source
             }
-            settings.sources = kept
-            result.sourcesChanged = true
+            let existingIds = Set(settings.sources.map(\.id))
+            var next: [SourceConfig] = []
+            for local in settings.sources {
+                if local.isFolderKind || local.kind == "p115" || local.kind == "quark" {
+                    next.append(local)
+                } else if let updated = remoteById[local.id] {
+                    next.append(updated)
+                }
+            }
+            for source in decoded where !existingIds.contains(source.id) {
+                if let updated = remoteById[source.id] { next.append(updated) }
+            }
+            if next != settings.sources {
+                settings.sources = next
+                result.sourcesChanged = true
+            }
         }
 
         if categories.contains("cloudAuth"),
            let section = sections["cloudAuth"] as? [String: Any],
            let items = section["items"] as? [[String: Any]] {
-            var kept = settings.sources.filter { $0.kind != "p115" && $0.kind != "quark" }
-            var seen = Set(items.compactMap { item in
-                item["deleted"] as? Bool == true ? nil : item["id"] as? String
-            })
+            var byId: [String: SourceConfig] = [:]
+            var order: [String] = []
+            var seen = Set<String>()
             for item in items {
                 guard let id = item["id"] as? String else { continue }
                 if item["deleted"] as? Bool == true {
                     CloudCredentialStore.delete(sourceId: id)
                     continue
                 }
+                if seen.insert(id).inserted { order.append(id) }
                 guard var data = item["data"] as? [String: Any],
                       let kind = data["kind"] as? String, kind == "p115" || kind == "quark" else { continue }
                 let credential = data["credential"] as? String
                 data.removeValue(forKey: "credential")
                 guard var source = SyncBridge.decodeObject(SourceConfig.self, from: data) else { continue }
-                if let old = settings.sources.first(where: { $0.id == source.id }) {
+                let previous = settings.sources.first(where: { $0.id == source.id })
+                if let old = previous {
                     source.dataDir = old.dataDir
                     source.proxy = old.proxy
                 } else {
                     source.dataDir = dir
                 }
-                if let credential, !credential.isEmpty {
-                    guard CloudCredentialStore.save(sourceId: source.id, credential: credential) else { continue }
-                } else if CloudCredentialStore.load(sourceId: source.id) == nil {
+                if let credential, !credential.isEmpty,
+                   !CloudCredentialStore.save(sourceId: source.id, credential: credential) {
+                    // 凭据落盘失败时保留本机旧源，不能因同步丢掉整个网盘账号。
+                    if let old = previous { byId[old.id] = old }
+                    continue
+                } else if credential == nil || credential?.isEmpty == true,
+                          CloudCredentialStore.load(sourceId: source.id) == nil {
                     source.credential = nil
                 }
                 source.credential = nil
-                kept.removeAll { $0.id == source.id }
-                kept.append(source)
+                byId[source.id] = source
             }
-            for old in settings.sources where (old.kind == "p115" || old.kind == "quark") && !seen.contains(old.id) {
-                CloudCredentialStore.delete(sourceId: old.id)
+            let existingIds = Set(settings.sources.filter {
+                $0.kind == "p115" || $0.kind == "quark"
+            }.map(\.id))
+            var next: [SourceConfig] = []
+            for local in settings.sources {
+                if local.kind == "p115" || local.kind == "quark" {
+                    if let updated = byId[local.id] { next.append(updated) }
+                    else if seen.contains(local.id) { next.append(local) }
+                    else { CloudCredentialStore.delete(sourceId: local.id) }
+                } else {
+                    next.append(local)
+                }
             }
-            settings.sources = kept
-            result.sourcesChanged = true
+            for id in order where !existingIds.contains(id) {
+                if let added = byId[id] { next.append(added) }
+            }
+            if next != settings.sources {
+                settings.sources = next
+                result.sourcesChanged = true
+            }
         }
 
         if categories.contains("strmLibraries"), let section = sections["strmLibraries"] {
-            let remote = decodeSourceList(section, local: settings.sources)
-            var kept = settings.sources.filter { !$0.isFolderKind }
-            for var source in remote {
+            let decoded = decodeSourceList(section, local: settings.sources)
+                .filter { $0.kind == "strm" }
+            var remoteById: [String: SourceConfig] = [:]
+            for var source in decoded {
+                source.kind = "strm"
                 if let old = settings.sources.first(where: { $0.id == source.id }) {
                     source.dataDir = old.dataDir
                     source.proxy = old.proxy
                 } else {
                     source.dataDir = dir
                 }
-                kept.removeAll { $0.id == source.id }
-                kept.append(source)
+                remoteById[source.id] = source
             }
-            settings.sources = kept
-            result.sourcesChanged = true
+            let existingIds = Set(settings.sources.filter { $0.kind == "strm" }.map(\.id))
+            var next: [SourceConfig] = []
+            for local in settings.sources {
+                if local.kind == "strm" {
+                    if let updated = remoteById[local.id] { next.append(updated) }
+                } else {
+                    next.append(local)
+                }
+            }
+            for source in decoded where !existingIds.contains(source.id) {
+                if let updated = remoteById[source.id] { next.append(updated) }
+            }
+            if next != settings.sources {
+                settings.sources = next
+                result.sourcesChanged = true
+            }
         }
 
         if categories.contains("libraries") {
@@ -709,7 +764,6 @@ enum SyncCatalog {
                    let decoded = SyncBridge.decodeObject(SubtitleStyle.self, from: style) {
                     settings.subtitleStyle = decoded
                 }
-                if let languages = data["languages"] as? String { settings.subtitleLanguages = languages }
             }
             if let data = (sections["danmaku"] as? [String: Any])?["data"],
                let decoded = SyncBridge.decodeObject(DanmakuSettings.self, from: data) {

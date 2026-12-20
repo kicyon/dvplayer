@@ -123,6 +123,9 @@ struct CloudFolderBrowser: View {
         .padding(.top, embedded ? Theme.topBarHeight : 0)
         .background(Theme.bg)
         .task { await load(reset: true); await refreshMarks() }
+        .onChange(of: state.catalogRevision) { _ in
+            Task { await load(reset: true); await refreshMarks() }
+        }
         .sheet(item: $createRequest) { request in
             CatalogCreateSheet(initialRoot: request.root,
                                selectedRoots: request.roots,
@@ -721,7 +724,7 @@ struct CloudFolderBrowser: View {
         if path.count > 1 {
             path.removeLast()
             errorText = nil
-            Task { await load(reset: false) }
+            Task { await load(reset: true) }
         } else {
             onBack?()
         }
@@ -734,7 +737,7 @@ struct CloudFolderBrowser: View {
         path.removeSubrange((depth + 1)...)
         searchText = ""
         errorText = nil
-        Task { await load(reset: false) }
+        Task { await load(reset: true) }
     }
 
     private func enter(_ node: CatalogNode) async {
