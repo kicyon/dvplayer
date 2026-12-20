@@ -707,6 +707,25 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     }
 
     @Test
+    fun `selectTab across drawer and panel branches re-requests tab row focus`() {
+        // 选集抽屉 → 普通面板：标签行换分支重建，需重新请求落焦。
+        val cross = TvPlaybackUi().apply { openPanel(TvPlaybackTab.EPISODES) }
+        cross.panelOnTabRowRequest = false
+        val before = cross.panelFocusTick
+        cross.selectTab(TvPlaybackTab.ORIGINAL)
+        assertEquals(before + 1, cross.panelFocusTick)
+        assertTrue(cross.panelOnTabRowRequest)
+
+        // 普通面板内切标签：同一分支，焦点留在标签行不动。
+        val same = TvPlaybackUi().apply { openPanel(TvPlaybackTab.ORIGINAL) }
+        same.panelOnTabRowRequest = false
+        val tick = same.panelFocusTick
+        same.selectTab(TvPlaybackTab.SUBTITLE)
+        assertEquals(tick, same.panelFocusTick)
+        assertFalse(same.panelOnTabRowRequest)
+    }
+
+    @Test
     fun `seek hint shows and clears itself after 0_9s`() {
         val ui = TvPlaybackUi().apply { seekHint = "快进 10s" }
         render(ui = ui)

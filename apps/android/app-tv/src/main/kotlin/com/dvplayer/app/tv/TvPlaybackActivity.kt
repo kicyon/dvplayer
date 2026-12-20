@@ -728,6 +728,12 @@ private fun ReadyPlayback(
             onToggleHdrPassthrough = onToggleHdrPassthrough,
             onToggleAudioPassthrough = onToggleAudioPassthrough,
             onToggleAutoNext = onToggleAutoNext,
+            // 设置面板传的是「新的 hardwareDecode」；转成 software 再交给会话热切，
+            // 成功才改界面状态（Media3 不支持热切，setSoftwareDecode 返回 false）。
+            onToggleDecodeMode = { hardware ->
+                val software = !hardware
+                if (session.setSoftwareDecode(software)) ui.softwareDecode = software
+            },
             video = {
                 // AndroidView 的 factory 只跑一次：换集后 session 变了要连 View 一起换。
                 key(session) {
@@ -895,6 +901,10 @@ private fun DirectPlayback(
         onToggleHdrPassthrough = onToggleHdrPassthrough,
         onToggleAudioPassthrough = onToggleAudioPassthrough,
         onToggleAutoNext = onToggleAutoNext,
+        onToggleDecodeMode = { hardware ->
+            val software = !hardware
+            if (session.setSoftwareDecode(software)) ui.softwareDecode = software
+        },
         video = {
             key(session) {
                 AndroidView(factory = { surfaceView }, modifier = Modifier.fillMaxSize())

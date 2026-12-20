@@ -131,6 +131,7 @@ class TvPlaybackUi {
      * （不增 panelFocusTick，免得抢走标签行焦点）。
      */
     fun selectTab(tab: TvPlaybackTab) {
+        val wasDrawerOpen = drawerOpen
         activeTab = tab
         infoOpen = false
         drawerOpen = tab == TvPlaybackTab.EPISODES
@@ -138,6 +139,12 @@ class TvPlaybackUi {
         tagRowFocused = true
         panelContentFocused = false
         panelFocused = false
+        // 选集抽屉 ⇄ 普通面板跨分支：标签行是全新焦点节点，旧节点销毁后焦点悬空，
+        // 需重新请求落焦（同一分支内切标签则焦点不动）。
+        if (wasDrawerOpen && !drawerOpen) {
+            panelOnTabRowRequest = true
+            panelFocusTick++
+        }
         // 切到选集 = 抽屉展开（TvEpisodeDrawer 随 drawerOpen 显隐，自己落焦点）。
     }
 
