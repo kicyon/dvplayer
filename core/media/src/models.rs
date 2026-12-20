@@ -317,6 +317,9 @@ pub struct ImageSource {
     /// 图片要走这个 HTTP 代理（服务器设置）；空表示直连。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proxy: String,
+    /// P3 同步对象 ID：本机缓存未命中时由平台向核心懒加载后写入缓存再读本地文件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
 }
 
 /// 条目详情：列表接口不带的信息（背景图、简介、季集数、播放入口）。
@@ -326,6 +329,12 @@ pub struct MediaDetail {
     pub id: String,
     pub title: String,
     pub kind: MediaKind,
+    /// 单集所属季号（从 1 开始）；用于 G2 内容身份。非单集为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_number: Option<i32>,
+    /// 单集集号（从 1 开始）；用于 G2 内容身份。非单集为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

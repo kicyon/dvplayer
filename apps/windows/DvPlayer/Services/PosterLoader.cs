@@ -291,6 +291,36 @@ public static class PosterLoader
 
             // 本地源 / 挂载源给的是 file://：HttpClient 不认这个协议，直接读盘，
             // 不写 HTTP 下载缓存；内存里的海报缓存仍按路径复用。
+            if (!string.IsNullOrEmpty(source.Data.ObjectId))
+            {
+                var objectPath = await SyncObjectCache.FetchAsync(source.Data.ObjectId).ConfigureAwait(false);
+                if (string.IsNullOrEmpty(objectPath) || !File.Exists(objectPath))
+                {
+                    Trace.Write($"poster object unavailable {posterPath}");
+                    return null;
+                }
+                try
+                {
+                    byte[] objectBytes;
+                    if (cacheScope is not null)
+                    {
+                        await using var objectStream = File.OpenRead(objectPath);
+                        using var objectTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                        objectBytes = await LibraryCollagePolicy.ReadBoundedAsync(
+                            objectStream, LibraryCollagePolicy.MaxImageBytes, objectTimeout.Token).ConfigureAwait(false);
+                    }
+                    else objectBytes = await File.ReadAllBytesAsync(objectPath).ConfigureAwait(false);
+                    var objectBitmap = Decode(objectBytes, width, cacheScope is null ? 0 : 1440);
+                    if (objectBitmap is not null) Remember(key, objectBitmap);
+                    return objectBitmap;
+                }
+                catch (Exception ex)
+                {
+                    Trace.Write($"poster object {posterPath} {ex.Message}");
+                    return null;
+                }
+            }
+
             if (source.Data.Url.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
             {
                 try

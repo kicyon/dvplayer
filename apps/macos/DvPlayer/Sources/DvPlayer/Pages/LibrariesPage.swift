@@ -20,6 +20,13 @@ struct BrowseTarget {
     let isLibrary: Bool
 }
 
+/// 网盘账号首页内部的子路由（与 Windows CatalogHost 同构）。
+enum CatalogRoute: Equatable {
+    case browser(CatalogNode)
+    case wall(Int64, String)
+    case workbench(Int64, String)
+}
+
 /// 聚焦横幅（v2「今日主推」）的一条。
 struct HeroItem: Identifiable {
     let id: String
@@ -251,10 +258,21 @@ struct LibrariesPage: View {
     /// 首页数据缓存：继续观看 / 库分组 / 分区投影只在输入变化时重算
     /// （见 HomeDataCache），滚动期物化行只读缓存。
     @State private var homeData = HomeDataCache()
+    /// 网盘账号首页的子路由与返回栈（文件浏览 -> 海报墙 -> 工作台）。
+    @State private var catalogRoute: CatalogRoute?
+    @State private var browserOrigin: CatalogRoute?
 
     // MARK: - 当前范围
 
     private var isAll: Bool { state.isAllScope }
+
+    /// 当前范围若是 115 / 夸克账号，首页走网盘账号首页（不画通用 Hero）。
+    private var cloudScopeConfig: SourceConfig? {
+        guard !isAll,
+              let source = state.settings.sources.first(where: { $0.id == state.scope }),
+              source.kind == "p115" || source.kind == "quark" else { return nil }
+        return source
+    }
 
     // 下面几个都是缓存值（输入变化才重算，见 HomeDataCache）：以前是计算
     // 属性，滚动期 LazyVStack 每物化一行就把整条链重跑一遍。
@@ -314,7 +332,10 @@ struct LibrariesPage: View {
                                  homeLibraries: state.settings.homeLibraries,
                                  sections: sections)
         ZStack {
-            if let target = browseTarget {
+            if let cloud = cloudScopeConfig {
+                cloudAccountHome(cloud)
+                    .transition(.opacity)
+            } else if let target = browseTarget {
                 BrowseView(scopeId: target.id, title: target.title,
                            isLibrary: target.isLibrary,
                            refreshToken: browseRefresh,
@@ -362,6 +383,18 @@ struct LibrariesPage: View {
             guard sectionsRefresh > 0 else { return }
             await refreshSections()
         }
+        .task(id: state.pendingCatalogLibrary?.id) {
+            guard let request = state.pendingCatalogLibrary else { return }
+            state.pendingCatalogLibrary = nil
+            guard cloudScopeConfig != nil else { return }
+            let title = request.title ?? state.settings.catalogAlias(for: request.libraryId) ?? "媒体库"
+            catalogRoute = .wall(request.libraryId, title)
+            browserOrigin = nil
+        }
+        .onChange(of: state.scope) { _ in
+            catalogRoute = nil
+            browserOrigin = nil
+        }
         .sheet(isPresented: $managingLibraries) {
             MyMediaSheet(scope: state.scope, isAll: isAll) { library, title in
                 managingLibraries = false
@@ -383,6 +416,85 @@ struct LibrariesPage: View {
         .onDisappear {
             heroAmbient.railArtwork = nil
             AmbientTint.apply(nil, to: heroTintBinding)
+        }
+    }
+
+    // MARK: - 网盘账号首页 / 子路由
+
+    @ViewBuilder
+    private func cloudAccountHome(_ source: SourceConfig) -> some View {
+        if let route = catalogRoute {
+            switch route {
+            case .browser(let node):
+                CloudFolderBrowser(
+                    node: node, title: node.name,
+                    onBack: {
+                        catalogRoute = browserOrigin
+                        browserOrigin = nil
+                    },
+                    onOpenLibrary: { id, title in
+                        browserOrigin = nil
+                        catalogRoute = .wall(id, title)
+                    },
+                    onOpenDetail: { id in
+                        self.setDetail(id)
+                    },
+                    embedded: true
+                )
+                .id(node.itemId + node.raw)
+            case .wall(let id, let title):
+                CatalogBrowseView(
+                    libraryId: id, title: title,
+                    onBack: { catalogRoute = nil },
+                    onManage: {
+                        let name = state.settings.catalogAlias(for: id) ?? title
+                        catalogRoute = .workbench(id, name)
+                    },
+                    onOpenDetail: { id in self.setDetail(id) }
+                )
+                .id("wall-\(id)")
+            case .workbench(let id, let title):
+                CatalogLibraryWorkbench(
+                    libraryId: id, title: title,
+                    onBack: {
+                        let name = state.settings.catalogAlias(for: id) ?? title
+                        catalogRoute = .wall(id, name)
+                    },
+                    onOpenBrowser: { node in
+                        browserOrigin = .workbench(id, title)
+                        catalogRoute = .browser(node)
+                    },
+                    onRemoved: {
+                        state.notifyCatalogChanged()
+                        catalogRoute = nil
+                        browserOrigin = nil
+                    }
+                )
+                .id("workbench-\(id)")
+            }
+        } else {
+            CloudAccountHomeView(
+                source: source,
+                continueRecords: continueRecords,
+                onPlayRecord: { record in
+                    PlayerLauncher.shared.play(record: record)
+                },
+                onOpenRecordDetail: { record in
+                    openDetail(record)
+                },
+                onClearRecord: { record in
+                    clearRecord(record)
+                },
+                onOpenBrowser: { node in
+                    browserOrigin = nil
+                    catalogRoute = .browser(node)
+                },
+                onOpenLibrary: { id, title in
+                    browserOrigin = nil
+                    catalogRoute = .wall(id, title)
+                }
+            )
+            .id("cloudhome-\(source.id)")
         }
     }
 
@@ -1349,6 +1461,30 @@ struct LibrariesPage: View {
         let scope = state.scope
         let scopeKey = all ? "all" : scope
         let generation = state.connectionSerial
+
+        if let cloud = cloudScopeConfig {
+            let key = "cloud:\(cloud.id)"
+            if loadedScopeKey != key {
+                loadedScopeKey = key
+                loadedGeneration = generation
+                setDetail(nil)
+                browseParents = []
+                browseTarget = nil
+                sections = []
+                heroes = []
+                heroIndex = 0
+                heroTarget = 0
+                heroArt = HeroArtwork()
+                heroLoadToken += 1
+                heroPoolToken += 1
+                heroStepped = false
+                heroPending = false
+                heroUpgradeTask?.cancel()
+                heroUpgradeTask = nil
+            }
+            loading = false
+            return
+        }
 
         // 换了范围或重连过：上一个源的详情 / 网格键不能留在这一条上。
         if loadedScopeKey != scopeKey || loadedGeneration != generation {

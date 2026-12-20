@@ -43,6 +43,24 @@ struct PosterImage: View {
     var overrideImage: NSImage? = nil
     @State private var image: NSImage?
 
+    /// 源刚启动时首页可能先于登录完成渲染；对象缓存也可能要等同步完成后才有本体。
+    /// `.task(id: path)` 在核心返回「没有这个媒体源」后不会自己重跑，所以把所属源
+    /// 的连接状态和 catalogRevision 放进任务键：源连上或同步到达后自动重试。
+    private var loadKey: String {
+        let key = path ?? ""
+        guard !key.isEmpty else { return "|\(state.catalogRevision)" }
+        if key.hasPrefix("/") || key.hasPrefix("file://")
+            || key.hasPrefix("http://") || key.hasPrefix("https://")
+            || key.hasPrefix("syncobj:") || key.contains(":syncobj:") {
+            return "\(key)|1|\(state.catalogRevision)"
+        }
+        let parts = key.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let sourceId = parts.first.map(String.init) ?? ""
+        let connection = state.connections.first { $0.id == sourceId }
+        let ready = connection?.ok == true || connection?.offlineIndex == true
+        return "\(key)|\(ready ? 1 : 0)|\(state.catalogRevision)"
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -62,7 +80,7 @@ struct PosterImage: View {
                         .transition(.opacity)
                 }
             }
-            .task(id: path) {
+            .task(id: loadKey) {
                 // 外部已经给了图（Hero 切换），别再多取一次。
                 guard overrideImage == nil else { return }
                 // 按 2 倍显示宽度取图（Retina）：飞牛服务端缩放后一张 300px 海报约 9KB，
@@ -337,7 +355,7 @@ struct ContinueCard: View {
     private var recordSub: String {
         var parts: [String] = []
         if let episode = record.episodeNumber, episode > 0 {
-            if let season = record.seasonNumber, season > 0 {
+            if let season = record.seasonNumber, season >= 0 {
                 parts.append(String(format: "S%02dE%02d", season, episode))
             } else {
                 parts.append(String(format: "E%02d", episode))
@@ -345,9 +363,15 @@ struct ContinueCard: View {
         }
 
         let left = record.durationSeconds - record.positionSeconds
-        parts.append(record.progress >= 0.98 || record.durationSeconds <= 0
-            ? "已看完"
-            : "还剩 \(MediaText.duration(Double(max(0, left))))")
+        if record.durationSeconds <= 0 {
+            parts.append(record.positionSeconds > 0
+                         ? "已看到 \(MediaText.duration(Double(record.positionSeconds)))"
+                         : "时长未知")
+        } else {
+            parts.append(record.progress >= 0.98
+                         ? "已看完"
+                         : "还剩 \(MediaText.duration(Double(max(0, left))))")
+        }
 
         return parts.joined(separator: " · ")
     }
@@ -374,6 +398,8 @@ struct LibraryCard: View {
     var onShuffle: (() -> Void)? = nil
     /// 正在挑选中：按钮换成转圈指示器，用户知道点上了、也不用再点。
     var isShuffling: Bool = false
+    /// 网盘媒体库由 catalog 直接提供的素材；非 nil 时封面合成不再查询 MediaCore。
+    var catalogArtwork: LibraryCoverStore.ArtworkPaths? = nil
     var onTap: () -> Void
 
     private var collage: LibraryCollageOptions {
@@ -382,17 +408,22 @@ struct LibraryCard: View {
     /// 调用方传进来的显示名（别名或清洗过的原名）；没传就用服务器原名。
     private var titleText: String { displayTitle ?? library.title }
     private var collageKey: LibraryCoverStore.Key? {
-        guard collage.enabled,
-              !state.pendingConnections.contains(library.sourceId),
-              state.connections.contains(where: { $0.id == library.sourceId && $0.ok })
-        else { return nil }
+        guard collage.enabled else { return nil }
+        let explicitArtwork = (catalogArtwork?.isEmpty == false) ? catalogArtwork : nil
+        if explicitArtwork == nil {
+            guard !state.pendingConnections.contains(library.sourceId),
+                  state.connections.contains(where: { $0.id == library.sourceId && $0.ok })
+            else { return nil }
+        }
         // 别名必须进封面生成链路：拼图卡上烙的库名和卡片文字层必须是同一个。
         // 核心不再拼「· 源名」，封面只烙库名（别名优先，否则清洗过的原名）。
         let title = displayTitle.flatMap { $0.isEmpty ? nil : $0 }
             ?? MediaText.clean(library.title)
+        let availability = (state.core != nil ? 1 : 0)
+            + (state.connections.contains(where: { $0.id == library.sourceId && $0.ok }) ? 2 : 0)
         return LibraryCoverStore.Key(sourceID: library.sourceId, libraryID: library.id,
             title: title, style: collage.style, connection: state.connectionSerial,
-            refresh: state.homeRefreshSerial)
+            refresh: state.homeRefreshSerial, artwork: explicitArtwork, availability: availability)
     }
     private var generatedCover: NSImage? {
         guard collage.enabled, generatedKey == collageKey else { return nil }

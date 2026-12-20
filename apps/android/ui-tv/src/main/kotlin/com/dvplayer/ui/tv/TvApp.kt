@@ -265,6 +265,7 @@ internal fun TvRoot(
                             discoverPrefs = discoverPrefs,
                             sourcePrefs = sourcePrefs,
                             sourceFocusTick = sourceFocusTick,
+                            onOpenDetail = onOpenDetail,
                         )
                     }
                 }

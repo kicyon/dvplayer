@@ -24,6 +24,14 @@ const PASS: &str = "correct horse battery";
 const USER: &str = "u";
 const PASSWORD: &str = "p";
 
+// `call("sync" | "v2.*")` 共用进程级 SyncGate；cargo test 默认并行，
+// 这些用例统一串行执行，避免互相抢闩得到随机 SYNC_BUSY。
+static SYNC_CALL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn sync_call_serial() -> std::sync::MutexGuard<'static, ()> {
+    SYNC_CALL_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 // —— mock WebDAV ——
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +191,14 @@ impl MockDav {
 
     fn set_file(&self, path: &str, bytes: Vec<u8>) {
         self.state.lock().unwrap().files.insert(path.to_owned(), bytes);
+    }
+
+    fn seed_old_blob(&self, hash: &str, version: u64) {
+        let mut guard = self.state.lock().unwrap();
+        let path = format!("/dav/sync/v2/blobs/{hash}.dvpkg");
+        guard.dirs.insert("/dav/sync/v2/blobs".to_owned());
+        guard.files.insert(path.clone(), b"stale-not-core".to_vec());
+        guard.modified.insert(path, version);
     }
 }
 
@@ -1096,6 +1112,7 @@ fn degraded_fixture_short_circuits_before_remote_and_passphrase() {
 
 #[test]
 fn call_entrypoint_roundtrip() {
+    let _serial = sync_call_serial();
     let mock = MockDav::start(MockConfig::default());
     let dir = tempfile::tempdir().unwrap();
     let dir_text = dir.path().to_string_lossy().to_string();
@@ -1254,6 +1271,7 @@ fn error_json_exposes_retryable_flag() {
 
 #[test]
 fn single_flight_returns_busy() {
+    let _serial = sync_call_serial();
     let mock = MockDav::start(MockConfig { timeout_once: true, ..Default::default() });
     let dir = tempfile::tempdir().unwrap();
     let dir_text = dir.path().to_string_lossy().to_string();
@@ -1701,4 +1719,793 @@ fn selective_sections_preserve_unchecked_remote() {
     let pulled = engine_b.sync(pull).unwrap();
     assert_eq!(pulled.applied, vec!["sources".to_owned()]);
     assert_eq!(source_names(pulled.package.as_ref().unwrap()), vec!["A2"]);
+}
+
+
+#[test]
+fn v2_domain_sync_roundtrip_and_objects() {
+    let _serial = sync_call_serial();
+    let mut config = MockConfig::default();
+    config.auth = None;
+    let mock = MockDav::start(config);
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let run = |op: &str, payload: Value| {
+        let text = call(op, &payload.to_string());
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["ok"], true, "{text}");
+        value["data"].clone()
+    };
+    let base = json!({
+        "dataDir": dir_a.path().to_string_lossy(),
+        "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true,
+        "mode": "manual",
+        "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {},
+        "clocks": {},
+        "degraded": [],
+        "enabledSections": ["sources", "history"],
+    });
+    let mut first = base.clone();
+    first["sections"] = json!({
+        "sources": {"kind": "map", "items": [{"id": "s1", "data": {"name": "Emby"}}]},
+        "history": {"kind": "map", "items": [{"id": "h1", "data": {"position": 10}}]}
+    });
+    let out_a = run("v2.sync", first);
+    assert_eq!(out_a["status"], "initialized");
+    run("v2.commit", json!({"dataDir": dir_a.path().to_string_lossy(), "packageId": out_a["packageId"]}));
+    assert!(mock.file("/dav/sync/v2/manifest.json").is_some());
+    assert!(mock.file("/dav/sync/v1/manifest.json").is_none());
+
+    let mut second = base.clone();
+    second["dataDir"] = json!(dir_b.path().to_string_lossy());
+    second["sections"] = json!({});
+    let out_b = run("v2.sync", second.clone());
+    assert_eq!(out_b["package"]["sections"]["sources"]["items"][0]["data"]["name"], "Emby");
+    assert_eq!(out_b["package"]["sections"]["history"]["items"][0]["data"]["position"], 10);
+    run("v2.commit", json!({"dataDir": dir_b.path().to_string_lossy(), "packageId": out_b["packageId"]}));
+
+    let mut edit = base.clone();
+    edit["sections"] = json!({
+        "sources": {"kind": "map", "items": [{"id": "s1", "data": {"name": "Emby"}}]},
+        "history": {"kind": "map", "items": [{"id": "h1", "data": {"position": 20}}]}
+    });
+    let out_a2 = run("v2.sync", edit);
+    assert_eq!(out_a2["package"]["sections"]["history"]["items"][0]["data"]["position"], 20);
+    run("v2.commit", json!({"dataDir": dir_a.path().to_string_lossy(), "packageId": out_a2["packageId"]}));
+
+    let mut pull = second.clone();
+    let out_b2 = run("v2.sync", pull.clone());
+    assert_eq!(out_b2["package"]["sections"]["history"]["items"][0]["data"]["position"], 20);
+    run("v2.commit", json!({"dataDir": dir_b.path().to_string_lossy(), "packageId": out_b2["packageId"]}));
+
+    pull["items"] = json!([B64.encode(b"poster-bytes")]);
+    let put = run("v2.object.put", pull.clone());
+    let id = put["objects"][0]["objectId"].as_str().unwrap().to_owned();
+    let got = run("v2.object.get", json!({
+        "dataDir": dir_b.path().to_string_lossy(),
+        "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "ids": [id]
+    }));
+    assert_eq!(got["objects"][0]["dataBase64"], B64.encode(b"poster-bytes"));
+}
+
+
+#[test]
+fn v2_first_sync_imports_v1_remote_without_rewriting_it() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let v1_payload = json!({
+        "dataDir": dir_a.path().to_string_lossy(),
+        "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "mode": "init",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "sections": {"sources": section_sources(&[("s1", "Emby")])},
+    });
+    let raw = call("sync", &v1_payload.to_string());
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], true, "{raw}");
+    let before = mock.file("/dav/sync/v1/manifest.json").unwrap();
+
+    let v2_payload = json!({
+        "dataDir": dir_b.path().to_string_lossy(),
+        "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true,
+        "mode": "manual",
+        "firstSync": "merge",
+        "device": {"name": "B", "platform": "test", "appVersion": "1"},
+        "enabledSections": ["sources"],
+        "sections": {},
+    });
+    let raw = call("v2.sync", &v2_payload.to_string());
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], true, "{raw}");
+    assert_eq!(parsed["data"]["package"]["sections"]["sources"]["items"][0]["data"]["name"], "Emby");
+    assert_eq!(mock.file("/dav/sync/v1/manifest.json").unwrap(), before);
+    assert!(mock.file("/dav/sync/v2/manifest.json").is_some());
+}
+
+
+#[test]
+fn v2_sync_carries_portable_cloud_catalog() {
+    let _serial = sync_call_serial();
+    fn make_db(dir: &std::path::Path) {
+        let db = rusqlite::Connection::open(dir.join("cloud-library.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE shortcut(id INTEGER PRIMARY KEY, source TEXT NOT NULL, raw TEXT NOT NULL,
+               node TEXT NOT NULL, name TEXT NOT NULL, rank INTEGER NOT NULL, hidden INTEGER DEFAULT 0, UNIQUE(source,raw));
+             CREATE TABLE library(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, mode TEXT NOT NULL,
+               online INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1, rules TEXT NOT NULL);
+             CREATE TABLE root(id INTEGER PRIMARY KEY, lib INTEGER NOT NULL, source TEXT NOT NULL,
+               raw TEXT NOT NULL, node TEXT NOT NULL, UNIQUE(lib,source,raw));
+             CREATE TABLE asset(id INTEGER PRIMARY KEY, source TEXT NOT NULL, raw TEXT NOT NULL,
+               node TEXT NOT NULL, UNIQUE(source,raw));
+             CREATE TABLE match_override(lib INTEGER NOT NULL, asset INTEGER NOT NULL, revision INTEGER NOT NULL,
+               title TEXT, kind TEXT, tmdb INTEGER, PRIMARY KEY(lib,asset));
+             CREATE TABLE scrape_policy(lib INTEGER PRIMARY KEY, prefs TEXT NOT NULL);
+             CREATE TABLE catalog_meta(lib INTEGER NOT NULL, asset INTEGER NOT NULL, details TEXT NOT NULL DEFAULT '{}',
+               poster TEXT NOT NULL DEFAULT '', poster_locked INTEGER NOT NULL DEFAULT 0,
+               state TEXT NOT NULL DEFAULT 'pending', message TEXT NOT NULL DEFAULT '', PRIMARY KEY(lib,asset));",
+        ).unwrap();
+    }
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    make_db(dir_a.path());
+    make_db(dir_b.path());
+    {
+        let db = rusqlite::Connection::open(dir_b.path().join("cloud-library.sqlite3")).unwrap();
+        db.execute("INSERT INTO asset(source,raw,node) VALUES('src','f1','{}')", []).unwrap();
+    }
+    {
+        let db = rusqlite::Connection::open(dir_a.path().join("cloud-library.sqlite3")).unwrap();
+        db.execute("INSERT INTO library(name,mode,online,rules) VALUES('电影','flat',1,'[]')", []).unwrap();
+        let lib = db.last_insert_rowid();
+        db.execute("INSERT INTO root(lib,source,raw,node) VALUES(?,'src','r1','{}')", [lib]).unwrap();
+        db.execute("INSERT INTO asset(source,raw,node) VALUES('src','f1','{}')", []).unwrap();
+        let asset = db.last_insert_rowid();
+        let poster = dir_a.path().join("poster.png");
+        std::fs::write(
+            &poster,
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x02\x00\x00\x00",
+        ).unwrap();
+        db.execute("INSERT INTO catalog_meta(lib,asset,details,poster,poster_locked) VALUES(?,?,?,?,0)",
+            rusqlite::params![lib, asset, r#"{"title":"矩阵","backdrop":"/local/backdrop.jpg"}"#, poster.to_string_lossy()]).unwrap();
+    }
+    let payload = |dir: &std::path::Path| json!({
+        "dataDir": dir.to_string_lossy(),
+        "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["scrapes"], "sections": {"scrapes": {"kind": "map", "items": []}},
+    });
+    let raw = call("v2.sync", &payload(dir_a.path()).to_string());
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], true, "{raw}");
+    let pkg = parsed["data"]["packageId"].as_str().unwrap();
+    let raw = call("v2.commit", &json!({"dataDir": dir_a.path().to_string_lossy(), "packageId": pkg}).to_string());
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], true);
+    {
+        // 本机导出产生的条目在本地不应被 portable details 回写覆盖。
+        let db = rusqlite::Connection::open(dir_a.path().join("cloud-library.sqlite3")).unwrap();
+        let details: String = db.query_row("SELECT details FROM catalog_meta", [], |r| r.get(0)).unwrap();
+        let poster: String = db.query_row("SELECT poster FROM catalog_meta", [], |r| r.get(0)).unwrap();
+        assert!(details.contains("/local/backdrop.jpg"));
+        assert!(poster.ends_with("poster.png"));
+    }
+
+    let raw = call("v2.sync", &payload(dir_b.path()).to_string());
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], true, "{raw}");
+    let pkg = parsed["data"]["packageId"].as_str().unwrap();
+    let raw = call("v2.commit", &json!({"dataDir": dir_b.path().to_string_lossy(), "packageId": pkg}).to_string());
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], true);
+    let db = rusqlite::Connection::open(dir_b.path().join("cloud-library.sqlite3")).unwrap();
+    let name: String = db.query_row("SELECT name FROM library LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(name, "电影");
+    let (details, poster): (String, String) = db.query_row(
+        "SELECT details,poster FROM catalog_meta LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert!(details.contains("posterObject"), "target details: {details}");
+    assert!(poster.is_empty(), "target poster should be object ref: {poster}");
+    drop(db);
+
+    // A 删除媒体库：重新同步生成墓碑，B 应用后本地库也被移除。
+    let db = rusqlite::Connection::open(dir_a.path().join("cloud-library.sqlite3")).unwrap();
+    db.execute("DELETE FROM library", []).unwrap();
+    drop(db);
+    let raw = call("v2.sync", &payload(dir_a.path()).to_string());
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], true, "{raw}");
+    let pkg = parsed["data"]["packageId"].as_str().unwrap();
+    let raw = call("v2.commit", &json!({"dataDir": dir_a.path().to_string_lossy(), "packageId": pkg}).to_string());
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], true);
+    let raw = call("v2.sync", &payload(dir_b.path()).to_string());
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], true, "{raw}");
+    let db = rusqlite::Connection::open(dir_b.path().join("cloud-library.sqlite3")).unwrap();
+    let libs: i64 = db.query_row("SELECT count(*) FROM library", [], |r| r.get(0)).unwrap();
+    assert_eq!(libs, 0);
+}
+
+#[test]
+fn v2_fresh_device_initializes_catalog_database_on_first_sync() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    crate::catalog::ensure_sync_database(dir_a.path()).unwrap();
+    {
+        let db = rusqlite::Connection::open(dir_a.path().join("cloud-library.sqlite3")).unwrap();
+        db.execute("INSERT INTO library(name,mode,online,rules) VALUES('电影','flat',1,'[]')", []).unwrap();
+        let lib = db.last_insert_rowid();
+        db.execute("INSERT INTO root(lib,source,raw,node) VALUES(?,'src','r1','{}')", [lib]).unwrap();
+        db.execute("INSERT INTO catalog_account(source,owner) VALUES('src','p115:owner1')", []).unwrap();
+    }
+    let payload = |dir: &std::path::Path| json!({
+        "dataDir": dir.to_string_lossy(),
+        "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "probe", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["scrapes"],
+        "sections": {"scrapes": {"kind": "map", "items": []}},
+    });
+    let raw = call("v2.sync", &payload(dir_a.path()).to_string());
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], true, "{raw}");
+    let pkg = parsed["data"]["packageId"].as_str().unwrap();
+    let raw = call("v2.commit", &json!({"dataDir": dir_a.path().to_string_lossy(), "packageId": pkg}).to_string());
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], true);
+    // B 全新目录没有 cloud-library.sqlite3；首次同步必须创建 schema 并应用媒体库。
+    assert!(!dir_b.path().join("cloud-library.sqlite3").exists());
+    let raw = call("v2.sync", &payload(dir_b.path()).to_string());
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["ok"], true, "{raw}");
+    assert_eq!(parsed["data"]["catalogChanged"], true, "{raw}");
+    let db = rusqlite::Connection::open(dir_b.path().join("cloud-library.sqlite3")).unwrap();
+    let (name, roots): (String, i64) = db.query_row(
+        "SELECT l.name,(SELECT count(*) FROM root WHERE lib=l.id) FROM library l",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!((name.as_str(), roots), ("电影", 1));
+    let owner: String = db
+        .query_row("SELECT owner FROM catalog_account WHERE source='src'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(owner, "p115:owner1");
+    drop(db);
+    let pkg = parsed["data"]["packageId"].as_str().unwrap();
+    let raw = call("v2.commit", &json!({"dataDir": dir_b.path().to_string_lossy(), "packageId": pkg}).to_string());
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], true);
+}
+
+#[test]
+fn catalog_account_bindings_export_and_backfill_legacy_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::catalog::ensure_sync_database(dir.path()).unwrap();
+    let credential = json!({"v":1,"kind":"p115","cookie":"UID=test","user_id":"u-legacy"}).to_string();
+    let section = json!({
+        "kind": "map",
+        "items": [{"id": "src-legacy", "data": {"kind": "p115", "credential": credential}}],
+    });
+    assert_eq!(
+        super::catalog_sync::bind_accounts_from_cloud_auth(dir.path(), &section).unwrap(),
+        1
+    );
+    assert_eq!(
+        super::catalog_sync::bind_accounts_from_cloud_auth(dir.path(), &section).unwrap(),
+        0
+    );
+    let exported = super::catalog_sync::export(dir.path()).unwrap().unwrap();
+    assert!(exported["items"].as_array().unwrap().iter().any(|item| {
+        item["id"].as_str().is_some_and(|id| id.starts_with("account:"))
+            && item["data"]["source"] == json!("src-legacy")
+    }));
+}
+
+#[test]
+fn v2_recovery_scan_does_not_fail_sync_when_old_blobs_exceed_budget() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_lost = tempfile::tempdir().unwrap();
+    let payload = |dir: &std::path::Path, cloud: Value, reset: bool| {
+        let mut p = json!({
+            "dataDir": dir.to_string_lossy(),
+            "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+            "passphrase": PASS,
+            "manual": true, "mode": "manual", "firstSync": "merge",
+            "device": {"name": "dev", "platform": "test", "appVersion": "1"},
+            "supportedKeys": {}, "clocks": {}, "degraded": [],
+            "enabledSections": ["sources", "strmLibraries", "cloudAuth"],
+            "sections": {
+                "sources": {"kind": "map", "items": []},
+                "strmLibraries": {"kind": "list", "items": []},
+                "cloudAuth": {"kind": "map", "items": cloud},
+            },
+        });
+        if reset { p["resetSections"] = json!(["cloudAuth"]); }
+        p
+    };
+    let dir_disabled = tempfile::tempdir().unwrap();
+    let raw = call("v2.sync", &payload(dir_a.path(), json!([]), false).to_string());
+    let first: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(first["ok"], true, "{raw}");
+    let pkg = first["data"]["packageId"].as_str().unwrap();
+    let raw = call("v2.commit", &json!({"dataDir": dir_a.path().to_string_lossy(), "packageId": pkg}).to_string());
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], true);
+    // 旧 blob 数超过独立找回预算；同步本身仍必须成功，不能因请求预算挡住用户。
+    for index in 0..140u64 {
+        mock.seed_old_blob(&format!("{:064x}", index + 1), 2_000_000 + index);
+    }
+    let raw = call("v2.sync", &payload(dir_lost.path(), json!([]), true).to_string());
+    let lost: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(lost["ok"], true, "{raw}");
+    assert_ne!(lost["error"], json!("本次同步请求数超过上限"), "{lost}");
+    // 用户只勾选「观看记录与进度」时，即使 payload 还带着历史 resetSections，
+    // 也不能因为未勾选 cloudAuth 而发起旧 blob 扫描。
+    let mut disabled = payload(dir_disabled.path(), json!([]), true);
+    disabled["enabledSections"] = json!(["history"]);
+    let raw = call("v2.sync", &disabled.to_string());
+    let disabled_result: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(disabled_result["ok"], true, "{raw}");
+}
+
+#[test]
+fn v2_reset_cloud_auth_recovers_accounts_after_broken_tombstones() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_lost = tempfile::tempdir().unwrap();
+    let dir_d = tempfile::tempdir().unwrap();
+    let live = json!([
+        {"id":"src-1","data":{"id":"src-1","name":"115 A","kind":"p115","base":"","credential":"token-a"}},
+        {"id":"src-2","data":{"id":"src-2","name":"115 B","kind":"p115","base":"","credential":"token-b"}}
+    ]);
+    let payload = |dir: &std::path::Path, cloud: Value, reset: bool| {
+        let mut p = json!({
+            "dataDir": dir.to_string_lossy(),
+            "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+            "passphrase": PASS,
+            "manual": true, "mode": "manual", "firstSync": "merge",
+            "device": {"name": "dev", "platform": "test", "appVersion": "1"},
+            "supportedKeys": {}, "clocks": {}, "degraded": [],
+            "enabledSections": ["sources", "strmLibraries", "cloudAuth"],
+            "sections": {
+                "sources": {"kind": "list", "items": []},
+                "strmLibraries": {"kind": "list", "items": []},
+                "cloudAuth": {"kind": "map", "items": cloud},
+            },
+        });
+        if reset { p["resetSections"] = json!(["cloudAuth"]); }
+        p
+    };
+    let commit = |parsed: &Value, dir: &std::path::Path| {
+        if parsed["data"]["pending"].as_bool() != Some(true) {
+            return;
+        }
+        let pkg = parsed["data"]["packageId"].as_str().unwrap();
+        let raw = call("v2.commit", &json!({"dataDir": dir.to_string_lossy(), "packageId": pkg}).to_string());
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["ok"], true, "{raw}");
+    };
+    let raw = call("v2.sync", &payload(dir_a.path(), live.clone(), false).to_string());
+    let first: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(first["ok"], true, "{raw}");
+    commit(&first, dir_a.path());
+
+    // 模拟旧版 Android：第一轮同步拿到远端账号但本地未应用；第二轮导出空
+    // cloudAuth 后基线差分生成墓碑，把远端两个账号误删。
+    let raw = call("v2.sync", &json!({
+        "dataDir": dir_b.path().to_string_lossy(),
+        "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS, "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "android", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["sources", "strmLibraries", "cloudAuth"],
+        "sections": {"sources": {"kind": "list", "items": []}, "strmLibraries": {"kind": "list", "items": []}},
+    }).to_string());
+    let got: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(got["ok"], true, "{raw}");
+    commit(&got, dir_b.path());
+    let raw = call("v2.sync", &payload(dir_b.path(), json!([]), false).to_string());
+    let tomb: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(tomb["ok"], true, "{raw}");
+    let tomb_items = tomb["data"]["package"]["sections"]["cloudAuth"]["items"].as_array().unwrap();
+    assert_eq!(tomb_items.iter().filter(|item| item["deleted"].as_bool() == Some(true)).count(), 2);
+    commit(&tomb, dir_b.path());
+
+    // 旧目录里可能有几十个历史非 core blob；找回不能耗尽主同步的请求预算。
+    for index in 0..30u64 {
+        mock.seed_old_blob(&format!("{:064x}", index + 1), 1_000_000 + index);
+    }
+    // 本机账号已被误删的设备升级后首次同步：从清理宽限期内的旧 core blob 找回。
+    let raw = call("v2.sync", &payload(dir_lost.path(), json!([]), true).to_string());
+    let lost: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(lost["ok"], true, "{raw}");
+    assert_eq!(lost["data"]["pending"], true, "{lost}");
+    let lost_items = lost["data"]["package"]["sections"]["cloudAuth"]["items"].as_array().unwrap();
+    assert_eq!(lost_items.iter().filter(|item| item["deleted"].as_bool() != Some(true)).count(), 2, "{lost}");
+    commit(&lost, dir_lost.path());
+
+    // 升级后的 A（本机仍有两个登录态）一次性重置基线，用高于墓碑的新 HLC
+    // 重新发布账号；新设备 D 应重新拿到两个 live 条目。
+    let raw = call("v2.sync", &payload(dir_a.path(), live, true).to_string());
+    let recovered: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(recovered["ok"], true, "{raw}");
+    commit(&recovered, dir_a.path());
+    let raw = call("v2.sync", &payload(dir_d.path(), json!([]), false).to_string());
+    let fresh: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(fresh["ok"], true, "{raw}");
+    let items = fresh["data"]["package"]["sections"]["cloudAuth"]["items"].as_array().unwrap();
+    let live_count = items.iter().filter(|item| item["deleted"].as_bool() != Some(true)).count();
+    assert_eq!(live_count, 2, "{fresh}");
+}
+
+fn v2_invoke(op: &str, payload: &Value) -> Value {
+    let raw = call(op, &payload.to_string());
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn v2_initial_manifest_accepts_unconditional_fallback() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig {
+        auth: None,
+        reject_conditional: Some(400),
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let payload = json!({
+        "dataDir": dir.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["sources"],
+        "sections": {"sources": {"kind": "map", "items": [{"id": "s1", "data": {"name": "Emby"}}]}},
+    });
+    let result = v2_invoke("v2.sync", &payload);
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(mock.file("/dav/sync/v2/manifest.json").is_some());
+}
+
+#[test]
+fn v2_large_domain_uses_chunks_and_roundtrips() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig { auth: None, ..Default::default() });
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let mut random = vec![0u8; 4_600_000];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for byte in &mut random {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    let blob = B64.encode(&random);
+    let payload = |dir: &std::path::Path, sections: Value| json!({
+        "dataDir": dir.to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["appearance"], "sections": sections,
+    });
+    let first = v2_invoke(
+        "v2.sync",
+        &payload(dir_a.path(), json!({"appearance": {"kind": "value", "data": {"blob": blob}}})),
+    );
+    assert_eq!(first["ok"], true, "sync error {}", first["error"]);
+    let manifest: Value = serde_json::from_slice(
+        &mock.file("/dav/sync/v2/manifest.json").unwrap(),
+    )
+    .unwrap();
+    let chunks = manifest["domains"]["core"]["chunks"].as_array().unwrap();
+    assert!(chunks.len() >= 2, "large domain should be chunked: {manifest}");
+    let package_id = first["data"]["packageId"].as_str().unwrap();
+    assert_eq!(
+        v2_invoke("v2.commit", &json!({
+            "dataDir": dir_a.path().to_string_lossy(),
+            "packageId": package_id,
+        }))["ok"],
+        true
+    );
+    let second = v2_invoke("v2.sync", &payload(dir_b.path(), json!({})));
+    assert_eq!(second["ok"], true, "pull error {}", second["error"]);
+    let pulled = second["data"]["package"]["sections"]["appearance"]["data"]["blob"]
+        .as_str()
+        .unwrap();
+    assert_eq!(pulled.len(), blob.len());
+    assert_eq!(pulled.as_bytes()[12345], blob.as_bytes()[12345]);
+}
+
+#[test]
+fn v2_passphrase_change_keeps_shared_data() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig { auth: None, ..Default::default() });
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let base = |dir: &std::path::Path, pass: &str| json!({
+        "dataDir": dir.to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": pass,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["sources"],
+        "sections": {"sources": {"kind": "map", "items": [{"id": "s1", "data": {"name": "Emby"}}]}},
+    });
+    let first = v2_invoke("v2.sync", &base(dir_a.path(), PASS));
+    assert_eq!(first["ok"], true, "{first}");
+    let package_id = first["data"]["packageId"].as_str().unwrap();
+    assert_eq!(
+        v2_invoke("v2.commit", &json!({
+            "dataDir": dir_a.path().to_string_lossy(), "packageId": package_id,
+        }))["ok"],
+        true
+    );
+    let new_pass = "another correct horse";
+    let changed = v2_invoke("v2.passphrase.change", &json!({
+        "dataDir": dir_a.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "newPassphrase": new_pass,
+    }));
+    assert_eq!(changed["ok"], true, "{changed}");
+    let old = v2_invoke("v2.sync", &base(dir_b.path(), PASS));
+    assert_eq!(old["ok"], false);
+    assert_eq!(old["code"], "WRONG_PASSPHRASE");
+    let local_after = v2_invoke("v2.sync", &base(dir_a.path(), new_pass));
+    assert_eq!(local_after["ok"], true, "{local_after}");
+    let mut fresh_payload = base(dir_b.path(), new_pass);
+    fresh_payload["sections"] = json!({});
+    let fresh = v2_invoke("v2.sync", &fresh_payload);
+    assert_eq!(fresh["ok"], true, "{fresh}");
+    assert_eq!(
+        fresh["data"]["package"]["sections"]["sources"]["items"][0]["data"]["name"],
+        "Emby"
+    );
+}
+
+#[test]
+fn v2_rejects_remote_manifest_rollback() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let payload = |name: &str| json!({
+        "dataDir": dir.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["sources"],
+        "sections": {"sources": {"kind": "map", "items": [{"id": "s1", "data": {"name": name}}]}},
+    });
+    let first = v2_invoke("v2.sync", &payload("Emby"));
+    assert_eq!(first["ok"], true, "{first}");
+    let id = first["data"]["packageId"].as_str().unwrap();
+    assert_eq!(v2_invoke("v2.commit", &json!({
+        "dataDir": dir.path().to_string_lossy(), "packageId": id,
+    }))["ok"], true);
+    let old_manifest = mock.file("/dav/sync/v2/manifest.json").unwrap();
+    let second = v2_invoke("v2.sync", &payload("Emby 2"));
+    assert_eq!(second["ok"], true, "{second}");
+    let id = second["data"]["packageId"].as_str().unwrap();
+    assert_eq!(v2_invoke("v2.commit", &json!({
+        "dataDir": dir.path().to_string_lossy(), "packageId": id,
+    }))["ok"], true);
+    mock.set_file("/dav/sync/v2/manifest.json", old_manifest);
+    let rolled = v2_invoke("v2.sync", &payload("Emby 2"));
+    assert_eq!(rolled["ok"], false);
+    assert_eq!(rolled["code"], "REMOTE_ROLLBACK");
+}
+
+#[test]
+fn v2_object_queue_flush_and_lazy_cache() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig { auth: None, ..Default::default() });
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let image = dir_a.path().join("poster.png");
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x02\x00\x00\x00").unwrap();
+    let first = v2_invoke("v2.sync", &json!({
+        "dataDir": dir_a.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["sources"],
+        "sections": {"sources": {"kind": "map", "items": []}},
+    }));
+    assert_eq!(first["ok"], true, "{first}");
+    let package_id = first["data"]["packageId"].as_str().unwrap();
+    assert_eq!(
+        v2_invoke("v2.commit", &json!({
+            "dataDir": dir_a.path().to_string_lossy(), "packageId": package_id,
+        }))["ok"],
+        true
+    );
+    object_store::register_local_image(dir_a.path(), &image, None).unwrap();
+    assert_eq!(object_store::queue_len(dir_a.path()), 1);
+    let flushed = v2_invoke("v2.object.flush", &json!({
+        "dataDir": dir_a.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "maxItems": 4,
+    }));
+    assert_eq!(flushed["ok"], true, "{flushed}");
+    assert_eq!(flushed["data"]["uploaded"], 1);
+    assert_eq!(flushed["data"]["remaining"], 0);
+    let object_id = flushed["data"]["objects"][0]["objectId"].as_str().unwrap().to_owned();
+    let cached = v2_invoke("v2.object.cache", &json!({
+        "dataDir": dir_b.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "objectId": object_id,
+    }));
+    assert_eq!(cached["ok"], true, "{cached}");
+    let path = cached["data"]["path"].as_str().unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes, std::fs::read(&image).unwrap());
+    let cached_again = v2_invoke("v2.object.cache", &json!({
+        "dataDir": dir_b.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "objectId": object_id,
+    }));
+    assert_eq!(cached_again["data"]["cached"], true);
+}
+
+#[test]
+fn v2_maintenance_deletes_unreferenced_old_blobs() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig { auth: None, ..Default::default() });
+    let dir = tempfile::tempdir().unwrap();
+    let payload = |name: &str| json!({
+        "dataDir": dir.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": ["sources"],
+        "sections": {"sources": {"kind": "map", "items": [{"id": "s1", "data": {"name": name}}]}},
+    });
+    let first = v2_invoke("v2.sync", &payload("Emby"));
+    assert_eq!(first["ok"], true, "{first}");
+    let package_id = first["data"]["packageId"].as_str().unwrap();
+    v2_invoke("v2.commit", &json!({"dataDir": dir.path().to_string_lossy(), "packageId": package_id}));
+    let old_manifest: Value = serde_json::from_slice(&mock.file("/dav/sync/v2/manifest.json").unwrap()).unwrap();
+    let old_hash = old_manifest["domains"]["core"]["sha256"].as_str().unwrap().to_owned();
+    let second = v2_invoke("v2.sync", &payload("Emby 2"));
+    assert_eq!(second["ok"], true, "{second}");
+    let package_id = second["data"]["packageId"].as_str().unwrap();
+    v2_invoke("v2.commit", &json!({"dataDir": dir.path().to_string_lossy(), "packageId": package_id}));
+    assert!(mock.file(&format!("/dav/sync/v2/blobs/{old_hash}.dvpkg")).is_some());
+    let maintained = v2_invoke("v2.maintain", &json!({
+        "dataDir": dir.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "nowMs": 1_900_000_000_000i64,
+    }));
+    assert_eq!(maintained["ok"], true, "{maintained}");
+    assert!(maintained["data"]["deletedBlobs"].as_u64().unwrap() >= 1);
+    assert!(mock.file(&format!("/dav/sync/v2/blobs/{old_hash}.dvpkg")).is_none());
+    let again = v2_invoke("v2.maintain", &json!({
+        "dataDir": dir.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "nowMs": 1_900_000_000_000i64,
+        "ifDue": true,
+        "skipObjects": true,
+    }));
+    assert_eq!(again["data"]["skipped"], true, "{again}");
+    let later = v2_invoke("v2.maintain", &json!({
+        "dataDir": dir.path().to_string_lossy(),
+        "remote": {"baseUrl": mock.url(), "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "nowMs": 1_900_000_000_000i64 + 7 * 24 * 60 * 60 * 1000,
+        "ifDue": true,
+        "skipObjects": true,
+    }));
+    assert_eq!(later["ok"], true, "{later}");
+    assert!(later["data"]["skipped"].as_bool().unwrap_or(false) == false);
+}
+
+#[test]
+fn v2_disabled_catalog_and_watch_do_not_modify_local_state() {
+    let _serial = sync_call_serial();
+    let mock = MockDav::start(MockConfig::default());
+    let url = mock.url();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let make_db = |dir: &std::path::Path, name: &str| {
+        let db = rusqlite::Connection::open(dir.join("cloud-library.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE shortcut(id INTEGER PRIMARY KEY, source TEXT NOT NULL, raw TEXT NOT NULL,
+               node TEXT NOT NULL, name TEXT NOT NULL, rank INTEGER NOT NULL, hidden INTEGER DEFAULT 0,
+               UNIQUE(source,raw));
+             CREATE TABLE library(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, mode TEXT NOT NULL,
+               online INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1, rules TEXT NOT NULL);
+             CREATE TABLE root(id INTEGER PRIMARY KEY, lib INTEGER NOT NULL, source TEXT NOT NULL,
+               raw TEXT NOT NULL, node TEXT NOT NULL, UNIQUE(lib,source,raw));
+             CREATE TABLE asset(id INTEGER PRIMARY KEY, source TEXT NOT NULL, raw TEXT NOT NULL,
+               node TEXT NOT NULL, UNIQUE(source,raw));
+             CREATE TABLE match_override(lib INTEGER NOT NULL, asset INTEGER NOT NULL, revision INTEGER NOT NULL,
+               title TEXT, kind TEXT, tmdb INTEGER, PRIMARY KEY(lib,asset));
+             CREATE TABLE scrape_policy(lib INTEGER PRIMARY KEY, prefs TEXT NOT NULL);
+             CREATE TABLE catalog_meta(lib INTEGER NOT NULL, asset INTEGER NOT NULL, details TEXT NOT NULL DEFAULT '{}',
+               poster TEXT NOT NULL DEFAULT '', poster_locked INTEGER NOT NULL DEFAULT 0,
+               state TEXT NOT NULL DEFAULT 'pending', message TEXT NOT NULL DEFAULT '', PRIMARY KEY(lib,asset));",
+        ).unwrap();
+        db.execute("INSERT INTO library(name,mode,online,rules) VALUES(?,'flat',1,'[]')", [name]).unwrap();
+        let lib = db.last_insert_rowid();
+        db.execute("INSERT INTO root(lib,source,raw,node) VALUES(?,'src','r1','{}')", [lib]).unwrap();
+    };
+    make_db(dir_a.path(), "Remote");
+    make_db(dir_b.path(), "Local");
+    let payload = |dir: &std::path::Path, enabled: Value, sections: Value| json!({
+        "dataDir": dir.to_string_lossy(),
+        "remote": {"baseUrl": url, "username": USER, "password": PASSWORD, "allowHttp": true},
+        "passphrase": PASS,
+        "manual": true, "mode": "manual", "firstSync": "merge",
+        "device": {"name": "A", "platform": "test", "appVersion": "1"},
+        "supportedKeys": {}, "clocks": {}, "degraded": [],
+        "enabledSections": enabled, "sections": sections,
+    });
+    let first = v2_invoke("v2.sync", &payload(
+        dir_a.path(),
+        json!(["scrapes", "history"]),
+        json!({"scrapes": {"kind": "map", "items": []},
+               "history": {"kind": "map", "items": [
+                   {"id": "file.json::k", "data": {"name": "file.json", "key": "k", "entry": {"position": 5}}}
+               ]}}),
+    ));
+    assert_eq!(first["ok"], true, "{first}");
+    let pkg = first["data"]["packageId"].as_str().unwrap();
+    assert_eq!(
+        v2_invoke("v2.commit", &json!({"dataDir": dir_a.path().to_string_lossy(), "packageId": pkg}))["ok"],
+        true
+    );
+    let second = v2_invoke("v2.sync", &payload(
+        dir_b.path(),
+        json!(["sources"]),
+        json!({"sources": {"kind": "map", "items": []}}),
+    ));
+    assert_eq!(second["ok"], true, "{second}");
+    let db = rusqlite::Connection::open(dir_b.path().join("cloud-library.sqlite3")).unwrap();
+    let names: Vec<String> = db
+        .prepare("SELECT name FROM library")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(names, vec!["Local".to_owned()]);
+    assert!(!dir_b.path().join("sync/watch-records.json").is_file());
+    assert!(!dir_b.path().join("sync/file.json").is_file());
 }

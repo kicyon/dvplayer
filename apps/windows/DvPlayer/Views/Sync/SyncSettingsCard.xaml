@@ -5,7 +5,7 @@
   <Border Style="{StaticResource PanelCard}" Margin="0,14,0,0">
     <StackPanel>
       <TextBlock Text="WebDAV 同步" Style="{StaticResource SectionTitle}" FontSize="16" />
-      <TextBlock Text="把本机配置加密后同步到 WebDAV。口令只在本机使用；清单和状态不同步。"
+      <TextBlock Text="把本机数据同步到 WebDAV。口令只在本机使用；清单和状态不同步。"
                  FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
                  Margin="0,6,0,0" TextWrapping="Wrap" />
 
@@ -15,6 +15,7 @@
           <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
           <RowDefinition Height="Auto" />
           <RowDefinition Height="Auto" />
           <RowDefinition Height="Auto" />
@@ -40,22 +41,39 @@
         <controls:SecretBox x:Name="SyncPassphraseBox" Grid.Row="3" Grid.Column="1"
                             controls:InputHint.Text="至少 8 位，所有设备一致"
                             Margin="0,8,0,0" />
+        <TextBlock Text="新口令" Grid.Row="4" FontSize="{StaticResource TokenTypeCaption}" VerticalAlignment="Center"
+                   Margin="0,8,0,0" Foreground="{DynamicResource MutedBrush}" />
+        <controls:SecretBox x:Name="NewPassphraseBox" Grid.Row="4" Grid.Column="1"
+                            controls:InputHint.Text="留空不修改；填写后点「更新口令」"
+                            Margin="0,8,0,0" />
       </Grid>
+      <CheckBox x:Name="AllowHttpBox" Content="允许明文 HTTP 连接（不安全，仅限局域网/自建环境）"
+                FontSize="12" Margin="0,10,0,0" Foreground="{DynamicResource MutedBrush}" />
 
       <TextBlock Text="同步哪些数据" FontSize="14" Margin="0,16,0,0"
                  Foreground="{DynamicResource TextBrush}" />
       <StackPanel x:Name="CategoryPanel" Margin="0,6,0,0" />
 
-      <CheckBox x:Name="CredentialsCheck" Content="包含服务器登录凭据（加密上传）"
-                Margin="20,6,0,0" FontSize="12.5" />
       <TextBlock x:Name="ScrapeSizeText" FontSize="11.5" Margin="20,4,0,0"
                  Foreground="{DynamicResource FaintBrush}" />
+      <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+        <TextBlock Text="自动刷新" FontSize="13" VerticalAlignment="Center"
+                   Foreground="{DynamicResource MutedBrush}" />
+        <ComboBox x:Name="RefreshBox" Width="150" Margin="12,0,0,0" FontSize="12.5">
+          <ComboBoxItem Content="仅打开时" />
+          <ComboBoxItem Content="每 5 分钟" />
+          <ComboBoxItem Content="每 2 分钟" />
+          <ComboBoxItem Content="每 1 分钟" />
+        </ComboBox>
+      </StackPanel>
 
       <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
         <Button x:Name="SyncButton" Content="立即同步" Style="{StaticResource AccentButton}"
                 Padding="16,8" Click="OnSyncClick" />
         <Button Content="测试连接" Style="{StaticResource GhostButton}" Margin="10,0,0,0"
                 Padding="14,7" Click="OnTestClick" />
+        <Button Content="更新口令" Style="{StaticResource GhostButton}" Margin="10,0,0,0"
+                Padding="14,7" Click="OnPassphraseClick" />
         <TextBlock x:Name="StatusText" Style="{StaticResource Caption}"
                    VerticalAlignment="Center" Margin="12,0,0,0" TextWrapping="Wrap"
                    MaxWidth="520" />

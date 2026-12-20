@@ -74,7 +74,7 @@ impl Item {
     fn from_json(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         let id = object.get("id")?.as_str()?.to_owned();
-        if id.is_empty() || id.len() > 512 {
+        if id.is_empty() || id.len() > 2048 {
             return None;
         }
         let rev: Rev = object
@@ -417,7 +417,11 @@ fn merge_map_section(
                         remote_item.clone()
                     };
                 }
-                merged.data = Some(merge_unknown(merged.data.as_ref(), loser.data.as_ref(), supported));
+                merged.data = if merged.deleted {
+                    None
+                } else {
+                    Some(merge_unknown(merged.data.as_ref(), loser.data.as_ref(), supported))
+                };
                 merge_extra(&mut merged.extra, &loser.extra);
                 *local_item = merged;
             }
@@ -478,7 +482,9 @@ fn preserve_unknown_from_last(merged: &mut Section, last: &Section, supported: O
     }
     for item in merged.items.values_mut() {
         if let Some(last_item) = last.items.get(&item.id) {
-            item.data = Some(merge_unknown(item.data.as_ref(), last_item.data.as_ref(), supported));
+            if !item.deleted {
+                item.data = Some(merge_unknown(item.data.as_ref(), last_item.data.as_ref(), supported));
+            }
             merge_extra(&mut item.extra, &last_item.extra);
         }
     }

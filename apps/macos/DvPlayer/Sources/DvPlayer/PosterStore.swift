@@ -80,6 +80,31 @@ actor PosterStore {
                 }
             }
 
+            // 本机绝对路径 / file://（网盘索引刮削缓存的海报）：直接读本地文件，
+            // 离线也能显示；仍走同一份内存 / 磁盘缓存。
+            if path.hasPrefix("/") || path.hasPrefix("file://") {
+                let localURL = path.hasPrefix("file://") ? URL(string: path) : URL(fileURLWithPath: path)
+                if let localURL, let data = try? Data(contentsOf: localURL),
+                   let image = NSImage(data: data) {
+                    if persist {
+                        try? data.write(to: directory.appendingPathComponent(Self.fileName(key)),
+                                        options: .atomic)
+                    }
+                    return Self.predecoded(image, pixels: Self.pixelSize(of: data))
+                }
+                return nil
+            }
+
+            // 同步对象海报（syncobj:<id>，可能带源前缀）：先用现有对象缓存懒下载
+            // 到本地再读，不把对象 ID 当成本地文件或 HTTP 地址。
+            if let objectId = Self.objectId(from: path) {
+                if let image = await Self.loadObject(
+                    objectId: objectId, persist: persist, key: key, directory: directory) {
+                    return image
+                }
+                return nil
+            }
+
             // 完整 URL（每日推荐的 TMDB 图）：不经核心寻址，直接下载，
             // 代理用设置里的 TMDB 代理（对齐 Windows 的 DailyService.LoadImageAsync）。
             let direct = path.hasPrefix("https://") || path.hasPrefix("http://")
@@ -107,8 +132,51 @@ actor PosterStore {
                         proxyAddress = proxy
                     } else {
                         guard let core,
-                              let source = try? await core.imageSource(path, width: width),
-                              var req = URL(string: source.url).map({ URLRequest(url: $0) }) else {
+                              let source = try? await core.imageSource(path, width: width) else {
+                            return nil
+                        }
+                        if let objectId = source.objectId, !objectId.isEmpty {
+                            let settings = AppSettings.load()
+                            let result = SyncBridge.sync(op: "v2.object.cache", payload: [
+                                "dataDir": AppSettings.directory.path,
+                                "remote": [
+                                    "baseUrl": settings.syncRemoteUrl ?? "",
+                                    "username": settings.syncUsername ?? "",
+                                    "password": settings.syncPassword ?? "",
+                                    "allowHttp": settings.syncRemoteAllowHttp,
+                                    "allowSelfSigned": false,
+                                ],
+                                "passphrase": settings.syncPassphrase ?? "",
+                                "objectId": objectId,
+                            ])
+                            guard result["ok"] as? Bool == true,
+                                  let data = result["data"] as? [String: Any],
+                                  let localPath = data["path"] as? String,
+                                  let dataBytes = try? Data(contentsOf: URL(fileURLWithPath: localPath)),
+                                  let image = NSImage(data: dataBytes) else {
+                                return nil
+                            }
+                            if persist {
+                                try? dataBytes.write(to: directory.appendingPathComponent(Self.fileName(key)),
+                                                     options: .atomic)
+                            }
+                            return Self.predecoded(image, pixels: Self.pixelSize(of: dataBytes))
+                        }
+                        // 核心已在本机缓存（catalog/... / syncobj:... 命中）时给 file://
+                        // 地址：直接读本地文件，不把 file URL 交给 URLSession。
+                        if source.url.hasPrefix("file://") {
+                            guard let localURL = URL(string: source.url),
+                                  let data = try? Data(contentsOf: localURL),
+                                  let image = NSImage(data: data) else {
+                                return nil
+                            }
+                            if persist {
+                                try? data.write(to: directory.appendingPathComponent(Self.fileName(key)),
+                                                 options: .atomic)
+                            }
+                            return Self.predecoded(image, pixels: Self.pixelSize(of: data))
+                        }
+                        guard var req = URL(string: source.url).map({ URLRequest(url: $0) }) else {
                             return nil
                         }
                         for header in source.headers {
@@ -144,6 +212,49 @@ actor PosterStore {
             memory.setObject(image, forKey: key as NSString)
         }
         return image
+    }
+
+    /// `syncobj:<id>` 或 `<source>:syncobj:<id>` → 对象 ID。
+    private static func objectId(from path: String) -> String? {
+        if path.hasPrefix("syncobj:") {
+            let id = String(path.dropFirst("syncobj:".count))
+            return id.isEmpty ? nil : id
+        }
+        if let range = path.range(of: ":syncobj:") {
+            let id = String(path[range.upperBound...])
+            return id.isEmpty ? nil : id
+        }
+        return nil
+    }
+
+    /// 用现有 `v2.object.cache` 懒下载同步对象到本地，再读入同一份海报缓存。
+    private static func loadObject(objectId: String, persist: Bool, key: String,
+                                   directory: URL) async -> NSImage? {
+        let settings = AppSettings.load()
+        let result = SyncBridge.sync(op: "v2.object.cache", payload: [
+            "dataDir": AppSettings.directory.path,
+            "remote": [
+                "baseUrl": settings.syncRemoteUrl ?? "",
+                "username": settings.syncUsername ?? "",
+                "password": settings.syncPassword ?? "",
+                "allowHttp": settings.syncRemoteAllowHttp,
+                "allowSelfSigned": false,
+            ],
+            "passphrase": settings.syncPassphrase ?? "",
+            "objectId": objectId,
+        ])
+        guard result["ok"] as? Bool == true,
+              let data = result["data"] as? [String: Any],
+              let localPath = data["path"] as? String,
+              let bytes = try? Data(contentsOf: URL(fileURLWithPath: localPath)),
+              let image = NSImage(data: bytes) else {
+            return nil
+        }
+        if persist {
+            try? bytes.write(to: directory.appendingPathComponent(Self.fileName(key)),
+                             options: .atomic)
+        }
+        return Self.predecoded(image, pixels: Self.pixelSize(of: bytes))
     }
 
     /// 按服务器的代理设置挑 URLSession：海报和播放走同一个代理。

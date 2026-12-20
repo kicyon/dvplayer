@@ -34,6 +34,13 @@ char *dv_hub_children(const DVHub handle, const char *parent_id,
 char *dv_hub_genres(const DVHub handle, const char *scope_id);
 char *dv_hub_search(const DVHub handle, const char *query);
 
+/* 网盘自建索引与目录：payload 是 Catalog Request JSON，返回统一 JSON 外壳。 */
+char *dv_catalog_call(const char *payload);
+/* 聚合发现：payload {query,sources,libraries,offset,limit}；返回 Discovery JSON。 */
+char *dv_hub_discover(DVHub handle, const char *payload);
+/* 当前源的版本行（不跨源搜索）；返回 ItemSource 数组。 */
+char *dv_hub_current_versions(const DVHub handle, const char *item_id);
+
 char *dv_hub_detail(const DVHub handle, const char *item_id);
 char *dv_hub_item_sources(const DVHub handle, const char *item_id);
 char *dv_hub_people(const DVHub handle, const char *item_id);

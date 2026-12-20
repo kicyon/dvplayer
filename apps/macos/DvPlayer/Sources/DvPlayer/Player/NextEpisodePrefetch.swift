@@ -40,6 +40,8 @@ final class NextEpisodePrefetch {
     /// 返回是否真的发起了这次预取（已经在缓存 / 在途 / 退避中返回 false）。
     @discardableResult
     func prefetch(_ itemId: String, core: Core) -> Bool {
+        // 网盘直链只在用户明确点播放时解析：预加载不能替网盘取链 / 暖连接。
+        if Self.isCloudItem(itemId) { return false }
         guard cache[itemId] == nil, !inFlight.contains(itemId) else { return false }
         if let at = failedAt[itemId], Date().timeIntervalSince(at) < Self.failureBackoff {
             return false
@@ -70,6 +72,14 @@ final class NextEpisodePrefetch {
             }
         }
         return true
+    }
+
+    /// 源前缀对应 p115 / quark 的条目不属于预加载范围。
+    static func isCloudItem(_ itemId: String) -> Bool {
+        guard let sourceId = itemId.split(separator: ":", maxSplits: 1).first.map(String.init),
+              !sourceId.isEmpty else { return false }
+        return AppState.shared.settings.sources
+            .contains { $0.id == sourceId && ($0.kind == "p115" || $0.kind == "quark") }
     }
 
     /// 关窗时清掉：地址和服务器会话都别留着。

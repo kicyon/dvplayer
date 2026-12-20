@@ -243,7 +243,19 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         _heroTimer.Stop();
         _artworkCancellation?.Cancel();
         AppServices.Instance.ConnectionChanged -= OnConnectionChanged;
+        AppServices.Instance.LibraryCoversChanged -= OnLibraryCoversChanged;
         ThemeService.Changed -= OnThemeChanged;
+    }
+
+    private Task RetryCloudHomeArtworkAsync()
+    {
+        var arts = _cloudLibraryCards
+            .SelectMany(card => card.Arts)
+            .Where(art => !string.IsNullOrWhiteSpace(art.Path))
+            .ToArray();
+        return arts.Length == 0
+            ? Task.CompletedTask
+            : Task.WhenAll(arts.Select(art => art.ApplyPosterAsync(art.Path)));
     }
 
     /// <summary>
@@ -257,11 +269,20 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         }
     }
 
+    private void OnLibraryCoversChanged(object? sender, EventArgs e) =>
+        _ = ApplyLibraryArtworkAsync(_artworkPages);
+
     private void OnConnectionChanged(object? sender, EventArgs e) =>
         // 登录在后台线程完成，重新拉数据必须回到 UI 线程。
         Dispatcher.BeginInvoke(() =>
         {
             var signature = ConnectionSignature();
+            // 网盘账号首页的库卡可能先于核心挂载源完成而渲染，首轮海报因此取不到。
+            // 连接状态变化后对已有库卡重试一次，不重建整页、不丢当前滚动位置。
+            if (IsVisible)
+            {
+                _ = RetryCloudHomeArtworkAsync();
+            }
 
             // 页面已经被别的页替换，或者连接状态没变，就别再拉一遍。
             if (!IsVisible || (_loaded && signature == _loadedSignature))
@@ -280,6 +301,8 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         // 冷启动时登录还没完成，连上之后靠这个事件重新拉一次。
         AppServices.Instance.ConnectionChanged -= OnConnectionChanged;
         AppServices.Instance.ConnectionChanged += OnConnectionChanged;
+        AppServices.Instance.LibraryCoversChanged -= OnLibraryCoversChanged;
+        AppServices.Instance.LibraryCoversChanged += OnLibraryCoversChanged;
 
         // 页面常驻（KeepAlive），轮播圆点是 C# 里取的色板笔刷：
         // 每次回到本页都重新钉一次订阅，换外观时把它们重建。

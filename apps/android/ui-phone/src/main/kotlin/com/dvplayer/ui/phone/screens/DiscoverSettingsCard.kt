@@ -34,14 +34,14 @@ import kotlinx.coroutines.launch
 
 /** 发现页的外部服务设置：TMDB Key / 代理、MoviePilot 地址 / Token。 */
 @Composable
-fun DiscoverSettingsCard(prefs: DiscoverPrefs) {
+fun DiscoverSettingsCard(prefs: DiscoverPrefs, onLocalChange: () -> Unit = {}) {
     val p = DvTheme.palette
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var key by remember { mutableStateOf(prefs.tmdbApiKey) }
-    var proxy by remember { mutableStateOf(prefs.tmdbProxy) }
-    var url by remember { mutableStateOf(prefs.moviePilotUrl) }
-    var token by remember { mutableStateOf(prefs.moviePilotToken) }
+    var key by remember(prefs.tmdbApiKey) { mutableStateOf(prefs.tmdbApiKey) }
+    var proxy by remember(prefs.tmdbProxy) { mutableStateOf(prefs.tmdbProxy) }
+    var url by remember(prefs.moviePilotUrl) { mutableStateOf(prefs.moviePilotUrl) }
+    var token by remember(prefs.moviePilotToken) { mutableStateOf(prefs.moviePilotToken) }
 
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp)) {
         Text("发现页的数据源", style = DvType.CardTitle, color = p.text)
@@ -65,6 +65,7 @@ fun DiscoverSettingsCard(prefs: DiscoverPrefs) {
                 onClick = {
                     prefs.saveTmdb(key, proxy)
                     prefs.savePilot(url, token)
+                    onLocalChange()
                     Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
                 },
             )

@@ -21,6 +21,10 @@ pub mod http;
 pub mod merge;
 pub mod package;
 pub mod progress;
+pub mod v2;
+pub mod watch;
+pub mod catalog_sync;
+pub mod object_store;
 pub mod state;
 pub mod webdav;
 
@@ -239,6 +243,9 @@ pub struct SyncOutcome {
     pub backup: Option<String>,
     pub package_id: String,
     pub pending: bool,
+    /// 本次同步是否在本机应用了新的网盘媒体库数据（界面可据此刷新）。
+    #[serde(default)]
+    pub catalog_changed: bool,
     pub remote: RemoteState,
 }
 
@@ -628,6 +635,7 @@ impl Engine {
                 backup: None,
                 package_id: String::new(),
                 pending: false,
+                catalog_changed: false,
                 remote: RemoteState {
                     epoch: snapshot.manifest.epoch,
                     etag: snapshot.etag,
@@ -690,6 +698,7 @@ impl Engine {
                 backup: None,
                 package_id: package.package_id,
                 pending: true,
+                catalog_changed: false,
                 remote: RemoteState {
                     epoch: snapshot.manifest.epoch,
                     etag: snapshot.etag,
@@ -836,6 +845,7 @@ impl Engine {
             backup,
             package_id: package.package_id,
             pending: true,
+            catalog_changed: false,
             remote: RemoteState {
                 epoch: new_epoch,
                 etag,
@@ -1733,6 +1743,12 @@ fn error_json(error: SyncError) -> String {
 }
 
 fn dispatch(op: &str, payload: &Value) -> Result<Value> {
+    if let Some(rest) = op.strip_prefix("v2.") {
+        return v2::dispatch(rest, payload);
+    }
+    if let Some(rest) = op.strip_prefix("watch.") {
+        return watch::call(rest, payload);
+    }
     match op {
         "configure" => {
             let input: ConfigurePayload = from_value(payload)?;

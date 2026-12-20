@@ -97,6 +97,14 @@ class SourceStore(context: Context) {
         return config.copy(credential = "")
     }
 
+    /** 读网盘凭据（安全存储）；用于同步导出 / 远程缺失时保留本机凭据。 */
+    fun cloudCredential(id: String): String? = credentials.loadSecret(cloudScope(id))
+
+    /** 删除网盘凭据（同步删除云盘源时清安全存储，避免留下无主密钥）。 */
+    fun removeCloudCredential(id: String) {
+        credentials.removeSecret(cloudScope(id))
+    }
+
     private fun isCloud(kind: String): Boolean =
         kind.equals("p115", true) || kind.equals("quark", true)
 

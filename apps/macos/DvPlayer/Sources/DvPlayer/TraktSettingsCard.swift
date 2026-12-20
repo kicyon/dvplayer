@@ -138,7 +138,11 @@ struct TraktSettingsCard: View {
     private var enabledBinding: Binding<Bool> {
         Binding(
             get: { state.settings.traktEnabled ?? true },
-            set: { state.settings.traktEnabled = $0 })
+            set: {
+                state.settings.traktEnabled = $0
+                state.settings.save()
+                SyncAutoRunner.scheduleLocalChange(state: state)
+            })
     }
 
     private func credentialBinding(_ keyPath: WritableKeyPath<AppSettings, String?>) -> Binding<String> {
@@ -148,6 +152,7 @@ struct TraktSettingsCard: View {
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 state.settings[keyPath: keyPath] = trimmed.isEmpty ? nil : trimmed
                 state.settings.save()
+                SyncAutoRunner.scheduleLocalChange(state: state)
                 TraktSettings.invalidate()
             })
     }

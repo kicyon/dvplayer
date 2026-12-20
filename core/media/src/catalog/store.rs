@@ -96,8 +96,12 @@ fn home(db: &Connection) -> Res<Value> {
     let mut stmt=db.prepare("SELECT id,name,
         (SELECT count(DISTINCT m.asset) FROM root r JOIN member m ON m.root=r.id WHERE r.lib=l.id AND m.missing=0),
         (SELECT count(*) FROM main.root WHERE lib=l.id) FROM library l ORDER BY id").map_err(sql_error)?;
+    // 首页库卡拼贴同样要看 posterObject/backdropObject：同步到新设备的
+    // 刮削元数据只带对象 ID，catalog_meta.poster 本来就是空的。
     let mut art = db.prepare("SELECT c.asset,c.poster,
         coalesce(json_extract(c.details,'$.backdrop'),''),
+        nullif(json_extract(c.details,'$.posterObject.objectId'),''),
+        nullif(json_extract(c.details,'$.backdropObject.objectId'),''),
         (SELECT m.kind FROM root r JOIN member m ON m.root=r.id
          WHERE r.lib=c.lib AND m.asset=c.asset AND m.missing=0
          ORDER BY m.missing,m.root LIMIT 1) kind,
@@ -105,7 +109,12 @@ fn home(db: &Connection) -> Res<Value> {
          WHERE r.lib=c.lib AND m.asset=c.asset AND m.missing=0
          ORDER BY m.missing,m.root LIMIT 1) source
         FROM catalog_meta c
-        WHERE c.lib=? AND (c.poster<>'' OR coalesce(json_extract(c.details,'$.backdrop'),'')<>'') AND EXISTS (
+        WHERE c.lib=? AND (
+            c.poster<>''
+            OR coalesce(json_extract(c.details,'$.posterObject.objectId'),'')<>''
+            OR coalesce(json_extract(c.details,'$.backdrop'),'')<>''
+            OR coalesce(json_extract(c.details,'$.backdropObject.objectId'),'')<>''
+        ) AND EXISTS (
             SELECT 1 FROM member m JOIN root r ON m.root=r.id
             WHERE m.asset=c.asset AND r.lib=c.lib AND m.missing=0)
         ORDER BY c.asset DESC LIMIT 24").map_err(sql_error)?;
@@ -121,17 +130,35 @@ fn home(db: &Connection) -> Res<Value> {
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         }).map_err(sql_error)?
             .collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?;
-        for (asset, poster, backdrop, kind, source) in art_rows {
+        for (asset, poster, backdrop, poster_obj, backdrop_obj, kind, source) in art_rows {
             let Some(source) = source.filter(|source| !source.is_empty()) else { continue; };
-            let poster_key = (!poster.is_empty())
-                .then(|| format!("{source}:{}", presentation::art_key(asset, &poster, false)));
-            let backdrop_key = (!backdrop.is_empty())
-                .then(|| format!("{source}:{}", presentation::art_key(asset, &backdrop, true)));
+            let poster_raw = if !poster.is_empty() {
+                Some(poster)
+            } else {
+                poster_obj
+                    .filter(|id| !id.is_empty())
+                    .map(|id| format!("syncobj:{id}"))
+            };
+            let backdrop_raw = if !backdrop.is_empty() {
+                Some(backdrop)
+            } else {
+                backdrop_obj
+                    .filter(|id| !id.is_empty())
+                    .map(|id| format!("syncobj:{id}"))
+            };
+            let poster_key = poster_raw
+                .as_deref()
+                .map(|raw| format!("{source}:{}", presentation::art_key(asset, raw, false)));
+            let backdrop_key = backdrop_raw
+                .as_deref()
+                .map(|raw| format!("{source}:{}", presentation::art_key(asset, raw, true)));
             if poster_key.is_none() && backdrop_key.is_none() { continue; }
             if let Some(key) = &poster_key { posters.push(key.clone()); }
             artworks.push(json!({"kind":kind,"poster":poster_key,"backdrop":backdrop_key}));
@@ -160,7 +187,23 @@ fn list(db: &Connection, id: i64, q: &Value) -> Res<Value> {
     // 只按明确的电影 ID 合并，不用在线搜索的猜测结果。手工修改只作用于当前库。
     const RESOLVED: &str = "SELECT a.id,a.node,coalesce(o.title,json_extract(c.details,'$.title'),m.title) title,
         coalesce(o.kind,json_extract(c.details,'$.kind'),m.kind) kind,
-        coalesce(nullif(c.poster,''),CASE WHEN o.title IS NULL OR (o.kind=m.kind AND o.tmdb=i.tmdb) THEN m.poster ELSE '' END) poster,
+        CASE
+            WHEN coalesce(c.poster,'')<>'' THEN c.poster
+            WHEN coalesce(json_extract(c.details,'$.posterObject.objectId'),'')<>'' THEN
+                'syncobj:' || json_extract(c.details,'$.posterObject.objectId')
+            WHEN coalesce(json_extract(c.details,'$.stillObject.objectId'),'')<>'' THEN
+                'syncobj:' || json_extract(c.details,'$.stillObject.objectId')
+            WHEN o.title IS NULL OR (o.kind=m.kind AND o.tmdb=i.tmdb) THEN
+                CASE
+                    WHEN coalesce(m.poster,'')<>'' THEN m.poster
+                    WHEN coalesce(json_extract(m.details,'$.posterObject.objectId'),'')<>'' THEN
+                        'syncobj:' || json_extract(m.details,'$.posterObject.objectId')
+                    WHEN coalesce(json_extract(m.details,'$.stillObject.objectId'),'')<>'' THEN
+                        'syncobj:' || json_extract(m.details,'$.stillObject.objectId')
+                    ELSE ''
+                END
+            ELSE ''
+        END poster,
         coalesce(c.details,CASE WHEN o.title IS NULL OR (o.kind=m.kind AND o.tmdb=i.tmdb) THEN m.details ELSE '{}' END) details,
         coalesce(c.poster_locked,0) poster_locked,coalesce(c.state,'pending') state,coalesce(c.message,'') message,
         m.season,m.episode,m.series,m.missing,m.added,m.root,

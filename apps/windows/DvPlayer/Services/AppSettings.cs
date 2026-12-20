@@ -246,7 +246,11 @@ public sealed class AppSettings
     public string? SyncPassword { get; set; }
     public string? SyncPassphrase { get; set; }
     public List<string>? SyncCategories { get; set; }
-    public bool? SyncIncludeCredentials { get; set; }
+    public bool? SyncCloudAuthBaselineReset { get; set; }
+    public bool? SyncAllowHttp { get; set; }
+    public int? SyncRefreshMinutes { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? LastSaveError { get; private set; }
 
     /// <summary>TMDB 专用代理（如 http://127.0.0.1:7897）。留空跟随系统代理；
     /// 只影响 TMDB 的 API 与海报，豆瓣 / MoviePilot 不走它。</summary>
@@ -337,7 +341,7 @@ public sealed class AppSettings
         return new AppSettings();
     }
 
-    public void Save()
+    public bool Save()
     {
         lock (SaveLock)
         {
@@ -350,11 +354,15 @@ public sealed class AppSettings
                 // 凭据用当前用户的 DPAPI 密钥加密：配置文件被拷走 / 被别的账户读到也解不开。
                 File.WriteAllText(temp, JsonSerializer.Serialize(SealedForStorage(), Json));
                 File.Move(temp, path, overwrite: true);
+                LastSaveError = null;
+                return true;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // 写失败不影响播放。
+                // fail-closed：凭据加密失败时绝不写明文配置。
+                LastSaveError = ex.Message;
                 try { File.Delete(temp); } catch (Exception) { }
+                return false;
             }
         }
     }
@@ -474,8 +482,8 @@ public sealed class AppSettings
             if (!CryptProtectData(ref input, "dvplayer", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
                     CryptProtectUiForbidden, out var output))
             {
-                // 极少数失败（服务被禁用）：宁可明文存，也别丢凭据。
-                return value;
+                // fail-closed：DPAPI 不可用时拒绝落盘，不把口令/凭据退化成明文。
+                throw new InvalidOperationException("凭据加密失败，未保存设置");
             }
 
             try
@@ -489,9 +497,9 @@ public sealed class AppSettings
                 LocalFree(output.Data);
             }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            return value;
+            throw new InvalidOperationException("凭据加密失败，未保存设置", ex);
         }
         finally
         {

@@ -162,12 +162,14 @@ private fun DetailBody(
     val posterWidth = if (window.expanded) 250.dp else 200.dp
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // 「资源」跨源条目（桌面 DetailPage loadSources 同链路）：不挡首屏，
-    // 到了再渲染该分栏；失败 / 空就不渲染。
+    // 「资源」跨源条目 / 版本行（含离线不可用行）：不挡首屏，到了再渲染该分栏。
     var sources by remember(itemId) { mutableStateOf<List<ItemSource>>(emptyList()) }
-    LaunchedEffect(itemId) {
-        sources = runCatching { repo.itemSources(itemId) }.getOrDefault(emptyList())
-    }
+    var currentOnly by remember(itemId) { mutableStateOf(false) }
+    var pickedVersionId by remember(itemId) { mutableStateOf<String?>(null) }
+    var versionTick by remember(itemId) { mutableIntStateOf(0) }
+    var showVersionMenu by remember(itemId) { mutableStateOf(false) }
+    var showVersionPrefs by remember(itemId) { mutableStateOf(false) }
+    var playAfterVersionPick by remember(itemId) { mutableStateOf(false) }
     var detail by remember(itemId) { mutableStateOf<MediaDetail?>(null) }
     var favorite by remember(itemId) { mutableStateOf(false) }
     var watched by remember(itemId) { mutableStateOf(false) }
@@ -223,6 +225,72 @@ private fun DetailBody(
     var lastTapAt by remember(itemId) { mutableStateOf(0L) }
     // 上溯后的 id：从季 / 单集进来时收藏、播放、资源都按整部剧走。
     val effectiveId = resolvedId ?: itemId
+    // 版本归属的条目：电影是它自己，剧集是当前选中的那一集（有则）。
+    val versionTargetId = selectedEpisodeId ?: effectiveId
+
+    fun versionScopeFor(target: String): String {
+        val ep = episodes.firstOrNull { it.id == target }
+        val seasonNo = ep?.seasonNumber
+            ?: seasons.firstOrNull { it.id == selectedSeasonId }?.seasonNumber
+        return repo.versionPrefs.scope(
+            kind = detail?.kind,
+            tmdbId = detail?.tmdbId,
+            imdbId = detail?.imdbId,
+            title = detail?.title,
+            year = detail?.releaseDate?.take(4)?.toIntOrNull(),
+            season = seasonNo,
+            episode = ep?.episodeNumber,
+        )
+    }
+
+    fun resumeIdForVersion(target: String): String? =
+        if (selectedEpisodeId != null && target == selectedEpisodeId) {
+            resumeEpisodeId?.takeIf { it == target }
+        } else {
+            detail?.playItemId?.takeIf { it == target }
+        }
+
+    fun versionDecision(target: String = versionTargetId): Pair<String, Boolean> {
+        val rows = if (target == versionTargetId) sources else emptyList()
+        if (rows.isEmpty()) return target to false
+        val picked = pickedVersionId?.let { id ->
+            rows.firstOrNull { it.itemId == id && it.available }
+        }
+        val pick = repo.versionPrefs.resolve(
+            rows = rows,
+            scope = versionScopeFor(target),
+            currentItemId = target,
+            resumeItemId = resumeIdForVersion(target),
+            explicitPick = picked,
+        )
+        val id = pick.row.takeIf { it.available }?.itemId ?: target
+        return id to pick.ask
+    }
+
+    LaunchedEffect(
+        versionTargetId, currentOnly, playbackRevision, resumeEpisodeId,
+        episodes.size, detail?.tmdbId, detail?.kind, selectedSeasonId, versionTick,
+    ) {
+        val rows = runCatchingNoCancellation {
+            repo.detailVersions(versionTargetId, currentOnly)
+        }.getOrDefault(emptyList())
+        sources = rows
+        if (rows.isNotEmpty()) {
+            val picked = pickedVersionId?.let { id ->
+                rows.firstOrNull { it.itemId == id && it.available }
+            }
+            val pick = repo.versionPrefs.resolve(
+                rows = rows,
+                scope = versionScopeFor(versionTargetId),
+                currentItemId = versionTargetId,
+                resumeItemId = resumeIdForVersion(versionTargetId),
+                explicitPick = picked,
+            )
+            pickedVersionId = pick.row
+                .takeIf { it.available && it.itemId != versionTargetId }
+                ?.itemId
+        }
+    }
 
     LaunchedEffect(itemId, playbackRevision, seasonTick) {
         runCatchingNoCancellation {
@@ -644,12 +712,18 @@ private fun DetailBody(
                                         // 播放器第二个参数用来列同一季的选集：传当前季 id，
                                         // 传整部剧 id 会让它永远取第一季（下一集 / 高亮都会坏）。
                                         onClick = {
-                                            onPlay(
-                                                playTarget,
-                                                selectedSeasonId ?: effectiveId,
-                                                false,
-                                                selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
-                                            )
+                                            val (versionId, ask) = versionDecision()
+                                            if (ask) {
+                                                playAfterVersionPick = true
+                                                showVersionMenu = true
+                                            } else {
+                                                onPlay(
+                                                    versionId,
+                                                    selectedSeasonId ?: effectiveId,
+                                                    false,
+                                                    selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
+                                                )
+                                            }
                                         },
                                         // 手机定宽：按钮不再随「播放 / 集信息」
                                         // 内容收缩，最宽态也撑得住、居中不跳；平板双栏保持
@@ -709,12 +783,18 @@ private fun DetailBody(
                                             glyph = DvGlyph.Restart,
                                             label = "从头播放",
                                             onClick = {
-                                                onPlay(
-                                                    playTarget,
-                                                    selectedSeasonId ?: effectiveId,
-                                                    true,
-                                                    selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
-                                                )
+                                                val (versionId, ask) = versionDecision()
+                                                if (ask) {
+                                                    playAfterVersionPick = true
+                                                    showVersionMenu = true
+                                                } else {
+                                                    onPlay(
+                                                        versionId,
+                                                        selectedSeasonId ?: effectiveId,
+                                                        true,
+                                                        selectedEpisode?.title?.takeIf { it.isNotBlank() } ?: d.title,
+                                                    )
+                                                }
                                             },
                                             modifier = Modifier,
                                         )
@@ -733,8 +813,7 @@ private fun DetailBody(
                                                             // 看完，但本页 sources 是进页时的快照，不
                                                             // 重取源卡会停在旧进度，和动作行钮打架。
                                                             // 失败就留旧列表。
-                                                            sources = runCatching { repo.itemSources(itemId) }
-                                                                .getOrDefault(sources)
+                                                            versionTick++
                                                         }
                                                         .onFailure { err ->
                                                             watched = !next
@@ -871,7 +950,14 @@ private fun DetailBody(
                                                     // 清掉点击记录，第三击不会再被误判成一次双击。
                                                     lastTapEpisodeId = null
                                                     lastTapAt = 0L
-                                                    onPlay(ep.id, selectedSeasonId ?: effectiveId, false, ep.title)
+                                                    selectedEpisodeId = ep.id
+                                                    val (versionId, ask) = versionDecision(ep.id)
+                                                    if (ask) {
+                                                        playAfterVersionPick = true
+                                                        showVersionMenu = true
+                                                    } else {
+                                                        onPlay(versionId, selectedSeasonId ?: effectiveId, false, ep.title)
+                                                    }
                                                 } else {
                                                     // 单击：只选中（高亮 + 媒体信息切到该集），不再直接起播。
                                                     lastTapEpisodeId = ep.id
@@ -893,6 +979,30 @@ private fun DetailBody(
                                     trailing = "${sources.size} 个来源",
                                     modifier = Modifier.padding(top = 32.dp),
                                 )
+                                Row(
+                                    modifier = Modifier.padding(top = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    DvPill(
+                                        text = "仅当前版本",
+                                        selected = currentOnly,
+                                        onClick = {
+                                            currentOnly = !currentOnly
+                                            pickedVersionId = null
+                                        },
+                                    )
+                                    DvPill(
+                                        text = "选择版本",
+                                        selected = false,
+                                        onClick = { showVersionMenu = true },
+                                    )
+                                    DvPill(
+                                        text = "版本偏好…",
+                                        selected = false,
+                                        onClick = { showVersionPrefs = true },
+                                    )
+                                }
                                 Column(
                                     modifier = Modifier
                                         .padding(top = 10.dp)
@@ -902,9 +1012,15 @@ private fun DetailBody(
                                     sources.forEachIndexed { index, src ->
                                         SourceCard(
                                             source = src,
-                                            current = src.itemId == itemId,
-                                            best = index == 0,
-                                            onTap = { onOpenDetail(src.itemId) },
+                                            current = src.itemId == itemId || src.itemId == versionTargetId,
+                                            best = index == 0 && src.available,
+                                            onTap = {
+                                                if (src.available) {
+                                                    repo.versionPrefs.remember(versionScopeFor(versionTargetId), src)
+                                                    pickedVersionId = src.itemId.takeIf { it != versionTargetId }
+                                                    onOpenDetail(src.itemId)
+                                                }
+                                            },
                                         )
                                     }
                                 }
@@ -1028,6 +1144,41 @@ private fun DetailBody(
                     }
                 }
             }
+        }
+
+        if (showVersionMenu) {
+            VersionSheet(
+                rows = sources,
+                currentItemId = versionTargetId,
+                pickedId = pickedVersionId,
+                onSelect = { row ->
+                    repo.versionPrefs.remember(versionScopeFor(versionTargetId), row)
+                    pickedVersionId = row.itemId.takeIf { it != versionTargetId }
+                    showVersionMenu = false
+                    if (playAfterVersionPick) {
+                        playAfterVersionPick = false
+                        onPlay(
+                            row.itemId,
+                            selectedSeasonId ?: effectiveId,
+                            false,
+                            episodes.firstOrNull { it.id == versionTargetId }?.title?.takeIf { it.isNotBlank() }
+                                ?: detail?.title
+                                ?: "",
+                        )
+                    }
+                },
+                onPrefs = {
+                    showVersionMenu = false
+                    showVersionPrefs = true
+                },
+                onDismiss = {
+                    showVersionMenu = false
+                    playAfterVersionPick = false
+                },
+            )
+        }
+        if (showVersionPrefs) {
+            VersionPrefsSheet(repo = repo, onDismiss = { showVersionPrefs = false })
         }
 
         if (pickingAudio) {
@@ -1524,20 +1675,21 @@ private fun SourceCard(
     onTap: () -> Unit,
 ) {
     val p = DvTheme.palette
+    val available = source.available
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(DvRadius.Poster))
             .background(glassCardFill(p))
             .border(1.dp, glassCardStroke(p), RoundedCornerShape(DvRadius.Poster))
-            .then(if (current) Modifier else Modifier.clickableNoRipple(onTap))
+            .then(if (current || !available) Modifier else Modifier.clickableNoRipple(onTap))
             .padding(horizontal = 14.dp, vertical = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 source.sourceName,
                 fontSize = DvType.CardTitle.fontSize,
-                color = DvOnImage.Primary,
+                color = if (available) DvOnImage.Primary else DvOnImage.Tertiary,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1549,17 +1701,27 @@ private fun SourceCard(
                     ink = if (current) p.accentInk else DvOnImage.Tertiary,
                 )
             }
+            if (!available) {
+                SourceTag(
+                    text = "不可用",
+                    fill = Color.White.copy(alpha = 0.10f),
+                    ink = DvOnImage.Tertiary,
+                )
+            }
         }
         Row(
             modifier = Modifier.padding(top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val res = source.resolution?.takeIf { it.isNotBlank() }
-            if (res != null) {
+            val label = source.label?.takeIf { it.isNotBlank() }
+                ?: source.resolution?.takeIf { it.isNotBlank() }
+            if (label != null) {
                 Text(
-                    res,
+                    label,
                     fontSize = DvType.Micro.fontSize,
                     color = DvOnImage.Secondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .clip(RoundedCornerShape(DvRadius.Badge))
                         .background(Color.White.copy(alpha = 0.10f))
@@ -1568,9 +1730,11 @@ private fun SourceCard(
                 Spacer(Modifier.width(10.dp))
             }
             Text(
-                sourceProgressLabel(source.progress),
+                if (!available) "离线 / 不可用" else sourceProgressLabel(source.progress),
                 fontSize = DvType.Micro.fontSize,
                 color = DvOnImage.Tertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

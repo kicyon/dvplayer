@@ -2,7 +2,8 @@ import SwiftUI
 import AppKit
 import DvCore
 
-/// 详情页「资源」里的一张卡：源名 + 分辨率 + 进度；当前源描边、最佳来源标「推荐」。
+/// 详情页「资源」里的一张卡：源名 + 版本标签 + 分辨率 + 进度；当前源描边、
+/// 最佳来源标「推荐」；不可用版本保留展示但置灰且不可点。
 private struct SourceCard: View {
     let source: ItemSource
     let current: Bool
@@ -10,21 +11,31 @@ private struct SourceCard: View {
     var onTap: () -> Void
 
     var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 12) {
+        Button(action: { if source.available { onTap() } }) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Text(source.sourceName)
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(Theme.text)
+                        .foregroundStyle(source.available ? Theme.text : Theme.faint)
                         .lineLimit(1)
 
                     if current {
                         tag("当前", color: Theme.accentInk)
-                    } else if best {
+                    } else if best && source.available {
                         tag("推荐", color: Theme.muted)
+                    } else if !source.available {
+                        tag("不可用", color: Theme.danger)
                     }
 
                     Spacer(minLength: 0)
+                }
+
+                if let label = source.label?.trimmingCharacters(in: .whitespaces), !label.isEmpty {
+                    Text(label)
+                        .font(.system(size: Tokens.caption))
+                        .foregroundStyle(source.available ? Theme.muted : Theme.faint)
+                        .lineLimit(2)
+                        .help(label)
                 }
 
                 HStack(spacing: 10) {
@@ -37,15 +48,16 @@ private struct SourceCard: View {
                             .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: Theme.radiusBadge))
                     }
 
-                    Text(source.progress > 0.01
-                         ? "看过 \(Int(source.progress * 100))%"
-                         : "未看")
+                    Text(source.available
+                         ? (source.progress > 0.01 ? "看过 \(Int(source.progress * 100))%" : "未看")
+                         : "暂时不可用")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.faint)
                 }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .opacity(source.available ? 1 : 0.65)
             // 半透明：详情页的模糊横版图透一点上来，别切出一块死板的实色。
             .background(Theme.surface.opacity(0.7), in: RoundedRectangle(cornerRadius: Theme.radiusPoster))
             .overlay {
@@ -56,6 +68,7 @@ private struct SourceCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!source.available)
     }
 
     private func tag(_ text: String, color: Color) -> some View {
@@ -142,6 +155,18 @@ struct DetailPage: View {
     @State private var crossEpisodeProgress: Double?
     /// 同一部片在各源的条目（详情页「资源」）。
     @State private var sources: [ItemSource] = []
+    /// 当前播放目标的版本行（label / available）与运行期缓存。
+    @State private var versionRows: [ItemSource] = []
+    @State private var versionTargetId: String?
+    @State private var pickedVersion: ItemSource?
+    @State private var versionPickedExplicitly = false
+    @State private var versionCache: [String: [ItemSource]] = [:]
+    @State private var versionSeq = 0
+    @State private var showingVersionMenu = false
+    @State private var showingVersionPrefs = false
+    @State private var pendingPlayTarget: String?
+    @State private var pendingPlayStart: Double?
+    @State private var versionPrefsRevision = 0
     @State private var loading = true
     @State private var busy = false
     @State private var showingAudio = false
@@ -318,6 +343,16 @@ struct DetailPage: View {
             .padding(.top, 9)
         }
         .task(id: itemId) { await load() }
+        .task(id: versionLoadKey) { await loadVersions() }
+        .sheet(isPresented: $showingVersionPrefs, onDismiss: {
+            versionPrefsRevision &+= 1
+        }) {
+            VersionPrefsSheet()
+                .environmentObject(state)
+        }
+        .onChange(of: versionPrefsRevision) { _ in
+            Task { await loadVersions() }
+        }
         // 氛围渐变的取色：详情落地（或换片）后按 backdrop 同源图取主色，
         // 有缓存立即回填、异步补真实色——和首页 Hero 驱动 pageGradient 同一条路。
         .onChange(of: ambientArt) { path in
@@ -591,6 +626,20 @@ struct DetailPage: View {
             .help(pillResumeSeconds >= 5
                   ? "从 \(MediaText.duration(Double(pillResumeSeconds))) 继续播放"
                   : "播放")
+
+            if versionListRows.count > 1 {
+                Button {
+                    showingVersionMenu.toggle()
+                } label: {
+                    Label("版本 \(versionListRows.count)", systemImage: "rectangle.stack")
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .help("选择播放版本")
+                .popover(isPresented: $showingVersionMenu, arrowEdge: .bottom) {
+                    versionMenu
+                }
+            }
 
             // 「重头看」只在选中集有续播记录（>= 5 秒，和 pill 显示时间同口径）
             // 时才显示——没看过的集这个按钮点了等于「播放」，纯属噪音。判断依据
@@ -887,6 +936,223 @@ struct DetailPage: View {
         filling = false
     }
 
+    // MARK: - 版本
+
+    private var currentVersionTarget: String? {
+        pillEpisode?.id ?? playTargetId
+    }
+
+    private var availableVersionRows: [ItemSource] {
+        guard versionTargetId == currentVersionTarget else { return [] }
+        let rows = versionRows.isEmpty ? (versionTargetId.flatMap { versionCache[$0] } ?? []) : versionRows
+        return rows.filter(\.available)
+    }
+
+    private var versionListRows: [ItemSource] {
+        guard versionTargetId == currentVersionTarget else { return [] }
+        return versionRows.isEmpty
+            ? (versionTargetId.flatMap { versionCache[$0] } ?? [])
+            : versionRows
+    }
+
+    private var versionLoadKey: String {
+        "\(currentVersionTarget ?? "")|\(loadVersion)|\(versionPrefsRevision)"
+    }
+
+    private func versionScope(for target: String) -> String {
+        let tile = episodes.first { $0.id == target }
+        let isEpisodeTarget = tile != nil || detail?.kind.lowercased() == "episode"
+        let season = isEpisodeTarget
+            ? (tile?.item.seasonNumber ?? detail?.seasonNumber ?? currentSeasonNumber)
+            : nil
+        let episode = isEpisodeTarget
+            ? (tile?.number ?? tile?.item.episodeNumber ?? detail?.episodeNumber)
+            : nil
+        return VersionPrefs.scope(kind: detail?.kind, tmdbId: detail?.tmdbId,
+                                  imdbId: detail?.imdbId, title: detail?.title,
+                                  year: detailYear, season: season, episode: episode)
+    }
+
+    private func versionLabel(_ row: ItemSource) -> String {
+        if let label = row.label?.trimmingCharacters(in: .whitespaces), !label.isEmpty {
+            return label
+        }
+        if let resolution = row.resolution, !resolution.isEmpty { return resolution }
+        return row.sourceName
+    }
+
+    private var versionMenu: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("选择版本")
+                .font(.system(size: Tokens.caption, weight: .semibold))
+                .foregroundStyle(Theme.faint)
+            ForEach(versionRows) { row in
+                let current = row.itemId == (currentVersionTarget ?? "")
+                let picked = pickedVersion?.itemId == row.itemId
+                Button {
+                    chooseVersion(row)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: !row.available ? "slash.circle"
+                              : ((picked || (!picked && pickedVersion == nil && current))
+                                 ? "checkmark.circle.fill" : "circle"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(row.available ? Theme.accentInk : Theme.faint)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.sourceName)
+                                .font(.system(size: Tokens.caption, weight: .semibold))
+                                .foregroundStyle(row.available ? Theme.text : Theme.muted)
+                                .lineLimit(1)
+                            let label = versionLabel(row)
+                            if !label.isEmpty && label != row.sourceName {
+                                Text(label)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Theme.faint)
+                                    .lineLimit(2)
+                            }
+                            if row.available && row.progress > 0.01 {
+                                Text("看过 \(Int(row.progress * 100))%")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Theme.faint)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(width: 250, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!row.available)
+            }
+            Divider()
+            Button("版本偏好…") {
+                showingVersionMenu = false
+                showingVersionPrefs = true
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: Tokens.caption))
+            .foregroundStyle(Theme.accentInk)
+        }
+        .padding(10)
+    }
+
+    private func chooseVersion(_ row: ItemSource) {
+        guard row.available else { return }
+        let scope = versionScope(for: currentVersionTarget ?? "")
+        if row.itemId == versionTargetId {
+            pickedVersion = nil
+            versionPickedExplicitly = false
+        } else {
+            pickedVersion = row
+            versionPickedExplicitly = true
+            VersionPrefs.remember(scope, row: row)
+        }
+        showingVersionMenu = false
+        let pendingTarget = pendingPlayTarget
+        let pendingStart = pendingPlayStart
+        pendingPlayTarget = nil
+        pendingPlayStart = nil
+        if let pendingTarget {
+            if pickedVersion == nil {
+                play(pendingTarget, startSeconds: pendingStart, bypassAsk: true)
+            } else if let picked = pickedVersion {
+                play(picked.itemId, startSeconds: nil, bypassAsk: true)
+            }
+        }
+    }
+
+    private func applyVersionRows(_ target: String, _ rows: [ItemSource]) {
+        if versionTargetId != target {
+            versionTargetId = target
+            pickedVersion = nil
+            versionPickedExplicitly = false
+        }
+        if let picked = pickedVersion {
+            let kept = rows.first { $0.itemId == picked.itemId && $0.available }
+            pickedVersion = kept?.itemId == target ? nil : kept
+            if kept == nil {
+                pickedVersion = nil
+                versionPickedExplicitly = false
+            }
+        }
+        if pickedVersion == nil {
+            let scope = versionScope(for: target)
+            let pick = VersionPrefs.resolve(
+                rows: rows, scope: scope, currentItemId: target,
+                resumeItemId: resumeEpisode?.id)
+            pickedVersion = pick.row.itemId == target ? nil : pick.row
+        }
+        versionRows = rows
+    }
+
+    /// 离线缓存补行：仅服务端源，本次运行实际发现过的版本在断网时保留
+    ///（置为不可用、不预取直链），云盘条目不在这里缓存。
+    private func augmentOffline(_ rows: [ItemSource], detail: MediaDetail) -> [ItemSource] {
+        let year = detail.releaseDate.flatMap { $0.count >= 4 ? String($0.prefix(4)) : nil }
+        var out = rows
+        for connection in state.connections where VersionCache.shared.knownSource(connection.id) {
+            if connection.ok {
+                VersionCache.shared.remember(
+                    sourceId: connection.id, tmdbId: detail.tmdbId,
+                    imdbId: detail.imdbId, year: year, rows: rows)
+            } else if connection.offlineIndex || Self.isNetworkUnavailable(connection.error) {
+                guard let cached = VersionCache.shared.offlineRows(
+                    sourceId: connection.id, tmdbId: detail.tmdbId,
+                    imdbId: detail.imdbId, year: year) else { continue }
+                for row in cached where !out.contains(where: { $0.itemId == row.itemId }) {
+                    out.append(row)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func isNetworkUnavailable(_ error: String?) -> Bool {
+        guard let lower = error?.lowercased() else { return false }
+        return lower.contains("timeout") || lower.contains("超时")
+            || lower.contains("连接被拒绝") || lower.contains("网络不可用")
+            || lower.contains("network_unavailable")
+    }
+
+    private func loadVersions() async {
+        guard let target = currentVersionTarget, !target.isEmpty, detail != nil else {
+            versionTargetId = nil
+            versionRows = []
+            return
+        }
+        versionSeq += 1
+        let seq = versionSeq
+        if versionTargetId != target {
+            versionTargetId = target
+            pickedVersion = nil
+            versionRows = []
+        }
+        if let cached = versionCache[target] {
+            applyVersionRows(target, cached)
+            return
+        }
+        guard let core = state.core else { return }
+        // 第一步：轻量当前源版本（不跨源搜索，不取直链）。
+        if let quick = try? await core.currentVersions(target), !quick.isEmpty,
+           seq == versionSeq, currentVersionTarget == target {
+            applyVersionRows(target, quick)
+        }
+        if state.settings.disableCrossSource {
+            let rows = versionRows
+            if !rows.isEmpty { versionCache[target] = rows }
+            return
+        }
+        // 第二步：完整跨源版本；离线源用运行期缓存补不可用行。
+        if let full = try? await core.itemSources(target, currentOnly: false), !full.isEmpty,
+           seq == versionSeq, currentVersionTarget == target {
+            let augmented = detail.map { augmentOffline(full, detail: $0) } ?? full
+            versionCache[target] = augmented
+            applyVersionRows(target, augmented)
+        }
+    }
+
     // MARK: - 资源（同一部片的多个来源）
 
     private var sourcesBlock: some View {
@@ -1138,10 +1404,34 @@ struct DetailPage: View {
     }
 
     /// 起播。选集用当前季这行集，和 Windows 的 `BuildPlaylist()` 一致。
-    private func play(_ target: String, startSeconds: Double?) {
+    /// 多版本：Ask 模式且无续播时先打开版本菜单；用户选过的版本用它的条目 id。
+    private func play(_ target: String, startSeconds: Double?, bypassAsk: Bool = false) {
+        let targetVersion = versionTargetId == target
+            ? (versionCache[target] ?? versionRows)
+            : []
+        let available = targetVersion.filter(\.available)
+        if !bypassAsk, target == versionTargetId,
+           VersionPrefs.mode == .ask,
+           !versionPickedExplicitly,
+           available.count > 1,
+           resumeEpisode?.id != target {
+            pendingPlayTarget = target
+            pendingPlayStart = startSeconds
+            showingVersionMenu = true
+            return
+        }
+        var actual = target
+        var actualStart = startSeconds
+        if target == versionTargetId, let picked = pickedVersion, picked.available,
+           picked.itemId != target {
+            actual = picked.itemId
+            actualStart = nil
+        }
+        pendingPlayTarget = nil
+        pendingPlayStart = nil
         PlayerLauncher.shared.play(
-            itemId: target,
-            startSeconds: startSeconds,
+            itemId: actual,
+            startSeconds: actualStart,
             playlist: playerPlaylist,
             seriesTitle: detail.map { MediaText.clean($0.title) },
             seriesYear: detailYear,
@@ -1604,6 +1894,14 @@ struct DetailPage: View {
             lastTapEpisodeId = nil
             lastTapAt = nil
             sources = []
+            versionRows = []
+            versionTargetId = nil
+            pickedVersion = nil
+            versionPickedExplicitly = false
+            versionCache = [:]
+            pendingPlayTarget = nil
+            pendingPlayStart = nil
+            showingVersionMenu = false
             resumeSeconds = 0
             ownResumeSeconds = 0
             resumeDuration = 0
@@ -1622,7 +1920,8 @@ struct DetailPage: View {
         // 同一部片两分钟内回来，直接用上次的结果，不再等 /item/list。
         // 键按入口 id 查：上溯后入口季 id 下也有一份快照（见 cacheKeys），
         // 「继续观看」重进在这里直接命中剧终态，不再走网络 + 上溯。
-        if let cached = DetailCache.shared.get(requestedId) {
+        let bypassCache = CatalogIDs.isIndexedCloudItem(requestedId)
+        if !bypassCache, let cached = DetailCache.shared.get(requestedId) {
             // 缓存里可能是「季」（上溯失败时写下的）：同样要上溯到整部剧。
             if let resolved = await resolveSeries(core, from: cached.detail, requestedId: requestedId) {
                 guard version == loadVersion else { return }
@@ -1931,6 +2230,9 @@ struct DetailPage: View {
     private func saveCache() {
         // 旧请求晚到、或详情已经换成另一部片：别用当前 id 把旧片写进缓存。
         guard let detail, detail.id == effectiveId else { return }
+        // 网盘索引条目（c:/s:/f:）不走内存详情缓存：手工匹配 / 换账号立刻生效。
+        guard !CatalogIDs.isIndexedCloudItem(itemId),
+              !CatalogIDs.isIndexedCloudItem(effectiveId) else { return }
         let snapshot = DetailCache.Snapshot(detail: detail, people: people,
                                             seasons: seasons, seasonId: seasonId,
                                             episodes: episodes, total: episodeTotal,
@@ -1963,9 +2265,14 @@ struct DetailPage: View {
     private func loadSources(version: Int) async {
         guard let core = state.core else { return }
         let target = effectiveId
-        let loaded = (try? await core.itemSources(target)) ?? []
+        let loaded = (try? await core.itemSources(
+            target, currentOnly: state.settings.disableCrossSource)) ?? []
         guard version == loadVersion, target == effectiveId else { return }
-        sources = loaded
+        if let detail, !state.settings.disableCrossSource {
+            sources = augmentOffline(loaded, detail: detail)
+        } else {
+            sources = loaded
+        }
         // 「资源」一到就能判断别的源有没有看得更多；剧集要再找同一集。
         // 合并在 loadCrossSourceEpisodeProgress 里统一做一次，免得日志重复。
         await loadCrossSourceEpisodeProgress(version: version)
@@ -2039,7 +2346,14 @@ struct DetailPage: View {
             }
         }
 
-        guard let episode, let play = try? await core.playSource(episode.id) else { return nil }
+        guard let episode else { return nil }
+        // 网盘条目的直链只在用户明确点播放时解析；跨源进度用索引里的进度字段。
+        let owner = episode.id.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+        let ownerKind = state.settings.sources.first { $0.id == owner }?.kind ?? ""
+        if ownerKind == "p115" || ownerKind == "quark" {
+            return episode.progress > 0.01 && episode.progress < 0.995 ? episode.progress : nil
+        }
+        guard let play = try? await core.playSource(episode.id) else { return nil }
 
         // 飞牛等源播放源不给 duration，退到条目的片长。
         let duration = play.durationSeconds > 0

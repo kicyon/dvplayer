@@ -193,9 +193,14 @@ public struct SourceConnection: Identifiable, Codable, Hashable, Sendable {
     public let latencyMs: Int?
     /// 这次实际连上的线路（多线路源自动换过之后就是新线路）。
     public let base: String?
+    /// 网盘登录因网络不可用 / 超时失败，但本机已有绑定的索引可只读浏览。
+    public let offlineIndex: Bool
+
+    /// 离线索引算「可用」，但播放 / 联网操作会被核心拒绝。
+    public var usable: Bool { ok || offlineIndex }
 
     public init(id: String, name: String, kind: String, ok: Bool, error: String?,
-                latencyMs: Int? = nil, base: String? = nil) {
+                latencyMs: Int? = nil, base: String? = nil, offlineIndex: Bool = false) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -203,6 +208,23 @@ public struct SourceConnection: Identifiable, Codable, Hashable, Sendable {
         self.error = error
         self.latencyMs = latencyMs
         self.base = base
+        self.offlineIndex = offlineIndex
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, kind, ok, error, latencyMs, base, offlineIndex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(String.self, forKey: .kind)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs)
+        base = try c.decodeIfPresent(String.self, forKey: .base)
+        offlineIndex = try c.decodeIfPresent(Bool.self, forKey: .offlineIndex) ?? false
     }
 }
 
@@ -212,9 +234,21 @@ public struct MediaLibrary: Codable, Identifiable, Hashable, Sendable {
     public let sourceId: String
     public let posterPath: String?
     public let category: String
+
+    public init(id: String, title: String, sourceId: String,
+                posterPath: String? = nil, category: String = "") {
+        self.id = id
+        self.title = title
+        self.sourceId = sourceId
+        self.posterPath = posterPath
+        self.category = category
+    }
 }
 
 public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
+    /// 作品级外部 ID（TMDB / IMDb）。缺失时 nil；旧核心不会发这两个键。
+    public var tmdbId: String?
+    public var imdbId: String?
     public let id: String
     public let title: String
     public let kind: String
@@ -249,15 +283,47 @@ public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
     public var isFolder: Bool { kind.lowercased() == "folder" }
 }
 
-/// 同一部片在某个源里的条目（搜索结果的多来源）。
+/// 同一部片在某个源里的条目（搜索结果的多来源 / 当前条目的版本行）。
 public struct ItemSource: Codable, Identifiable, Hashable, Sendable {
     public let itemId: String
     public let sourceId: String
     public let sourceName: String
     public var resolution: String?
-    public var progress: Double = 0
+    public var progress: Double
+    /// 版本显示标签（网盘文件名 / 离线原因）；缺省 nil。
+    public var label: String?
+    /// 这一版当前是否可播放（离线 / 读取失败时为 false，仍保留展示）。
+    public var available: Bool
 
     public var id: String { itemId }
+
+    public init(itemId: String, sourceId: String, sourceName: String,
+                resolution: String? = nil, progress: Double = 0,
+                label: String? = nil, available: Bool = true) {
+        self.itemId = itemId
+        self.sourceId = sourceId
+        self.sourceName = sourceName
+        self.resolution = resolution
+        self.progress = progress
+        self.label = label
+        self.available = available
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case itemId, sourceId, sourceName, resolution, progress, label, available
+    }
+
+    /// 核心总是带 available；旧的 / 精简的载荷缺这个键时按可用处理。
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        itemId = try c.decode(String.self, forKey: .itemId)
+        sourceId = try c.decode(String.self, forKey: .sourceId)
+        sourceName = try c.decode(String.self, forKey: .sourceName)
+        resolution = try c.decodeIfPresent(String.self, forKey: .resolution)
+        progress = try c.decodeIfPresent(Double.self, forKey: .progress) ?? 0
+        label = try c.decodeIfPresent(String.self, forKey: .label)
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? true
+    }
 }
 
 /// 搜索时没有响应的源。
@@ -265,6 +331,22 @@ public struct SourceFailure: Codable, Hashable, Sendable {
     public let sourceId: String
     public let sourceName: String
     public let error: String
+}
+
+/// `dv_hub_discover` 的返回：跨源聚合后的条目 + 分页状态 + 失败来源提示。
+public struct Discovery: Codable, Sendable {
+    public var items: [MediaItem]
+    public var total: Int
+    public var more: Bool
+    public var errors: [String]
+
+    public init(items: [MediaItem] = [], total: Int = 0, more: Bool = false,
+                errors: [String] = []) {
+        self.items = items
+        self.total = total
+        self.more = more
+        self.errors = errors
+    }
 }
 
 /// 聚合搜索结果：去重后的条目 + 失败的源。
@@ -300,6 +382,8 @@ public struct ImageSource: Codable, Sendable {
     public let headers: [HttpHeader]
     /// 服务器设的 HTTP 代理；空 = 直连。
     public let proxy: String?
+    /// P3 同步图片对象 ID；本机缓存未命中时懒加载到核心缓存再读本地文件。
+    public let objectId: String?
 }
 
 public struct PlayRecord: Codable, Identifiable, Hashable, Sendable {
@@ -311,8 +395,8 @@ public struct PlayRecord: Codable, Identifiable, Hashable, Sendable {
     public let parentId: String?
     /// 单集所属剧集的 id：详情页和播放列表按整部剧跨季连续排列。
     public let seriesId: String?
-    public let seasonNumber: Int?
-    public let episodeNumber: Int?
+    public var seasonNumber: Int? = nil
+    public var episodeNumber: Int? = nil
     public let posterPath: String?
     /// 横版剧照：继续观看卡铺满画面用（与 Windows / Android 同图源）。
     public let backdropPath: String?
@@ -345,6 +429,8 @@ public struct MediaDetail: Codable, Identifiable, Sendable {
     public let rating: Double?
     public let releaseDate: String?
     public let runtimeSeconds: Int?
+    public var seasonNumber: Int? = nil
+    public var episodeNumber: Int? = nil
     public let seasonCount: Int?
     public let localSeasonCount: Int?
     public let episodeCount: Int?
@@ -475,12 +561,16 @@ public struct ListQuery: Codable, Sendable {
     public var genre: String?
     public var sort: String?
     public var descending: Bool = false
+    /// 是否穿过中间层级递归取子项（整部剧一次列出所有集）。
+    public var recursive: Bool = false
 
     public init(kinds: [String] = [], genre: String? = nil,
-                sort: String? = nil, descending: Bool = false) {
+                sort: String? = nil, descending: Bool = false,
+                recursive: Bool = false) {
         self.kinds = kinds
         self.genre = genre
         self.sort = sort
         self.descending = descending
+        self.recursive = recursive
     }
 }

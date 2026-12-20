@@ -4,9 +4,9 @@
 //! - `local-library-progress-<源id>.json`
 //! - `cloud-progress-<源id>.json`
 //!
-//! 同步核心只认识统一分区，这里把文件包装成 `map` 分区（id = 文件名），
-//! 平台勾选「观看记录/进度」时提交/应用。服务端回写的进度不在本机文件里，
-//! 仍由各源自己同步。
+//! 同步核心只认识统一分区，这里把每个文件里的每条观看记录包装成独立 item，
+//! 这样两端分别观看同一个源里的不同影片不会整文件互相覆盖。应用时按文件名
+//! 聚合后与本地已有条目合并，再原子写回。旧版按文件打包的 item 仍然兼容。
 //!
 //! 上限：最多 64 个文件、单文件 4 MiB；坏 JSON 不写回。
 
@@ -57,10 +57,23 @@ pub fn export(data_dir: &Path) -> Value {
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        items.push(json!({
-            "id": name,
-            "data": {"name": name, "json": value},
-        }));
+        if let Some(map) = value.get("items").and_then(Value::as_object) {
+            for (key, entry) in map {
+                if key.is_empty() || key.len() > 1024 {
+                    continue;
+                }
+                items.push(json!({
+                    "id": format!("{name}::{key}"),
+                    "data": {"name": name, "key": key, "entry": entry},
+                }));
+            }
+        } else {
+            // 兼容没有 items 映射的旧文件，保留文件级格式。
+            items.push(json!({
+                "id": name,
+                "data": {"name": name, "json": value},
+            }));
+        }
     }
     json!({"kind": "map", "items": items})
 }
@@ -72,19 +85,17 @@ pub fn apply(data_dir: &Path, section: &Value) -> (usize, usize) {
     };
     let mut applied = 0;
     let mut skipped = 0;
-    for (index, item) in items.iter().enumerate() {
-        if index >= MAX_FILES {
-            skipped += 1;
-            continue;
-        }
-        if item.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
-            continue;
-        }
+    let mut files: std::collections::BTreeMap<String, Vec<&Value>> = std::collections::BTreeMap::new();
+    for item in items {
+        let id_parts = item
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.split_once("::"));
         let Some(name) = item
             .get("data")
             .and_then(|data| data.get("name"))
             .and_then(Value::as_str)
-            .or_else(|| item.get("id").and_then(Value::as_str))
+            .or_else(|| id_parts.map(|(name, _)| name))
         else {
             skipped += 1;
             continue;
@@ -93,32 +104,99 @@ pub fn apply(data_dir: &Path, section: &Value) -> (usize, usize) {
             skipped += 1;
             continue;
         }
-        let Some(value) = item
-            .get("data")
-            .and_then(|data| data.get("json"))
-        else {
-            skipped += 1;
-            continue;
-        };
-        if !value.is_object() {
-            skipped += 1;
+        files.entry(name.to_owned()).or_default().push(item);
+    }
+    if files.len() > MAX_FILES {
+        skipped += files.len() - MAX_FILES;
+        files = files.into_iter().take(MAX_FILES).collect();
+    }
+    for (name, file_items) in files {
+        let path = data_dir.join(&name);
+        let mut document = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({"items": {}}));
+        let mut changed = false;
+        let mut file_skipped = 0usize;
+        for item in file_items {
+            if item.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+                let key = item
+                    .get("data")
+                    .and_then(|data| data.get("key"))
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| id.split_once("::").map(|(_, key)| key))
+                    });
+                if let Some(key) = key {
+                    if let Some(map) = document.get_mut("items").and_then(Value::as_object_mut) {
+                        if map.remove(key).is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(data) = item.get("data") else {
+                file_skipped += 1;
+                continue;
+            };
+            if let Some(key) = data.get("key").and_then(Value::as_str) {
+                let Some(entry) = data.get("entry") else {
+                    file_skipped += 1;
+                    continue;
+                };
+                if key.is_empty() || key.len() > 1024 {
+                    file_skipped += 1;
+                    continue;
+                }
+                let Ok(object) = document.as_object_mut().ok_or(()) else {
+                    file_skipped += 1;
+                    continue;
+                };
+                let entries = object.entry("items").or_insert_with(|| json!({}));
+                let Some(map) = entries.as_object_mut() else {
+                    file_skipped += 1;
+                    continue;
+                };
+                if map.get(key) != Some(entry) {
+                    map.insert(key.to_owned(), entry.clone());
+                    changed = true;
+                }
+            } else if let Some(value) = data.get("json") {
+                if !value.is_object() {
+                    file_skipped += 1;
+                    continue;
+                }
+                if &document != value {
+                    document = value.clone();
+                    changed = true;
+                }
+            } else {
+                file_skipped += 1;
+            }
+        }
+        if !changed {
+            skipped += file_skipped;
             continue;
         }
-        let Ok(text) = serde_json::to_vec_pretty(value) else {
-            skipped += 1;
+        let Ok(text) = serde_json::to_vec_pretty(&document) else {
+            skipped += 1 + file_skipped;
             continue;
         };
         if text.len() as u64 > MAX_FILE_BYTES {
-            skipped += 1;
+            skipped += 1 + file_skipped;
             continue;
         }
-        let path = data_dir.join(name);
         let tmp = path.with_extension("json.tmp");
         if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, &path).is_ok() {
             applied += 1;
         } else {
             skipped += 1;
         }
+        skipped += file_skipped;
     }
     (applied, skipped)
 }
@@ -141,14 +219,21 @@ mod tests {
         let section = export(dir.path());
         let items = section["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["id"], "local-library-progress-a.json");
+        assert_eq!(items[0]["id"], "local-library-progress-a.json::f/x");
+        assert_eq!(items[0]["data"]["key"], "f/x");
 
         let other = tempfile::tempdir().unwrap();
+        fs::write(
+            other.path().join("local-library-progress-a.json"),
+            br#"{"items":{"local":{"position":5}}}"#,
+        )
+        .unwrap();
         let (applied, skipped) = apply(other.path(), &section);
         assert_eq!((applied, skipped), (1, 0));
         let text = fs::read_to_string(other.path().join("local-library-progress-a.json"))
             .unwrap();
         assert!(text.contains("\"position\": 10"));
+        assert!(text.contains("\"local\""));
     }
 
     #[test]
@@ -160,5 +245,43 @@ mod tests {
         ]});
         let (applied, skipped) = apply(dir.path(), &section);
         assert_eq!((applied, skipped), (0, 2));
+    }
+
+    #[test]
+    fn deletes_entries_from_tombstone_without_data() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("cloud-progress-a.json"),
+            br#"{"items":{"movie-1":{"position":10},"movie-2":{"position":20}}}"#,
+        )
+        .unwrap();
+        let section = json!({"kind":"map","items":[
+            {"id":"cloud-progress-a.json::movie-1","deleted":true,"rev":{"t":2,"c":0,"d":"remote"}}
+        ]});
+        let (applied, skipped) = apply(dir.path(), &section);
+        assert_eq!((applied, skipped), (1, 0));
+        let text = fs::read_to_string(dir.path().join("cloud-progress-a.json")).unwrap();
+        assert!(!text.contains("movie-1"));
+        assert!(text.contains("movie-2"));
+    }
+
+    #[test]
+    fn merges_entries_inside_same_file_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("cloud-progress-a.json"),
+            br#"{"items":{"movie-1":{"position":10},"movie-2":{"position":20}}}"#).unwrap();
+        let section = export(dir.path());
+        let mut remote = section.clone();
+        remote["items"].as_array_mut().unwrap().retain(|item| item["data"]["key"] == "movie-2");
+        remote["items"].as_array_mut().unwrap()[0]["data"]["entry"]["position"] = json!(25);
+        fs::write(other.path().join("cloud-progress-a.json"),
+            br#"{"items":{"movie-1":{"position":10}}}"#).unwrap();
+        let (applied, skipped) = apply(other.path(), &remote);
+        assert_eq!((applied, skipped), (1, 0));
+        let text = fs::read_to_string(other.path().join("cloud-progress-a.json")).unwrap();
+        assert!(text.contains("\"movie-1\""));
+        assert!(text.contains("\"movie-2\""));
+        assert!(text.contains("\"position\": 25"));
     }
 }

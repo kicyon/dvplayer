@@ -64,7 +64,7 @@ public enum MediaText {
     /// 集号角标：「S01E03」/「E03」，没有集号就不显示。
     public static func badge(season: Int?, episode: Int?) -> String? {
         guard let episode, episode > 0 else { return nil }
-        if let season, season > 0 {
+        if let season, season >= 0 {
             return String(format: "S%02dE%02d", season, episode)
         }
         return String(format: "E%02d", episode)

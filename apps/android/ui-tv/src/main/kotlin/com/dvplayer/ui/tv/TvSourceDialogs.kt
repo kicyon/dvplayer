@@ -1,6 +1,9 @@
 package com.dvplayer.ui.tv
 
 import androidx.activity.compose.BackHandler
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -11,6 +14,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,18 +29,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.shape.CircleShape
+import com.dvplayer.core.CatalogProfile
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.data.SourceState
 import com.dvplayer.data.friendlyError
 import com.dvplayer.data.sourceKindLabel
+import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.data.sourceState
 import com.dvplayer.data.sourceSubtitle
 import com.dvplayer.design.DvTheme
@@ -96,6 +106,10 @@ fun TvSourceManagerDialogs(manager: TvSourceManager, scope: CoroutineScope) {
                 scope.launch { repo.reconnect(cfg.id) }
             },
             onDelete = { manager.openDelete(cfg) },
+            onOpenCloud = {
+                manager.actionsFor = null
+                manager.cloudSource = cfg
+            },
             onDismiss = { manager.actionsFor = null },
         )
     }
@@ -128,6 +142,7 @@ private fun TvSourceActionSheet(
     onEdit: () -> Unit,
     onReconnect: () -> Unit,
     onDelete: () -> Unit,
+    onOpenCloud: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val repo = LocalDvRepo.current
@@ -139,6 +154,20 @@ private fun TvSourceActionSheet(
     }
     val conn = repo.connections[cfg.id]
     val state = sourceState(conn, repo.reconnecting.contains(cfg.id))
+    val isCloud = TvSourceKinds.isCloud(cfg.kind)
+    var profile by remember(cfg.id) { mutableStateOf<CatalogProfile?>(null) }
+    var profileError by remember(cfg.id) { mutableStateOf<String?>(null) }
+    var profileLoading by remember(cfg.id) { mutableStateOf(false) }
+    var profileTick by remember(cfg.id) { mutableStateOf(0) }
+    androidx.compose.runtime.LaunchedEffect(cfg.id, isCloud, profileTick) {
+        if (!isCloud) return@LaunchedEffect
+        profileLoading = true
+        profileError = null
+        runCatchingNoCancellation { repo.catalog.profile(cfg.id, refresh = profileTick > 0) }
+            .onSuccess { profile = it }
+            .onFailure { profileError = it.message ?: "账号资料暂时不可用" }
+        profileLoading = false
+    }
     val dot = when (state) {
         SourceState.Connected -> palette.success
         SourceState.Connecting -> palette.warning
@@ -152,7 +181,12 @@ private fun TvSourceActionSheet(
         SourceState.Idle -> "未连接"
     }
     DialogShell {
-        Column(Modifier.widthIn(max = 380.dp)) {
+        Column(
+            Modifier
+                .widthIn(max = 400.dp)
+                .heightIn(max = 600.dp)
+                .verticalScroll(androidx.compose.foundation.rememberScrollState()),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 SourceIcon(cfg.kind, 22.dp)
                 Spacer(Modifier.width(9.dp))
@@ -196,6 +230,94 @@ private fun TvSourceActionSheet(
                         modifier = Modifier.weight(1f),
                     )
                 }
+            }
+            if (isCloud) {
+                Spacer(Modifier.height(10.dp))
+                val p = profile
+                if (p != null) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(palette.surfaceAlt, RoundedCornerShape(10.dp))
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val avatar = remember(p.avatar) {
+                            if (p.avatar.isBlank()) null else runCatching {
+                                val bytes = Base64.decode(p.avatar.substringAfterLast(',', p.avatar), Base64.DEFAULT)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            }.getOrNull()
+                        }
+                        Box(
+                            Modifier.size(40.dp).clip(CircleShape).background(palette.glassPill),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (avatar != null) {
+                                Image(
+                                    bitmap = avatar.asImageBitmap(),
+                                    contentDescription = null,
+                                    modifier = Modifier.fillMaxWidth().height(40.dp),
+                                )
+                            } else {
+                                Text(
+                                    p.displayName.take(1).ifBlank { "网" },
+                                    color = palette.text,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                p.displayName.ifBlank { cfg.name },
+                                color = palette.text,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val membership = p.membership.takeIf { it.isNotBlank() } ?: if (p.vip) "会员" else "普通用户"
+                            Text(
+                                listOf(
+                                    p.userId.takeIf { it.isNotBlank() && it != p.name }?.let { "ID：$it" } ?: "",
+                                    membership,
+                                ).filter { it.isNotBlank() }.joinToString(" · "),
+                                color = palette.muted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val capacity = tvCloudCapacity(p.used, p.total)
+                            if (capacity.isNotBlank()) {
+                                Text(capacity, color = palette.subtle, fontSize = 11.sp)
+                            }
+                            if (p.warning.isNotBlank()) {
+                                Text(p.warning, color = palette.warning, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        when {
+                            profileLoading -> "正在读取账号资料…"
+                            profileError != null -> "账号资料暂时不可用：$profileError"
+                            else -> "暂无账号资料"
+                        },
+                        color = if (profileError != null) palette.warning else palette.faint,
+                        fontSize = 11.5.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                TvSheetOption(
+                    text = if (profileLoading) "刷新资料中…" else "刷新账号资料",
+                    enabled = !profileLoading,
+                    onClick = { profileTick++ },
+                )
+                Spacer(Modifier.height(10.dp))
+                TvSheetOption(text = "网盘文件与媒体库", onClick = onOpenCloud)
             }
             Spacer(Modifier.height(14.dp))
             TvSheetOption(text = "编辑", focusRequester = editFocus, onClick = onEdit)
@@ -251,4 +373,10 @@ private fun TvSheetOption(
             fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
         )
     }
+}
+
+private fun tvCloudCapacity(used: Long?, total: Long?): String {
+    if (total == null || total <= 0) return ""
+    fun gb(value: Long): String = "%.2f GB".format(value / (1024.0 * 1024 * 1024))
+    return if (used != null) "${gb(used)} / ${gb(total)}" else "共 ${gb(total)}"
 }

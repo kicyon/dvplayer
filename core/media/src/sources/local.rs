@@ -1449,6 +1449,8 @@ impl MediaSource for LocalSource {
                 id: item_id.to_string(),
                 title: film.title.clone(),
                 kind: MediaKind::Movie,
+                season_number: None,
+                episode_number: None,
                 original_title: film.meta.original_title.clone(),
                 overview: film.meta.overview.clone(),
                 poster_path: film.meta.poster.as_deref().map(qualify_img),
@@ -1488,6 +1490,8 @@ impl MediaSource for LocalSource {
                 id: item_id.to_string(),
                 title: episode.title.clone(),
                 kind: MediaKind::Episode,
+                season_number: Some(season.number),
+                episode_number: Some(episode.number),
                 original_title: None,
                 overview: episode
                     .meta
@@ -1563,6 +1567,8 @@ impl MediaSource for LocalSource {
                 id: item_id.to_string(),
                 title: format!("{} · 第 {} 季", show.title, season.number),
                 kind: MediaKind::Season,
+                season_number: Some(season.number),
+                episode_number: None,
                 original_title: None,
                 overview: show.meta.overview.clone(),
                 poster_path: Self::show_poster(show).as_deref().map(qualify_img),
@@ -1606,6 +1612,8 @@ impl MediaSource for LocalSource {
                 id: item_id.to_string(),
                 title: show.title.clone(),
                 kind: MediaKind::Series,
+                season_number: None,
+                episode_number: None,
                 original_title: show.meta.original_title.clone(),
                 overview: show.meta.overview.clone(),
                 poster_path: Self::show_poster(show).as_deref().map(qualify_img),
@@ -1808,6 +1816,7 @@ impl MediaSource for LocalSource {
             url: file_url(&full),
             headers: Vec::new(),
             proxy: String::new(),
+            object_id: None,
         })
     }
 }

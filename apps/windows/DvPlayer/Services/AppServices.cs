@@ -104,6 +104,34 @@ public sealed class AppServices
     /// </summary>
     public event EventHandler? ConnectionChanged;
 
+    /// <summary>远端同步应用了网盘媒体库数据：当前打开的目录页据此刷新。</summary>
+    public event EventHandler? CatalogChanged;
+
+    /// <summary>库封面拼贴偏好变了：首页库卡按新风格重绘，不重连源。</summary>
+    public event EventHandler? LibraryCoversChanged;
+
+    public void NotifyCatalogChanged()
+    {
+        var handler = CatalogChanged;
+        if (handler is null) return;
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+            dispatcher.BeginInvoke(() => handler.Invoke(this, EventArgs.Empty));
+        else
+            handler.Invoke(this, EventArgs.Empty);
+    }
+
+    public void NotifyLibraryCoversChanged()
+    {
+        var handler = LibraryCoversChanged;
+        if (handler is null) return;
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+            dispatcher.BeginInvoke(() => handler.Invoke(this, EventArgs.Empty));
+        else
+            handler.Invoke(this, EventArgs.Empty);
+    }
+
     /// <summary>
     /// 把所有配置好的源接进聚合句柄。单个源失败不影响其它源：
     /// 只要有一个连上就算成功，失败的会在设置页标出来。

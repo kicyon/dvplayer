@@ -59,8 +59,13 @@ fun RemoteImage(
             )
         }
 
-        LaunchedEffect(path, targetPx) {
-            bitmap = if (path == null) null else repo.bitmap(path, targetPx)
+        val sourceReady = path?.let { repo.imagePathReady(it) } ?: true
+        LaunchedEffect(path, targetPx, sourceReady, repo.catalogRevision) {
+            if (path == null) {
+                bitmap = null
+            } else if (sourceReady) {
+                bitmap = repo.bitmap(path, targetPx)
+            }
         }
 
         if (bitmap == null) {

@@ -708,10 +708,15 @@ internal sealed class CloudLibraryView : DockPanel
         _searchTimer.Tick += async (_, _) => { _searchTimer.Stop(); await LoadPage(0, true); };
         Loaded += async (_, _) =>
         {
+            AppServices.Instance.CatalogChanged += OnCatalogChanged;
             try { await Reload(); }
             catch (Exception ex) { SetScanStatus("", ex.Message, "DangerBrush", "\uE783"); }
         };
-        Unloaded += (_, _) => { _timer.Stop(); _searchTimer.Stop(); _scanProgress.Active = false; _loaded = false; };
+        Unloaded += (_, _) =>
+        {
+            AppServices.Instance.CatalogChanged -= OnCatalogChanged;
+            _timer.Stop(); _searchTimer.Stop(); _scanProgress.Active = false; _loaded = false;
+        };
     }
 
     private bool Confirm(string prompt, string confirmText = "确定") => ConfirmDialog.Ask(Window.GetWindow(this), "媒体库", prompt, confirmText);
@@ -819,6 +824,11 @@ internal sealed class CloudLibraryView : DockPanel
         }
     }
 
+    private void OnCatalogChanged(object? sender, EventArgs e)
+    {
+        if (IsLoaded) _ = Update(true);
+    }
+
     private async Task Update(bool forceReload)
     {
         if (_busy) return;
@@ -832,6 +842,7 @@ internal sealed class CloudLibraryView : DockPanel
             RenderScanStatus(info, running, message, scraped);
             _cancel.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
             var reload = forceReload || (running && scraped != _lastScraped) || (_wasRunning && !running);
+            if (_wasRunning && !running) SyncAutoRunner.ScheduleLocalChange();
             _wasRunning = running;
             _lastScraped = scraped;
             if (reload) await LoadPage(_offset);
@@ -1213,8 +1224,34 @@ internal sealed class CloudLibraryView : DockPanel
         var actionText = movie ? "选择版本" : "选集";
         var pending = kind == "unknown" || state is "unmatched" or "ambiguous";
         var failed = state == "failed";
-        var posterPath = _series != null && details.TryGetProperty("still", out var still) && still.ValueKind == JsonValueKind.String
-            ? still.GetString() ?? "" : row.Text("poster");
+        var posterPath = "";
+        if (_series != null && details.ValueKind == JsonValueKind.Object)
+        {
+            if (details.TryGetProperty("still", out var still) && still.ValueKind == JsonValueKind.String)
+                posterPath = still.GetString() ?? "";
+            if (string.IsNullOrWhiteSpace(posterPath) &&
+                details.TryGetProperty("stillObject", out var stillObj) &&
+                stillObj.ValueKind == JsonValueKind.Object &&
+                stillObj.TryGetProperty("objectId", out var stillId) &&
+                stillId.ValueKind == JsonValueKind.String)
+            {
+                var id = stillId.GetString();
+                if (!string.IsNullOrWhiteSpace(id)) posterPath = "syncobj:" + id;
+            }
+        }
+        if (string.IsNullOrWhiteSpace(posterPath))
+        {
+            posterPath = row.Text("poster");
+            if (string.IsNullOrWhiteSpace(posterPath) && details.ValueKind == JsonValueKind.Object &&
+                details.TryGetProperty("posterObject", out var posterObj) &&
+                posterObj.ValueKind == JsonValueKind.Object &&
+                posterObj.TryGetProperty("objectId", out var posterId) &&
+                posterId.ValueKind == JsonValueKind.String)
+            {
+                var id = posterId.GetString();
+                if (!string.IsNullOrWhiteSpace(id)) posterPath = "syncobj:" + id;
+            }
+        }
         var hasPoster = !string.IsNullOrWhiteSpace(posterPath);
 
         // 封面：固定 2:3 尺寸，占位/加载/失败状态不会让网格跳动。
@@ -1364,18 +1401,41 @@ internal sealed class CloudLibraryView : DockPanel
     {
         try
         {
-            var bitmap = await Task.Run(() =>
+            var trimmed = path.Trim();
+            var direct = trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                         trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                         trimmed.StartsWith("file://", StringComparison.OrdinalIgnoreCase) ||
+                         Path.IsPathRooted(trimmed);
+            BitmapSource? bitmap;
+            if (direct)
             {
-                var b = new BitmapImage();
-                b.BeginInit();
-                b.DecodePixelWidth = 320;
-                b.CacheOption = BitmapCacheOption.OnLoad;
-                b.UriSource = new Uri(path, UriKind.Absolute);
-                b.EndInit();
-                b.Freeze();
-                return b;
-            });
+                bitmap = await Task.Run(() =>
+                {
+                    var b = new BitmapImage();
+                    b.BeginInit();
+                    b.DecodePixelWidth = 320;
+                    b.CacheOption = BitmapCacheOption.OnLoad;
+                    b.UriSource = new Uri(trimmed, UriKind.Absolute);
+                    b.EndInit();
+                    b.Freeze();
+                    return b;
+                });
+            }
+            else
+            {
+                // 目录管理与同步目录的图片键（syncobj:<id>、<source>:catalog/...）交给
+                // 统一图片通道：对象缓存按需解密，和海报墙走同一套。
+                bitmap = await PosterLoader.LoadAsync(trimmed, 320).ConfigureAwait(true);
+            }
             if (version != _version) return;
+            if (bitmap is null)
+            {
+                var error = Placeholder(kind, "海报加载失败", true, 34);
+                error.ToolTip = "图片读取失败，可在管理操作中更换海报";
+                coverGrid.Children.Clear();
+                coverGrid.Children.Add(error);
+                return;
+            }
             image.Source = bitmap;
             image.Visibility = Visibility.Visible;
             skeleton.Visibility = Visibility.Collapsed;

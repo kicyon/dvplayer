@@ -568,24 +568,31 @@ public partial class SourcesPage : Page
         return source.Base;
     }
 
-    /// <summary>拖动排序：按下卡片、移动超过阈值、松手时换位置。</summary>
+    /// <summary>拖动排序：像手机桌面一样实时挤开同组卡片，松手后保存顺序。</summary>
     private Point _sourceDragStart;
     private SourceCard? _sourceDragCard;
     private bool _sourceDragging;
     private FrameworkElement? _dragSourceCardVisual;
     private TranslateTransform? _dragTransform;
-    private SourceCard? _dropTarget;
+    private Point _dragLayoutTop;
+    private Point _dragGrabOffset;
+    private Point _dragPointer;
+    private bool _dragOrderChanged;
+    private List<string>? _dragOriginalOrder;
     /// <summary>
-    /// 拖动开始时各卡片槽位；拖动期间不改顺序，落点命中这些固定槽位。
+    /// 拖动开始时各卡片槽位（ItemIndex = SourceGrid.Items 的索引）；实时换位时
+    /// 按固定槽位映射当前卡片，指针停在已落位的槽位上时自然稳定。
     /// </summary>
-    private List<(SourceCard Card, Rect Bounds)>? _cardSlots;
+    private List<(int ItemIndex, Rect Bounds)>? _cardSlots;
 
     private void OnSourceGridPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
         _sourceDragStart = e.GetPosition(SourceGrid);
         _sourceDragCard = (e.OriginalSource as FrameworkElement)?.DataContext as SourceCard;
         _sourceDragging = false;
-        SetDropTarget(null);
+        _dragOrderChanged = false;
+        _dragOriginalOrder = null;
+        DropTarget.Visibility = Visibility.Collapsed;
     }
 
     private void OnSourceGridPreviewMouseMove(object sender, MouseEventArgs e)
@@ -596,6 +603,7 @@ public partial class SourcesPage : Page
         }
 
         var position = e.GetPosition(SourceGrid);
+        _dragPointer = position;
         if (!_sourceDragging &&
             Math.Abs(position.X - _sourceDragStart.X) < 8 &&
             Math.Abs(position.Y - _sourceDragStart.Y) < 8)
@@ -615,24 +623,50 @@ public partial class SourcesPage : Page
             // 否则 ghost、半透明卡片和 SizeAll 光标都会留在界面上。
             SourceGrid.CaptureMouse();
             _cardSlots = CaptureCardSlots();
+            _dragOriginalOrder = AppServices.Instance.Settings.Sources.Select(s => s.Id).ToList();
+            _dragOrderChanged = false;
             _dragSourceCardVisual = CardContainer(_sourceDragCard.Id);
             if (_dragSourceCardVisual is not null)
             {
+                _dragLayoutTop = _dragSourceCardVisual.TranslatePoint(new Point(0, 0), SourceGrid);
+                _dragGrabOffset = new Point(position.X - _dragLayoutTop.X, position.Y - _dragLayoutTop.Y);
                 _dragTransform = new TranslateTransform();
                 _dragSourceCardVisual.RenderTransform = _dragTransform;
                 Panel.SetZIndex(_dragSourceCardVisual, 99);
+                _dragSourceCardVisual.Opacity = 0.92;
+                ShowDragPlaceholder(_dragSourceCardVisual, _dragLayoutTop);
             }
         }
 
-        // 被夹的卡片本身跟着鼠标走，不用截图快照；拖动期间不改顺序。
-        if (_dragSourceCardVisual is not null && _dragTransform is not null)
+        UpdateDragVisual(position);
+        if (_cardSlots is { Count: > 0 } slots)
         {
-            var dx = position.X - _sourceDragStart.X;
-            var dy = position.Y - _sourceDragStart.Y;
-            _dragTransform.X = dx;
-            _dragTransform.Y = dy;
+            var target = DropTargetAt(position, _sourceDragCard.Id, slots);
+            if (target is not null && target.Id != _sourceDragCard.Id)
+            {
+                MoveSourceLive(_sourceDragCard.Id, target.Id, position);
+            }
         }
-        SetDropTarget(DropTargetAt(position, _sourceDragCard.Id));
+    }
+
+    private void UpdateDragVisual(Point pointer)
+    {
+        if (_dragSourceCardVisual is null || _dragTransform is null)
+        {
+            return;
+        }
+        _dragTransform.X = pointer.X - _dragLayoutTop.X - _dragGrabOffset.X;
+        _dragTransform.Y = pointer.Y - _dragLayoutTop.Y - _dragGrabOffset.Y;
+    }
+
+    private void ShowDragPlaceholder(FrameworkElement visual, Point topLeft)
+    {
+        var layerTop = SourceGrid.TranslatePoint(topLeft, DragLayer);
+        Canvas.SetLeft(DropTarget, layerTop.X);
+        Canvas.SetTop(DropTarget, layerTop.Y);
+        DropTarget.Width = visual.ActualWidth;
+        DropTarget.Height = visual.ActualHeight;
+        DropTarget.Visibility = Visibility.Visible;
     }
 
     private static void RestoreCardVisual(FrameworkElement? element)
@@ -676,14 +710,15 @@ public partial class SourcesPage : Page
         return map;
     }
 
-    /// <summary>重排后从旧位置滑到新位置，而不是瞬间跳过去。</summary>
-    private void AnimateReorder(Dictionary<string, Point> before)
+    /// <summary>重排后从旧位置滑到新位置，而不是瞬间跳过去；被拖卡片由鼠标位置接管。</summary>
+    private void AnimateReorder(Dictionary<string, Point> before, string? skipId = null)
     {
         SourceGrid.UpdateLayout();
         for (var i = 0; i < SourceGrid.Items.Count; i++)
         {
             if (SourceGrid.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement element ||
                 element.DataContext is not SourceCard card ||
+                card.Id == skipId ||
                 !before.TryGetValue(card.Id, out var old))
             {
                 continue;
@@ -713,13 +748,14 @@ public partial class SourcesPage : Page
         var dragging = _sourceDragging;
         var source = _sourceDragCard;
         var visual = _dragSourceCardVisual;
-        var target = dragging && source is not null
-            ? DropTargetAt(e.GetPosition(SourceGrid), source.Id)
-            : null;
+        var transform = _dragTransform;
+        var orderChanged = _dragOrderChanged;
         _sourceDragging = false;
         _sourceDragCard = null;
-        _dropTarget = null;
+        _dragSourceCardVisual = null;
         _dragTransform = null;
+        _dragOrderChanged = false;
+        _dragOriginalOrder = null;
         DropTarget.Visibility = Visibility.Collapsed;
         _cardSlots = null;
         SourceGrid.ForceCursor = false;
@@ -735,7 +771,6 @@ public partial class SourcesPage : Page
         if (!dragging)
         {
             RestoreCardVisual(visual);
-            _dragSourceCardVisual = null;
             if (source is not null && !IsInsideButton(e.OriginalSource as DependencyObject))
             {
                 (Window.GetWindow(this) as MainWindow)?.OpenSourceById(source.Id);
@@ -744,20 +779,51 @@ public partial class SourcesPage : Page
             return;
         }
 
-        if (source is null || target is null || target.Id == source.Id)
+        if (orderChanged)
         {
-            RestoreCardVisual(visual);
-            _dragSourceCardVisual = null;
-            e.Handled = true;
+            var sources = AppServices.Instance.Settings.Sources;
+            AppServices.Instance.Settings.Save();
+            Services.Trace.Write("source order " + string.Join(" | ", sources.Select(x => x.Name)));
+            (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
+        }
+        // 被拖卡片已实时落到最终槽位；松手让它从指针位置滑回槽位。
+        SettleCardVisual(visual, transform);
+        e.Handled = true;
+    }
+
+    /// <summary>松手后从指针位置滑回槽位，动画结束再清掉临时变换。</summary>
+    private static void SettleCardVisual(FrameworkElement? element, TranslateTransform? transform)
+    {
+        if (element is null || transform is null)
+        {
+            RestoreCardVisual(element);
             return;
         }
-
-        // 松手时才提交：被夹卡片留在指针处，MoveSource 记下的旧坐标就是当前视觉位置，
-        // 收尾动画让它从落点滑进最终槽位。
-        MoveSource(source.Id, target.Id);
-        RestoreCardVisual(visual);
-        _dragSourceCardVisual = null;
-        e.Handled = true;
+        var x = transform.X;
+        var y = transform.Y;
+        if (Math.Abs(x) < 0.5 && Math.Abs(y) < 0.5)
+        {
+            RestoreCardVisual(element);
+            return;
+        }
+        element.Opacity = 1;
+        Panel.SetZIndex(element, 0);
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var duration = TimeSpan.FromMilliseconds(180);
+        var motionX = new DoubleAnimation(x, 0, duration) { EasingFunction = ease };
+        var motionY = new DoubleAnimation(y, 0, duration) { EasingFunction = ease };
+        motionY.Completed += (_, _) =>
+        {
+            if (!ReferenceEquals(element.RenderTransform, transform))
+            {
+                return;
+            }
+            transform.BeginAnimation(TranslateTransform.XProperty, null);
+            transform.BeginAnimation(TranslateTransform.YProperty, null);
+            element.RenderTransform = Transform.Identity;
+        };
+        transform.BeginAnimation(TranslateTransform.XProperty, motionX);
+        transform.BeginAnimation(TranslateTransform.YProperty, motionY);
     }
 
     /// <summary>点击落在这张卡片自己的编辑 / 删除按钮上时，交给按钮处理。</summary>
@@ -773,7 +839,7 @@ public partial class SourcesPage : Page
         return false;
     }
 
-    /// <summary>捕获被系统抢走（Alt+Tab、弹窗）时按取消处理，别留下 ghost。</summary>
+    /// <summary>捕获被系统抢走（Alt+Tab、弹窗）时按取消处理，恢复拖动前顺序。</summary>
     private void OnSourceGridLostCapture(object sender, MouseEventArgs e)
     {
         if (!_sourceDragging)
@@ -781,60 +847,104 @@ public partial class SourcesPage : Page
             return;
         }
 
+        var visual = _dragSourceCardVisual;
+        var changed = _dragOrderChanged;
+        var original = _dragOriginalOrder;
         _sourceDragging = false;
         _sourceDragCard = null;
-        _dropTarget = null;
+        _dragSourceCardVisual = null;
         _dragTransform = null;
+        _dragOrderChanged = false;
+        _dragOriginalOrder = null;
         DropTarget.Visibility = Visibility.Collapsed;
         _cardSlots = null;
         SourceGrid.ForceCursor = false;
         SourceGrid.Cursor = null;
         Cursor = Cursors.Arrow;
-        RestoreCardVisual(_dragSourceCardVisual);
-        _dragSourceCardVisual = null;
+        RestoreCardVisual(visual);
+        if (changed && original is not null)
+        {
+            RestoreOrder(original);
+        }
     }
 
-    /// <summary>记录拖动开始时每张卡片的位置，作为固定的落点槽位（分组标题不算）。</summary>
-    private List<(SourceCard Card, Rect Bounds)> CaptureCardSlots()
+    /// <summary>取消拖动时把内存里的源顺序还原成拖动前。</summary>
+    private void RestoreOrder(List<string> original)
     {
-        var slots = new List<(SourceCard, Rect)>();
+        var settings = AppServices.Instance.Settings;
+        var byId = new Dictionary<string, SourceConfig>();
+        foreach (var source in settings.Sources)
+        {
+            byId[source.Id] = source;
+        }
+        var restored = new List<SourceConfig>();
+        foreach (var id in original)
+        {
+            if (byId.TryGetValue(id, out var source))
+            {
+                restored.Add(source);
+            }
+        }
+        if (restored.Count != settings.Sources.Count)
+        {
+            return;
+        }
+        settings.Sources.Clear();
+        settings.Sources.AddRange(restored);
+        RefreshSources();
+        (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
+    }
+
+    /// <summary>记录拖动开始时每张卡片槽位（ItemIndex + 位置，分组标题不算）。</summary>
+    private List<(int ItemIndex, Rect Bounds)> CaptureCardSlots()
+    {
+        var slots = new List<(int, Rect)>();
         for (var i = 0; i < SourceGrid.Items.Count; i++)
         {
             if (SourceGrid.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement element ||
-                element.DataContext is not SourceCard card)
+                element.DataContext is not SourceCard)
             {
                 continue;
             }
 
             var topLeft = element.TranslatePoint(new Point(0, 0), SourceGrid);
-            slots.Add((card, new Rect(topLeft, new Size(element.ActualWidth, element.ActualHeight))));
+            slots.Add((i, new Rect(topLeft, new Size(element.ActualWidth, element.ActualHeight))));
         }
 
         return slots;
     }
 
-    /// <summary>拖动中的落点：同组卡片槽位，指针离槽位 8px 内也算命中。</summary>
-    private SourceCard? DropTargetAt(Point point, string dragId)
+    /// <summary>
+    /// 拖动中的落点：指针落在一个槽位上时看该槽当前卡片（已落位就是自己，
+    /// 稳定不动）；落在空白处时取同组最近槽位。跨组槽位不接收。
+    /// </summary>
+    private SourceCard? DropTargetAt(Point point, string dragId, List<(int ItemIndex, Rect Bounds)> slots)
     {
-        if (_cardSlots is not { Count: > 0 } slots)
+        foreach (var slot in slots)
         {
-            return null;
+            var bounds = slot.Bounds;
+            if (point.X < bounds.Left - 8 || point.X > bounds.Right + 8 ||
+                point.Y < bounds.Top - 8 || point.Y > bounds.Bottom + 8)
+            {
+                continue;
+            }
+            var card = SourceGrid.Items[slot.ItemIndex] as SourceCard;
+            if (card is null || card.Id == dragId)
+            {
+                return null;
+            }
+            return SameGroup(dragId, card.Id) ? card : null;
         }
 
         SourceCard? best = null;
         var bestDistance = double.MaxValue;
-        foreach (var (card, bounds) in slots)
+        foreach (var slot in slots)
         {
-            if (card.Id == dragId || !SameGroup(dragId, card.Id))
+            if (SourceGrid.Items[slot.ItemIndex] is not SourceCard card || !SameGroup(dragId, card.Id))
             {
                 continue;
             }
-            var dx = point.X < bounds.Left ? bounds.Left - point.X : point.X > bounds.Right ? point.X - bounds.Right : 0;
-            var dy = point.Y < bounds.Top ? bounds.Top - point.Y : point.Y > bounds.Bottom ? point.Y - bounds.Bottom : 0;
-            if (dx > 8 || dy > 8)
-            {
-                continue;
-            }
+            var bounds = slot.Bounds;
             var cx = point.X - (bounds.Left + bounds.Width / 2);
             var cy = point.Y - (bounds.Top + bounds.Height / 2);
             var distance = cx * cx + cy * cy;
@@ -845,38 +955,10 @@ public partial class SourcesPage : Page
             }
         }
 
-        return best;
+        return best is null || best.Id == dragId ? null : best;
     }
 
-    private void SetDropTarget(SourceCard? target)
-    {
-        if (_dropTarget?.Id == target?.Id)
-        {
-            return;
-        }
-        _dropTarget = target;
-        if (target is null || _cardSlots is null)
-        {
-            DropTarget.Visibility = Visibility.Collapsed;
-            return;
-        }
-        foreach (var (card, bounds) in _cardSlots)
-        {
-            if (card.Id != target.Id)
-            {
-                continue;
-            }
-            Canvas.SetLeft(DropTarget, bounds.Left);
-            Canvas.SetTop(DropTarget, bounds.Top);
-            DropTarget.Width = bounds.Width;
-            DropTarget.Height = bounds.Height;
-            DropTarget.Visibility = Visibility.Visible;
-            return;
-        }
-        DropTarget.Visibility = Visibility.Collapsed;
-    }
-
-    /// <summary>自检：拖动中只高亮目标，不改顺序；同一落点查询结果稳定。</summary>
+    /// <summary>自检：同一落点查询结果稳定，拖动不提前改顺序。</summary>
     public void RunDragStabilityTest()
     {
         SourceGrid.UpdateLayout();
@@ -889,14 +971,21 @@ public partial class SourcesPage : Page
 
         var before = string.Join(" | ", AppServices.Instance.Settings.Sources.Select(x => x.Name));
         _cardSlots = attempt;
-        var drag = _cardSlots[0].Card;
-        var bounds = _cardSlots[2].Bounds;
+        var drag = SourceGrid.Items[attempt[0].ItemIndex] as SourceCard;
+        var target = SourceGrid.Items[attempt[2].ItemIndex] as SourceCard;
+        if (drag is null || target is null)
+        {
+            Services.Trace.Write("drag test card skipped");
+            _cardSlots = null;
+            return;
+        }
+        var bounds = attempt[2].Bounds;
         var point = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
-        var first = DropTargetAt(point, drag.Id);
-        var second = DropTargetAt(point, drag.Id);
+        var first = DropTargetAt(point, drag.Id, attempt);
+        var second = DropTargetAt(point, drag.Id, attempt);
         var after = string.Join(" | ", AppServices.Instance.Settings.Sources.Select(x => x.Name));
         Services.Trace.Write($"drag test card first={first?.Id} second={second?.Id} drag={drag.Id} " +
-                             $"orderSame={before == after} stable={first?.Id == second?.Id && first is not null}");
+                             $"orderSame={before == after} stable={first?.Id == second?.Id && first?.Id == target.Id}");
         _cardSlots = null;
     }
 
@@ -910,8 +999,8 @@ public partial class SourcesPage : Page
                HttpKinds.Contains(first.Kind) == HttpKinds.Contains(second.Kind);
     }
 
-    /// <summary>把 id 挪到 targetId 的位置，顺序写回设置并刷新两侧列表。</summary>
-    private void MoveSource(string id, string targetId)
+    /// <summary>拖动中实时把 id 挪到 targetId 的位置（只改内存，松手才保存）。</summary>
+    private void MoveSourceLive(string id, string targetId, Point pointer)
     {
         var sources = AppServices.Instance.Settings.Sources;
         var from = sources.FindIndex(s => s.Id == id);
@@ -925,25 +1014,41 @@ public partial class SourcesPage : Page
         var item = sources[from];
         sources.RemoveAt(from);
         sources.Insert(to, item);
-        AppServices.Instance.Settings.Save();
-        Services.Trace.Write("source order " + string.Join(" | ", sources.Select(x => x.Name)));
-
+        _dragOrderChanged = true;
+        _dragSourceCardVisual = null;
+        _dragTransform = null;
         RefreshSources();
-        (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
-        Dispatcher.BeginInvoke(() =>
+        SourceGrid.UpdateLayout();
+        if (!AttachDragVisual(id, pointer))
         {
-            AnimateReorder(before);
-
-            // 刷新会重建卡片容器，拖动中的那张要重新压暗。
-            if (_sourceDragging && _sourceDragCard is { } dragged)
+            // 个别虚拟化/模板重建场景容器晚一帧生成，延后补挂同一张被拖卡片。
+            Dispatcher.BeginInvoke(() =>
             {
-                _dragSourceCardVisual = CardContainer(dragged.Id);
-                if (_dragSourceCardVisual is not null)
+                if (_sourceDragging && _sourceDragCard?.Id == id && _dragSourceCardVisual is null)
                 {
-                    _dragSourceCardVisual.Opacity = 0.35;
+                    AttachDragVisual(id, _dragPointer);
                 }
-            }
-        }, DispatcherPriority.Loaded);
+            }, DispatcherPriority.Loaded);
+        }
+        AnimateReorder(before, id);
+    }
+
+    private bool AttachDragVisual(string id, Point pointer)
+    {
+        var visual = CardContainer(id);
+        if (visual is null)
+        {
+            return false;
+        }
+        _dragSourceCardVisual = visual;
+        _dragLayoutTop = visual.TranslatePoint(new Point(0, 0), SourceGrid);
+        _dragTransform = new TranslateTransform();
+        visual.RenderTransform = _dragTransform;
+        Panel.SetZIndex(visual, 99);
+        visual.Opacity = 0.92;
+        UpdateDragVisual(pointer);
+        ShowDragPlaceholder(visual, _dragLayoutTop);
+        return true;
     }
 
     /// <summary>左侧列表拖动排序后，这里跟着换顺序。</summary>
@@ -2307,6 +2412,7 @@ public partial class SourcesPage : Page
             settings.LastSourceId = cloudConfig.Id;
             SaveCollageOptions(settings, cloudConfig.Id);
             settings.Save();
+            SyncAutoRunner.ScheduleLocalChange();
 
             PassBox.Value = string.Empty;
             CloseAddPanel();
@@ -2358,6 +2464,7 @@ public partial class SourcesPage : Page
             localSettings.LastSourceId = localConfig.Id;
             SaveCollageOptions(localSettings, localConfig.Id);
             localSettings.Save();
+            SyncAutoRunner.ScheduleLocalChange();
 
             AddStatus.Text = "正在扫描…";
             var (localOk, localError) = await ReconnectAsync(null);
@@ -2479,6 +2586,7 @@ public partial class SourcesPage : Page
         settings.LastSourceId = config.Id;
         SaveCollageOptions(settings, config.Id);
         settings.Save();
+        SyncAutoRunner.ScheduleLocalChange();
 
         // 连接可能被慢源拖很久（甚至不返回）：设置已经落盘，先把表单收起来，
         // 连接结果由卡片和状态栏显示，别让「保存并连接」一直等下去。

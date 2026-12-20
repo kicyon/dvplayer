@@ -180,18 +180,33 @@ impl CloudSource {
     }
 
     fn art_source(&self, path: String) -> Option<ImageSource> {
-        if path.starts_with("http://") || path.starts_with("https://") {
+        if let Some(object_id) = path.strip_prefix("syncobj:") {
+            if !crate::sync::object_store::is_valid_object_id(object_id) {
+                return None;
+            }
+            if let Ok(Some(full)) =
+                crate::sync::object_store::cache_touch(std::path::Path::new(&self.data_dir), object_id)
+            {
+                return Some(ImageSource {
+                    url: file_url(&full),
+                    headers: Vec::new(),
+                    proxy: String::new(),
+                    object_id: None,
+                });
+            }
+            return Some(ImageSource {
+                url: String::new(),
+                headers: Vec::new(),
+                proxy: String::new(),
+                object_id: Some(object_id.to_owned()),
+            });
+        }
+        if crate::sync::object_store::is_remote_image_url(&path) {
             return Some(ImageSource {
                 url: path,
                 headers: Vec::new(),
                 proxy: self.proxy.clone(),
-            });
-        }
-        if path.starts_with("file://") {
-            return Some(ImageSource {
-                url: path,
-                headers: Vec::new(),
-                proxy: String::new(),
+                object_id: None,
             });
         }
         let local = std::path::Path::new(&path);
@@ -200,10 +215,16 @@ impl CloudSource {
         } else {
             std::path::Path::new(&self.data_dir).join(local)
         };
-        full.is_file().then(|| ImageSource {
-            url: file_url(&full),
+        let base = std::fs::canonicalize(&self.data_dir).ok()?;
+        let canon = std::fs::canonicalize(&full).ok()?;
+        if !canon.starts_with(&base) || !canon.is_file() {
+            return None;
+        }
+        Some(ImageSource {
+            url: file_url(&canon),
             headers: Vec::new(),
             proxy: String::new(),
+            object_id: None,
         })
     }
 
@@ -519,9 +540,13 @@ fn build_client(kind: CloudKind, config: &SourceConfig, proxy: &str) -> crate::c
 }
 
 pub(crate) fn catalog_account(config: &SourceConfig) -> std::result::Result<String, String> {
+    catalog_account_for(&config.kind, &config.credential)
+}
+
+pub(crate) fn catalog_account_for(kind: &str, credential: &str) -> std::result::Result<String, String> {
     use sha2::{Digest, Sha256};
-    let credential = CredentialFile::parse(&config.credential).map_err(|e| e.to_string())?;
-    if credential.kind != config.kind {
+    let credential = CredentialFile::parse(credential).map_err(|e| e.to_string())?;
+    if credential.kind != kind {
         return Err("网盘账号类型不匹配".into());
     }
     // 旧凭据不含用户 ID 时宁可重新确认，也不按可重复的昵称合并账号。
@@ -785,6 +810,8 @@ impl MediaSource for CloudSource {
                 .and_then(|item| item.title.clone())
                 .unwrap_or_else(|| clean_title(&name)),
             kind,
+            season_number: None,
+            episode_number: None,
             original_title: cached.and_then(|item| item.original_title.clone()),
             overview: cached.and_then(|item| item.overview.clone()),
             poster_path: cached
@@ -905,6 +932,11 @@ impl MediaSource for CloudSource {
     }
 
     fn image_source(&self, path: &str) -> Result<ImageSource> {
+        if path.starts_with("syncobj:") {
+            return self
+                .art_source(path.to_owned())
+                .ok_or_else(|| MediaError::Other("同步图片对象 ID 无效".into()));
+        }
         if let Some(rest) = path.strip_prefix("catalog-still/") {
             if let Ok(asset) = rest.parse::<i64>() {
                 if let Some(source) = self.catalog_still(asset) {
@@ -938,6 +970,7 @@ impl MediaSource for CloudSource {
                 url: file_url(&full),
                 headers: Vec::new(),
                 proxy: String::new(),
+                object_id: None,
             });
         }
         if !path.starts_with("http://") && !path.starts_with("https://") {
@@ -947,6 +980,7 @@ impl MediaSource for CloudSource {
             url: path.to_owned(),
             headers: Vec::new(),
             proxy: self.proxy.clone(),
+            object_id: None,
         })
     }
 }

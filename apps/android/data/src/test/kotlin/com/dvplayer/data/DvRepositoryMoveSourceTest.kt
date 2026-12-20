@@ -116,6 +116,24 @@ class DvRepositoryMoveSourceTest {
     }
 
     @Test
+    fun `reorderSources commits the whole drag preview order`() {
+        val repo = repoWith(source("s-1"), source("s-2"), source("s-3"))
+        val before = repo.configs
+        val storedBefore = storedJson()
+
+        repo.reorderSources(listOf("s-1", "ghost", "s-2"))
+        assertEquals(before, repo.configs)
+        assertEquals(storedBefore, storedJson())
+
+        repo.reorderSources(listOf("s-3", "s-1", "s-2"))
+        assertEquals(listOf("s-3", "s-1", "s-2"), repo.configs.map { it.id })
+        assertEquals(
+            listOf("s-3", "s-1", "s-2"),
+            SourceStore(context).load().map { it.id },
+        )
+    }
+
+    @Test
     fun `repository does not enforce groups`() {
         // emby 与 local 分属 UI 的两个拖动组（supportsLines 一真一假），
         // 拖动界面不会让这对换位；repository 层不检查，照样扁平重排。

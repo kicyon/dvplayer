@@ -119,6 +119,12 @@ fun TvDetailScreen(
     // 播放源：手机详情页「资源」分栏同一条 itemSources 链路；不挡首屏，
     // 空（单集 / 单季 / hub 未加载）就不渲染该行。
     var sources by remember(itemId) { mutableStateOf<List<ItemSource>>(emptyList()) }
+    var currentOnly by remember(itemId) { mutableStateOf(false) }
+    var pickedVersionId by remember(itemId) { mutableStateOf<String?>(null) }
+    var versionTick by remember(itemId) { mutableStateOf(0) }
+    var showVersionSheet by remember(itemId) { mutableStateOf(false) }
+    var showVersionPrefs by remember(itemId) { mutableStateOf(false) }
+    var playAfterVersionPick by remember(itemId) { mutableStateOf(false) }
     // 演职人员：源不支持时回空表，不渲染该行（同手机侧）。
     var people by remember(itemId) { mutableStateOf<List<Person>>(emptyList()) }
     // 演职人员作品弹层：选中的人 + 取回的作品；worksLoading 防重复进入。
@@ -144,6 +150,7 @@ fun TvDetailScreen(
     // 跨源搜索会跳过还没连上的源，取得太早会回空（hub 没建好）或部分
     // （缺源），一次取到就定格。先确保建连、等连接结果全部落定再取；
     // 仍空再退避重试两轮（瞬态失败）。等落定设超时兜底，不吊死在坏源上。
+    var connectionsReady by remember(itemId) { mutableStateOf(false) }
     LaunchedEffect(itemId) {
         if (!repo.ready && !repo.connecting) repo.connect()
         withTimeoutOrNull(10_000) {
@@ -151,14 +158,50 @@ fun TvDetailScreen(
                 !repo.connecting && repo.connections.keys.containsAll(repo.configs.map { it.id })
             }.filter { it }.first()
         }
-        var list = runCatching { repo.itemSources(itemId) }.getOrDefault(emptyList())
-        var retry = 0
-        while (list.isEmpty() && retry < 2) {
-            delay(500)
-            retry++
-            list = runCatching { repo.itemSources(itemId) }.getOrDefault(emptyList())
+        connectionsReady = true
+    }
+    val versionTargetId = detail?.playItemId ?: itemId
+    val versionScope = remember(
+        detail?.kind, detail?.tmdbId, detail?.imdbId, detail?.title, detail?.releaseDate,
+        detail?.seasonNumber, detail?.episodeNumber,
+    ) {
+        repo.versionPrefs.scope(
+            kind = detail?.kind,
+            tmdbId = detail?.tmdbId,
+            imdbId = detail?.imdbId,
+            title = detail?.title,
+            year = detail?.releaseDate?.take(4)?.toIntOrNull(),
+            season = detail?.seasonNumber,
+            episode = detail?.episodeNumber,
+        )
+    }
+    LaunchedEffect(versionTargetId, currentOnly, detail?.kind, detail?.tmdbId, versionTick, connectionsReady) {
+        if (!connectionsReady || versionTargetId.isBlank()) return@LaunchedEffect
+        val rows = runCatchingNoCancellation {
+            repo.detailVersions(versionTargetId, currentOnly)
+        }.getOrDefault(emptyList())
+        sources = if (rows.isNotEmpty()) {
+            rows
+        } else if (currentOnly) {
+            emptyList()
+        } else {
+            runCatching { repo.itemSources(itemId) }.getOrDefault(emptyList())
         }
-        sources = list
+        if (rows.isNotEmpty()) {
+            val picked = pickedVersionId?.let { id ->
+                rows.firstOrNull { it.itemId == id && it.available }
+            }
+            val pick = repo.versionPrefs.resolve(
+                rows = rows,
+                scope = versionScope,
+                currentItemId = versionTargetId,
+                resumeItemId = detail?.playItemId?.takeIf { it == versionTargetId },
+                explicitPick = picked,
+            )
+            pickedVersionId = pick.row
+                .takeIf { it.available && it.itemId != versionTargetId }
+                ?.itemId
+        }
     }
     // 演职人员跟详情走（详情 id 才是路由键），独立异步取。
     val detailId = detail?.id
@@ -169,8 +212,17 @@ fun TvDetailScreen(
             repo.people(detailId)
         }
     }
-    // 作品弹层开着时 BACK 先收弹层（逐层退出），关着时不拦截、走默认退出。
-    BackHandler(enabled = worksPerson != null) { worksPerson = null }
+    // 作品弹层 / 版本弹层开着时 BACK 先收弹层（逐层退出），关着时不拦截、走默认退出。
+    BackHandler(enabled = worksPerson != null || showVersionSheet || showVersionPrefs) {
+        when {
+            showVersionSheet -> {
+                showVersionSheet = false
+                playAfterVersionPick = false
+            }
+            showVersionPrefs -> showVersionPrefs = false
+            else -> worksPerson = null
+        }
+    }
 
     fun openPersonWorks(person: Person) {
         if (worksLoading) return
@@ -291,16 +343,71 @@ fun TvDetailScreen(
                                             }
                                     }
                                 },
-                                onPlay = onPlay,
+                                onPlay = { defaultId ->
+                                    val available = sources.filter { it.available }
+                                    if (available.isEmpty()) {
+                                        onPlay(defaultId)
+                                    } else {
+                                        val picked = pickedVersionId?.let { id ->
+                                            available.firstOrNull { it.itemId == id }
+                                        }
+                                        val pick = repo.versionPrefs.resolve(
+                                            rows = available,
+                                            scope = versionScope,
+                                            currentItemId = versionTargetId,
+                                            resumeItemId = defaultId.takeIf { it == versionTargetId },
+                                            explicitPick = picked,
+                                        )
+                                        if (pick.ask) {
+                                            playAfterVersionPick = true
+                                            showVersionSheet = true
+                                        } else {
+                                            onPlay(pick.row.itemId.ifBlank { defaultId })
+                                        }
+                                    }
+                                },
                             )
                         }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TvPill(
+                            text = if (currentOnly) "仅当前版本 · 开" else "仅当前版本",
+                            selected = currentOnly,
+                            onClick = {
+                                currentOnly = !currentOnly
+                                versionTick++
+                            },
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        TvPill(
+                            text = "版本列表",
+                            selected = false,
+                            onClick = {
+                                playAfterVersionPick = false
+                                showVersionSheet = true
+                            },
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        TvPill(
+                            text = "版本偏好",
+                            selected = false,
+                            onClick = { showVersionPrefs = true },
+                        )
                     }
                     if (sources.isNotEmpty()) {
                         Spacer(Modifier.height(16.dp))
                         TvSourceStrip(
                             sources = sources,
-                            currentItemId = itemId,
-                            onPlaySource = { onPlay(it.itemId) },
+                            currentItemId = versionTargetId,
+                            onPlaySource = { src ->
+                                if (src.available) {
+                                    pickedVersionId = src.itemId
+                                    repo.versionPrefs.remember(versionScope, src)
+                                    versionTick++
+                                    onPlay(src.itemId)
+                                }
+                            },
                         )
                     }
                     if (people.isNotEmpty()) {
@@ -310,6 +417,38 @@ fun TvDetailScreen(
                     Spacer(Modifier.height(16.dp))
                 }
             }
+        }
+        if (showVersionSheet) {
+            TvVersionSheet(
+                rows = sources,
+                currentItemId = versionTargetId,
+                currentOnly = currentOnly,
+                onToggleCurrentOnly = {
+                    currentOnly = !currentOnly
+                    versionTick++
+                },
+                onPick = { row ->
+                    pickedVersionId = row.itemId
+                    repo.versionPrefs.remember(versionScope, row)
+                    showVersionSheet = false
+                    versionTick++
+                    if (playAfterVersionPick) {
+                        playAfterVersionPick = false
+                        onPlay(row.itemId)
+                    }
+                },
+                onDismiss = {
+                    showVersionSheet = false
+                    playAfterVersionPick = false
+                },
+            )
+        }
+        if (showVersionPrefs) {
+            TvVersionPrefsDialog(
+                prefs = repo.versionPrefs,
+                sourceOptions = repo.configs.map { it.id to it.name },
+                onDismiss = { showVersionPrefs = false },
+            )
         }
         // 演职人员作品弹层：整屏覆盖，BACK 收（上面 BackHandler）。
         worksPerson?.let { person ->
@@ -559,13 +698,13 @@ private fun TvSourceStrip(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            val firstAvailable = sources.indexOfFirst { it.available }
             sources.forEachIndexed { index, src ->
                 TvSourceCard(
                     source = src,
                     current = src.itemId == currentItemId,
-                    // 推荐标同手机侧规则：列表首位且非当前（core 排序已把
-                    // 看过 / 高分辨率的排前，首位即最优选）。
-                    best = index == 0,
+                    // 推荐标同手机侧规则：列表首位可用且非当前（离线行不推荐）。
+                    best = index == firstAvailable && firstAvailable >= 0 && !src.itemId.equals(currentItemId),
                     onClick = { onPlaySource(src) },
                 )
             }
@@ -594,11 +733,17 @@ private fun TvSourceCard(
     val interactionSource = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(10.dp)
     val active = focused || current
+    val available = source.available
     Column(
         Modifier
             .tvFocusScale(focused)
             .onFocusChanged { focused = it.isFocused }
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = available,
+                onClick = onClick,
+            )
             .tvGlassOverImage(palette, shape, if (active) palette.glassPill else palette.glass)
             .tvFocusRing(focused, shape)
             // 定宽：行内两端摆放（名左 / 标右、分辨率左 / 进度右）要有确定
@@ -609,7 +754,7 @@ private fun TvSourceCard(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 source.sourceName,
-                color = if (active) palette.text else palette.subtle,
+                color = if (!available) palette.faint else if (active) palette.text else palette.subtle,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
@@ -632,6 +777,17 @@ private fun TvSourceCard(
                 )
             }
         }
+        val label = source.label?.takeIf { it.isNotBlank() }
+        if (label != null) {
+            Text(
+                label,
+                color = if (available) palette.subtle else palette.faint,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
         Row(
             Modifier.padding(top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -641,7 +797,7 @@ private fun TvSourceCard(
                 // 分辨率 chip：同手机 SourceCard 形态（小圆角 + 淡白底），靠左。
                 Text(
                     res,
-                    color = palette.subtle,
+                    color = if (available) palette.subtle else palette.faint,
                     fontSize = 11.sp,
                     maxLines = 1,
                     modifier = Modifier
@@ -652,9 +808,10 @@ private fun TvSourceCard(
             }
             Spacer(Modifier.weight(1f))
             Text(
-                sourceProgressLabel(source.progress),
+                if (!available) "离线 / 不可用" else sourceProgressLabel(source.progress),
                 color = palette.faint,
                 fontSize = 11.sp,
+                maxLines = 1,
             )
         }
     }

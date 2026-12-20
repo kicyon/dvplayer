@@ -607,13 +607,14 @@ private fun ChannelSlider(
 @Composable
 internal fun SettingsDiscoverPage(
     discover: DiscoverPrefs,
+    onLocalChange: () -> Unit,
     onBack: () -> Unit,
 ) {
     SettingsSubPage(title = "发现", onBack = onBack) {
         item {
             CardBox {
                 Column(Modifier.padding(CardContentPadding)) {
-                    DiscoverSettingsCard(discover)
+                    DiscoverSettingsCard(discover, onLocalChange)
                 }
             }
         }
@@ -629,6 +630,7 @@ internal fun SettingsSyncPage(
     playback: PlaybackPrefs,
     subtitleStyle: SubtitleStylePrefs,
     danmaku: DanmakuPrefs,
+    discover: DiscoverPrefs,
     onBack: () -> Unit,
 ) {
     SettingsSubPage(title = "同步", onBack = onBack) {
@@ -639,6 +641,7 @@ internal fun SettingsSyncPage(
                 playback = playback,
                 subtitleStyle = subtitleStyle,
                 danmaku = danmaku,
+                discover = discover,
             )
         }
     }

@@ -1199,7 +1199,9 @@ public sealed record ImageSourceDto(
     string Url,
     List<HttpHeaderDto> Headers,
     /// <summary>服务器设的 HTTP 代理；空 = 直连。</summary>
-    string? Proxy = null);
+    string? Proxy = null,
+    /// <summary>P3 同步图片对象 ID；本机未缓存时需要先按需拉取。</summary>
+    string? ObjectId = null);
 
 public sealed record AudioTrackDto(
     string Guid,
