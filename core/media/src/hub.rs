@@ -1004,6 +1004,15 @@ impl MediaHub {
         self.entries.iter().find(|entry| entry.id == source_id).map(|entry| entry.source.kind())
     }
 
+    /// 已连接源的实例（已登录的适配器）。给统计刷新复用：另起实例重新登录
+    /// 会把同 DeviceId 下正在浏览的 token 顶掉（见 [`crate::stats::refresh_with`]）。
+    pub fn source_instance(&self, source_id: &str) -> Option<&dyn MediaSource> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == source_id)
+            .map(|entry| entry.source.as_ref())
+    }
+
     /// 内容身份：优先被详情缓存过的 TMDB/季集；本地/STRM/网盘可即时取一次详情。
     /// 服务端源不在进度上报热路径上联网，拿不到详情时退回来源条目身份。
     pub fn content_identity(&self, item_id: &str) -> ContentIdentity {

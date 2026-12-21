@@ -256,6 +256,21 @@ class MediaHub private constructor(private var handle: Long) : Closeable {
     /** 已连接的源，用于设置页显示状态。 */
     fun sources(): List<SourceInfo> = decodeEnvelope(Native.hubSources(raw()))
 
+    /**
+     * 刷新库统计并写缓存，优先复用 hub 里该源已登录的实例：部分服务端对同
+     * DeviceId 重新登录会轮换 token 并立即作废旧 token，另起实例刷新统计会把
+     * 浏览在用的 token 顶掉。hub 里没有这个源时核心退回新建登录。
+     * `maxAgeMs > 0` 且缓存新鲜时直接回缓存。阻塞调用，放 IO 线程。
+     */
+    fun sourceCounts(
+        config: SourceConfig,
+        cacheDir: String,
+        maxAgeMs: Long = 600_000,
+    ): SourceCounts {
+        val json = CoreJson.format.encodeToString(SourceConfig.serializer(), config)
+        return decodeEnvelope(Native.hubSourceCounts(raw(), json, cacheDir, maxAgeMs))
+    }
+
     // —— 浏览 ——
 
     fun libraries(): List<MediaLibrary> = decodeEnvelope(Native.hubLibraries(raw()))

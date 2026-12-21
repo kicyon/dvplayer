@@ -105,6 +105,12 @@ char *dv_lines_probe(const char *config, int32_t timeout_ms);
 char *dv_source_counts_cached(const char *config, const char *cache_dir);
 char *dv_source_counts(const char *config, const char *cache_dir, int64_t max_age_ms);
 
+/* 同上，但优先复用 hub 里该源已登录的实例：部分服务端对同 DeviceId 重新
+   登录会轮换 token 并立即作废旧 token，另起实例刷新统计会把浏览在用的
+   token 顶掉。hub 里没有这个源时退回新建登录。阻塞调用。 */
+char *dv_hub_source_counts(const DVHub handle, const char *config,
+                           const char *cache_dir, int64_t max_age_ms);
+
 /// 注入客户端标识（设备名 / 应用版本），各端启动时调一次；空串用编译期兜底。
 void dv_set_client_info(const char *device, const char *version);
 

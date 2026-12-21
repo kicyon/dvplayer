@@ -9,6 +9,8 @@ pub mod fnos;
 pub mod jellyfin;
 pub mod local;
 pub mod plex;
+/// 凭据自愈：鉴权类 401 后重登一次并重试（单飞收敛，见模块文档）。
+pub(crate) mod auth;
 /// 版本 / 分段路由：条目 id 后追加不透明选择器（见模块文档）。
 pub(crate) mod routing;
 

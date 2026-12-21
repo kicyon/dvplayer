@@ -1234,9 +1234,13 @@ public partial class SourcesPage : Page
             return;
         }
 
+        // 统计刷新优先走 hub 已登录实例：另起实例重登顶掉浏览在用的 token。
+        var core = AppServices.Instance.Core;
         var tasks = targets
             .Select(source => Task.Run(() =>
-                (source.Id, Result: MediaCore.SourceCounts(source, cacheDir))))
+                (source.Id, Result: core is { IsValid: true }
+                    ? core.HubSourceCounts(source, cacheDir)
+                    : MediaCore.SourceCounts(source, cacheDir))))
             .ToArray();
         var results = await Task.WhenAll(tasks);
         if (generation != _cardDataGeneration)

@@ -240,6 +240,31 @@ public sealed partial class MediaCore : IDisposable
     }
 
     /// <summary>
+    /// 刷新库统计，优先复用 hub 里该源已登录的实例：部分服务端对同 DeviceId
+    /// 重新登录会轮换 token 并立即作废旧 token，另起实例刷新统计会把浏览在用
+    /// 的 token 顶掉（见 Rust <c>dv_hub_source_counts</c>）。hub 不可用时退回
+    /// <see cref="SourceCounts"/> 的新建登录路径。阻塞调用，调用方放后台线程。
+    /// </summary>
+    public ApiResult<SourceCountsDto> HubSourceCounts(
+        SourceConfig source, string cacheDir, long maxAgeMs = 600_000)
+    {
+        if (!IsValid)
+        {
+            return SourceCounts(source, cacheDir, maxAgeMs);
+        }
+
+        try
+        {
+            var json = JsonSerializer.Serialize(source, Json);
+            return ReadPlex<SourceCountsDto>(dv_hub_source_counts(_handle, json, cacheDir, maxAgeMs));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException or ObjectDisposedException)
+        {
+            return ApiResult<SourceCountsDto>.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>
     /// 读 Plex 登录返回的 JSON 外壳。这三条接口的错误里带机器可读的 code，
     /// 界面要按 code 区分「等授权」和「失败」，所以不走忽略错误的 ReadEnvelope。
     /// </summary>
@@ -800,6 +825,13 @@ public sealed partial class MediaCore : IDisposable
 
     [DllImport(Lib, EntryPoint = "dv_source_counts", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_source_counts(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? cacheDir,
+        long maxAgeMs);
+
+    [DllImport(Lib, EntryPoint = "dv_hub_source_counts", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_hub_source_counts(
+        HubHandle handle,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? config,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? cacheDir,
         long maxAgeMs);
