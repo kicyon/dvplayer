@@ -146,7 +146,7 @@ for abi in $ABIS; do
     (
         cd "$BUILD"
         "$SRC/configure" \
-            --prefix="$BUILD/prefix" \
+            --prefix="$WORK/prefix" \
             --target-os=android \
             --arch="$ARCH" \
             --cpu="$CPU" \
@@ -177,7 +177,7 @@ for abi in $ABIS; do
             "${decoder_flags[@]}" >/dev/null
         echo "==> 编译 FFmpeg（$abi）"
         make -j"$JOBS" >/dev/null
-        make install-libs >/dev/null
+        make install-libs install-headers >/dev/null
     )
 
     # 统一产物到 build/android-ffmpeg/out/<abi>/（缓存命中时直接从这里拷走，
@@ -190,11 +190,16 @@ for abi in $ABIS; do
     echo "==> $abi 静态库就绪：$out"
 done
 
-# 头文件只跟 ABI 无关，直接从源码树拷一份到 out/include。
+# 头文件与 ABI 无关。优先用 install-headers 产物——configure 会生成 avconfig.h 等头，
+# 只从源码树拷会缺生成头、致 JNI 链接找不到 avconfig.h；prefix/include 缺失时退回源码树拷贝兜底。
 mkdir -p "$WORK/out/include"
-for d in libavcodec libavutil libswresample; do
-    cp -R "$SRC/$d" "$WORK/out/include/" 2>/dev/null || true
-done
+if [ -d "$WORK/prefix/include" ]; then
+    cp -R "$WORK/prefix/include/." "$WORK/out/include/" 2>/dev/null || true
+else
+    for d in libavcodec libavutil libswresample; do
+        cp -R "$SRC/$d" "$WORK/out/include/" 2>/dev/null || true
+    done
+fi
 # FFmpeg 头文件里引用同级的 libavutil/… 与 libavcodec/…，拷整个目录即可。
 
 if [ "$stage" -eq 1 ]; then
