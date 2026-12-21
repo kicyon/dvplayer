@@ -7,8 +7,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * TV 端解码器路由：自动（按设备能力：MKV → mpv 硬解 embed → Media3 硬解 → mpv 软解）、
- * DV 规则（真 DV 设备 P5/P8 直出、P5 降级、P7/P8 留 mpv）、原盘/代理留 mpv、手动解码方式。
+ * TV 端解码器路由：自动（按设备能力：MKV → mpv 硬解 → Media3 硬解 → mpv 软解；
+ * GL3 设备 embed 闸门关掉走 GL）、DV 规则（真 DV 设备 P5/P8 直出、无 DV 能力
+ * 回落 mpv：P5 软解 / P7 P8 硬解）、原盘/代理留 mpv、手动解码方式。
  */
 class TvRoutePolicyTest {
 
@@ -88,11 +89,64 @@ class TvRoutePolicyTest {
     }
 
     @Test
-    fun `无 DV 能力时 P5 仍降级 Media3 只播 BL`() {
+    fun `无 DV 能力时 P5 回落 mpv 软解 不交 Media3`() {
+        // 平台 MediaCodec 丢 DV 元数据，P5（IPTPQc2）直出发绿紫：无 DV 能力的
+        // 设备一律留 mpv 整形，P5 走软解。
         val d = decide(dvProfile = 5, videoCodec = "HEVC")
-        assertEquals(EngineId.MEDIA3, d.engine)
-        // 降级文案由 Media3.outputInfo 回报，路由不再重复写 note。
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.forceSoftDecode)
+        assertFalse(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_SOFT, d.mode)
         assertNull(d.note)
+    }
+
+    @Test
+    fun `无 DV 能力时 P7 P8 回落 mpv 硬解 按 GL3 能力选 embed 或 GL`() {
+        // 不支持 GL3（老盒子）：embed 直出口径不变。
+        val old = decide(dvProfile = 7, device = hevcDevice, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, old.engine)
+        assertTrue(old.mpvEmbed)
+        assertEquals(DecodeMode.MPV_EMBED, old.mode)
+
+        // 支持 GL3：走 GL 渲染（libplacebo 色彩管理），不 embed。
+        val gl3 = decide(
+            dvProfile = 7,
+            device = hevcDevice.copy(glEs3 = true),
+            videoCodec = "HEVC",
+        )
+        assertEquals(EngineId.MPV, gl3.engine)
+        assertFalse(gl3.mpvEmbed)
+        assertFalse(gl3.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_HW, gl3.mode)
+    }
+
+    @Test
+    fun `GL3 设备上 MKV 硬解走 GL 不 embed`() {
+        val d = decide(
+            device = TvRoutePolicy.Device(
+                hardwareDecoders = setOf("HEVC"),
+                mpvEmbed = true,
+                glEs3 = true,
+                matroska = true,
+                media3Seekable = true,
+            ),
+            videoCodec = "HEVC",
+        )
+        assertEquals(EngineId.MPV, d.engine)
+        assertFalse(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_HW, d.mode)
+    }
+
+    @Test
+    fun `手动 embed 档不受 GL3 闸门限制`() {
+        val d = decide(
+            device = hevcDevice.copy(glEs3 = true),
+            videoCodec = "HEVC",
+            preference = DecodePreference.MPV_EMBED,
+        )
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_EMBED, d.mode)
     }
 
     @Test

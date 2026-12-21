@@ -1038,7 +1038,10 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
         val matroska = probe?.isMatroska // 非 MKV 为 false，探测失败为 null
         val media3Seekable = probe?.takeIf { it.isMatroska == true }?.hasCues
         // 设备能力：平台视频硬解集合 + mpv embed 直出（Android 上都按能装出
-        // libmpv embed VO 判断；真机 RK3528 上已验证 embed 链路可用）。
+        // libmpv embed VO 判断；真机 RK3528 上已验证 embed 链路可用）+ GL ES 3.0
+        // （[GlesProbe]）：GL3 设备自动路由走 GL 渲染（libplacebo 色彩管理），
+        // embed 直出只留给不支持 GL3 的老盒子。
+        val gles3 = com.dvplayer.player.GlesProbe.supportsGlEs3(context)
         val deviceCap = TvRoutePolicy.Device(
             dvDisplay = com.dvplayer.player.HdrType.DOLBY_VISION in hdr.types,
             dvDecoder = hdr.hasDolbyVisionDecoder,
@@ -1047,6 +1050,7 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             matroska = matroska,
             media3Seekable = media3Seekable,
             mpvEmbed = true,
+            glEs3 = gles3,
         )
         val preference = com.dvplayer.player.DecodePreference.fromName(prefs.decodePreference)
         val routeDecision = TvRoutePolicy.decide(
@@ -1064,7 +1068,7 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             TAG,
             "TV 路由：pref=$preference engine=$engineId（dvProfile=$dvForRoute，" +
                 "codec=${info?.video?.codec}，matroska=$matroska，cues=${media3Seekable}，" +
-                "hw=${deviceCap.hardwareDecoders}，embed=${routeDecision.mpvEmbed}，" +
+                "hw=${deviceCap.hardwareDecoders}，gles3=$gles3，embed=${routeDecision.mpvEmbed}，" +
                 "soft=${routeDecision.forceSoftDecode}）mode=${routeDecision.mode}：${routeDecision.note}",
         )
         // 降级 / 实际输出说明：路由改了或 DV 走兼容层时写清，别让用户猜。

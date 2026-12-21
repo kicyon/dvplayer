@@ -15,17 +15,22 @@ package com.dvplayer.player
  *
  * 优先级（[DecodePreference.AUTO] 自动）：
  * 1. **mpv 硬解**（[DecodeMode.MPV_HW]）：非 DV、非原盘、片源编码有平台硬解、
- *    片源是「Media3 不可靠 seek」的容器（MKV）、且设备支持 embed VO
- *    （[Device.mpvEmbed]）→ mpv 走 `vo=mediacodec_embed` + `hwdec=mediacodec`。
- *    MKV 即使有索引也优先 mpv（Media3 的 MKV seek 在 RK 上不可靠）；
- *    没 embed 能力时 MKV 走 **mpv GL 硬解**（`vo=libmpv` + `mediacodec,auto-safe`）。
- *    DV P7 / P8 也留 mpv 硬解（BL 当 HDR10 兼容层）。原盘、带代理的源留 mpv 硬解
- *    （Media3 不认识盘结构 / 不走代理）。
- * 2. **Media3**（[DecodeMode.MEDIA3]）：其余有平台硬解的片源（MP4 / TS / 其他容器
- *    且非 MKV / 非原盘 / 无代理），以及设备真能输出 DV 的 P5 / P8；无 DV 能力时
- *    P5 交 Media3 只播 BL。
- * 3. **mpv 软解**（[DecodeMode.MPV_SOFT]）：没平台硬解，或片源没有硬解能力
- *    （或关闭 HDR 直出时的 HDR10+ SDR 需求）。软解是兜底，不参与 embed。
+ *    片源是「Media3 不可靠 seek」的容器（MKV）、且设备不支持 GL ES 3.0 但支持
+ *    embed VO（[Device.mpvEmbed]）→ mpv 走 `vo=mediacodec_embed` + `hwdec=mediacodec`。
+ *    支持 GL ES 3.0 的设备（[Device.glEs3]）走 **GL 硬解**（`vo=libmpv` +
+ *    `mediacodec,auto-safe`）：embed 直出没有色彩管理，DV / HDR 片源偏色；GL3
+ *    设备的 GL 链路由 libplacebo 做色彩管理。MKV 即使有索引也优先 mpv（Media3
+ *    的 MKV seek 在 RK 上不可靠）。
+ * 2. **Media3**（[DecodeMode.MEDIA3]）：其余有平台硬解的非 DV 片源（MP4 / TS /
+ *    其他容器且非 MKV / 非原盘 / 无代理），以及设备真能输出 DV 的 P5 / P8。
+ *    无 DV 能力的设备不交 Media3：平台解码器丢 DV 元数据，直出正是紫图来源。
+ * 3. **mpv 软解**（[DecodeMode.MPV_SOFT]）：DV P5（IPTPQc2 少了 RPU 硬解发绿紫，
+ *    平台解码同样不行）、没平台硬解，或片源没有硬解能力（或关闭 HDR 直出时的
+ *    HDR10+ SDR 需求）。软解是兜底，不参与 embed。
+ *
+ * DV 回落：设备无 DV 能力（或关闭 HDR 直出）时 DV 一律留 mpv 整形——P5 软解、
+ * P7 / P8 硬解（BL 当 HDR10 兼容层）。原盘、带代理的源也留 mpv（Media3 不认识
+ * 盘结构 / 不走代理）。
  *
  * 手动选择（设置页「解码方式」）：
  * - [DecodePreference.AUTO]：按上面规则自动。
@@ -65,6 +70,12 @@ object TvRoutePolicy {
         val media3Seekable: Boolean? = null,
         /** mpv 是否支持 `vo=mediacodec_embed` 硬解直出（设备能力探测）。 */
         val mpvEmbed: Boolean = false,
+        /**
+         * 设备是否支持 OpenGL ES 3.0（[GlesProbe]）。自动路由里 embed 直出只在
+         * 不支持 GL3 的设备上用；GL3 设备走 GL 渲染（libplacebo 色彩管理），
+         * 否则 DV / HDR 直出偏色。默认 false = 老设备口径（embed 可用）。
+         */
+        val glEs3: Boolean = false,
     )
 
     data class Decision(
@@ -108,6 +119,11 @@ object TvRoutePolicy {
         // 「未知」：不武断软解，按硬解起播；软解只在明确探测到没有该编码硬解时兜底。
         val hwKnown = device.hardwareDecoders.isNotEmpty() && codec != null
         val hasHw = hwKnown && codec!!.name in device.hardwareDecoders
+        // 自动路由的 embed 闸门：设备支持 GL ES 3.0 时走 GL 渲染（libplacebo 色彩
+        // 管理 / tone mapping），embed 直出没有色彩管理、DV / HDR 偏色，只在
+        // 不支持 GL3 的设备（老盒子 GL 链路会崩）上才用。手动档不受此闸门限制
+        // （用户显式选 embed 由用户承担）。
+        val autoAllowEmbed = hdrEnabled && !device.glEs3
         // ---- 手动解码方式优先（用户显式选择） ----
         when (preference) {
             DecodePreference.MPV_SOFT -> return Decision(
@@ -181,13 +197,15 @@ object TvRoutePolicy {
                 device, dvProfile, videoCodec = videoCodec,
                 note = if (disc && dvProfile != null) "DV 原盘 → mpv 整形" else null,
                 degradation = if (dvProfile == 5 && hasProxy) "DV P5 → SDR（需代理）" else null,
-                allowEmbed = hdrEnabled,
+                allowEmbed = autoAllowEmbed,
             )
         }
 
-        // 2. DV：设备真能输出 DV 且 HDR 直出开启 → P5 / P8 交 Media3 直出；
-        //    无 DV 能力时 P5 交 Media3 只播 BL（关闭 HDR 直出时都不交 Media3：
-        //    Media3 没有强制 SDR 手段）；P7 / P8 留 mpv（BL 当 HDR10）。
+        // 2. DV：设备真能输出 DV 且 HDR 直出开启 → P5 / P8 交 Media3 直出。
+        //    其余（无 DV 能力、或关闭 HDR 直出）一律回落 mpv 整形：P5 软解
+        //    （IPTPQc2 少了 RPU 硬解 / 平台解码都发绿紫），P7 / P8 硬解（BL 当
+        //    HDR10 兼容层）。平台 MediaCodec 丢 DV 元数据直出正是紫图来源，
+        //    无 DV 能力的设备不交给它。
         if (dvProfile != null) {
             val dvCapable = device.dvDisplay && device.dvDecoder
             val dvProfileCovered = device.dvProfiles.isEmpty() || dvProfile in device.dvProfiles
@@ -195,12 +213,9 @@ object TvRoutePolicy {
             if (hdrEnabled && dvDirect && (dvProfile == 5 || dvProfile == 8)) {
                 return Decision(EngineId.MEDIA3, mode = DecodeMode.MEDIA3, note = null)
             }
-            if (hdrEnabled && !dvCapable && dvProfile == 5) {
-                return Decision(EngineId.MEDIA3, mode = DecodeMode.MEDIA3, note = null)
-            }
             return mpvDecision(
                 device, dvProfile, videoCodec = videoCodec, note = null,
-                allowEmbed = hdrEnabled,
+                allowEmbed = autoAllowEmbed,
             )
         }
 
@@ -213,7 +228,7 @@ object TvRoutePolicy {
         if (isMpvPreferred(device) || !hdrEnabled || !hdr10PlusToMedia3) {
             val d = mpvDecision(
                 device, null, videoCodec = videoCodec, note = null,
-                allowEmbed = hdrEnabled,
+                allowEmbed = autoAllowEmbed,
             )
             val containerNote = when {
                 device.media3Seekable == false -> if (d.mode == DecodeMode.MPV_SOFT) {
@@ -248,7 +263,7 @@ object TvRoutePolicy {
             // 编码未知 / 硬解探测失败：不武断软解，交 mpv 硬解起播（有 embed 用 embed）。
             return mpvDecision(
                 device, null, videoCodec = videoCodec, note = null,
-                allowEmbed = hdrEnabled,
+                allowEmbed = autoAllowEmbed,
             )
         }
         // 平台明确没有该编码硬解：mpv 软解兜底并写清降级原因。

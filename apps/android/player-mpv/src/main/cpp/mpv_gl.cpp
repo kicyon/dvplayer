@@ -776,11 +776,14 @@ void render_loop(Player *p) {
         p->redraw.store(false, std::memory_order_release);
         lock.unlock();
 
-        // embed 模式下不走 EGL：pending_window 只可能是旧队列里残留的，直接放掉。
-        if (win) {
-            ANativeWindow_release(win);
-        }
         if (p->embed.load(std::memory_order_acquire)) {
+            // embed 模式下不走 EGL：pending_window 只可能是旧队列里残留的，直接放掉。
+            // 注意只能在这一支释放：非 embed 的 detach / install_window 分支还要用 win，
+            // 提前释放会双重 ANativeWindow_release（会话重建时 attach+detach 同帧入队
+            // 就踩中，refcount 归零后 decStrong 空指针崩溃）。
+            if (win) {
+                ANativeWindow_release(win);
+            }
             const bool was_detach = detach_surf || detach;
             if (was_detach) {
                 disable_embed_vo(p);
