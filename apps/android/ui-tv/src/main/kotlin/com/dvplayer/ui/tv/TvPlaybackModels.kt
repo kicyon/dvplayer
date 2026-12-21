@@ -229,20 +229,47 @@ enum class TvTrackPanelKind { AUDIO, SUBTITLE }
 
 /** 播放页实际输出规格：底部 chips 和信息层同源。 */
 data class TvSpec(
-    /** 当前内核（mpv / Media3）。 */
+    /** 当前内核（MPV / Media3）。 */
     val kernel: String,
-    /** 分辨率 · 帧率，如 3840×2160 · 23.976fps；拿不到为 null。 */
+    /** 实际生效的解码方式：`硬解` / `软解`；拿不到为 null。 */
+    val decode: String? = null,
+    /** 容器格式（按片源探测，如 MKV）；未知 / 非 MKV 为 null。 */
+    val container: String? = null,
+    /** 分辨率，如 3840×2160（与帧率分开展示）；拿不到为 null。 */
     val resolution: String?,
+    /** 帧率，如 23.976fps；拿不到为 null。 */
+    val frameRate: String? = null,
     /** 动态范围：优先显示内核回报的实际输出（[TvPlaybackState.outputVideo]，如
      * `DV P5 → SDR` / `HDR10` / `HDR10 → SDR`）；还没拿到时退回片源声称格式。 */
     val dynamicRange: String?,
     /** 降级原因（如 `DV P5 → SDR（需代理）`、`Media3 失败 → 回退 mpv`）；没降级为 null。 */
     val degradation: String? = null,
-    /** 非降级说明（如 `DV 原盘 → mpv 整形`、`正在以软件解码重试…`）；无说明为 null。 */
-    val note: String?,
+    /** 路由说明（如 `MKV → mpv 硬解（seek 可靠）`、`正在以软件解码重试…`）；
+     * 只在信息层 / 设置面板展示，不进底部 chips；无说明为 null。 */
+    val note: String? = null,
     /** 实际音频输出（如 `EAC3 直通` / `EAC3 解码 · 5.1`）；拿不到为 null。 */
     val audioOutput: String? = null,
-)
+) {
+    /** 内核是否 mpv：解码方式热切仅 mpv 支持（见 [TvPlaybackSettings.decodeSwitchable]）。 */
+    val isMpv: Boolean get() = kernel.equals("MPV", ignoreCase = true)
+}
+
+/**
+ * 底部规格 chips 的内容：内核 / 解码方式 / 容器 / 视频编码 / 分辨率 / 帧率 /
+ * 动态范围 / 降级原因，一项一签；拿不到的不占位。路由长文案（[TvSpec.note]）
+ * 不进 chips（只在信息层展示），内核只出现一次。
+ */
+internal fun specPillTexts(spec: TvSpec?, videoCodec: String?): List<String> =
+    listOfNotNull(
+        spec?.kernel,
+        spec?.decode,
+        spec?.container,
+        videoCodec,
+        spec?.resolution,
+        spec?.frameRate,
+        spec?.dynamicRange,
+        spec?.degradation,
+    ).map(String::trim).filter(String::isNotEmpty)
 
 /** 设置面板的开关键当前值（由 app-tv 从 PlaybackPrefs 递过来）。 */
 data class TvPlaybackSettings(
