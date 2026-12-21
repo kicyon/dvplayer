@@ -13,10 +13,13 @@ import androidx.compose.ui.test.performSemanticsAction
 import com.dvplayer.core.ItemSource
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaItem
+import com.dvplayer.core.Page
 import com.dvplayer.core.Person
+import com.dvplayer.core.PlayRecord
 import com.dvplayer.design.DvTheme
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,7 +31,8 @@ import org.robolectric.annotation.GraphicsMode
  * 详情页的交互覆盖：收藏 / 标记已看两态切换（乐观更新 + 失败回滚 + 仓库
  * 调用契约）、播放按钮的 playItemId 路由、播放源行渲染与起播、演职人员行
  * 开作品浮层（取作品 / 空提示不进页 / 点作品跳详情 / BACK 先收浮层）、
- * 信息区缺省位与 genre 行、加载 / 失败态。
+ * 信息区缺省位与 genre 行、加载 / 失败态、剧集列表（季胶囊与选集行渲染、
+ * 换季重取、点集起播、播放按钮跟续播集、电影 / 单季不渲染季行）。
  *
  * 取数全部走 [FakeDvRepo]（detail / itemSources / people / personWorks /
  * setFavorite / setWatched 都是替身），不碰核心 JNI、不出网络。
@@ -413,5 +417,148 @@ class TvDetailScreenUiTest : TvScreenTestBase() {
         renderDetail(repo)
         awaitText("详情加载失败")
         compose.onNodeWithText("按 BACK 返回").assertExists()
+    }
+
+    // ------------------------------------------------------------ 剧集列表
+
+    private fun episode(
+        id: String,
+        number: Int,
+        title: String = "集$id",
+        progress: Double = 0.0,
+    ) = MediaItem(
+        id = id,
+        title = title,
+        kind = "episode",
+        sourceId = "s1",
+        episodeNumber = number,
+        progress = progress,
+    )
+
+    private fun season(id: String, number: Int) = MediaItem(
+        id = id,
+        title = "S$number",
+        kind = "season",
+        sourceId = "s1",
+        seasonNumber = number,
+    )
+
+    /** 两季剧种子：剧 → 季列表，每季各自的集。 */
+    private fun twoSeasonRepo() = repoWithDetail(
+        detail(id = "s-1", title = "泪雨王国", kind = "series"),
+    ).apply {
+        childrenByParent = mapOf(
+            "s-1" to Page(items = listOf(season("sea-1", 1), season("sea-2", 2))),
+            "sea-1" to Page(items = listOf(episode("e1", 1, "雨滴"), episode("e2", 2, "誓言"))),
+            "sea-2" to Page(items = listOf(episode("e3", 1, "重逢"))),
+        )
+    }
+
+    @Test
+    fun `multi-season series renders season strip and episode strip`() {
+        val repo = twoSeasonRepo()
+        renderDetail(repo)
+        awaitText("选集")
+        // 尾标带季数与集数；季胶囊按季号补零。
+        compose.onNodeWithText("2 季 · 2 集").assertExists()
+        compose.onNodeWithText("S01").assertExists()
+        compose.onNodeWithText("S02").assertExists()
+        // 默认停在第 1 季：本季集摆出来，别季的集不混进来。
+        compose.onNodeWithText("雨滴").assertExists()
+        compose.onNodeWithText("誓言").assertExists()
+        compose.onNodeWithText("重逢").assertDoesNotExist()
+        assertTrue(repo.childrenCalls.contains("s-1"))
+        assertTrue(repo.childrenCalls.contains("sea-1"))
+    }
+
+    @Test
+    fun `switching season reloads that season's episodes`() {
+        val repo = twoSeasonRepo()
+        renderDetail(repo)
+        awaitText("雨滴")
+        clickBelowTheFold("S02")
+        awaitText("重逢")
+        compose.onNodeWithText("雨滴").assertDoesNotExist()
+        assertTrue(repo.childrenCalls.contains("sea-2"))
+    }
+
+    @Test
+    fun `single-season series shows no season strip`() {
+        val repo = repoWithDetail(
+            detail(id = "s-1", title = "泪雨王国", kind = "series"),
+        ).apply {
+            childrenByParent = mapOf(
+                "s-1" to Page(
+                    items = listOf(episode("e1", 1), episode("e2", 2), episode("e3", 3)),
+                ),
+            )
+        }
+        renderDetail(repo)
+        awaitText("选集")
+        compose.onNodeWithText("3 集").assertExists()
+        // 单季没有可切的季：季行整行不渲染。
+        compose.onNodeWithText("季").assertDoesNotExist()
+    }
+
+    @Test
+    fun `episode card click plays that episode`() {
+        var played: String? = null
+        val repo = repoWithDetail(
+            detail(id = "s-1", title = "泪雨王国", kind = "series"),
+        ).apply {
+            childrenByParent = mapOf(
+                "s-1" to Page(
+                    items = listOf(episode("e1", 1), episode("e2", 2), episode("e3", 3)),
+                ),
+            )
+        }
+        renderDetail(repo, onPlay = { played = it })
+        awaitText("选集")
+        compose.onNodeWithText("3 集").assertExists()
+        clickBelowTheFold("第 2 集")
+        // 起播走协程（版本解析现取一轮），等回调落定再断言。
+        awaitUi { played != null }
+        assertEquals("e2", played)
+    }
+
+    @Test
+    fun `play button follows the resume episode`() {
+        var played: String? = null
+        val repo = repoWithDetail(
+            detail(id = "s-1", title = "泪雨王国", kind = "series"),
+        ).apply {
+            childrenByParent = mapOf(
+                "s-1" to Page(
+                    items = listOf(
+                        episode("e1", 1),
+                        episode("e2", 2),
+                        episode("e3", 3, progress = 0.4),
+                    ),
+                ),
+            )
+            recordsResult = listOf(
+                PlayRecord(
+                    itemId = "e2",
+                    title = "",
+                    sourceId = "s1",
+                    positionSeconds = 30,
+                    durationSeconds = 100,
+                ),
+            )
+        }
+        renderDetail(repo, onPlay = { played = it })
+        awaitText("选集")
+        // 播放按钮跟选中集走：续播的是第 2 集就播第 2 集。
+        compose.onNodeWithText("播放").performClick()
+        assertEquals("e2", played)
+    }
+
+    @Test
+    fun `movie renders no episode strip`() {
+        val repo = repoWithDetail()
+        renderDetail(repo)
+        awaitText("某片")
+        compose.onNodeWithText("选集").assertDoesNotExist()
+        compose.onNodeWithText("季").assertDoesNotExist()
     }
 }

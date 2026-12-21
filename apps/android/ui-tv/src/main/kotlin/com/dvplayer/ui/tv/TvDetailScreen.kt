@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -138,20 +139,75 @@ fun TvDetailScreen(
     var worksPerson by remember { mutableStateOf<Person?>(null) }
     var works by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var worksLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(itemId) {
+    // 剧集列表（选集 / 季切换），口径同手机详情页：季 / 单集入口先上溯到
+    // 整部剧，再列季、拿选中那一季的集；空（电影 / 单集 / 源不支持）不渲染。
+    var episodes by remember(itemId) { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var seasons by remember(itemId) { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var selectedSeasonId by remember(itemId) { mutableStateOf<String?>(null) }
+    // 上溯时记下入口那一季，整部剧加载出来后默认选中它。
+    var pendingSeasonId by remember(itemId) { mutableStateOf<String?>(null) }
+    // 上溯后的 id：从季 / 单集进来时收藏、播放、资源都按整部剧走。
+    var resolvedId by remember(itemId) { mutableStateOf<String?>(null) }
+    // 用户点季切换时 +1：取数 effect 重跑，集按当前季重取。
+    var seasonTick by remember(itemId) { mutableStateOf(0) }
+    // 续播集的 id：首屏选集行自动定位到看到一半的那一集用。
+    var resumeEpisodeId by remember(itemId) { mutableStateOf<String?>(null) }
+    // 选中集：高亮 / 播放按钮 / 播放源 / 版本解析都跟它走；初始 = 续播集。
+    var selectedEpisodeId by remember(itemId) { mutableStateOf<String?>(null) }
+    var didAutoJumpEpisode by remember(itemId) { mutableStateOf(false) }
+    // 选集行滚动状态：进页定位到续播集、换季回零用（同手机侧）。
+    val episodeListState = rememberLazyListState()
+    LaunchedEffect(itemId, seasonTick) {
         loading = true
         failed = false
-        runCatchingNoCancellation { repo.detail(itemId) }
-            .onSuccess {
-                detail = it
-                favorite = it.isFavorite == true
-                watched = it.isWatched == true
-                loading = false
+        runCatchingNoCancellation {
+            // 要按上溯后的剧 id 重取：换季时不能退回入口那一季的单季详情。
+            var d = repo.detail(resolvedId ?: itemId)
+            // 季 / 单集上溯到整部剧：继续观看的记录只带季 id，不上溯就只有一季。
+            if (resolvedId == null) {
+                resolveSeries(repo, d, itemId)?.let { (seriesId, seasonId) ->
+                    resolvedId = seriesId
+                    if (pendingSeasonId == null) pendingSeasonId = seasonId
+                    d = repo.detail(seriesId)
+                }
             }
-            .onFailure {
-                failed = true
-                loading = false
-            }
+            d
+        }.onSuccess { d ->
+            detail = d
+            favorite = d.isFavorite == true
+            watched = d.isWatched == true
+            loading = false
+            val lists = loadDetailEpisodes(
+                repo = repo,
+                detail = d,
+                entryId = itemId,
+                seasons = seasons,
+                selectedSeasonId = selectedSeasonId,
+                pendingSeasonId = pendingSeasonId,
+                keptSelectionId = selectedEpisodeId,
+            )
+            seasons = lists.seasons
+            selectedSeasonId = lists.selectedSeasonId
+            pendingSeasonId = null
+            // 多季重取（换季）后选集行重新允许自动定位到续播集。
+            if (lists.seasons.isNotEmpty()) didAutoJumpEpisode = false
+            episodes = lists.episodes
+            resumeEpisodeId = lists.resumeEpisodeId
+            selectedEpisodeId = lists.selectedEpisodeId
+        }.onFailure {
+            failed = true
+            loading = false
+        }
+    }
+    // 一进详情就定位到看到一半的那一集（照手机侧 / macOS 的
+    // autoJumpToResumeIfNeeded）。只在第一次生效，换季后重取会重置。
+    LaunchedEffect(itemId, episodes, resumeEpisodeId) {
+        if (didAutoJumpEpisode || resumeEpisodeId == null) return@LaunchedEffect
+        val index = episodes.indexOfFirst { it.id == resumeEpisodeId }
+        if (index < 0) return@LaunchedEffect
+        didAutoJumpEpisode = true
+        // 用 scrollToItem 而不是 animate：打开页面时不应该看到选集行自己滑一下。
+        episodeListState.scrollToItem(index)
     }
     // 播放源独立异步取，但不能「取一次就完」：建连是流式异步的，core 的
     // 跨源搜索会跳过还没连上的源，取得太早会回空（hub 没建好）或部分
@@ -167,19 +223,24 @@ fun TvDetailScreen(
         }
         connectionsReady = true
     }
-    val versionTargetId = detail?.playItemId ?: itemId
-    val versionScope = remember(
-        detail?.kind, detail?.tmdbId, detail?.imdbId, detail?.title, detail?.releaseDate,
-        detail?.seasonNumber, detail?.episodeNumber,
-    ) {
-        repo.versionPrefs.scope(
+    // 版本归属的条目：电影是它自己，剧集是当前选中的那一集（有则），
+    // 同手机侧 versionTargetId 口径。
+    val versionTargetId = selectedEpisodeId ?: detail?.playItemId ?: itemId
+    // 版本作用域：剧集按季 + 集分开记（VersionPrefs.scope 的约定，同手机侧
+    // versionScopeFor）；集不在列表里（未加载）退选中季的季号，无季（电影）
+    // 则不带季集号。
+    fun versionScopeFor(target: String): String {
+        val ep = episodes.firstOrNull { it.id == target }
+        val seasonNo = ep?.seasonNumber
+            ?: seasons.firstOrNull { it.id == selectedSeasonId }?.seasonNumber
+        return repo.versionPrefs.scope(
             kind = detail?.kind,
             tmdbId = detail?.tmdbId,
             imdbId = detail?.imdbId,
             title = detail?.title,
             year = detail?.releaseDate?.take(4)?.toIntOrNull(),
-            season = detail?.seasonNumber,
-            episode = detail?.episodeNumber,
+            season = seasonNo,
+            episode = ep?.episodeNumber,
         )
     }
     LaunchedEffect(versionTargetId, currentOnly, detail?.kind, detail?.tmdbId, versionTick, connectionsReady) {
@@ -200,7 +261,7 @@ fun TvDetailScreen(
             }
             val pick = repo.versionPrefs.resolve(
                 rows = rows,
-                scope = versionScope,
+                scope = versionScopeFor(versionTargetId),
                 currentItemId = versionTargetId,
                 resumeItemId = detail?.playItemId?.takeIf { it == versionTargetId },
                 explicitPick = picked,
@@ -244,6 +305,44 @@ fun TvDetailScreen(
             } else {
                 works = items
                 worksPerson = person
+            }
+        }
+    }
+
+    // 选集卡 OK：选中该集并起播（TV 遥控器形态，OK 直接播，不做手机侧
+    // 单击选中 / 双击播放的区分）。版本解析同播放按钮口径：这一集的版本行
+    // 没加载过（播放源行是 versionTargetId 的快照）就按目标现取一次
+    // （同手机侧 startPlay）；多版本又设了询问才借版本弹层，选完再播。
+    fun playEpisode(ep: MediaItem) {
+        selectedEpisodeId = ep.id
+        scope.launch {
+            val rows = if (ep.id == versionTargetId) sources else emptyList()
+            val loaded = if (rows.isNotEmpty()) rows else {
+                runCatchingNoCancellation { repo.detailVersions(ep.id, currentOnly) }
+                    .getOrDefault(emptyList())
+            }
+            val available = loaded.filter { it.available }
+            if (available.isEmpty()) {
+                onPlay(ep.id)
+                return@launch
+            }
+            val picked = pickedVersionId?.takeIf { ep.id == versionTargetId }
+                ?.let { id -> available.firstOrNull { it.itemId == id } }
+            val pick = repo.versionPrefs.resolve(
+                rows = available,
+                scope = versionScopeFor(ep.id),
+                currentItemId = ep.id,
+                resumeItemId = resumeEpisodeId?.takeIf { it == ep.id },
+                explicitPick = picked,
+            )
+            if (pick.ask) {
+                // 弹层里的「当前」标与弹层收起后的源行都随 versionTargetId
+                // 重取自愈（上面 effect 的键带着它）。
+                sources = available
+                playAfterVersionPick = true
+                showVersionSheet = true
+            } else {
+                onPlay(pick.row.itemId.ifBlank { ep.id })
             }
         }
     }
@@ -320,6 +419,7 @@ fun TvDetailScreen(
                             DetailInfo(
                                 Modifier.weight(1f),
                                 d,
+                                playDefaultId = selectedEpisodeId ?: d.playItemId ?: d.id,
                                 favorite = favorite,
                                 onToggleFavorite = {
                                     // 乐观更新 + 失败回滚（与手机侧详情收藏钮同管线同口径）。
@@ -364,7 +464,7 @@ fun TvDetailScreen(
                                         }
                                         val pick = repo.versionPrefs.resolve(
                                             rows = available,
-                                            scope = versionScope,
+                                            scope = versionScopeFor(versionTargetId),
                                             currentItemId = versionTargetId,
                                             resumeItemId = defaultId.takeIf { it == versionTargetId },
                                             explicitPick = picked,
@@ -385,6 +485,38 @@ fun TvDetailScreen(
                                 },
                             )
                         }
+                    }
+                    // 季切换行（多季才有）与选集行：插在 hero 与版本控制行之间，
+                    // 顺序同手机详情页（季 → 选集 → 资源 → 演职人员）。
+                    if (seasons.size > 1) {
+                        Spacer(Modifier.height(16.dp))
+                        TvSeasonStrip(
+                            seasons = seasons,
+                            selectedSeasonId = selectedSeasonId,
+                            onSelectSeason = { season ->
+                                if (season.id != selectedSeasonId) {
+                                    selectedSeasonId = season.id
+                                    didAutoJumpEpisode = false
+                                    // 新季没有续播集时不要停在旧季的横向偏移上。
+                                    scope.launch { episodeListState.scrollToItem(0) }
+                                    seasonTick++
+                                }
+                            },
+                        )
+                    }
+                    if (episodes.isNotEmpty()) {
+                        Spacer(Modifier.height(16.dp))
+                        TvEpisodeStrip(
+                            episodes = episodes,
+                            trailing = if (selectedSeasonId != null) {
+                                "${seasons.size} 季 · ${episodes.size} 集"
+                            } else {
+                                "${episodes.size} 集"
+                            },
+                            selectedEpisodeId = selectedEpisodeId,
+                            listState = episodeListState,
+                            onPlayEpisode = ::playEpisode,
+                        )
                     }
                     Spacer(Modifier.height(12.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -420,7 +552,7 @@ fun TvDetailScreen(
                             onPlaySource = { src ->
                                 if (src.available) {
                                     pickedVersionId = src.itemId
-                                    repo.versionPrefs.remember(versionScope, src)
+                                    repo.versionPrefs.remember(versionScopeFor(versionTargetId), src)
                                     versionTick++
                                     onPlay(src.itemId)
                                 }
@@ -446,7 +578,7 @@ fun TvDetailScreen(
                 },
                 onPick = { row ->
                     pickedVersionId = row.itemId
-                    repo.versionPrefs.remember(versionScope, row)
+                    repo.versionPrefs.remember(versionScopeFor(versionTargetId), row)
                     showVersionSheet = false
                     versionTick++
                     if (playAfterVersionPick) {
@@ -506,6 +638,8 @@ private fun DetailInfo(
     onToggleFavorite: () -> Unit,
     watched: Boolean,
     onToggleWatched: () -> Unit,
+    /** 播放按钮起播的条目：剧集是当前选中集（续播集起步），电影是 playItemId / 自身。 */
+    playDefaultId: String,
     onPlay: (String) -> Unit,
     /** 顶部控制行（播放 / 收藏 / 标记已看）焦点态变化：落到其上时上层复位滚动回顶。 */
     onControlsFocusChange: (Boolean) -> Unit = {},
@@ -592,8 +726,8 @@ private fun DetailInfo(
                         onControlsFocusChange(it.isFocused)
                     }
                     .clickable(interactionSource = interactionSource, indication = null) {
-                        android.util.Log.i("DvTvPlayback", "detail onPlay=${d.playItemId ?: d.id}")
-                        onPlay(d.playItemId ?: d.id)
+                        android.util.Log.i("DvTvPlayback", "detail onPlay=$playDefaultId")
+                        onPlay(playDefaultId)
                     }
                     .tvGlassOverImage(palette, shape, if (focused) palette.glassPill else palette.glass)
                     .tvFocusRing(focused, shape)

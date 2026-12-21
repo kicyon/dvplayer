@@ -728,7 +728,7 @@ open class DvRepository(context: Context) {
         h.items(libraryId, page, pageSize, query)
     }
 
-    suspend fun children(
+    open suspend fun children(
         parentId: String,
         page: Int = 1,
         pageSize: Int = 60,

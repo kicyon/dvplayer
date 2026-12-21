@@ -2767,3 +2767,29 @@ core/ 重编，版本串核验一致）。
     `:app-tv:testDebugUnitTest` / `:app-tv:lintDebug`（NewApi=0）/
     `:app-tv:assembleDebug` 通过，`:ui-tv:testDebugUnitTest` 仅上述两条既有
     Windows 路径用例失败。真机不可达，native 重编译与真机复测待设备恢复。
+
+### 10.10 TV 详情页剧集列表：季切换 / 选集行 / OK 起播（2026-12-22）
+
+问题：TV 详情页只显示 Hero、版本钮与播放源行，多季剧没有剧集列表，遥控器
+上无法挑集、起播只能落默认集。口径对齐手机详情页的内容面（遥控器形态）：
+
+- **数据管线**（TvDetailEpisodes.kt，纯逻辑 + 组合件）：季 / 单集条目入口
+  上溯整部剧（resolveSeries / seriesTarget）→ `children` 列季 → 选中季
+  `childrenAll` 分批去重取集 → 集号升序；records 里挑续播集
+  （pickResumeEpisode）定默认选中集（resolveSelectedEpisode），进页自动滚
+  到续播集。单季剧不设季行，电影不渲染剧集区。
+- **交互**：季胶囊行切季（尾标「N 季 · M 集」），选集行卡片带 E%02d 角标、
+  已看角标、观看进度条（0.01 / 0.995 阈值，与手机 EpisodeCard 同数据口径）；
+  OK 直接起播该集（区别于手机单击选中 / 双击播放），选中集强调色标签。
+- **播放路由**：versionTargetId 取选中集（无则 detail.playItemId → itemId），
+  versionScope 按季 + 集作用域（VersionPrefs.scope 约定），播放按钮 defaultId
+  跟选中集；版本 ask 路径复用 TvVersionSheet（sources=available + 选完起播）。
+- **配套**：`DvRepository.children` 改 open（测试替身可覆写）；
+  TvDetailTest / TvDetailScreenUiTest 覆盖纯逻辑与季 / 选集渲染、换季重取、
+  点集起播、播放钮跟续播集、电影 / 单季不渲染季行。
+
+验证（tv4k API 36 x86_64 模拟器）：种子剧「泪雨王国」（S01 5 集 / S02 3 集）
+详情页出季行与选集行、OK 起播该集、切 S02 重载 3 集且尾标随季更新、已看角标
+随播放记录出现。`:ui-tv` 438 例 / `:app-tv` 93 例 / `:data` 165 例全绿；
+`:ui-tv:lintDebug` 仅 TvHomeFeedRaceTest / TvHomeUiTest 两处既有
+RememberInComposition error（基线相同）；x86_64 debug 包装机核验 md5 一致。

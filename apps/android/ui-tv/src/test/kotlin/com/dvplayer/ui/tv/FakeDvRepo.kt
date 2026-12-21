@@ -123,6 +123,25 @@ class FakeDvRepo(context: Context) : DvRepository(context) {
         return detailResult ?: throw CoreException("detail 未设置")
     }
 
+    /**
+     * [children] 的按父级注入点：详情页剧集列表的取数口（列季 / 取集都走
+     * 它，childrenAll 在它之上翻页合并）。未设置的父级回 [childrenResult]
+     * （默认空页 = 电影 / 单集语义）。
+     */
+    var childrenByParent: Map<String, Page<MediaItem>> = emptyMap()
+    var childrenResult: Page<MediaItem> = Page()
+    val childrenCalls = CopyOnWriteArrayList<String>()
+
+    override suspend fun children(
+        parentId: String,
+        page: Int,
+        pageSize: Int,
+        query: ListQuery?,
+    ): Page<MediaItem> {
+        childrenCalls += parentId
+        return childrenByParent[parentId] ?: childrenResult
+    }
+
     // ------------------------------------------------------------ 详情页注入点
 
     /** [detail] 的时序闸门：非空时详情挂起到 complete（首屏加载态）。 */
