@@ -21,5 +21,5 @@
 
 ### 说明
 
-- macOS 分 arm64 / x86_64 两种架构，Windows 提供便携 zip 与安装包。
+- macOS 提供 x86_64 包；Windows 提供便携 zip 与安装包。
 - 第三方声明文件随分发包携带。
