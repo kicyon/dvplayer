@@ -50,11 +50,13 @@ import com.dvplayer.design.DvTheme
 import com.dvplayer.player.DisplayHdrProbe
 import com.dvplayer.player.DolbyVisionProbe
 import com.dvplayer.player.EngineId
-import com.dvplayer.player.EngineRouter
+import com.dvplayer.player.MatroskaProbe
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.TrackKind
 import com.dvplayer.player.TvRoutePolicy
+import com.dvplayer.player.VideoDecoderProbe
 import com.dvplayer.ui.tv.LocalDvRepo
+import com.dvplayer.ui.tv.TvDensityScale
 import com.dvplayer.ui.tv.TvEpisode
 import com.dvplayer.ui.tv.TvPlaybackLoadingScreen
 import com.dvplayer.ui.tv.TvPlaybackScreen
@@ -74,20 +76,18 @@ import com.dvplayer.data.runCatchingNoCancellation
  * 进入方式：`--es item <sourceId:itemId>`（和手机侧同一个约定）；IPTV 直播
  * 走 `--es live_url <url> live_title <名> live_headers <json> live_proxy <代理>`
  * 直链分支（同手机 extras 约定，不经媒体库）。
- * 键位（新键位口径，docs/UI-DESIGN §5、docs/M2-ANDROID §10）：
+ * 键位（2026-12 改：标签行聚焦即展开，docs/UI-DESIGN §5、docs/M2-ANDROID §10）：
  * - 进入播放页控制层隐藏；按上或任意其它键都不唤出（只刷新淡出计时）；
- * - ↓ 唤出控制条并聚焦第一颗胶囊「播放」；再按 ↓ 进入控制条面板（默认选中
- *   第一个标签页：有选集时「选集」，否则「原画」），面板标签行 = 选集 / 原画 /
- *   字幕 / 音轨 / 倍速 / 设置；
- * - 控制条内 ←→ 移焦、OK 激活胶囊；↑ 不隐藏控制条；BACK 隐藏控制条；
- * - 面板内标签行 ←→ 切标签、↓ / OK 进内容第一项，内容区 ←→ 选值、OK 确认；
- *   内容区 / 标签行按 ↑ 收起面板回控制条（选集抽屉内 ↑ 收起回标签行）；
- *   BACK 隐藏控制条；
+ * - ↓ / MENU 唤出底部标签行（选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息）并
+ *   聚焦第一颗标签，焦点落在标签上即自动展开对应内容（不再需要 OK 确认）；
+ * - 标签行内 ←→ 移焦切标签、内容随之切换；↓ 进当前标签内容第一项；内容区
+ *   ←→ 选值、OK 确认；↑ 回标签行（内容保持展开）；BACK 隐藏控制条；
  * - 非控制态：OK 播放/暂停（错误时重试）、←→ seek ±10s（长按阶梯加速
- *   10s→30s→60s，直播直链禁用），控制条可见但未聚焦时 ←→ 仍 seek；
+ *   10s→30s→60s，直播直链禁用）；
  * - 物理媒体键始终有效：播放/暂停、快进/快退 ±10s（直播禁用）、停止（= 退出
  *   播放）、下一集/上一集（无选集忽略不报错）；
- * - 控制条可见且无操作 4.5s 淡出；focus 在控制条 / 面板 / 抽屉时不自淡出；
+ * - 控制条可见且无操作 4.5s 淡出（焦点在标签行 / 面板 / 抽屉里也照常淡出）；
+ * - 暂停时屏幕中央显示大播放按钮；播完自动下一集（设置默认开）；
  * - BACK（控制层隐藏时）停播退出。
  *
  * TV 不做 PiP / 投屏 / 弹幕，会话是 [TvPlaybackSession] 精简版。
@@ -156,42 +156,45 @@ class TvPlaybackActivity : ComponentActivity() {
         // 实例，读与写都走它（新建实例的 mutableState 互不共享，界面不会刷新）。
         val playbackPrefs = PlaybackPrefs(applicationContext)
         setContent {
-            // 强调色跟着设置走（和 TvApp / 详情页同款约定）。
-            DvTheme(darkTheme = true, accent = AppearancePrefs.accentOf(this)) {
-                TvPlaybackRoute(
-                    itemId = itemId,
-                    live = live,
-                    ui = ui,
-                    onSession = { sessionRef = it },
-                    // 旧播放层在 Crossfade 退场后 dispose 时不能把新会话的引用清掉。
-                    onSessionGone = { s -> if (sessionRef === s) sessionRef = null },
-                    onCloseSession = {
-                        val s = sessionRef
-                        sessionRef = null
-                        s?.close()
-                    },
-                    hasOtherSession = { s -> sessionRef?.let { it !== s } == true },
-                    onSeek = { delta ->
-                        sessionRef?.let { s ->
-                            s.seekTo((s.state.value.positionMs + delta).coerceAtLeast(0))
-                        }
-                    },
-                    onTogglePause = { sessionRef?.togglePause() },
-                    onCycleAudio = { sessionRef?.cycleAudio() },
-                    onToggleSubtitle = { sessionRef?.toggleSubtitle() },
-                    onSetSpeed = { speed -> sessionRef?.setSpeed(speed) },
-                    onSetAspect = { mode -> sessionRef?.setAspectMode(mode) },
-                    onToggleHdrPassthrough = { enabled ->
-                        playbackPrefs.chooseHdrPassthrough(enabled)
-                    },
-                    onToggleAudioPassthrough = { enabled ->
-                        playbackPrefs.chooseAudioPassthrough(enabled)
-                    },
-                    onToggleAutoNext = { enabled ->
-                        playbackPrefs.chooseAutoNext(enabled)
-                    },
-                    playbackPrefs = playbackPrefs,
-                )
+            // 密度归一到 960dp 设计画布（同首页 / 详情页）。
+            TvDensityScale {
+                // 强调色跟着设置走（和 TvApp / 详情页同款约定）。
+                DvTheme(darkTheme = true, accent = AppearancePrefs.accentOf(this)) {
+                    TvPlaybackRoute(
+                        itemId = itemId,
+                        live = live,
+                        ui = ui,
+                        onSession = { sessionRef = it },
+                        // 旧播放层在 Crossfade 退场后 dispose 时不能把新会话的引用清掉。
+                        onSessionGone = { s -> if (sessionRef === s) sessionRef = null },
+                        onCloseSession = {
+                            val s = sessionRef
+                            sessionRef = null
+                            s?.close()
+                        },
+                        hasOtherSession = { s -> sessionRef?.let { it !== s } == true },
+                        onSeek = { delta ->
+                            sessionRef?.let { s ->
+                                s.seekTo((s.state.value.positionMs + delta).coerceAtLeast(0))
+                            }
+                        },
+                        onTogglePause = { sessionRef?.togglePause() },
+                        onCycleAudio = { sessionRef?.cycleAudio() },
+                        onToggleSubtitle = { sessionRef?.toggleSubtitle() },
+                        onSetSpeed = { speed -> sessionRef?.setSpeed(speed) },
+                        onSetAspect = { mode -> sessionRef?.setAspectMode(mode) },
+                        onToggleHdrPassthrough = { enabled ->
+                            playbackPrefs.chooseHdrPassthrough(enabled)
+                        },
+                        onToggleAudioPassthrough = { enabled ->
+                            playbackPrefs.chooseAudioPassthrough(enabled)
+                        },
+                        onToggleAutoNext = { enabled ->
+                            playbackPrefs.chooseAutoNext(enabled)
+                        },
+                        playbackPrefs = playbackPrefs,
+                    )
+                }
             }
         }
     }
@@ -332,6 +335,8 @@ private sealed interface Load {
         val seasonIndex: Int,
         /** 观看记录（核心 records()，与手机端选集面板 / 观看页同源）；电影为空。 */
         val records: List<PlayRecord> = emptyList(),
+        /** 解码方式展示名（路由结果的 [com.dvplayer.player.DecodeMode]；手动极简覆盖用）。 */
+        val decodeMode: String? = null,
         /** 降级原因（DV P5 改路由等），播放页规格 chips / 信息层写清；无降级为 null。 */
         val kernelNote: String?,
     /** 降级说明（如 `DV P5 → SDR（需代理）`）；没降级为 null。 */
@@ -464,13 +469,10 @@ private fun TvPlaybackRoute(
                 onCycleAudio,
                 onToggleSubtitle,
                 onPlayEpisode = { id ->
-                    // 重选当前集也收抽屉，别留在原地；换集时先立即关掉旧会话
-                    // （Crossfade 退场还有 240ms，不能让它继续出声），再清回 null
-                    // 重新 load（见 produceState 处）。面板 / 抽屉一起收，控制条保留。
-                    ui.closePanel()
-                    ui.barFocused = false
-                    ui.focusBarRequested = false
-                    ui.infoOpen = false
+                    // 换集后收起整个控制层（面板 / 抽屉 / 标签行一起收），新一集全屏播放。
+                    // 换集时先立即关掉旧会话（Crossfade 退场还有 240ms，不能让它继续
+                    // 出声），再清回 null 重新 load（见 produceState 处）。
+                    ui.closeControls()
                     if (id != currentItemId) {
                         onCloseSession()
                         currentItemId = id
@@ -521,6 +523,17 @@ private fun ReadyPlayback(
     } else {
         load.engineId
     }
+    // 解码路由结果（load() 里 TvRoutePolicy 定死）：mpv embed / mpv 软解 / 硬解，
+    // 会话按这个起播，不再靠 kernelNote 猜。软解重建（stall 兜底）时不能用 embed：
+    // embed 是 MediaCodec 直出链路，不做软解。
+    val routeSoft = load.engineId == EngineId.MPV &&
+        load.decodeMode == com.dvplayer.player.DecodeMode.MPV_SOFT.label
+    val softDecode = softRetry > 0 || routeSoft
+    val embed = !softDecode && load.decodeMode == com.dvplayer.player.DecodeMode.MPV_EMBED.label
+    // 设置面板的「解码方式」跟实际路由 / 软解重建对齐（强制软解时不能还显示硬解优先）。
+    LaunchedEffect(load.play.url, softDecode) {
+        ui.softwareDecode = softDecode
+    }
     val session = remember(load.play.url, softRetry, engineFallback) {
         TvPlaybackSession(
             context = context,
@@ -538,7 +551,8 @@ private fun ReadyPlayback(
             } else {
                 null
             },
-            forceSoftDecode = softRetry > 0,
+            forceSoftDecode = softDecode,
+            mpvEmbed = embed,
         )
     }
     // 会话挂到 Activity 上供键位分发；离开时摘掉。换集时旧会话走这里 close：
@@ -617,6 +631,17 @@ private fun ReadyPlayback(
         mapEpisodes(seasonEpisodes, load.itemId, load.records)
     }
 
+    // 播完自动下一集（默认开）：内核报结束后按选集顺序起下一集；最后一集 /
+    // 电影停住（同手机侧 PlaybackActivity 口径）。设置面板可实时开关；换集后
+    // 新会话 ended 归零，不会连环触发。
+    val autoNext = playbackPrefs?.autoNext ?: true
+    LaunchedEffect(state.ended, autoNext, episodes) {
+        if (!state.ended || !autoNext) return@LaunchedEffect
+        val nextId = autoNextEpisodeId(episodes) ?: return@LaunchedEffect
+        Log.i(TAG, "自动连播：当前集播完 → $nextId")
+        onPlayEpisode(nextId)
+    }
+
     // 物理下一集 / 上一集键入口：读最新的季列表 / 当前集 / 播放回调（换季、
     // 换集后自动跟新）；离场清掉——错误页 / 直播页没有选集，键忽略不报错。
     val navEpisodes by rememberUpdatedState(episodes)
@@ -657,7 +682,9 @@ private fun ReadyPlayback(
             kernel = if (actualEngineId == EngineId.MPV) "mpv" else "Media3",
             resolution = resolution,
             dynamicRange = state.outputVideo
-                ?: if (v?.dolbyVision == true) "Dolby Vision" else null,
+                // embed 直出没有 EGL / DV 元数据：内核回报前/拿不到时不能退回片源
+                // 声称的 Dolby Vision（实际只输出 BL）；等 outputInfo 给真实标签。
+                ?: if (v?.dolbyVision == true && !embed) "Dolby Vision" else null,
             degradation = listOfNotNull(
                 load.kernelDegradation,
                 if (engineFallback > 0) "Media3 失败 → 回退 mpv" else null,
@@ -679,6 +706,9 @@ private fun ReadyPlayback(
                 }
 
                 override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+                    // mpv embed 以 wid(Surface) 建 VO：每次 surfaceChanged 都重设 wid 会
+                    // 重建 VO / 重开视频链；embed 只需要首次 attach 的那次 Surface。
+                    if (session.skipSurfaceReattach()) return
                     session.attach(holder.surface, w, h)
                 }
 
@@ -724,7 +754,7 @@ private fun ReadyPlayback(
                 onSetAspect(mode)
             },
             aspectMode = ui.aspectMode,
-            settings = playbackSettings(ui, spec, playbackPrefs),
+            settings = playbackSettings(ui, spec, playbackPrefs, embed),
             onToggleHdrPassthrough = onToggleHdrPassthrough,
             onToggleAudioPassthrough = onToggleAudioPassthrough,
             onToggleAutoNext = onToggleAutoNext,
@@ -785,6 +815,7 @@ private fun DirectPlayback(
             isDirect = true,
         )
     }
+    // 直链（live_url / 调试入口）固定走 mpv GL（不走路由，不强制 embed）。
     val session = remember(play.url) {
         TvPlaybackSession(
             context = context,
@@ -842,6 +873,9 @@ private fun DirectPlayback(
                 }
 
                 override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+                    // mpv embed 以 wid(Surface) 建 VO：每次 surfaceChanged 都重设 wid 会
+                    // 重建 VO / 重开视频链；embed 只需要首次 attach 的那次 Surface。
+                    if (session.skipSurfaceReattach()) return
                     session.attach(holder.surface, w, h)
                 }
 
@@ -925,6 +959,7 @@ private fun playbackSettings(
     ui: TvPlaybackUi,
     spec: TvSpec?,
     prefs: PlaybackPrefs?,
+    embed: Boolean = false,
 ): TvPlaybackSettings {
     val context = LocalContext.current
     // 读同一个 PlaybackPrefs 实例（Activity 传入）：它里面的 mutableState 才会在
@@ -935,8 +970,9 @@ private fun playbackSettings(
         audioPassthrough = shared.audioPassthrough,
         autoNext = shared.autoNext,
         hardwareDecode = !ui.softwareDecode,
-        // 解码方式热切只有 mpv 支持（Media3 走平台解码器）；拿不到 spec 时按 mpv 默认放行。
-        decodeSwitchable = spec?.kernel == null || spec.kernel == "mpv",
+        // 解码方式热切只有 mpv 支持（Media3 走平台解码器）；embed 直出链路也不
+        // 支持热切到软解，禁用。拿不到 spec 时按 mpv 默认放行。
+        decodeSwitchable = !embed && (spec?.kernel == null || spec.kernel == "mpv"),
     )
 }
 
@@ -954,19 +990,6 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
         val cfg = repo.configs.firstOrNull { it.id == sourceId }
 
         val prefs = PlaybackPrefs(context)
-        val routedEngine = if (play.disc) {
-            EngineId.MPV
-        } else {
-            runCatching {
-                EngineRouter(context).choose(
-                    play.url,
-                    // 关闭「HDR 直出」时把 HDR10+ 也留给 mpv 做 SDR（Media3 无法强制 SDR）。
-                    hdr10PlusToMedia3 = prefs.hdr10PlusToMedia3 && prefs.hdrPassthrough,
-                )
-            }.getOrDefault(
-                com.dvplayer.player.RoutingPolicy.Decision(EngineId.MPV, "路由失败"),
-            ).engine
-        }
         // 本地文件起播前探 DV profile；网络源用核心 play_source 带出来的 profile
         // （拿不到为 null），再由下面的 dvForRoute 决定是否 HTTP 探测兜底路由。
         val dvProfile = if (play.url.contains("://")) {
@@ -974,12 +997,15 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
         } else {
             runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
         }
-        // TV 侧路由覆盖（2026-12 定，见 TvRoutePolicy）：
-        // - 设备真能输出 DV（显示端 DV + 平台 DV 解码器，无代理）：P5 / P8 交
-        //   Media3 走 MediaCodec 直出 DV（mpv 的 EGL 路径写不了 DV 元数据）；
-        // - 无 DV 能力时 P5 仍交 Media3 只播 BL（老设备 mpv P5 软整形链路黑屏）；
-        // - P7 / P8 留 mpv，BL 是 HDR10 兼容层：显示端支持 HDR10 就直出，否则 SDR；
-        // - 带代理的源不切 Media3（默认 HttpDataSource 不走代理）。
+        // TV 侧路由（2026-12 定，见 TvRoutePolicy）：
+        // - 设备真能输出 DV（显示端 DV + 平台 DV 解码器，无代理）且 HDR 直出开：
+        //   P5 / P8 交 Media3 走 MediaCodec 直出 DV（mpv 的 EGL 路径写不了 DV 元数据）；
+        // - 无 DV 能力时 P5（HDR 直出开）仍交 Media3 只播 BL（老设备 mpv P5 软整形
+        //   链路黑屏）；关掉 HDR 直出一律留 mpv 做 SDR；
+        // - P7 / P8 留 mpv，BL 是 HDR10 兼容层；
+        // - 带代理 / 原盘的源留 mpv（Media3 不走代理 / 不认识原盘结构）；
+        // - 非 DV 的 MKV / 容器未知 / 关闭 HDR 直出或 HDR10+ 切 Media3 → mpv（embed
+        //   能力优先）；其余编码有平台硬解时交 Media3 硬解，没硬解 mpv 软解兜底。
         val dvForRoute = dvProfile
             ?: if (play.url.contains("://")) {
                 runCatching {
@@ -993,25 +1019,58 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
                 null
             }
         val hdr = DisplayHdrProbe.probe(context)
+        // 容器 / 索引探测（256KB 一次 Range）：MKV 一律优先 mpv（Media3 的 MKV
+        // seek 在 RK 盒子上不可靠：缺 Cues 是 Unseekable 直接回片头；有 Cues 也会
+        // 失败）。飞牛等 HTTP 直链 URL 都不带扩展名（`/media/range/<id>`），不能按
+        // 后缀判断。探测失败 / 读不到时 isMatroska=null（未知，保守按 mpv 优先）；
+        // hasCues=null 表示头部截断无法判断，不等同于无索引。
+        val probe = if (!play.disc) {
+            runCatching {
+                MatroskaProbe.probeInfo(
+                    play.url,
+                    play.headers.map { it.name to it.value },
+                    cfg?.allowSelfSigned ?: true,
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+        val matroska = probe?.isMatroska // 非 MKV 为 false，探测失败为 null
+        val media3Seekable = probe?.takeIf { it.isMatroska == true }?.hasCues
+        // 设备能力：平台视频硬解集合 + mpv embed 直出（Android 上都按能装出
+        // libmpv embed VO 判断；真机 RK3528 上已验证 embed 链路可用）。
+        val deviceCap = TvRoutePolicy.Device(
+            dvDisplay = com.dvplayer.player.HdrType.DOLBY_VISION in hdr.types,
+            dvDecoder = hdr.hasDolbyVisionDecoder,
+            dvProfiles = hdr.dvDecoderProfiles,
+            hardwareDecoders = VideoDecoderProbe.hardwareCodecs(),
+            matroska = matroska,
+            media3Seekable = media3Seekable,
+            mpvEmbed = true,
+        )
+        val preference = com.dvplayer.player.DecodePreference.fromName(prefs.decodePreference)
         val routeDecision = TvRoutePolicy.decide(
-            routed = routedEngine,
             disc = play.disc,
             dvProfile = dvForRoute,
             hasProxy = !cfg?.proxy.isNullOrBlank(),
-            device = TvRoutePolicy.Device(
-                dvDisplay = com.dvplayer.player.HdrType.DOLBY_VISION in hdr.types,
-                dvDecoder = hdr.hasDolbyVisionDecoder,
-                dvProfiles = hdr.dvDecoderProfiles,
-            ),
+            device = deviceCap,
             hdrEnabled = prefs.hdrPassthrough,
+            videoCodec = info?.video?.codec,
+            preference = preference,
+            hdr10PlusToMedia3 = prefs.hdr10PlusToMedia3 && prefs.hdrPassthrough,
         )
         val engineId = routeDecision.engine
-        if (engineId != routedEngine) {
-            Log.i(TAG, "DV P$dvForRoute：TV 路由改 $engineId（原 $routedEngine）")
-        }
+        Log.i(
+            TAG,
+            "TV 路由：pref=$preference engine=$engineId（dvProfile=$dvForRoute，" +
+                "codec=${info?.video?.codec}，matroska=$matroska，cues=${media3Seekable}，" +
+                "hw=${deviceCap.hardwareDecoders}，embed=${routeDecision.mpvEmbed}，" +
+                "soft=${routeDecision.forceSoftDecode}）mode=${routeDecision.mode}：${routeDecision.note}",
+        )
         // 降级 / 实际输出说明：路由改了或 DV 走兼容层时写清，别让用户猜。
         val kernelNote = routeDecision.note
         val kernelDegradation = routeDecision.degradation
+        val decodeMode = routeDecision.mode?.label
 
         // 续播：本地记录和服务端记录取较晚的（同手机端）；停在片尾就从头放。
         val local = PlaybackMemory(context).position(play.url)
@@ -1062,6 +1121,7 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             episodes = episodeBox.episodes,
             seasonIndex = episodeBox.seasonIndex,
             records = records,
+            decodeMode = decodeMode,
             kernelNote = kernelNote,
             kernelDegradation = kernelDegradation,
         )

@@ -9,6 +9,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,14 +49,18 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,19 +79,21 @@ private val PanelScrim = Color(0xE60D0E12)
 private val TabSelectedBg = Color(0xFFF2F3F5)
 private val TabSelectedInk = Color(0xFF14151A)
 
+/** 标签行上方内容区的种类（面板 / 选集抽屉 / 信息层）。 */
+private enum class TvSheetKind { NONE, INFO, EPISODES, PANEL }
+
 /**
  * TV 播放屏：整屏视频 + 顶部标题 + 底部控制条 + 标签行面板（飞牛播放器口径，2026-12 改）。
  *
  * 键位（[com.dvplayer.app.tv.routeTvKey] 分发，屏幕只管画）：
  * - 初始控制层隐藏；按上不唤出、任意键也不唤出；
- * - ↓（唤出控制条并聚焦第一颗胶囊「播放」）进入 [TvPlaybackUi.barFocused]；再按 ↓
- *   进入控制条面板（[TvPlaybackUi.panelOpen]，默认选中第一个标签页「原画」）；
- * - 控制条内 ←→ 移焦、OK 激活（播放/暂停、后退/前进、选集/原画/字幕/音轨/倍速/设置、
- *   信息）；↑ 不隐藏；BACK 隐藏控制条；
- * - 面板内标签行 ←→ 切标签、↓ / OK 进内容第一项，内容区 ↑ 回标签行、←→ 选值、OK 确认；
- *   BACK 隐藏控制条；选集标签 = 底部剧集抽屉（季胶囊 + 剧集卡横滑，↑ 收起回标签行）；
+ * - ↓ / MENU 唤出底部标签行（选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息），
+ *   焦点落在标签上即自动展开对应内容（滑入动画），不再需要 OK 确认；
+ * - 标签行内 ←→ 移焦切标签、↓ 进内容第一项；面板内容内 ↑ 回标签行、OK 确认；
+ *   信息标签聚焦即显示信息层；BACK 隐藏控制条；
  * - 非控制态：OK 播放/暂停（出错重试）、←/→ seek ±10s 长按阶梯加速（直播禁用）、
- *   物理媒体键照旧；↑ 不唤出，其它键也不唤出。
+ *   物理媒体键照旧；暂停时屏幕中央显示大播放钮（点按 / OK 继续）；
+ * - 播放中 4.5s 无操作自动隐藏控制层（焦点在标签行 / 面板 / 抽屉里也隐藏）。
  */
 @Composable
 fun TvPlaybackScreen(
@@ -139,96 +147,101 @@ fun TvPlaybackScreen(
         }
     }
     // 控制层可见性只由 Activity 键路由翻（↓ / MENU 置真、BACK 置假）；这里只在
-    // 已可见时做 4.5s 无操作淡出。焦点在控制条 / 面板 / 抽屉里、起播加载期间不淡出。
+    // 已可见时做 4.5s 无操作淡出。播放中焦点在标签行 / 面板 / 抽屉里也照常淡出
+    // （长时间不操作控制层应自己收起）；起播加载 / 出错期间不淡出。
     // 任意键只重置计时（controlsTick），不再唤出控制层。
     LaunchedEffect(
         ui.controlsTick,
         ui.controlsVisible,
         loadingNow,
-        ui.drawerOpen,
-        ui.panelOpen,
-        ui.barFocused,
         ui.focusBarRequested,
     ) {
         if (!ui.controlsVisible || error != null) return@LaunchedEffect
-        if (ui.barFocused || ui.panelOpen || ui.drawerOpen || loadingNow) return@LaunchedEffect
-        // 正在把焦点送进控制条的过渡帧（选完轨 / 换集 / 面板收起后回控制条）也不淡出；
-        // focusBarRequested 在 keys 里：请求被消费（成功或失败）后计时重新从 0 起算。
+        if (loadingNow) return@LaunchedEffect
+        // 正在把焦点送进标签行的过渡帧也不淡出；focusBarRequested 在 keys 里：
+        // 请求被消费（成功或失败）后计时重新从 0 起算。
         if (ui.focusBarRequested) return@LaunchedEffect
         delay(4500)
-        if (!ui.barFocused && !ui.panelOpen && !ui.drawerOpen && !loadingNow) {
+        if (ui.controlsVisible && !loadingNow) {
             ui.closeControls()
         }
     }
-    // Activity 请求把焦点送进控制条第一颗胶囊：等组合完再要焦点。
+    // Activity 请求把焦点送进底部标签行第一颗标签：等组合完再要焦点。
+    // 焦点落在标签上会由 onFocusChanged 自动展开对应内容（focusTag）。
     LaunchedEffect(ui.focusBarRequested, ui.controlsVisible, loadingNow) {
         if (!ui.focusBarRequested) return@LaunchedEffect
-        // 加载期间按 ↓ 只是唤出壳，请求不带进真正起播后的控制条（否则一进播放页
-        // 焦点已经落在胶囊上，第一次 OK 变成激活胶囊而不是暂停 / 面板）。
+        // 加载期间按 ↓ 只是唤出壳，请求不带进真正起播后的控制条。
         if (loadingNow || !ui.controlsVisible) {
-            ui.focusBarRequested = false
-            return@LaunchedEffect
-        }
-        // 面板 / 抽屉已开就别抢焦点。
-        if (ui.drawerOpen || ui.panelOpen) {
             ui.focusBarRequested = false
             return@LaunchedEffect
         }
         withFrameNanos { }
         // 请求标记不能在 withFrameNanos 之前消费：它同时是本 effect 的 key，提前置假
         // 会触发重组合把本协程在挂起处取消，requestFocus 永远执行不到。
-        // 等帧期间 controlsVisible / loadingNow 变了的话，本 effect 已按新 key 重启；
-        // drawerOpen / panelOpen 变了则在这里兜底。
-        if (!ui.focusBarRequested || !ui.controlsVisible || loadingNow || ui.drawerOpen || ui.panelOpen) {
+        if (!ui.focusBarRequested || !ui.controlsVisible || loadingNow) {
             ui.focusBarRequested = false
             return@LaunchedEffect
         }
         ui.focusBarRequested = false
+        val first = if (!ui.live && ui.episodesAvailable) TvPlaybackTab.EPISODES else TvPlaybackTab.ORIGINAL
         runCatching {
-            ui.barFocusRequester.requestFocus()
-            ui.barFocused = true
-        }.onFailure { ui.barFocused = false }
+            ui.tabRequesters.getValue(first).requestFocus()
+            // 真实焦点回调会再调一次 focusTag（幂等）；请求阶段先置态，保证连续按键不误判。
+            ui.focusTag(first)
+        }.onFailure {
+            ui.focusTag(first)
+        }
     }
-    // 面板打开 / 切标签 / 面板 ↑ 回标签行：把焦点落进对应位置。
-    // - 选集标签 = 剧集抽屉，由 TvEpisodeDrawer 自己落焦点（当前集 / 季胶囊）；
-    // - tagRowFocused = true 时落当前标签胶囊（面板内容 ↑ 回标签行）；
-    // - 否则落活动标签内容的第一项（默认第一个标签页「原画」）。
-    // 标签行内 ←→ 只切 activeTab（selectTab，不增 tick），焦点留在标签行。
+    // 面板内容 / 标签行之间的焦点落点（panelFocusTick 自增触发）：
+    // - panelOnTabRowRequest = true：落当前标签胶囊（面板内容 ↑ 回标签行 / 选完值回标签行）；
+    // - 否则落当前标签内容第一项（标签行 ↓ 进内容）；选集抽屉由 TvEpisodeDrawer 自己落焦点。
     LaunchedEffect(ui.panelFocusTick) {
-        if (!ui.panelOpen || ui.drawerOpen || loadingNow) return@LaunchedEffect
-        if (!ui.controlsVisible) return@LaunchedEffect
+        if (!ui.controlsVisible || loadingNow) return@LaunchedEffect
+        // 面板 / 抽屉没展开时不动焦点（初始组合 panelFocusTick=0 也会跑到这里）。
+        if (!ui.panelOpen && !ui.drawerOpen) return@LaunchedEffect
         // 等标签行和内容区组合完再拿焦点（首帧前 requestFocus 会落空）。
         withFrameNanos { }
         withFrameNanos { }
         val toTabRow = ui.panelOnTabRowRequest
         ui.panelOnTabRowRequest = false
-        val requester = if (toTabRow) {
-            ui.tabRequesters[ui.activeTab]
-        } else {
-            ui.panelFirstRequesters[ui.activeTab]
-        } ?: return@LaunchedEffect
-        runCatching {
-            requester.requestFocus()
-            ui.barFocused = true
-            // 真实焦点标记由目标节点的 onFocusChanged 回调置位；请求阶段先按去向标，保证连续按键不误判。
-            if (toTabRow) {
+        if (toTabRow) {
+            val requester = ui.tabRequesters[ui.activeTab] ?: return@LaunchedEffect
+            runCatching {
+                requester.requestFocus()
+                ui.barFocused = true
                 ui.tagRowFocused = true
+                ui.panelFocused = false
                 ui.panelContentFocused = false
-            } else {
-                ui.panelContentFocused = true
+            }.onFailure {
+                ui.barFocused = false
+                ui.panelFocused = false
                 ui.tagRowFocused = false
+                ui.panelContentFocused = false
             }
-            ui.panelFocused = !toTabRow
-        }.onFailure {
-            ui.barFocused = false
-            ui.panelFocused = false
-            ui.tagRowFocused = false
-            ui.panelContentFocused = false
+        } else {
+            // 选集标签 = 剧集抽屉：由 TvEpisodeDrawer 自己落焦点（当前集 / 季胶囊）。
+            if (ui.drawerOpen) return@LaunchedEffect
+            val requester = ui.panelFirstRequesters[ui.activeTab] ?: return@LaunchedEffect
+            runCatching {
+                requester.requestFocus()
+                ui.barFocused = false
+                ui.tagRowFocused = false
+                ui.panelFocused = true
+                ui.panelContentFocused = true
+            }.onFailure {
+                ui.barFocused = false
+                ui.panelFocused = false
+                ui.tagRowFocused = false
+                ui.panelContentFocused = false
+            }
         }
     }
-    // 面板关闭时清掉面板焦点标记（↑ 回控制条 / BACK 隐藏）。
+    // 面板收起时清掉面板焦点标记（信息标签 / 隐藏控制层）。
     LaunchedEffect(ui.panelOpen) {
-        if (!ui.panelOpen) ui.panelFocused = false
+        if (!ui.panelOpen) {
+            ui.panelFocused = false
+            ui.panelContentFocused = false
+        }
     }
     // seek 提示 0.9s 后自清。
     LaunchedEffect(ui.seekHint) {
@@ -236,6 +249,20 @@ fun TvPlaybackScreen(
         delay(900)
         if (ui.seekHint == hint) ui.seekHint = null
     }
+
+    // 标签内容区（面板 / 选集抽屉 / 信息）滑出动画：退场时 ui 状态已先清空，
+    // 记住最后一次的内容类型，让滑出动画期间内容不消失。
+    val sheetKind = when {
+        ui.infoOpen -> TvSheetKind.INFO
+        ui.panelOpen && ui.activeTab == TvPlaybackTab.EPISODES && ui.drawerOpen -> TvSheetKind.EPISODES
+        ui.panelOpen -> TvSheetKind.PANEL
+        else -> TvSheetKind.NONE
+    }
+    var shownSheet by remember { mutableStateOf(TvSheetKind.NONE) }
+    androidx.compose.runtime.SideEffect {
+        if (sheetKind != TvSheetKind.NONE) shownSheet = sheetKind
+    }
+    val renderedSheet = if (sheetKind != TvSheetKind.NONE) sheetKind else shownSheet
 
     Box(Modifier.fillMaxSize()) {
         video()
@@ -288,9 +315,40 @@ fun TvPlaybackScreen(
             }
         }
 
-        // 飞牛播放器口径的控制层：上面是标签行 + 面板 / 剧集抽屉，下面是胶囊行 +
-        // 进度条 + 提示行。选集标签激活时上面显示标签行 + 剧集抽屉。
+        // 暂停居中大按钮：暂停时屏幕中央显示播放图标（不参与焦点，OK / 播放键继续）。
+        val pausedOverlay = state.paused && state.started && error == null &&
+            !loadingNow && !showBuffering
+        AnimatedVisibility(
+            visible = pausedOverlay,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(160)),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Box(
+                Modifier
+                    .size(88.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                    .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
+                    .semantics { contentDescription = "播放" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(Modifier.size(34.dp)) {
+                    val path = Path().apply {
+                        moveTo(size.width * 0.18f, size.height * 0.10f)
+                        lineTo(size.width * 0.88f, size.height * 0.50f)
+                        lineTo(size.width * 0.18f, size.height * 0.90f)
+                        close()
+                    }
+                    drawPath(path, Color.White)
+                }
+            }
+        }
+
+        // 控制层：标签内容区（面板 / 选集抽屉 / 信息层，从底部滑出，位于标签行上方）+
+        // 底部标签行（选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息，焦点落在标签上
+        // 即自动展开内容）+ 进度条 + 提示行。
         val chromeVisible = ui.controlsVisible && error == null
+        val sheetVisible = chromeVisible && sheetKind != TvSheetKind.NONE
         AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn(),
@@ -302,108 +360,68 @@ fun TvPlaybackScreen(
                     .fillMaxWidth()
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)))),
             ) {
-                if (ui.panelOpen && ui.activeTab == TvPlaybackTab.EPISODES && ui.drawerOpen) {
-                    // 选集标签：标签行 + 剧集抽屉（季胶囊 + 剧集卡横滑）。
-                    Column(
+                // 标签内容区：从底部滑出 / 滑入底部（有动画，位置固定在标签行上方）。
+                AnimatedVisibility(
+                    visible = sheetVisible,
+                    enter = slideInVertically(tween(220)) { it } + fadeIn(tween(160)),
+                    exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(120)),
+                ) {
+                    Box(
                         Modifier
                             .fillMaxWidth()
                             .background(PanelScrim),
                     ) {
-                        Box(Modifier.padding(horizontal = TvSafeEdgePadding, vertical = 12.dp)) {
-                            TvTabRow(
-                                ui = ui,
-                                onSelect = { tab ->
-                                    // 选集标签：正在看抽屉时再点「选集」= 收起抽屉回标签行；
-                                    // 其它标签 = 切到该标签内容。
-                                    if (tab == TvPlaybackTab.EPISODES && ui.drawerOpen) {
-                                        ui.foldDrawerToTabRow()
-                                    } else {
-                                        ui.selectTab(tab)
-                                    }
-                                },
+                        when (renderedSheet) {
+                            TvSheetKind.INFO -> Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = TvSafeEdgePadding, vertical = 12.dp),
+                            ) {
+                                InfoPanel(title = title, state = state, spec = spec)
+                            }
+                            TvSheetKind.EPISODES -> TvEpisodeDrawer(
+                                seasons = seasons,
+                                activeSeason = activeSeason,
+                                episodes = episodes,
+                                focusTick = ui.panelFocusTick,
+                                focusContent = ui.panelContentFocused,
+                                onSeason = onSeasonSelect,
+                                onPlayEpisode = onPlayEpisode,
                             )
+                            TvSheetKind.PANEL -> Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = TvSafeEdgePadding, vertical = 12.dp),
+                            ) {
+                                TvControlPanel(
+                                    ui = ui,
+                                    state = state,
+                                    spec = spec,
+                                    settings = settings,
+                                    aspectMode = aspectMode,
+                                    onSelectTrack = onSelectTrack,
+                                    onSetSpeed = onSetSpeed,
+                                    onSetAspect = onSetAspect,
+                                    onToggleHdrPassthrough = onToggleHdrPassthrough,
+                                    onToggleAudioPassthrough = onToggleAudioPassthrough,
+                                    onToggleAutoNext = onToggleAutoNext,
+                                    onToggleDecodeMode = onToggleDecodeMode,
+                                )
+                            }
+                            TvSheetKind.NONE -> Unit
                         }
-                        TvEpisodeDrawer(
-                            seasons = seasons,
-                            activeSeason = activeSeason,
-                            episodes = episodes,
-                            focusTick = ui.panelFocusTick,
-                            onSeason = onSeasonSelect,
-                            onPlayEpisode = onPlayEpisode,
-                        )
-                    }
-                } else if (ui.panelOpen) {
-                    // 面板展开：顶部标签行 + 下方内容区（飞牛截图的上半部分）。
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .background(PanelScrim)
-                            .padding(horizontal = TvSafeEdgePadding, vertical = 12.dp),
-                    ) {
-                        TvTabRow(ui = ui, onSelect = { tab -> ui.selectTab(tab) })
-                        Spacer(Modifier.height(12.dp))
-                        TvControlPanel(
-                            ui = ui,
-                            state = state,
-                            spec = spec,
-                            settings = settings,
-                            aspectMode = aspectMode,
-                            onSelectTrack = onSelectTrack,
-                            onSetSpeed = onSetSpeed,
-                            onSetAspect = onSetAspect,
-                            onToggleHdrPassthrough = onToggleHdrPassthrough,
-                            onToggleAudioPassthrough = onToggleAudioPassthrough,
-                            onToggleAutoNext = onToggleAutoNext,
-                            onToggleDecodeMode = onToggleDecodeMode,
-                        )
                     }
                 }
-                // 底部胶囊行 + 进度条 + 提示行（控制条本体）。
+                // 底部标签行：去掉后退 / 暂停 / 前进按钮，直接显示各标签；焦点落在标签上自动展开。
+                Box(Modifier.padding(horizontal = TvSafeEdgePadding, vertical = 12.dp)) {
+                    TvTabRow(ui = ui)
+                }
+                // 进度条 + 提示行。
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = TvSafeEdgePadding, vertical = 14.dp),
+                        .padding(start = TvSafeEdgePadding, end = TvSafeEdgePadding, bottom = 14.dp),
                 ) {
-                    if (!ui.panelOpen) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            // 直播直链没有时长语义：seek 胶囊不出（键路由同禁 ←→）。
-                            if (!ui.live) {
-                                TvBarChip("后退 10s", focusRequester = null) { onSeek(-10_000) }
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            TvBarChip(
-                                label = if (state.paused) "播放" else "暂停",
-                                focusRequester = ui.barFocusRequester,
-                            ) { onTogglePause() }
-                            if (!ui.live) {
-                                Spacer(Modifier.width(8.dp))
-                                TvBarChip("前进 10s") { onSeek(10_000) }
-                            }
-                            Spacer(Modifier.weight(1f))
-                            // 选集胶囊：有选集才出（直播 / 电影没有，别摆个死胶囊）。
-                            if (!ui.live && ui.episodesAvailable) {
-                                TvBarChip("选集") { ui.openPanel(TvPlaybackTab.EPISODES) }
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            TvBarChip("原画") { ui.openPanel(TvPlaybackTab.ORIGINAL) }
-                            Spacer(Modifier.width(8.dp))
-                            TvBarChip("字幕") { ui.openPanel(TvPlaybackTab.SUBTITLE) }
-                            Spacer(Modifier.width(8.dp))
-                            TvBarChip("音轨") { ui.openPanel(TvPlaybackTab.AUDIO) }
-                            Spacer(Modifier.width(8.dp))
-                            if (!ui.live) {
-                                TvBarChip(formatSpeed(ui.speed)) { ui.openPanel(TvPlaybackTab.SPEED) }
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            TvBarChip("设置") { ui.openPanel(TvPlaybackTab.SETTINGS) }
-                            Spacer(Modifier.width(8.dp))
-                            TvBarChip("信息") { ui.infoOpen = !ui.infoOpen }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             clockLabel(state.positionMs),
@@ -436,12 +454,12 @@ fun TvPlaybackScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            // 屏上按键提示随键位走（任意键不唤出、↑ 不唤出；↓ / MENU 唤出）。
+                            // 屏上按键提示随键位走（标签行聚焦即展开，↑ 逐层收回标签行）。
                             when {
-                                ui.panelOpen && ui.drawerOpen -> "OK 换集 · ←→ 移焦 · ↑ 收抽屉回标签行 · BACK 隐藏控制条"
-                                ui.panelOpen && ui.tagRowFocused -> "OK 切标签 · ←→ 移焦 · ↓ 进内容 · ↑ 回控制条 · BACK 隐藏控制条"
-                                ui.panelOpen -> "OK 确认 · ←→ 选值 · ↑ 回标签行 · BACK 隐藏控制条"
-                                ui.barFocused -> "OK 确认 · ←→ 移焦 · ↑ 不隐藏 · BACK 隐藏控制条"
+                                ui.panelContentFocused && ui.drawerOpen -> "OK 换集 · ←→ 移焦 · ↑ 回标签行 · BACK 隐藏控制条"
+                                ui.panelContentFocused -> "OK 确认 · ↑ 回标签行 · BACK 隐藏控制条"
+                                (ui.barFocused || ui.tagRowFocused) && ui.infoOpen -> "←→ 切标签 · BACK 隐藏控制条"
+                                ui.barFocused || ui.tagRowFocused -> "←→ 切标签 · ↓ 进内容 · ↑ 不隐藏 · BACK 隐藏控制条"
                                 ui.live -> "OK 播放/暂停 · ↓/MENU 控制条 · 媒体键 播放/停止"
                                 else -> "OK 播放/暂停 · ←/→ 快进/快退（长按加速）· ↓/MENU 控制条"
                             },
@@ -533,37 +551,6 @@ fun TvPlaybackScreen(
                     Spacer(Modifier.height(14.dp))
                     Text("按 OK 重试 · BACK 退出", color = palette.accentInk, fontSize = 12.sp)
                 }
-            }
-        }
-
-        // 信息层（「信息」胶囊：并入控制层，随控制层淡出）。
-        AnimatedVisibility(
-            visible = ui.infoOpen && error == null && ui.controlsVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = TvSafeEdgePadding, bottom = 150.dp),
-        ) {
-            Column(
-                Modifier
-                    .widthIn(min = 240.dp, max = 300.dp)
-                    .background(palette.surface.copy(alpha = 0.92f), RoundedCornerShape(12.dp))
-                    .padding(14.dp),
-            ) {
-                Text(title, color = palette.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(8.dp))
-                spec?.let { infoRow("内核", it.kernel) }
-                infoRow(
-                    "视频",
-                    listOfNotNull(state.videoCodec, spec?.resolution, spec?.dynamicRange)
-                        .joinToString(" · ")
-                        .ifBlank { "—" },
-                )
-                infoRow("音轨", state.audios.firstOrNull { it.selected }?.title ?: "—")
-                spec?.audioOutput?.let { infoRow("音频输出", it) }
-                infoRow("字幕", state.subtitles.count { it.selected }.let { if (it > 0) "开" else "关" } +
-                    " / ${state.subtitles.size} 条")
-                spec?.degradation?.let { infoRow("降级", it) }
-                spec?.note?.let { infoRow("说明", it) }
             }
         }
     }
@@ -693,14 +680,14 @@ private fun TvBufferingSpinner(
 }
 
 /**
- * 顶部横向标签行（飞牛播放器口径）：选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置。
- * 活动标签是白底深字胶囊；其它是半透明底白字；焦点环 2dp 主色。
+ * 底部横向标签行：选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息。
+ * 焦点落在标签上即自动展开对应内容（[TvPlaybackUi.focusTag] / [TvPlaybackUi.focusInfoTag]），
+ * 不需要按 OK 确认；←→ 移焦即切内容。活动标签是白底深字胶囊，焦点环 2dp 主色。
  * 「选集」标签只在有选集且非直播时出现。
  */
 @Composable
 private fun TvTabRow(
     ui: TvPlaybackUi,
-    onSelect: (TvPlaybackTab) -> Unit,
 ) {
     val tabs = remember(ui.live, ui.episodesAvailable) {
         buildList {
@@ -723,23 +710,24 @@ private fun TvTabRow(
             val label = if (tab == TvPlaybackTab.SPEED) "倍速 · ${formatSpeed(ui.speed)}" else tab.label
             TvTabChip(
                 label = label,
-                selected = ui.activeTab == tab,
+                selected = ui.panelOpen && !ui.infoOpen && ui.activeTab == tab,
                 focusRequester = ui.tabRequesters[tab],
                 onFocusedChange = { focused ->
-                    if (focused) {
-                        ui.barFocused = true
-                        // 真实焦点在标签行（焦点回调维护）：↑ 据此收起面板回控制条。
-                        ui.tagRowFocused = true
-                        ui.panelContentFocused = false
-                        ui.panelFocused = false
-                    } else if (ui.tagRowFocused && ui.panelOpen) {
-                        // 标签胶囊失焦（焦点去了内容区 / 控制条）：清标签行标记。
-                        ui.tagRowFocused = false
-                    }
+                    // 焦点落在标签上即自动展开对应内容（选集 = 抽屉，其它 = 面板）。
+                    if (focused) ui.focusTag(tab)
                 },
-                onClick = { onSelect(tab) },
+                onClick = { ui.focusTag(tab) },
             )
         }
+        TvTabChip(
+            label = "信息",
+            selected = ui.infoOpen,
+            focusRequester = ui.infoFocusRequester,
+            onFocusedChange = { focused ->
+                if (focused) ui.focusInfoTag()
+            },
+            onClick = { ui.focusInfoTag() },
+        )
     }
 }
 
@@ -816,10 +804,7 @@ private fun TvControlPanel(
             tracks = state.subtitles,
             showOff = true,
             offSelected = state.subtitles.none { it.selected },
-            onSelect = { id ->
-                onSelectTrack(TvTrackPanelKind.SUBTITLE, id)
-                ui.closePanelToBar()
-            },
+            onSelect = { id -> onSelectTrack(TvTrackPanelKind.SUBTITLE, id) },
         )
         TvPlaybackTab.AUDIO -> TrackListPanel(
             ui = ui,
@@ -827,10 +812,7 @@ private fun TvControlPanel(
             tracks = state.audios,
             showOff = false,
             offSelected = false,
-            onSelect = { id ->
-                onSelectTrack(TvTrackPanelKind.AUDIO, id)
-                ui.closePanelToBar()
-            },
+            onSelect = { id -> onSelectTrack(TvTrackPanelKind.AUDIO, id) },
         )
         TvPlaybackTab.SPEED -> SpeedPanel(
             ui = ui,
@@ -838,12 +820,10 @@ private fun TvControlPanel(
             onPick = { speed ->
                 ui.speed = speed
                 onSetSpeed(speed)
-                ui.closePanelToBar()
             },
             onReset = {
                 ui.speed = 1f
                 onSetSpeed(1f)
-                ui.closePanelToBar()
             },
         )
         TvPlaybackTab.SETTINGS -> SettingsPanel(
@@ -857,16 +837,6 @@ private fun TvControlPanel(
             onToggleDecodeMode = onToggleDecodeMode,
         )
     }
-}
-
-/** 面板确认后（选轨 / 选倍速）：关面板、焦点回控制条第一颗胶囊「播放」。 */
-private fun TvPlaybackUi.closePanelToBar() {
-    panelOpen = false
-    panelFocused = false
-    drawerOpen = false
-    barFocused = false
-    focusBarRequested = true
-    controlsVisible = true
 }
 
 // ------------------------------------------------------------ 原画（画面比例 / 画质）面板
@@ -1237,6 +1207,42 @@ private fun TvProgressBar(
     }
 }
 
+/**
+ * 信息层（「信息」标签聚焦即显示）：随标签行上方内容区一起从底部滑出 / 收起，
+ * 随控制层一起淡出。
+ */
+@Composable
+private fun InfoPanel(
+    title: String,
+    state: TvPlaybackState,
+    spec: TvSpec?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = DvTheme.palette
+    Column(
+        modifier
+            .widthIn(min = 280.dp, max = 460.dp)
+            .background(palette.surface.copy(alpha = 0.92f), RoundedCornerShape(12.dp))
+            .padding(14.dp),
+    ) {
+        Text(title, color = palette.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(8.dp))
+        spec?.let { infoRow("内核", it.kernel) }
+        infoRow(
+            "视频",
+            listOfNotNull(state.videoCodec, spec?.resolution, spec?.dynamicRange)
+                .joinToString(" · ")
+                .ifBlank { "—" },
+        )
+        infoRow("音轨", state.audios.firstOrNull { it.selected }?.title ?: "—")
+        spec?.audioOutput?.let { infoRow("音频输出", it) }
+        infoRow("字幕", state.subtitles.count { it.selected }.let { if (it > 0) "开" else "关" } +
+            " / ${state.subtitles.size} 条")
+        spec?.degradation?.let { infoRow("降级", it) }
+        spec?.note?.let { infoRow("说明", it) }
+    }
+}
+
 @Composable
 private fun infoRow(label: String, value: String) {
     Row(Modifier.padding(vertical = 2.dp)) {
@@ -1284,8 +1290,9 @@ internal fun noVideoExplanation(spec: TvSpec?, videoCodec: String?): String {
 
 /**
  * 选集抽屉：季胶囊 + 剧集剧照横滑，当前集强调色标记。
- * 单季：开抽屉焦点直接落当前集，←→ 移焦、OK 换集；多季：焦点先落当前季胶囊，
- * ←→ 选季、OK 换季、↓ 进剧集行。↑ 收起回标签行 / 控制条（Activity 路由）。
+ * 焦点落在「选集」标签上时抽屉已展开但焦点留在标签上；按 ↓ 进内容
+ * （[focusContent] = true）才拿焦点。单季：焦点直接落当前集，←→ 移焦、OK 换集；
+ * 多季：焦点先落当前季胶囊，←→ 选季、OK 换季、↓ 进剧集行。↑ 回标签行（Activity 路由）。
  */
 @Composable
 private fun TvEpisodeDrawer(
@@ -1293,6 +1300,7 @@ private fun TvEpisodeDrawer(
     activeSeason: Int,
     episodes: List<TvEpisode>,
     focusTick: Int,
+    focusContent: Boolean,
     onSeason: (Int) -> Unit,
     onPlayEpisode: (String) -> Unit,
 ) {
@@ -1302,8 +1310,10 @@ private fun TvEpisodeDrawer(
     val multiSeason = seasons.size > 1
     // 抽屉内容只在打开时组合：单季滚到当前集再拿焦点；多季焦点先给季胶囊
     // （不然遥控器够不着换季），↓ 才进剧集行。换季后重落当前季胶囊。
-    // focusTick：面板已开时再按 ↓ / MENU 重新把焦点落回抽屉（enterPanel 递增）。
-    LaunchedEffect(multiSeason, activeSeason, episodes, focusTick) {
+    // 焦点在标签行（focusContent=false）时不抢焦点；↓ 进内容（focusPanelContent
+    // 递增 focusTick 并置 focusContent=true）才落焦点。
+    LaunchedEffect(multiSeason, activeSeason, episodes, focusTick, focusContent) {
+        if (!focusContent) return@LaunchedEffect
         withFrameNanos { }
         if (multiSeason) {
             runCatching { seasonRequesters.getOrNull(activeSeason)?.requestFocus() }
@@ -1354,8 +1364,8 @@ private fun TvEpisodeDrawer(
         }
         Spacer(Modifier.height(8.dp))
         Text(
-            if (multiSeason) "OK 选季 · ↓ 剧集 · ↑ 收起抽屉"
-            else "OK 换集 · ←→ 移焦 · ↑ 收起抽屉",
+            if (multiSeason) "OK 选季 · ↓ 剧集 · ↑ 回标签行"
+            else "OK 换集 · ←→ 移焦 · ↑ 回标签行",
             color = Color.White.copy(alpha = 0.55f),
             fontSize = 11.sp,
         )

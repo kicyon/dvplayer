@@ -126,6 +126,126 @@ DV 必须排在 HDR10+ 之前：P7 的 SEI 会被 HDR10+ 探针误认成 ST2094-
   HDR10 直出，否则 SDR（实际输出由播放页动态范围标签回报，不再重复写 note）。
 - 带代理的源不切 Media3（默认 HttpDataSource 不走代理）：P5 留 mpv SDR
   （`DV P5 → SDR（需代理）`）。
+- 有平台硬解的片源交 Media3（2026-12-20 定，替代先前只针对 HEVC 的路由）：非 DV、
+  非原盘、无代理、且片源编码有平台对应 MIME 的硬件解码器（`VideoDecoderProbe.hardwareCodecs()`
+  探测 H.264 / HEVC / VP8 / VP9 / AV1 / MPEG2 / MPEG4 / VC1 / WMV3）时，从 mpv 改交
+  Media3 走 MediaCodec 直出（note `H.264 → Media3 硬解` / `HEVC → Media3 硬解` 等）。
+  根因见 §10.1「mpv 硬解在 TV 盒子上落软解的真因」：mpv 的 ffmpeg mediacodec-copy
+  路径会让 Rockchip `omx@1.0-service` 在 `Rkvpu_Post_OutputFrame` 栈溢出崩溃，mpv
+  静默落软解；而同一解码器经 Media3 直出正常。DV 规则先判，不受影响；设备无对应
+  硬解的编码仍留 mpv（软解）。
+- 音频直通（设备限制，2026-12-20）：设备无 AC3 / EAC3 / DTS / TrueHD 解码器且系统
+  音频为 HDMI 解码模式（`rk_audio_settings=Device:HDMI;Mode:Decode`）时，系统拒绝
+  创建 AC3 直通 AudioTrack（`getOutputForDevice() could not find output`），AC3
+  片源无声属设备限制。用 `settings put global rk_audio_settings 'Device:HDMI;Mode:Auto'`
+  切到直通模式无效：AudioSetting 构造只读全局设置且要求 `Device` / `Mode` / `Format`
+  三段齐全，电视 EDID 只声明 PCM 2ch（无 AC3/EAC3 声明），且直通输出要 HDMI 下游设备
+  支持对应编码；系统设置原生入口在「设置 → 声音 → 环绕声直通」。AAC 等平台支持编码正常。
+- Media3 FFmpeg 音频扩展（2026-12-20）：`player-media3-ffmpeg` 模块内置 Media3 官方
+  `decoder_ffmpeg` 的 Java 源码（`androidx.media3.decoder.ffmpeg.*`）+ JNI
+  （`ffmpeg_jni.cc` / `CMakeLists.txt`），由 `scripts/android/build-ffmpeg-audio.sh`
+  编出只含音频解码器的 FFmpeg 静态库（AC3 / EAC3 / DTS / TrueHD / ALAC / MP3 / AMR /
+  PCM）并组装 `libffmpegJNI.so`。`Media3Player` 在 `FfmpegLibrary.isAvailable()` 为
+  true 时把 `DefaultRenderersFactory` 的扩展渲染器模式设为 `ON`：MediaCodec 不支持的
+  音频（本机无 AC3 解码器）自动回落到 `FfmpegAudioRenderer` 软解成 PCM 走普通
+  AudioTrack；视频仍走 Media3 `OMX.rk.*` 硬解直出。没带 `libffmpegJNI.so` 的构建
+  （本地没编 ffmpeg）行为不变。
+
+- **TV 解码器路由重建（2026-12-21，`TvRoutePolicy.DecodePreference`，默认 `AUTO`）**：
+  自动按设备能力 + 片源探测（`MatroskaProbe.probeInfo` 读 EBML / SeekHead / Cues，
+  `VideoDecoderProbe.hardwareCodecs()` 探平台硬解，`mpvEmbed` 由设备能力决定）
+  决定「引擎 + 解码方式 + mpv 是否 embed + 是否强制软解」：
+  1. 原盘 / 带代理 → mpv（`hdrEnabled` 且 `mpvEmbed` 可用且该编码有硬解 →
+     `MPV_EMBED`，否则 `MPV_HW`；DV P5 或明确探测到该编码没硬解 → `MPV_SOFT`
+     兜底）；note `DV 原盘 → mpv 整形`；带代理 P5 标降级 `DV P5 → SDR（需代理）`。
+     编码未知（如本地源 `media_info` 无编码元数据）或平台硬解集合为空（探测失败）
+     算能力未知，不武断软解，按硬解起播。
+  2. DV：真 DV 设备（`dvDisplay && dvDecoder` 且 `dvProfiles` 覆盖该 profile，
+     空集 = 未知按旧口径）且「HDR 直出」开启 → P5 / P8 交 Media3；无 DV 能力且
+     「HDR 直出」开启、P5 → Media3 只播 BL；「HDR 直出」关闭时一律不交 Media3
+     （Media3 没有强制 SDR 手段），P5 / P7 / P8 留 mpv 走 SDR（embed 不能做
+     tone mapping，故不用 embed），P5 走 mpv 软解，P7 / P8 硬解优先。
+  3. 非 DV：MKV（`matroska=true`）、容器探测失败 / 未知（`matroska=null`，保守留
+     mpv）、`media3Seekable=false`（确认缺 Cues 的 MKV）、关闭「HDR 直出」、或
+     关闭「HDR10+ 切 Media3」→ mpv（embed 能力可用且「HDR 直出」开启则
+     `MPV_EMBED`，否则 `MPV_HW`；有硬解集合但缺该编码 → `MPV_SOFT` + 降级
+     `<编码> 无平台硬解 → mpv 软解`）；note 与实际模式一致，如
+     `MKV → mpv 硬解（embed 直出）` / `MKV → mpv 硬解（seek 可靠）` /
+     `MKV 无索引 → mpv 硬解（seek 可靠）` / `容器未知 → mpv 硬解（embed 直出）` /
+     `HDR 直出关闭 → mpv SDR` / `已关闭 HDR10+ 切 Media3 → mpv`（与容器说明用
+     ` · ` 合并）。TV 侧暂无 HDR10+ 探测，关闭开关时所有非 DV 非 MKV 片源也留
+     mpv（范围比「只拦 HDR10+ 片源」宽，保守口径）。
+  4. 其余有平台硬解 → Media3（note `<编码> → Media3 硬解`，如 `HEVC → Media3 硬解`）。
+  5. 平台探测到（硬解集合非空且编码已知）没有该编码硬解 → mpv 软解兜底
+     （`forceSoftDecode=true`，降级 `<编码> 无平台硬解 → mpv 软解`）。
+  - 手动「解码方式」（设置页，`PlaybackPrefs.decodePreference`，存
+    `dv_playback.xml` 的 `decode_preference`，只存枚举名字符串，白名单
+    `DecodePreferences`）优先于自动：
+    - `MPV_SOFT`：一律 mpv 软解（`手动：mpv 软解`）。
+    - `MPV_GL`：一律 mpv GL 硬解、不 embed；DV P5 或缺该编码硬解时落软解，
+      note 写清原因（`手动：mpv 软解（DV P5 需软解）` / `手动：mpv 软解（<编码>
+      无平台硬解）`）。
+    - `MPV_EMBED`：优先 mpv embed；无 embed 能力或「HDR 直出」关闭（embed 不能
+      tone-map 到 SDR）退回 GL，note 按实际 mode 写 `手动：mpv 硬解（embed）` /
+      `手动：mpv 硬解（GL）`；DV P5 / 缺硬解落软解并写原因。
+    - `MEDIA3`：非原盘、无代理且 `media3Seekable != false` 交 Media3（含可 seek
+      的 MKV，note `手动：Media3 硬解`）；原盘 / 代理 / 确认无索引 MKV 退回
+      mpv（note `原盘需 mpv 整形` / `代理仅 mpv 支持` / `MKV 无索引 → mpv
+      硬解（seek 可靠）` 或软解版），降级 / 软解原因照实保留。
+  - `Decision` 新增 `mpvEmbed` / `forceSoftDecode` / `mode: DecodeMode?`
+    （`MPV_EMBED` / `MPV_HW` / `MPV_SOFT` / `MEDIA3`）；`Device` 用 `matroska:
+    Boolean? = false`（`true` = MKV，`false` = 确认非 MKV，`null` = 探测失败 /
+    未知）、`media3Seekable` / `mpvEmbed`。`MatroskaProbe.Info.isMatroska` 改为
+    `Boolean?`：读失败 / 超时 / HTTP 非 200/206 / 头部不足返回 `null`（未知），
+    明确非 EBML 才返回 `false`；`hasCues` 按 Media3 口径（只认 `SeekHead` 指向
+    Cues 的条目）：顶层 Cues 或 SeekHead 含 Cues → `true`，SeekHead 完整但无
+    Cues 条目，或扫到首个 Cluster 仍未见 SeekHead → `false`（头部 256KB 内即可
+    下结论，大文件缺索引不再误判为未知），头部在 SeekHead 之前截断 / 元素长度
+    读不动 → `null`。`TvPlaybackActivity` 不再调用
+    `EngineRouter`（死代码清理），只调 `TvRoutePolicy` 并打路由日志；
+    `TvPlaybackSession` 按 `decodeMode` 设置 embed / 强制软解；`ReadyPlayback`
+    把路由软解（`MPV_SOFT` 或 stall 软解重试）同步到 `ui.softwareDecode`，设置
+    面板的「解码方式」行与实际一致；embed 会话的 `decodeSwitchable=false`
+    （embed 直出链路不支持热切软解），`setSoftwareDecode` 也拒绝。
+  - 实际输出标签：`MpvPlayer.outputInfo()` 在 embed 下也返回真实视频 / 音频标签
+    （不再返回 null）：视频按 `video-params/gamma` + DV profile + 显示端能力 +
+    「HDR 直出」用 `HdrOutputPolicy.decide` 得出 `HDR10` / `HLG` / `DV P8 →
+    HDR10` / `DV P5 → SDR` / `SDR`；音频走 `audioOutputLabel()`（embed 的
+    `ao=audiotrack` 下回报解码后的实际输出）。播放页规格行在 embed 下不再用
+    `spec.dynamicRange` 回退到片源声称的 `Dolby Vision`。
+  - embed native 健壮性（`mpv_gl.cpp`）：`play()` 仅在 VO 未就绪时暂存
+    `pending_file`，就绪直接 `load_file` 并清 pending（避免 `update_colorspace`
+    唤醒渲染线程重复 `loadfile` 回片头）；GL 在 `install_window` 成功就绪时同步
+    `ready_generation`（在 `p->mu` 下保护），`play()` 用 `pending_generation <=
+    ready_generation` 判断是否可直接加载；一次唤醒同时有 detach 与新 Surface 时
+    先 `disable_embed_vo` 再 `enable_embed_vo`，`MpvNative_detach` 释放并清空尚未
+    接管的 `pending_surface`，但保留 `pending_file`（起播瞬间 Surface 重建时新
+    attach 世代更大，`load_pending_if_ready` 仍会加载暂存的当前 URL）；
+    `MPV_EVENT_COMMAND_REPLY` 按 `ev->error` 判异步命令
+    成败（`run_cmd_on_core` 返回真实成功），`enable_embed_vo` 失败时
+    `disable_embed_vo` 回滚且不置 `active` / `ready_generation` / `gl_ready`；
+    `disable_embed_vo` 清 `ready_generation` 与 `gl_ready`。
+- **mpv 硬解（embed）音频无声修复（2026-12-21）**：设备 HDMI Decode 下 EDID
+  只声明 PCM（`deviceReportsPassthrough = audioEncodings.isNotEmpty()` 为 false）
+  时，mpv `audio-spdif` 会被回落软解，而自带 ffmpeg 无 AC3 / EAC3 / DTS / TrueHD
+  解码器 → 无声。`TvPlaybackSession` 仅在设备声明直通编码时才启用
+  `audioPassthrough`（`setAudioPassthrough(enabled = prefs.audioPassthrough &&
+  deviceReportsPassthrough)`）并打 `Log.w`；native `mpv_gl.cpp` 在 embed 模式
+  固定 `ao=audiotrack`（`vo=mediacodec_embed` + `hwdec=mediacodec`）。真机确认
+  `ao=audiotrack`、HAL PCM 16-bit、信号约 -52dB、AudioTrack 活跃。Media3 的 AC3
+  仍由 `FfmpegAudioRenderer` 软解成 PCM。
+- **设置页焦点归还（2026-12-21）**：`TvPickerDialog` 与设置页同树（`DialogShell`
+  是普通 Box，不是独立 Dialog 窗口），选完 `picker=null` 后弹层子树移除，Compose
+  把焦点重落到页面第一个可聚焦控件（发现组 TMDB / MoviePilot 输入行）。
+  `TvSettingsScreen` 记录打开弹层的行（`TvPickerFocus` keys：解码方式 / 缓存时长 /
+  播放缓冲），弹层由开到关时在 `LaunchedEffect(picker != null)` 的组合协程里延迟
+  重试 `FocusRequester.requestFocus()`，直到该行 `onFocusChanged` 置真。
+  `TvSettingRow` 的 `Modifier.focusRequester` 必须放在 `clickable` 之前：
+  requestFocus 沿修饰符链向子节点找焦点目标，放到 clickable 后面会静默落空；且
+  不能在独立 `CoroutineScope` 里调 `withFrameNanos`（缺 Compose 的
+  `MonotonicFrameClock`，会抛 `DiagnosticCoroutineContextException` 崩溃）。（真机
+  验证脚本用 `input tap` 会进入触摸模式使 `clickable` 行暂时不可聚焦，属测试手法问题；
+  遥控器 DPAD 操作不会进入触摸模式。）
 
 `Media3Player.outputInfo()` 按显示端能力快照与「HDR 直出」开关回报实际输出：
 DV 片在无 DV 能力时 `DV P5 → 只播 BL`、关闭 HDR 直出时 `DV P5/P8 → SDR`；
@@ -2140,6 +2260,42 @@ UPnP 错误、SSDP 头）、`DlnaClientTest`（SOAPAction、状态 / 进度、�
   `player-mpv` native 加 `JNI_OnLoad` 注册 JavaVM（libmpv.so 本就导出该符号，
   不需重编 libmpv）。修复后 1080p HEVC 走 `mediacodec-copy` 硬解出画，
   两端共享同一 native 同受益。
+- **mpv 硬解在 TV 盒子上落软解的真因（2026-12-20 定位，SY900Pro / RK3528）**：
+  `JNI_OnLoad` 之后 ffmpeg 拿到 JavaVM，能真正建 MediaCodec 了，但 mpv 走
+  `vo=libmpv` + `hwdec=auto-safe`（= `*_mediacodec-copy`）时会**起播即崩在
+  厂商 OMX 服务进程**：`omx@1.0-service` 调 `Rkvpu_Post_OutputFrame` 触发
+  `stack corruption detected (-fstack-protector)` SIGABRT（tombstone 可查），
+  随后 `ACodec` 收到 `OMX/mediaserver died`，`amediacodec` 抛
+  `IllegalStateException` / `Error 0xffffffe0`，mpv 逐帧报
+  `Failed to dequeue output buffer (status=-542398533)` 并静默回落到软解
+  （`hwdec no`：4K H.264 渲染丢帧 30+/帧，缓冲音频 underrun 持续，即「卡」）。
+  logcat 特征串 `Both surface and native_window are NULL` 只是 ffmpeg 建
+  MediaCodec 时没给 surface（copy 模式要输出 ByteBuffer 本就传 null）的
+  告警，**不是**失败原因，以前据此判断「硬解初始化失败」是误判。
+  影响面：本机 `OMX.rk.video_decoder.avc` 与 `hevc` 都走同一 `libomxvpu_dec.so`
+  的 `Rkvpu_Post_OutputFrame`，HEVC 同理；MediaCodec 直出路径（Media3 / 系统
+  播放器，Dump 于 `dumpsys SurfaceFlinger` 或 ExoPlayer）同一硬件解码器工作
+  正常（`OMX.rk.video_decoder.hevc` 解码 10-bit 1080p 出帧 `decode first frame
+  out`、`first frame rendered`、drops 0；`OMX.rk.video_decoder.avc` 4K 同理），
+  说明是 ffmpeg mediacodec-copy 的调用/缓冲方式触发了 Rockchip OMX 的栈溢出
+  缺陷，而非 chip 能力问题。
+  修复方向（未做，需要重编 native 并联网拉 FFmpeg 源码）：① 让 ffmpeg 的
+  mediacodec 走 `hwaccel` surface 路径（需要给 ffmpeg 一个 Android Surface
+  + `avcodec_get_hw_frames_parameters` 的 `AMediaCodec` 零拷贝配置，或升级
+  FFmpeg 中 `mediacodecdec` 对 `native_window` 的支持）；② 复用 `libmpv`
+  自带的 `mediacodec` hwdec（`hwdec=mediacodec` 而不是 `auto-safe/copy`），
+  但 mpv 的 mediacodec hwdec 要 `--vo=gpu`/`--gpu-context=android`，而当前
+  `vo=libmpv` render API 在 Mali-450 OpenGL ES 2.0 上 `gpu-next`（libplacebo）
+  初始化直接失败（`OpenGL version too old (2 < 3)`），连 DV / HDR10+ 路径都
+  已回退默认后端；③ 换 MediaCodec 包装（Media3）并把 mpv 只留给 DV / 原盘 / 特效字幕。
+  **2026-12-20 采用 ③**：`TvRoutePolicy` 泛化为「设备有片源编码的平台硬解
+  （`VideoDecoderProbe.hardwareCodecs()`）就交 Media3 直出硬解」，H.264 4K
+  （Slow Travel）与 HEVC 10bit（大话西游）实测均走 `OMX.rk.video_decoder.avc/hevc`
+  出帧、drops 0（此前 H.264 走 mpv 会撞同一 OMX 崩溃落软解）。
+  另外本机只有 32 位 ABI（armeabi-v7a）、Mali-450 只有 GLES 2.0，DV P5 软解（libplacebo
+  gpu-next）在该盒子上也无法工作——DV 发紫/特效字幕要真正在 mpv 上可用，
+  前提是先把这个盒子换到支持 GLES 3.x 的 64 位设备，或在 `mpv_gl.cpp` 加
+  纯 GLES2 的渲染后端（超出本轮范围）。
 - **TV DV P5 路由 + 黑屏看门狗（2026-12-07）**：`DolbyVisionProbe.probeRemote`
   （HTTP Range + 源鉴权头 + 自签证书；不支持 Range 时顺序读头 1MB 兜底）；
   TV 侧 DV P5 改路由 Media3（带代理的源不切）；`Media3Player.setHttpHeaders`
@@ -2460,3 +2616,154 @@ core/ 重编，版本串核验一致）。
   `:player` / `:player-mpv` / `:player-media3` 编译通过。**未在真机 TV 盒子 +
   HDR 电视 + AVR 上验证实际 HDMI 直通 / DV 元数据 / 音频直通**（本机无设备且无
   native `.so` 产物），直通失败均由内核回落解码，实际状态以播放页输出标签为准。
+
+### 10.9 Media3 FFmpeg 音频解码扩展（2026-12-20）
+
+- **根因**：设备在 HDMI Decode 模式下 EDID 只声明 PCM，`/vendor/etc/media_codecs_google_audio.xml`
+  只有 mp3 / aac / amr / g711 / vorbis / opus / raw / flac，没有 AC3 / EAC3 / DTS /
+  TrueHD 解码器。Media3 直通创建 AC3 AudioTrack 失败；`DecodeOnlyAudioSink` 强制解码
+  也因 MediaCodec 无解码器而失败 → MKV（如大话西游）AC3 无声。飞牛 TV（`com.trim.tv`）
+  有声是因为它自带 ijkplayer + FFmpeg 5.1（`--enable-decoder='ac3*' --enable-decoder='eac3*'
+  --enable-decoder=dca --enable-decoder=truehd`）软解成 PCM 输出，不依赖设备解码器。
+- **方案（用户选定）**：给 Media3 接 `androidx.media3.decoder.ffmpeg`（`FfmpegAudioRenderer`），
+  只解码 AC3 / EAC3 / DTS / TrueHD 等 → PCM；视频继续走 Media3 `OMX.rk.*` 硬解。
+  Media3 的 `libraries/decoder_ffmpeg` 不在 Maven 上，仓库不自带 FFmpeg，故新增模块
+  `apps/android/player-media3-ffmpeg`：
+  - `src/main/java/androidx/media3/decoder/ffmpeg/*.java`：上游 Media3 1.11.1 的
+    `FfmpegAudioRenderer` / `FfmpegAudioDecoder` / `FfmpegLibrary` / `FfmpegDecoderException`
+    （Apache-2.0，保留版权头）；
+  - `src/main/jni/ffmpeg_jni.cc`、`CMakeLists.txt`：JNI 与 CMake，按 ABI 链接
+    `libavutil.a` / `libswresample.a` / `libavcodec.a`（`ffmpeg/android-libs/<abi>/`）与
+    FFmpeg 头文件（`ffmpeg/include/`）产出 `libffmpegJNI.so`；两者都**不进仓库**
+    （`.gitignore` 忽略 `apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/`）。
+  - `:player-media3-ffmpeg/build.gradle.kts`：只有 `src/main/jni/ffmpeg` 存在时才启用
+    CMake（本机没编 ffmpeg 时仍可配置/单测，APK 里不带 `libffmpegJNI.so`）。
+  - `Media3Player`：`renderersFactory` 在 `FfmpegLibrary.isAvailable()` 为 true 时设
+    `setExtensionRendererMode(EXTENSION_RENDERER_MODE_ON)`，MediaCodec 不支持的音频
+    自动回落到 `FfmpegAudioRenderer`；`FfmpegLibrary` 加载失败时返回 false，行为不变。
+- **构建脚本**：`scripts/android/build-ffmpeg-audio.sh`（Linux / macOS，CI 用）：
+  - 拉 FFmpeg `release/6.0` 源码包（`FFMPEG_VERSION` / `FFMPEG_URL` / `DVPLAYER_GH_PROXY` 可覆盖；
+    残包自动重下）；
+  - 用 NDK clang 交叉编译，`--disable-everything` 只开 `avutil` / `swresample` / `avcodec`
+    与音频解码器（`FFMPEG_AUDIO_DECODERS` 默认 `ac3,eac3,dca,mlp,truehd,alac,mp3,amrnb,amrwb,pcm_mulaw,pcm_alaw`），
+    产物统一落 `build/android-ffmpeg/out/<abi>/` 与 `build/android-ffmpeg/out/include/`；
+  - `--stage` 把产物拷到模块 `src/main/jni/ffmpeg/`（`android-libs/<abi>/` + `include/`）；
+  - `ABIS` 默认 `arm64-v8a armeabi-v7a`；`--clean` 清源码与产物。
+- **CI**：`.github/workflows/android.yml` 的 `apk` / `release` job 在 Gradle 之前加
+  `ffmpeg-cache`（`build/android-ffmpeg`，key 含脚本与 `ffmpeg_jni.cc` / `CMakeLists.txt`
+  的 hash）与「编译或还原 FFmpeg 音频解码静态库」步骤：缓存未命中跑脚本 `--stage`，命中则
+  从 `build/android-ffmpeg/out/` 拷进模块目录；之后 Gradle 打 APK 时 CMake 自动编出
+  `libffmpegJNI.so`（`check-apk.sh` 对 `lib/**/*.so` 的 16KB ELF 对齐校验自动覆盖）。
+- **mpv 硬解（SY900Pro / RK3528 / Mali-450，2026-12-20 真机结论）**：`hwdec=mediacodec,auto-safe`
+  （aimagereader，非 copy）解码成功（`file loaded: vo=libmpv hwdec=mediacodec pixfmt=mediacodec`，
+  OMX `OMX.rk.video_decoder.*` 出帧，无旧栈溢出崩溃），但 1080p 以上渲染链路受 Mali-450 限制：
+  - 默认 AFBC（`omx_fbc_disable` 空/0）：OMX 输出 0x1a / 0x1b → `libGLES_mali.so` 映射成
+    `dummy_mali_image` → 黑屏（10-bit 时 pos 卡 0ms）。
+  - `omx_fbc_disable=1`（linear 0x15 / 0x17）：8-bit 1080p 渲染丢帧 0；4K H.264 出画但丢帧
+    ~50%（Mali-450 dumb mode 4K→1080p 缩放慢）；10-bit（HEVC Main10 的 `nv12_10`）仍 dummy →
+    黑屏。试过 `vendor.use_mpp_mode=1` + `vendor.omx.vpu.switch=mpp` 重启 mediacodec 仍输出
+    0x17，无解（属性已还原）。
+  - `omx_fbc_disable` 是系统属性：本机（SELinux Permissive、userdebug）普通 app 进程可
+    `setprop` 且动态生效、无需重启 media.codec；enforcing 设备上可能被拒。
+- **vo=mediacodec_embed 原型（2026-12-20，用户选定方向，待真机验证）**：让 mpv 的 MediaCodec
+  直接输出到 Surface（SurfaceFlinger/HWC 合成），不经 EGL / GPU，规避 Mali 的 AFBC 黑屏、
+  4K 缩放丢帧与 10-bit `nv12_10` 问题。改动：
+  - `mpv_gl.cpp`：`MpvNative.create(verbose, embed)`；embed 模式下 `attach` 取 `NewGlobalRef(jsurface)`
+    把 Java Surface 引用值作为 `wid`（ffmpeg 的 MediaCodec 用 `ANativeWindow_fromSurface` 取窗，
+    不是 `ANativeWindow*`），渲染线程先设 `wid` 再设 `vo=mediacodec_embed`、`hwdec=mediacodec`
+    （不用 auto-safe：它会把 `mediacodec-copy` 当白名单候选，RK 上必崩），不建
+    `mpv_render_context` / EGL，直接以 `gl_ready` 表示 VO 就绪；`detach`/析构先切回
+    `vo=libmpv` 再清 `wid=0`、释放 Surface 全局引用。`pending_generation` 记录最新
+    attach 的世代，`file_generation <= ready_generation` 的文件在新 VO 就绪后加载，
+    就绪后再 `play` 直接加载不留 pending；detach 保留暂存文件，Surface 重建后由
+    下一次 attach 加载。
+  - `MpvPlayer(verbose, embed)`：`setAspect` 改用 `video-zoom`（embed VO 忽略
+    keepaspect/panscan/aspect-override）；原型阶段 `outputInfo()` 返回 null，
+    2026-12-21 已改为回报实际视频 / 音频标签（见 §3.2）；外挂字幕不加载；
+    `load()` 恢复 hwdec 用 `mediacodec`。
+  - `TvPlaybackSession`：构造参数 `mpvEmbed`（原型阶段默认 false，路由尚未改）；
+    原型阶段的 `debug.dvplayer.mpv_embed` 调试开关与 `live_embed` intent 已随正式
+    路由接入移除（见 §10.9.1）；embed 下字幕轨切换跳过（embed VO 不渲染字幕 / OSD）。
+  - 局限：embed VO 不渲染 OSD / 字幕（内嵌 ASS/SRT/PGS、外挂、`selectTrack(SUB)` 都画不出）；
+    HDR dataspace / 静态元数据 / tone mapping / `target-colorspace-hint` / DV BL 补偿都不经 mpv；
+    `video-params/*`、`vo-configured`、`width/height` 等属性仍可用。
+  - 真机结果（2026-12-20 晚）：embed VO 链路本身已打通——`embed VO 启用：wid=… vo=mediacodec_embed
+    hwdec=mediacodec（ok=1）`、`file loaded: vo=mediacodec_embed hwdec=mediacodec`，OMX
+    `OMX.rk.video_decoder.avc/hevc` 出帧，pos 正常推进（含 10-bit HEVC Main10），渲染丢帧 0；
+    4K 时 HWC 拿到 `3840x2176 NV12 afbcd=1`（8-bit）/ `1920x1088 0x1b`（10-bit）的 buffer，
+    数据经 MediaCodec 直接送到 Surface 了（Mali 的 dummy_device_error 只是 UI 层 EGL 映射错误，与 embed 播放无关）。**但 `screencap` 仍是纯黑 PNG（1920x1080 全 0）**：本机 HWC/DRM 的
+    NV12 硬件层不走 GPU 合成，screencap 读的是 GPU 合成结果，抓不到视频画面——等于没法用截图判
+    有画/无画，需要看实体屏幕；但 pos 推进、介质切换（更换文件）能验证解码+显示链活着。
+  - （注：`file loaded: vo=mediacodec_embed hwdec=? pixfmt=? ...` 里 hwdec=? 出现在冷启动第一次
+    加载，`hwdec-current` 此时未就绪，随后 5s 状态行 `hwdec mediacodec · 3840x2160` 正常。）
+  - 验证方式：`:app-tv:assembleDebug` 后 `adb install -r`，`live_url` 测 4K H.264
+    (`7d458944c942401b852122a2cab4f1f4`)、10-bit HEVC (`d166790b67db48119c5aa8276d2a60a4`)、
+    1080p，`screencap` 核对画面非黑，logcat `DvMpv` 看 `embed VO 启用` / `file loaded:
+    vo=mediacodec_embed hwdec=mediacodec` / pos 推进 / 渲染丢帧。
+- **验证**：`MatroskaProbeTest` 修正测试里 3 字节 vint 首字节（`0x20 | …`）后
+  `:player:testDebugUnitTest` 通过；`:app-tv:testDebugUnitTest` 通过；`:app-tv:assembleDebug`
+  与 `:app-tv:lintDebug`（NewApi=0）通过。**待真机验证**：CI 编出带 `libffmpegJNI.so` 的
+  APK 后，大话西游 AC3 出声、快进不回片头，Slow Travel 4K H.264 与生生不息 4K HEVC 仍走
+  Media3 硬解。
+
+#### 10.9.1 新路由真机验证 + embed 音频 + 设置页焦点（2026-12-21）
+
+- **新路由（§3.2）真机**：大话西游 HEVC 10-bit MKV
+  （`s-c9eeaa65:5d74b43297354262b7ec1a8f2de06c29`，`cues=false`）`AUTO` 路由到
+  `MPV` / `MPV_EMBED`（日志 `pref=AUTO engine=MPV ... matroska=true，cues=false，embed=true，soft=false`
+  / `MKV 无索引 → mpv 硬解`）：pos 正常推进、丢帧 0、快进 3 次（586s→618s）
+  不回片头；10-bit HEVC（Main10）也正常推进。手动 `MEDIA3` 时对该无索引 MKV
+  退回 mpv（实测 Media3 播 MKV 快进仍回片头 pos 0，故手动 MEDIA3 对
+  `media3Seekable=false` 也走 mpv 并写 `MKV 无索引 → mpv 硬解（seek 可靠）`）。
+- **embed 音频**：`TvPlaybackSession` 以 `deviceReportsPassthrough =
+  audioEncodings.isNotEmpty()` 决定是否启用直通：设备只声明 PCM 时
+  `engine.setAudioPassthrough(enabled = prefs.audioPassthrough && deviceReportsPassthrough)`
+  并打 `Log.w`；native `mpv_gl.cpp` 在 `embed != JNI_FALSE` 时
+  `set_option(p->mpv, "ao", "audiotrack")`。真机验证：`ao=audiotrack`、`Standby: no`、
+  `HAL format: 0x1 (PCM_16_BIT)`、信号功率约 -52dB、AudioTrack 活跃（此前
+  `audio-spdif` 被回落软解导致的 `AudioOut_D standby / numTracks=0` 无声消失）。
+  `MpvPlayer.load()` 临时的 `load: ao=...` 诊断日志已删。
+- **设置页「解码方式」选完焦点归还**：`TvPickerFocus` + `FocusRequester` 恢复
+  焦点到触发行（解码方式 / 缓存时长 / 播放缓冲）；`TvSettingRow` 的
+  `Modifier.focusRequester` 放回 `clickable` 之前。调试日志已清理；`restore()`
+  改为 `suspend`，由 `LaunchedEffect(picker != null)` 的组合协程调用（不再自建
+  `CoroutineScope` / `SupervisorJob`，页面离开自动取消；规避独立 scope 调
+  `withFrameNanos` 抛 `DiagnosticCoroutineContextException` 的崩溃）。**真机焦点
+  恢复待无触摸模式复测**：此前脚本用 `input tap` 打开/选择弹层会进入触摸模式，
+  `clickable` 行在触摸模式不可聚焦导致 `requestFocus` 落空（遥控器 DPAD 操作不会
+  进入触摸模式）；设备暂时不可达，待真机用 DPAD 复测选完回到「解码方式」行、
+  `DPAD_DOWN` 到「缓存时长」以及 `dv_playback.xml` 的 `decode_preference`。
+- 原型调试开关 `debug.dvplayer.mpv_embed`（SystemProperties）与 `--ez live_embed` 已随 embed 正式进路由一并移除（`live_url` 直链固定 mpv GL，媒体库按 `DecodeMode` 决定 embed）。
+- **单测 / lint**：`:player:testDebugUnitTest`（含修正手动 `MEDIA3` 对无索引 MKV
+  退回 mpv 的断言）、`:data:testDebugUnitTest`、`:app-tv:testDebugUnitTest`、
+  `:app-tv:lintDebug`（0 errors / 11 warnings，NewApi=0）、`:app-tv:assembleDebug`
+  通过；`:ui-tv:testDebugUnitTest` 中仅 `TvSourceFormTest` 两条本地目录校验用例
+  因 Windows 临时目录是 `C:\...`（`checkLocalDir` 要求绝对路径以 `/` 开头）失败，
+  与本次改动无关（Linux/macOS 通过），`TvSettingsUiTest` 等其余用例通过。
+- **审查反馈修正（2026-12-21，未提交）**：
+  - 路由：编码未知（本地源 `media_info` 无视频编码）或平台硬解集合为空（探测失败）
+    不再被当成「无硬解」强制软解，按硬解起播；`routed` 死参数 / `EngineRouter`
+    残留调用删除；`hdrEnabled` 与 `hdr10PlusToMedia3` 真正参与自动路由（关闭时
+    非 DV 留 mpv，关闭 HDR 直出时禁用 embed 并一律留 mpv 做 SDR）；手动各档
+    `mode` / `note` / `degradation` 与实际一致（`MPV_GL` 软解写原因、`MPV_EMBED`
+    无能力或 HDR 关闭回退 GL、`MEDIA3` 缺索引 MKV 退回 mpv 并区分硬 / 软）；
+  - `MatroskaProbe`：`Info.isMatroska` 改 `Boolean?`，读失败 / 超时 / HTTP 非
+    200/206 / 头部不足返回 `null`（未知，保守按 mpv 优先），仅明确非 EBML 为
+    `false`；`scanCues` 按 Media3 口径只在完整 SeekHead 无 Cues 或首个 Cluster 前
+    无 SeekHead 时返回 `false`，头部截断 / 结构读不动返回 `null`；
+  - `ReadyPlayback` 将路由软解（`MPV_SOFT` 或 stall 软解重试）同步到
+    `ui.softwareDecode`；embed 会话 `decodeSwitchable=false`、`setSoftwareDecode`
+    拒绝热切；embed 下 `spec.dynamicRange` 不再回退到片源声称的 `Dolby Vision`；
+    `MpvPlayer.outputInfo()` 在 embed 下回报真实视频 / 音频标签；
+  - `mpv_gl.cpp`：修复 embed `play()` 就绪后留下 pending 导致二次 `loadfile`
+    回片头；GL `install_window` 就绪时同步 `ready_generation` 并保护读写；
+    `render_loop` detach + 新 Surface 同次唤醒先 disable 再 enable；`detach` 清理
+    未接管的 `pending_surface`，保留 `pending_file` 供再次 attach 时加载；
+    `MPV_EVENT_COMMAND_REPLY` 按 `ev->error` 判错，
+    `run_cmd_on_core` 返回真实成败；`enable_embed_vo` 失败回滚不置就绪态；
+    `disable_embed_vo` 清 `ready_generation`；
+  - 单测：`TvRoutePolicyTest` / `MatroskaProbeTest` 覆盖上述新口径；
+    `:player:testDebugUnitTest` / `:data:testDebugUnitTest` /
+    `:app-tv:testDebugUnitTest` / `:app-tv:lintDebug`（NewApi=0）/
+    `:app-tv:assembleDebug` 通过，`:ui-tv:testDebugUnitTest` 仅上述两条既有
+    Windows 路径用例失败。真机不可达，native 重编译与真机复测待设备恢复。

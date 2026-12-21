@@ -33,6 +33,8 @@ extern "C" {
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <initializer_list>
+#include <alloca.h>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -48,7 +50,10 @@ extern "C" {
 // "No Java virtual machine has been registered"，硬解整条失败，4K 片回软解扛不住
 // （有声无画）。System.loadLibrary("dvplayer_mpv") 会触发 JNI_OnLoad，在这里把 VM
 // 一次性交给 ffmpeg；注册过后再设别的 VM 会报错，所以只调这一次。
+JavaVM *g_vm = nullptr;
+
 extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void * /*reserved*/) {
+    g_vm = vm;
     const int err = av_jni_set_java_vm(vm, nullptr);
     if (err < 0) {
         LOGE("av_jni_set_java_vm 失败（%d），硬解不可用", err);
@@ -105,6 +110,24 @@ struct Player {
     mpv_handle *mpv = nullptr;
     mpv_render_context *render = nullptr;
 
+    // vo=mediacodec_embed 模式（TV 盒子跳过 GPU）：mpv 的 MediaCodec 直接解码输出到
+    // Surface（SurfaceFlinger 合成），不走 EGL / mpv_render_context。wid 必须是 Java
+    // Surface 对象的 JNI 引用（ffmpeg 的 MediaCodec 用 ANativeWindow_fromSurface 取窗），
+    // 不是 ANativeWindow*。attach/detach 时经由 pending_* 交渲染线程切换。
+    std::atomic<bool> embed{false};
+    jobject embed_surface = nullptr;       // 全局引用（NewGlobalRef 后在渲染线程持有）
+    bool embed_active = false;             // 渲染线程：当前 vo=mediacodec_embed + wid 已设
+    jobject pending_surface = nullptr;     // attach 投递的全局引用，渲染线程接管或释放
+    bool detach_surface = false;
+    int pending_generation = 0;            // 每次 attach/detach 递增：旧世代攒下的 pending_file 作废
+    int ready_generation = 0;              // 渲染线程：当前 embed VO 就绪的世代
+    // 渲染线程通过 mpv_command_async 让事件线程改 vo/wid/hwdec，等 COMMAND_REPLY 再继续。
+    std::mutex vo_mu;
+    std::condition_variable vo_cv;
+    bool vo_reply_done = false;
+    int vo_reply_error = 0;
+    unsigned long long vo_reply_id = 0;
+
     std::thread render_thread;
     std::thread event_thread;
     // 线程退出标志：destroy 有界等它们收尾用。内核活锁时线程可能永远卡在 mpv
@@ -124,6 +147,7 @@ struct Player {
     // 所以先把文件攒起来，等 render context 建好再真正加载。
     std::string pending_file;
     bool has_pending = false;
+    int file_generation = 0;               // 与 pending_file 同世代的 pending_generation 值
     int pending_width = 0;
     int pending_height = 0;
     // loadfile 是否真的交给 mpv 了（GL 就绪前会一直攒着）。Kotlin 侧的起播
@@ -170,6 +194,33 @@ struct Player {
     bool has_smpte2086_meta = false;
     bool has_cta861_meta = false;
 };
+
+/** bridge 线程可用（JNI_OnLoad 已保存 JavaVM）。 */
+JNIEnv *attach_render_thread() {
+    if (!g_vm) {
+        LOGE("JavaVM 未保存，embed 模式不可用");
+        return nullptr;
+    }
+    JNIEnv *env = nullptr;
+    if (g_vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK && env) {
+        return env;
+    }
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+        LOGE("AttachCurrentThread 失败");
+        return nullptr;
+    }
+    return env;
+}
+
+void delete_global_ref(jobject ref) {
+    if (!ref) {
+        return;
+    }
+    JNIEnv *env = attach_render_thread();
+    if (env) {
+        env->DeleteGlobalRef(ref);
+    }
+}
 
 void on_render_update(void *ctx) {
     auto *p = static_cast<Player *>(ctx);
@@ -566,11 +617,143 @@ void draw_frame(Player *p) {
     }
 }
 
+/**
+ * 渲染线程：启用 vo=mediacodec_embed + wid=Surface 的 JNI 全局引用。
+ * 接管 surf 的所有权（disable_embed_vo / 析构时释放）。
+ */
+/**
+ * 渲染线程不能直接调 mpv_set_property_string / mpv_command：mpv 的 core 锁被
+ * 事件线程攥着（mpv_wait_event 期间持锁），只有事件线程自己能安全改属性。
+ * 这里把一条 mpv 命令 async 排队给事件线程、等 COMMAND_REPLY 再返回（有界 3s）。
+ */
+bool run_cmd_on_core(Player *p, std::initializer_list<const char *> args, const char *what) {
+    const char **argv = static_cast<const char **>(alloca((args.size() + 1) * sizeof(char *)));
+    size_t i = 0;
+    for (const char *a : args) {
+        argv[i++] = a;
+    }
+    argv[i] = nullptr;
+    unsigned long long my_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(p->vo_mu);
+        my_id = ++p->vo_reply_id;
+        p->vo_reply_done = false;
+        p->vo_reply_error = 0;
+    }
+    int err = mpv_command_async(p->mpv, my_id, argv);
+    if (err < 0) {
+        LOGE("%s: mpv_command_async 失败: %s", what, mpv_error_string(err));
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(p->vo_mu);
+    bool replied = p->vo_cv.wait_for(lock, std::chrono::seconds(3),
+                                     [p] { return p->vo_reply_done; });
+    if (!replied) {
+        LOGE("%s: 等事件线程回复超时", what);
+        return false;
+    }
+    if (p->vo_reply_error < 0) {
+        LOGE("%s: 命令失败: %s", what, mpv_error_string(p->vo_reply_error));
+        return false;
+    }
+    return true;
+}
+
+void disable_embed_vo(Player *p);
+
+void enable_embed_vo(Player *p, jobject surf, int generation) {
+    if (!attach_render_thread()) {
+        delete_global_ref(surf);
+        return;
+    }
+    if (p->embed_surface) {
+        delete_global_ref(p->embed_surface);
+        p->embed_surface = nullptr;
+    }
+    p->embed_surface = surf;
+    {
+        std::lock_guard<std::mutex> lock(p->mu);
+        p->embed_active = false;
+        p->ready_generation = 0;
+    }
+    p->gl_ready.store(false, std::memory_order_release);
+    // wid 是 Java Surface 对象引用，ffmpeg 的 MediaCodec 用 ANativeWindow_fromSurface
+    // 取窗；这不是 ANativeWindow*，所以 embed 模式在 Kotlin attach 里不调 fromSurface。
+    char wid[32];
+    snprintf(wid, sizeof(wid), "%lld", static_cast<long long>(reinterpret_cast<intptr_t>(surf)));
+    // 顺序：先离开 auto-safe（否则切 vo 时按 auto-safe 重建视频链会选到 RK 必崩的
+    // mediacodec-copy）→ wid → vo。wid 与 vo 都带 UPDATE_VO，先设 wid 再设 vo，
+    // 由 vo 一次性以新 wid 初始化 VO（mediacodec_embed.preinit 要求 WinID != 0）。
+    bool ok = true;
+    ok = run_cmd_on_core(p, {"set", "hwdec", "mediacodec"}, "set hwdec") && ok;
+    ok = run_cmd_on_core(p, {"set", "wid", wid}, "set wid") && ok;
+    ok = run_cmd_on_core(p, {"set", "vo", "mediacodec_embed"}, "set vo") && ok;
+    if (!ok) {
+        LOGE("embed VO 启用失败（wid=%s），回滚到 libmpv", wid);
+        disable_embed_vo(p);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(p->mu);
+        p->embed_active = true;
+        p->ready_generation = generation > 0 ? generation : 1;
+    }
+    p->gl_ready.store(true, std::memory_order_release);
+    LOGI("embed VO 启用：wid=%s vo=mediacodec_embed hwdec=mediacodec（ok=1）", wid);
+}
+
+/** 渲染线程：关掉 embed VO（先把 vo 还原再清 wid，再释放 Surface 全局引用）。 */
+void disable_embed_vo(Player *p) {
+    if (!p->embed_active && !p->embed_surface) {
+        return;
+    }
+    // 先切回 libmpv 再清 wid：mediacodec_embed 的 preinit 遇到 WinID=0 会 assert。
+    bool ok = true;
+    ok = run_cmd_on_core(p, {"set", "vo", "libmpv"}, "set vo libmpv") && ok;
+    ok = run_cmd_on_core(p, {"set", "wid", "0"}, "set wid 0") && ok;
+    ok = run_cmd_on_core(p, {"set", "hwdec", "mediacodec,auto-safe"}, "set hwdec auto-safe") && ok;
+    {
+        std::lock_guard<std::mutex> lock(p->mu);
+        p->embed_active = false;
+        p->ready_generation = 0;
+    }
+    p->gl_ready.store(false, std::memory_order_release);
+    if (p->embed_surface) {
+        delete_global_ref(p->embed_surface);
+        p->embed_surface = nullptr;
+    }
+    if (!ok) {
+        LOGE("embed VO 关闭：部分命令未成功");
+    }
+    LOGI("embed VO 关闭");
+}
+
+/** 取出并加载暂存的文件（GL 就绪前 play 攒下的）。 */
+void load_pending_if_ready(Player *p) {
+    std::string pending;
+    {
+        std::lock_guard<std::mutex> guard(p->mu);
+        // 文件必须属于当前就绪的 VO 世代：file_generation 不能晚于
+        // ready_generation（detach 后新 attach 的世代号更大，旧世代暂存的文件
+        // 仍会加载到新 Surface）。
+        if (p->has_pending && p->ready_generation > 0 &&
+            p->file_generation <= p->ready_generation) {
+            pending.swap(p->pending_file);
+            p->has_pending = false;
+        }
+    }
+    if (!pending.empty()) {
+        LOGI("embed VO 就绪，加载暂存文件 %s", pending.c_str());
+        load_file(p, pending);
+    }
+}
+
 void render_loop(Player *p) {
     std::unique_lock<std::mutex> lock(p->mu);
     while (!p->quit) {
         p->cv.wait(lock, [p] {
-            return p->quit || p->pending_window != nullptr || p->detach_requested ||
+            return p->quit || p->pending_window != nullptr || p->pending_surface != nullptr ||
+                   p->detach_requested || p->detach_surface ||
                    p->surface_dirty.load(std::memory_order_acquire) ||
                    p->redraw.load(std::memory_order_acquire);
         });
@@ -582,11 +765,40 @@ void render_loop(Player *p) {
         p->pending_window = nullptr;
         const int w = p->pending_width;
         const int h = p->pending_height;
+        jobject surf = p->pending_surface;
+        p->pending_surface = nullptr;
         const bool detach = p->detach_requested;
-        const bool colorspace_change = p->surface_dirty.exchange(false);
+        const bool detach_surf = p->detach_surface;
         p->detach_requested = false;
+        p->detach_surface = false;
+        const int generation = p->pending_generation;
+        const bool colorspace_change = p->surface_dirty.exchange(false);
         p->redraw.store(false, std::memory_order_release);
         lock.unlock();
+
+        // embed 模式下不走 EGL：pending_window 只可能是旧队列里残留的，直接放掉。
+        if (win) {
+            ANativeWindow_release(win);
+        }
+        if (p->embed.load(std::memory_order_acquire)) {
+            const bool was_detach = detach_surf || detach;
+            if (was_detach) {
+                disable_embed_vo(p);
+            }
+            if (surf) {
+                // detach 与 attach 落在同一次唤醒：先关旧 VO，再用新 Surface 重新
+                // 启用，不能把新 Surface 当成旧的一起释放。
+                enable_embed_vo(p, surf, generation);
+            } else if (!was_detach) {
+                // 没有新 Surface 的唤醒（colorspace 变化 / redraw 等）：只补加载待播文件。
+                load_pending_if_ready(p);
+                lock.lock();
+                continue;
+            }
+            load_pending_if_ready(p);
+            lock.lock();
+            continue;
+        }
 
         if (detach) {
             if (win) {
@@ -597,19 +809,14 @@ void render_loop(Player *p) {
                 ANativeWindow_release(p->window);
                 p->window = nullptr;
             }
+            load_pending_if_ready(p);
         } else if (win != nullptr) {
             install_window(p, win, w, h);
-            std::string pending;
-            {
+            if (p->gl_ready.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> guard(p->mu);
-                if (p->has_pending) {
-                    pending.swap(p->pending_file);
-                    p->has_pending = false;
-                }
+                p->ready_generation = generation > 0 ? generation : 1;
             }
-            if (!pending.empty()) {
-                load_file(p, pending);
-            }
+            load_pending_if_ready(p);
         } else if (colorspace_change && p->window) {
             rebuild_surface(p, egl_colorspace_for(p, p->desired_dataspace.load()));
         }
@@ -619,14 +826,25 @@ void render_loop(Player *p) {
     }
     lock.unlock();
 
-    // render context 必须在创建它的 GL 线程、且 GL 上下文 current 时释放，
-    // 否则它自己申请的 GL 对象没机会销毁。
+    // embed VO：不建 render context / 不画 EGL，直接把 Surface 交给 MediaCodec。
     if (p->render) {
         if (p->display != EGL_NO_DISPLAY && p->surface != EGL_NO_SURFACE) {
             eglMakeCurrent(p->display, p->surface, p->surface, p->context);
         }
         mpv_render_context_free(p->render);
         p->render = nullptr;
+    }
+    if (p->embed_active) {
+        // 退出路径事件线程可能已退，不能阻塞等回复；async 发出去由 core 收尾。
+        const char *vo_args[] = {"set", "vo", "libmpv", nullptr};
+        const char *wid_args[] = {"set", "wid", "0", nullptr};
+        mpv_command_async(p->mpv, 0, vo_args);
+        mpv_command_async(p->mpv, 0, wid_args);
+        p->embed_active = false;
+    }
+    if (p->embed_surface) {
+        delete_global_ref(p->embed_surface);
+        p->embed_surface = nullptr;
     }
     p->render_done.store(true);
     p->cv.notify_all();
@@ -729,6 +947,23 @@ void event_loop(Player *p) {
             mpv_free(gamma);
             break;
         }
+        case MPV_EVENT_COMMAND_REPLY: {
+            // 异步命令的错误码在 ev->error（mpv_event_command::result 是成功时的
+            // 返回值，多数 set 命令是 MPV_FORMAT_NONE）。
+            if (ev->error < 0) {
+                LOGE("async 命令失败（id %llu）：%s", ev->reply_userdata,
+                     mpv_error_string(ev->error));
+            }
+            {
+                std::lock_guard<std::mutex> lock(p->vo_mu);
+                if (ev->reply_userdata == p->vo_reply_id && p->vo_reply_id != 0) {
+                    p->vo_reply_done = true;
+                    p->vo_reply_error = ev->error;
+                }
+            }
+            p->vo_cv.notify_all();
+            break;
+        }
         case MPV_EVENT_PROPERTY_CHANGE: {
             auto *prop = static_cast<mpv_event_property *>(ev->data);
             if (prop->format != MPV_FORMAT_STRING || !prop->data) {
@@ -773,7 +1008,7 @@ bool wait_thread_done(Player *p, const std::atomic<bool> &done, int ms) {
 extern "C" {
 
 JNIEXPORT jlong JNICALL
-Java_com_dvplayer_player_mpv_MpvNative_create(JNIEnv *, jobject, jboolean verbose) {
+Java_com_dvplayer_player_mpv_MpvNative_create(JNIEnv *, jobject, jboolean verbose, jboolean embed) {
     auto *p = new Player();
     p->mpv = mpv_create();
     if (!p->mpv) {
@@ -786,9 +1021,27 @@ Java_com_dvplayer_player_mpv_MpvNative_create(JNIEnv *, jobject, jboolean verbos
     set_option(p->mpv, "config", "no");
     set_option(p->mpv, "terminal", "no");
     set_option(p->mpv, "idle", "yes");
+    // embed VO 走 MediaCodec 直出，不经 GPU：音频交给 Android AudioTrack 输出
+    // （ao=audiotrack，ffmpeg/系统可用的解码器都走它；`audiotrack` 会被 mpv 选为
+    // 默认 ao）。纯 PCM 设备上 AC3/EAC3 由系统音频服务解成 PCM 出 HDMI。
+    // 保持 gl 路径默认 ao：GL 路径用 mpv 自己的音频输出链，不受影响。
+    if (embed != JNI_FALSE) {
+        set_option(p->mpv, "ao", "audiotrack");
+    }
     set_option(p->mpv, "vo", "libmpv");
     set_option(p->mpv, "gpu-api", "opengl");
-    set_option(p->mpv, "hwdec", "auto-safe");
+    // Android 上 hwdec 优先 mediacodec（非 -copy）→ 走 mpv 的 aimagereader hwdec
+    // （AImageReader → EGLImage → OES 纹理），不经 ffmpeg mediacodec-copy 的
+    // ByteBuffer 路径，绕开 Rockchip OMX 在 Rkvpu_Post_OutputFrame 的栈溢出崩溃；
+    // 只有 libmpv 编进了 android-media-ndk（build-mpv.sh -Dandroid-media-ndk=enabled）
+    // 时才有这个 driver。非 Android 或未编入时保持 auto-safe（= mediacodec-copy）。
+    // 用 "mediacodec,auto-safe" 而不是直接 "mediacodec"：如果构建里没有 aimagereader，
+    // mpv 会跳过不支持的项，继续按 auto-safe 选，不会直接落软解。
+    // embed 模式下 auto-safe 会把 mediacodec-copy 也当白名单候选（RK 上它必崩），
+    // 所以 attach 启用 embed 时改设 "mediacodec"（见 enable_embed_vo）。
+    set_option(p->mpv, "hwdec", "mediacodec,auto-safe");
+    // 默认不启用 embed；JNI attach 时按 mpv_embed 请求切 vo/wid。
+    p->embed.store(embed != JNI_FALSE, std::memory_order_release);
     // 起播前先关：真 HDR 片在 FILE_LOADED 之后由 update_colorspace() 按片源的
     // 传递函数决定要不要开（`pq` / `hlg` 才开）。SDR 片必须保持关，否则 BT.2020
     // 的 SDR 内容会被原样塞进 sRGB surface，整幅偏亮偏青。
@@ -834,6 +1087,31 @@ Java_com_dvplayer_player_mpv_MpvNative_attach(JNIEnv *env, jobject, jlong handle
     if (!p) {
         return;
     }
+    if (p->embed.load(std::memory_order_acquire)) {
+        if (!jsurface) {
+            LOGE("embed attach: surface 为空");
+            return;
+        }
+        // embed 模式：Surface 直接给 mpv 的 MediaCodec（经 ffmpeg JNI），
+        // wid 是 Surface 对象的 JNI 全局引用（不是 ANativeWindow*）。
+        jobject ref = env->NewGlobalRef(jsurface);
+        if (!ref) {
+            LOGE("NewGlobalRef(surface) 失败");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(p->mu);
+            if (p->pending_surface) {
+                delete_global_ref(p->pending_surface);
+            }
+            p->pending_surface = ref;
+            p->pending_width = width;
+            p->pending_height = height;
+            p->pending_generation++;
+        }
+        p->cv.notify_one();
+        return;
+    }
     ANativeWindow *win = ANativeWindow_fromSurface(env, jsurface);
     if (!win) {
         LOGE("ANativeWindow_fromSurface 失败");
@@ -848,19 +1126,37 @@ Java_com_dvplayer_player_mpv_MpvNative_attach(JNIEnv *env, jobject, jlong handle
         p->pending_window = win;
         p->pending_width = width;
         p->pending_height = height;
+        p->pending_generation++;
     }
     p->cv.notify_one();
 }
 
 JNIEXPORT void JNICALL
-Java_com_dvplayer_player_mpv_MpvNative_detach(JNIEnv *, jobject, jlong handle) {
+Java_com_dvplayer_player_mpv_MpvNative_detach(JNIEnv *env, jobject, jlong handle) {
     auto *p = reinterpret_cast<Player *>(handle);
     if (!p) {
         return;
     }
+    jobject stale_surface = nullptr;
     {
         std::lock_guard<std::mutex> lock(p->mu);
-        p->detach_requested = true;
+        if (p->embed.load(std::memory_order_acquire)) {
+            p->detach_surface = true;
+            // 排在 detach 之前、渲染线程还没接管的 attach 已被 detach 作废：释放掉，
+            // 免得把一个旧 Surface 当成 detach 之后的新 attach 重新启用。
+            stale_surface = p->pending_surface;
+            p->pending_surface = nullptr;
+        } else {
+            p->detach_requested = true;
+        }
+        p->pending_generation++;
+        // 保留 pending_file：起播瞬间 Surface 重建（surfaceDestroyed →
+        // surfaceCreated）会话不会重新 play，新 attach 的世代号递增后
+        // load_pending_if_ready 满足 file_generation <= ready_generation，
+        // 会把暂存的当前 URL 加载到新 Surface。
+    }
+    if (stale_surface) {
+        env->DeleteGlobalRef(stale_surface);
     }
     p->cv.notify_one();
 }
@@ -881,19 +1177,58 @@ Java_com_dvplayer_player_mpv_MpvNative_play(JNIEnv *env, jobject, jlong handle, 
         p->last_error.clear();
     }
 
+    if (p->embed.load(std::memory_order_acquire)) {
+        // embed 模式：等 attach 设好 wid/vo 之后由渲染线程加载，这里只是暂存。
+        // 若上次 detach 过（Surface 重建），也会等新的 attach 再加载。
+        std::string ready;
+        {
+            std::lock_guard<std::mutex> lock(p->mu);
+            if (p->gl_ready.load(std::memory_order_acquire) &&
+                p->ready_generation > 0 &&
+                p->pending_generation <= p->ready_generation) {
+                // 已经就绪：直接加载，不能留下 pending（后续 update_colorspace
+                // 唤醒渲染线程会把同一个文件再 load 一次，直接回片头）。
+                ready = copy;
+                p->pending_file.clear();
+                p->has_pending = false;
+            } else {
+                p->pending_file = copy;
+                p->has_pending = true;
+                p->file_generation = p->pending_generation;
+            }
+        }
+        if (!ready.empty()) {
+            load_file(p, ready);
+            return;
+        }
+        LOGI("embed VO 未就绪，暂存 %s", copy.c_str());
+        return;
+    }
+
     // GL 还没就绪就先攒着；install_window 建好 render context 后会加载。
     // 判断和暂存都放在 p->mu 里：否则可能出现「渲染线程刚建好 context、
     // 检查完 has_pending 之后，我们才写入 pending_file」的窗口，文件就不加载了。
+    // 与 embed 一致：就绪（且世代不早于当前 VO）时直接加载并清 pending，
+    // 否则暂存等 attach 就绪后加载。
+    std::string ready;
     {
         std::lock_guard<std::mutex> lock(p->mu);
-        if (!p->gl_ready.load(std::memory_order_acquire)) {
+        if (p->gl_ready.load(std::memory_order_acquire) &&
+            p->ready_generation > 0 &&
+            p->pending_generation <= p->ready_generation) {
+            ready = copy;
+            p->pending_file.clear();
+            p->has_pending = false;
+        } else {
             p->pending_file = copy;
             p->has_pending = true;
+            p->file_generation = p->pending_generation;
             LOGI("GL 未就绪，暂存 %s", copy.c_str());
-            return;
         }
     }
-    load_file(p, copy);
+    if (!ready.empty()) {
+        load_file(p, ready);
+    }
 }
 
 JNIEXPORT jstring JNICALL
@@ -1071,6 +1406,10 @@ Java_com_dvplayer_player_mpv_MpvNative_destroy(JNIEnv *, jobject, jlong handle) 
             ANativeWindow_release(p->pending_window);
             p->pending_window = nullptr;
         }
+        if (p->pending_surface) {
+            delete_global_ref(p->pending_surface);
+            p->pending_surface = nullptr;
+        }
     }
     p->cv.notify_all();
     LOGI("destroy: 等渲染线程");
@@ -1102,6 +1441,11 @@ Java_com_dvplayer_player_mpv_MpvNative_destroy(JNIEnv *, jobject, jlong handle) 
         p->window = nullptr;
     }
 
+    // 渲染线程退出前已 disable_embed_vo 并释放 embed_surface。
+    if (p->embed_surface) {
+        delete_global_ref(p->embed_surface);
+        p->embed_surface = nullptr;
+    }
     LOGI("destroy: 等事件线程");
     // 先让 wait_event 立刻返回，再 join；事件线程退出后才真正销毁 mpv 句柄。
     mpv_wakeup(p->mpv);

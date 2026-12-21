@@ -33,6 +33,7 @@ class PlaybackPrefs(context: Context) {
         private const val KEY_HDR10_PLUS_TO_MEDIA3 = "hdr10plus_to_media3"
         private const val KEY_HDR_PASSTHROUGH = "hdr_passthrough"
         private const val KEY_AUDIO_PASSTHROUGH = "audio_passthrough"
+        private const val KEY_DECODE_PREFERENCE = "decode_preference"
         const val DEFAULT_BUFFER_MB = 512
 
         /**
@@ -41,8 +42,8 @@ class PlaybackPrefs(context: Context) {
          */
         const val DEFAULT_CACHE_MINUTES = 10
 
-        /** 默认不自动跳集：一集播完停在最后一帧，由用户决定。 */
-        const val DEFAULT_AUTO_NEXT = false
+        /** 默认自动连播：一集播完自动切到下一集（最后一集 / 电影停住）。 */
+        const val DEFAULT_AUTO_NEXT = true
 
         /** 默认把 HDR10+ 交给 Media3（平台解码器才能送动态元数据）。 */
         const val DEFAULT_HDR10_PLUS_TO_MEDIA3 = true
@@ -52,6 +53,12 @@ class PlaybackPrefs(context: Context) {
 
         /** 默认允许音频直通（设备 / 输出端不支持时自动回落解码）。 */
         const val DEFAULT_AUDIO_PASSTHROUGH = true
+
+        /** 默认解码方式：自动（按设备能力：mpv 硬解 → Media3 → mpv 软解）。 */
+        const val DEFAULT_DECODE_PREFERENCE = "AUTO"
+
+        /** 解码方式合法值（与 `com.dvplayer.player.DecodePreference` 枚举名一致）。 */
+        val DecodePreferences = listOf("AUTO", "MPV_EMBED", "MEDIA3", "MPV_GL", "MPV_SOFT")
 
         val BufferOptions = listOf(256, 512, 1024, 2048, 4096)
 
@@ -106,6 +113,15 @@ class PlaybackPrefs(context: Context) {
     )
         private set
 
+    /**
+     * 解码方式（[com.dvplayer.player.DecodePreference] 枚举名：AUTO / MPV_EMBED /
+     * MEDIA3 / MPV_GL / MPV_SOFT）。改动下一次播放会话生效。
+     */
+    var decodePreference by mutableStateOf(
+        sp.getString(KEY_DECODE_PREFERENCE, DEFAULT_DECODE_PREFERENCE) ?: DEFAULT_DECODE_PREFERENCE,
+    )
+        private set
+
     fun chooseBuffer(mb: Int) {
         val value = mb.coerceIn(128, 8192)
         bufferSizeMb = value
@@ -136,5 +152,11 @@ class PlaybackPrefs(context: Context) {
     fun chooseAudioPassthrough(enabled: Boolean) {
         audioPassthrough = enabled
         sp.edit().putBoolean(KEY_AUDIO_PASSTHROUGH, enabled).apply()
+    }
+
+    fun chooseDecodePreference(name: String) {
+        val normalized = name.takeIf { it in DecodePreferences } ?: DEFAULT_DECODE_PREFERENCE
+        decodePreference = normalized
+        sp.edit().putString(KEY_DECODE_PREFERENCE, normalized).apply()
     }
 }

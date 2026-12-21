@@ -22,9 +22,11 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -103,6 +105,9 @@ class Media3Player(
     /**
      * 渲染器工厂：
      * - 解码器回退打开：硬解失败时自动换下一个解码器（TV 盒子上兼容性更好）；
+     * - 音频扩展打开：MediaCodec 不支持的音频（如设备无 AC3 解码器、无直通时的
+     *   AC3 / EAC3 / DTS / TrueHD）回落到 `FfmpegAudioRenderer` 软解成 PCM
+     *   （`player-media3-ffmpeg` 提供；设备不支持时自动跳过）；
      * - 「音频直通」关闭时给 AudioSink 包一层，禁止压缩格式旁路直通、强制走
      *   解码（设备没有解码器时会报错，由用户重新打开直通）。
      */
@@ -120,7 +125,16 @@ class Media3Player(
                 ) ?: return null
                 return if (audioPassthrough) sink else DecodeOnlyAudioSink(sink)
             }
-        }.setEnableDecoderFallback(true)
+        }.apply {
+            setEnableDecoderFallback(true)
+            // 扩展渲染器打开：MediaCodec 不支持的音频（AC3 / EAC3 / DTS / TrueHD）
+            // 回落到 FfmpegAudioRenderer 软解成 PCM。没打进 libffmpegJNI.so 的构建
+            // 里 FfmpegLibrary.isAvailable() 为 false → FfmpegAudioRenderer
+            // 声明不支持任何格式，ExoPlayer 不会选它，行为等同纯 MediaCodec。
+            if (FfmpegLibrary.isAvailable()) {
+                setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            }
+        }
 
     private val trackSelector = DefaultTrackSelector(appContext).apply {
         setParameters(
@@ -198,7 +212,6 @@ class Media3Player(
     var onVideoSize: ((Int, Int) -> Unit)? = null
 
     /** 渲染侧累计掉帧数（调试页显示）。 */
-    @Volatile
     var droppedTotal: Long = 0L
         private set
 
@@ -233,6 +246,10 @@ class Media3Player(
 
     init {
         player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                Log.i(TAG, "state=${playbackStateName(playbackState)}")
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 Log.e(TAG, "playback error", error)
                 listener?.onPlayerEvent(PlayerEvent.Error(error.errorCodeName))
@@ -654,6 +671,14 @@ class Media3Player(
         TrackKind.SUB -> "字幕"
     }
 
+    private fun playbackStateName(state: Int): String = when (state) {
+        Player.STATE_IDLE -> "IDLE"
+        Player.STATE_BUFFERING -> "BUFFERING"
+        Player.STATE_READY -> "READY"
+        Player.STATE_ENDED -> "ENDED"
+        else -> state.toString()
+    }
+
     private companion object {
         const val TAG = "DvMedia3"
     }
@@ -668,13 +693,13 @@ class Media3Player(
  * 热更新（AudioCapabilitiesReceiver），没法在构造时关掉，所以包一层最直接。
  */
 @UnstableApi
-private class DecodeOnlyAudioSink(private val delegate: AudioSink) : AudioSink by delegate {
+private class DecodeOnlyAudioSink(delegate: AudioSink) : ForwardingAudioSink(delegate) {
 
     override fun supportsFormat(format: Format): Boolean =
-        if (isCompressedAudio(format)) false else delegate.supportsFormat(format)
+        if (isCompressedAudio(format)) false else super.supportsFormat(format)
 
     override fun getFormatSupport(format: Format): Int {
-        val support = delegate.getFormatSupport(format)
+        val support = super.getFormatSupport(format)
         return if (isCompressedAudio(format) && support == AudioSink.SINK_FORMAT_SUPPORTED_DIRECTLY) {
             AudioSink.SINK_FORMAT_SUPPORTED_WITH_TRANSCODING
         } else {

@@ -9,6 +9,7 @@ android {
 dependencies {
     api(project(":player"))
     api(libs.androidx.media3.exoplayer)
+    implementation(project(":player-media3-ffmpeg"))
     implementation(libs.androidx.media3.ui)
 
     testImplementation(libs.junit)

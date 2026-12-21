@@ -48,6 +48,7 @@ include(":core")
 include(":player")
 include(":player-mpv")
 include(":player-media3")
+include(":player-media3-ffmpeg")
 
 // 约定插件（compileSdk / minSdk / JDK 17 / Compose）
 includeBuild("build-logic")

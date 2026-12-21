@@ -83,7 +83,11 @@ fun tvReadableDirs(context: Context): List<String> = buildList {
 fun checkLocalDir(path: String): String? {
     val text = path.trim()
     if (text.isEmpty()) return "目录不能为空"
-    if (!text.startsWith("/")) return "目录需为以 / 开头的绝对路径"
+    // Android 上是「以 / 开头」；Windows 开发机 / JVM 单测的盘符绝对路径
+    // （C:\... 或 C:/...）同样算绝对路径，Windows 文件 API 下也能正确校验。
+    val isAbsolute = text.startsWith("/") ||
+        Regex("^[A-Za-z]:[/\\\\]").containsMatchIn(text)
+    if (!isAbsolute) return "目录需为以 / 开头的绝对路径"
     val file = File(text)
     if (!file.exists()) {
         return "目录不存在：TV 端只能读应用私有目录与共享存储（见下方可读目录）"

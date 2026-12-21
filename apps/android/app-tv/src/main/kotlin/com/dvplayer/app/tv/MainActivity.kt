@@ -9,6 +9,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.dvplayer.core.DvClientInfo
 import com.dvplayer.ui.tv.TvApp
+import com.dvplayer.ui.tv.TvDensityScale
 import com.dvplayer.ui.tv.TvKeyHook
 import com.dvplayer.ui.tv.TvNavKey
 import com.dvplayer.ui.tv.tvNavKeyFor
@@ -48,37 +49,40 @@ class MainActivity : ComponentActivity() {
         // 手机模拟验证时不处理会让状态栏 / 导航栏挤掉一截画面。
         goFullscreen()
         setContent {
-            TvApp(
-                // 路由约定（docs/M2-ANDROID.md §10）：继续观看行直接进播放；
-                // 其余媒体（最近添加 / Hero）先落详情页。
-                onOpenDetail = { itemId ->
-                    startActivity(
-                        android.content.Intent(this, TvDetailActivity::class.java)
-                            .putExtra("item", itemId),
-                    )
-                    // 页级转场兜底注册（API 34+ 空操作，详情页已自注册 OPEN）。
-                    TvTransitions.openDetail(this)
-                },
-                onPlayItem = { itemId ->
-                    startActivity(
-                        android.content.Intent(this, TvPlaybackActivity::class.java)
-                            .putExtra("item", itemId),
-                    )
-                    TvTransitions.openPlayback(this)
-                },
-                // IPTV 直播直链（同手机 extras 约定）：播放页走直链分支，
-                // 不经媒体库。
-                onPlayLive = { url, title, headersJson, proxy ->
-                    startActivity(
-                        android.content.Intent(this, TvPlaybackActivity::class.java)
-                            .putExtra("live_url", url)
-                            .putExtra("live_title", title)
-                            .putExtra("live_headers", headersJson)
-                            .putExtra("live_proxy", proxy),
-                    )
-                    TvTransitions.openPlayback(this)
-                },
-            )
+            // 密度归一到 960dp 设计画布（1080p/4K 盒子不再显得整体偏小）。
+            TvDensityScale {
+                TvApp(
+                    // 路由约定（docs/M2-ANDROID.md §10）：继续观看行直接进播放；
+                    // 其余媒体（最近添加 / Hero）先落详情页。
+                    onOpenDetail = { itemId ->
+                        startActivity(
+                            android.content.Intent(this, TvDetailActivity::class.java)
+                                .putExtra("item", itemId),
+                        )
+                        // 页级转场兜底注册（API 34+ 空操作，详情页已自注册 OPEN）。
+                        TvTransitions.openDetail(this)
+                    },
+                    onPlayItem = { itemId ->
+                        startActivity(
+                            android.content.Intent(this, TvPlaybackActivity::class.java)
+                                .putExtra("item", itemId),
+                        )
+                        TvTransitions.openPlayback(this)
+                    },
+                    // IPTV 直播直链（同手机 extras 约定）：播放页走直链分支，
+                    // 不经媒体库。
+                    onPlayLive = { url, title, headersJson, proxy ->
+                        startActivity(
+                            android.content.Intent(this, TvPlaybackActivity::class.java)
+                                .putExtra("live_url", url)
+                                .putExtra("live_title", title)
+                                .putExtra("live_headers", headersJson)
+                                .putExtra("live_proxy", proxy),
+                        )
+                        TvTransitions.openPlayback(this)
+                    },
+                )
+            }
         }
     }
 

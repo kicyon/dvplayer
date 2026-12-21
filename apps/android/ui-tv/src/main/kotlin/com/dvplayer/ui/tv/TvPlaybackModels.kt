@@ -9,17 +9,17 @@ import androidx.compose.ui.focus.FocusRequester
 /**
  * 播放页的跨组件 UI 状态：Activity 的键位分发和 Compose 共用。
  *
- * 控制层交互（飞牛播放器口径，2026-12 改）：
- * - [controlsVisible] 控制层外壳（标题 + 底部控制条）。初始隐藏；按上不唤出、任意键
- *   也不唤出；只有 ↓ / MENU 能唤出。焦点在控制条 / 面板 / 抽屉里及起播加载期间不淡出，
- *   否则 4.5s 无操作自动淡出；BACK 隐藏。
- * - 控制条 [barFocused]：←→ 在胶囊间移焦，OK 激活（后退 / 播放 / 前进直接执行；选集 /
- *   原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息打开对应面板）。↑ 不隐藏控制条。
- * - 控制面板 [panelOpen]：标签行「选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置」+ 内容区；
- *   控制条聚焦时再按 ↓ 进入面板，默认选中第一个标签页的内容第一项（[panelFocusTick]
- *   触发屏幕层 requestFocus）；面板内容 ↑ 回标签行，标签行 ↑ 回控制条；BACK 隐藏控制条。
- * - [drawerOpen] 选集抽屉（选集标签 / 选集胶囊打开：底部剧集横滑卡 + 季胶囊）。
- * - [infoOpen] 播放信息（「信息」胶囊，随控制条淡出）。
+ * 控制层交互（2026-12 改：标签行聚焦即展开）：
+ * - [controlsVisible] 控制层外壳（标题 + 底部标签行 / 面板 / 进度条）。初始隐藏；
+ *   按上不唤出、任意键也不唤出；只有 ↓ / MENU 能唤出。播放中 4.5s 无操作自动淡出
+ *   （焦点在标签行 / 面板 / 抽屉里也照常淡出），BACK 隐藏。
+ * - 底部标签行（[barFocused]）：选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息。
+ *   焦点落在标签上即自动展开对应内容（[focusTag]，选集 = 剧集抽屉，其它 = 面板
+ *   [panelOpen]）；←→ 移焦切标签，内容随之切换；↓ / OK 进内容区；信息标签聚焦
+ *   即显示信息层（[infoOpen]）。
+ * - 面板内容（[panelFocused] / [panelContentFocused]）：↑ 回标签行；OK 确认 /
+ *   选项操作；BACK 隐藏控制条。
+ * - [drawerOpen] 选集抽屉（选集标签聚焦即展开：底部剧集横滑卡 + 季胶囊）。
  */
 class TvPlaybackUi {
     /** 每次有按键自增：控制层已可见时重置 4.5s 自动隐藏计时（不再唤出）。 */
@@ -28,16 +28,16 @@ class TvPlaybackUi {
     /** 控制层当前是否可见（屏幕负责自动隐藏）。初始隐藏：按上 / 任意键都不唤出。 */
     var controlsVisible by mutableStateOf(false)
 
-    /** 焦点在控制条（胶囊行）里：OK / ←→ 交给焦点系统，不再当播放键 / seek。 */
+    /** 焦点在底部标签行：←→ 切标签、↓ 进面板内容，不再当 seek。 */
     var barFocused by mutableStateOf(false)
 
-    /** Activity 请求把焦点送进控制条第一颗胶囊（屏幕收到后真正 requestFocus）。 */
+    /** Activity 请求把焦点送进底部标签行（屏幕收到后真正 requestFocus）。 */
     var focusBarRequested by mutableStateOf(false)
 
     /** ←→ seek 的浮动提示，如「快进 10s」。 */
     var seekHint by mutableStateOf<String?>(null)
 
-    /** 控制面板（标签行 + 内容区）是否展开。 */
+    /** 标签对应的内容面板是否展开（焦点落在标签上自动展开；滑入动画见屏幕层）。 */
     var panelOpen by mutableStateOf(false)
 
     /** 面板当前标签页（[panelOpen] 为真时有效）。默认第一个标签页「原画」。 */
@@ -46,13 +46,13 @@ class TvPlaybackUi {
     /** 焦点在面板内容里（标签行下方的选项区）：↑ 回标签行由 Activity 键路由处理。 */
     var panelFocused by mutableStateOf(false)
 
-    /** 每次请求把焦点落进面板内容第一项时自增（同一标签重开也重新拉焦点）。 */
+    /** 每次请求把焦点落进面板内容第一项 / 回标签行时自增。 */
     var panelFocusTick by mutableIntStateOf(0)
 
-    /** MENU 信息层（并入控制层胶囊：随控制层淡出）。 */
+    /** 信息层（「信息」标签聚焦即显示，随控制层淡出）。 */
     var infoOpen by mutableStateOf(false)
 
-    /** 选集抽屉：标签行「选集」标签激活时就是它（底部横滑剧集卡），或控制条「选集」。 */
+    /** 选集抽屉：焦点落在「选集」标签上时就是它（底部横滑剧集卡）。 */
     var drawerOpen by mutableStateOf(false)
 
     /** 当前条目有没有选集（季或集）：没有就不让抽屉开，别弹一个空壳。 */
@@ -85,88 +85,101 @@ class TvPlaybackUi {
     /** 当前解码方式：true = 软解（设置面板切换「解码方式」）。 */
     var softwareDecode by mutableStateOf(false)
 
-
-    /** 控制条第一颗胶囊「播放」的焦点请求器。 */
-    val barFocusRequester = FocusRequester()
-
-    /** 标签行里某个标签的请求器：面板打开 / 切标签 / 面板 ↑ 回标签行时落焦点。 */
+    /** 标签行里某个标签的请求器：聚焦标签 / 面板 ↑ 回标签行时落焦点。 */
     val tabRequesters: Map<TvPlaybackTab, FocusRequester> =
         TvPlaybackTab.entries.associateWith { FocusRequester() }
+
+    /** 底部「信息」标签的焦点请求器（不属于面板标签页）。 */
+    val infoFocusRequester = FocusRequester()
 
     /** 面板内容区第一项的请求器（与标签行分开，避免同一 FocusRequester 挂两个节点）。 */
     val panelFirstRequesters: Map<TvPlaybackTab, FocusRequester> =
         TvPlaybackTab.entries.associateWith { FocusRequester() }
 
     /**
-     * 真实焦点是否在标签行：标签胶囊获得焦点时置真、失焦时清假（[TvPlaybackScreen] 的
-     * TvTabRow 回调），不依赖请求标记；面板 ↑ 回标签行 / 标签行 ←→ 切标签都据此。
+     * 真实焦点是否在底部标签行：标签胶囊获得焦点时置真（[focusTag] / [focusInfoTag]）。
      */
     var tagRowFocused by mutableStateOf(false)
 
-    /** 面板内容区（非标签行）是否持有焦点（↑ 回标签行 / 标签行 ↑ 收起面板的判断）。 */
+    /** 面板内容区（非标签行）是否持有焦点（↑ 回标签行的判断）。 */
     var panelContentFocused by mutableStateOf(false)
 
     /**
-     * 是否请求把焦点落进标签行而不是内容第一项：只由 [focusTabRow] / [foldDrawerToTabRow]
-     * 置位，屏幕层 LaunchedEffect 落焦时消费清零。它是请求标记；真实焦点状态看 [tagRowFocused]
+     * 是否请求把焦点落进标签行而不是内容第一项：只由 [focusTabRow] 置位，屏幕层
+     * LaunchedEffect 落焦时消费清零。它是请求标记；真实焦点状态看 [tagRowFocused]
      * （标签胶囊 onFocusChanged 回调维护）与 [panelContentFocused]。
      */
     var panelOnTabRowRequest by mutableStateOf(false)
 
-    /** 展开面板的标签页（选集 = 抽屉；其它 = 标签行 + 内容区），并同步清掉信息层。 */
-    fun openPanel(tab: TvPlaybackTab) {
+    /** 标签获得焦点：自动展开对应内容（选集 = 抽屉；其它 = 面板），不再需要 OK 确认。 */
+    fun focusTag(tab: TvPlaybackTab) {
         activeTab = tab
         panelOpen = true
+        drawerOpen = tab == TvPlaybackTab.EPISODES
+        infoOpen = false
+        barFocused = true
+        tagRowFocused = true
         panelFocused = false
-        tagRowFocused = false
         panelContentFocused = false
         panelOnTabRowRequest = false
-        panelFocusTick++
-        infoOpen = false
-        drawerOpen = tab == TvPlaybackTab.EPISODES
+    }
+
+    /** 底部「信息」标签获得焦点：自动显示信息层，收起面板内容。 */
+    fun focusInfoTag() {
+        infoOpen = true
+        panelOpen = false
+        drawerOpen = false
+        barFocused = true
+        tagRowFocused = true
+        panelFocused = false
+        panelContentFocused = false
+        panelOnTabRowRequest = false
+    }
+
+    /** 打开面板指定标签页并同步清掉信息层（触屏点击 / 测试直接置态）。 */
+    fun openPanel(tab: TvPlaybackTab) {
+        focusTag(tab)
     }
 
     /**
-     * 标签行 → 标签：只切 activeTab（面板内容随之换），焦点留在标签行不动
+     * 切标签（面板内容随之换）：焦点留在标签行不动
      * （不增 panelFocusTick，免得抢走标签行焦点）。
      */
     fun selectTab(tab: TvPlaybackTab) {
-        val wasDrawerOpen = drawerOpen
         activeTab = tab
         infoOpen = false
         drawerOpen = tab == TvPlaybackTab.EPISODES
-        // 标签行内 ←→ 切标签：焦点仍在标签行不动（不增 panelFocusTick、不抢标签行焦点）。
+        panelOpen = true
         tagRowFocused = true
         panelContentFocused = false
         panelFocused = false
-        // 选集抽屉 ⇄ 普通面板跨分支：标签行是全新焦点节点，旧节点销毁后焦点悬空，
-        // 需重新请求落焦（同一分支内切标签则焦点不动）。
-        if (wasDrawerOpen && !drawerOpen) {
-            panelOnTabRowRequest = true
-            panelFocusTick++
-        }
-        // 切到选集 = 抽屉展开（TvEpisodeDrawer 随 drawerOpen 显隐，自己落焦点）。
+        panelOnTabRowRequest = false
     }
 
-    /** 面板 ↑ 回标签行：把焦点落到当前标签胶囊，不动 activeTab。 */
+    /** 从标签行进入面板内容（↓ / MENU）：请求把焦点落进当前标签内容第一项。 */
+    fun focusPanelContent() {
+        panelOpen = true
+        drawerOpen = activeTab == TvPlaybackTab.EPISODES
+        infoOpen = false
+        barFocused = false
+        tagRowFocused = false
+        panelFocused = true
+        panelContentFocused = true
+        panelOnTabRowRequest = false
+        panelFocusTick++
+    }
+
+    /** 面板内容 / 抽屉 ↑ 回标签行：把焦点落回当前标签胶囊，内容保持展开。 */
     fun focusTabRow() {
+        barFocused = true
         tagRowFocused = true
+        panelFocused = false
         panelContentFocused = false
-        panelFocused = false
         panelOnTabRowRequest = true
         panelFocusTick++
     }
 
-    /** 选集抽屉 ↑ 收起回标签行：抽屉关掉、面板留着，焦点落当前标签胶囊（面板不关）。 */
-    fun foldDrawerToTabRow() {
-        drawerOpen = false
-        panelFocused = false
-        tagRowFocused = true
-        panelOnTabRowRequest = true
-        panelFocusTick++
-    }
-
-    /** 收起面板（↑ 回控制条 / 标签行）。 */
+    /** 收起面板（换集 / 隐藏控制层前）。 */
     fun closePanel() {
         panelOpen = false
         panelFocused = false
@@ -181,7 +194,7 @@ class TvPlaybackUi {
         panelFocusTick++
     }
 
-    /** 关闭控制层时顺带清掉焦点 / 面板 / 信息层（BACK 隐藏控制条）。 */
+    /** 关闭控制层时顺带清掉焦点 / 面板 / 信息层（BACK / 自动隐藏控制条）。 */
     fun closeControls() {
         controlsVisible = false
         barFocused = false
@@ -196,7 +209,7 @@ class TvPlaybackUi {
     }
 }
 
-/** 控制面板标签页（顶部横向标签行：选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置）。 */
+/** 控制面板标签页（底部标签行：选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置）。 */
 enum class TvPlaybackTab(val label: String) {
     /** 选集（有剧集才出现；底部剧集横滑抽屉）。 */
     EPISODES("选集"),
@@ -237,8 +250,8 @@ data class TvPlaybackSettings(
     val hdrPassthrough: Boolean = true,
     /** 音频直通（AC3 / EAC3 / DTS / DTS-HD / TrueHD）。 */
     val audioPassthrough: Boolean = true,
-    /** 播完自动下一集（有选集才生效）。 */
-    val autoNext: Boolean = false,
+    /** 播完自动下一集（有选集才生效）；默认开。 */
+    val autoNext: Boolean = true,
     /** 当前解码方式：true = 硬解优先（默认），false = 软解。 */
     val hardwareDecode: Boolean = true,
     /** 是否允许切换解码方式（拿不到内核能力时禁用）。 */

@@ -209,7 +209,7 @@ class TvPlaybackUiJvmTest {
     @Test
     fun `TvPlaybackUi instantiates and mutates on plain JVM`() {
         val ui = TvPlaybackUi()
-        org.junit.Assert.assertNotNull(ui.barFocusRequester)
+        org.junit.Assert.assertNotNull(ui.infoFocusRequester)
         ui.controlsTick = 3
         ui.drawerOpen = true
         ui.seekHint = "快进 10s"

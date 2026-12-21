@@ -47,6 +47,9 @@ apps/android/**/bin/
 apps/android/.kotlin/
 apps/android/local.properties
 apps/android/core/src/main/jniLibs/
+# Media3 FFmpeg 音频扩展：由 scripts/android/build-ffmpeg-audio.sh 产出（CI 里编），
+# 静态库 + 头文件不进仓库。
+apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/
 apps/windows/packages/
 
 # Swift

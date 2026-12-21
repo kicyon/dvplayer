@@ -76,6 +76,7 @@ dependencies {
     implementation(project(":core"))
     implementation(project(":player-mpv"))
     implementation(project(":player-media3"))
+    implementation(project(":player-media3-ffmpeg"))
     implementation(libs.androidx.media3.ui)
 
     implementation(platform(libs.compose.bom))

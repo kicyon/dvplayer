@@ -1,6 +1,8 @@
 package com.dvplayer.app.tv
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
@@ -64,6 +66,8 @@ class TvPlaybackSession(
      * 不写本地续播点、不向媒体库报进度（itemId 只是占位）。
      */
     private val live: Boolean = false,
+    /** 原型开关：mpv 用 vo=mediacodec_embed（MediaCodec 直出，绕开 EGL/GPU）。 */
+    private val mpvEmbed: Boolean = false,
 ) : AutoCloseable, TvPlaybackControls {
 
     private companion object {
@@ -75,6 +79,11 @@ class TvPlaybackSession(
     }
 
     private val appContext = context.applicationContext
+
+    /** 本会话 mpv 是否走 vo=mediacodec_embed（不渲染字幕 / OSD）。 */
+    private val embedMpv: Boolean = mpvEmbed
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs = PlaybackPrefs(appContext)
     private val memory = PlaybackMemory(appContext)
     private val reportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -103,6 +112,14 @@ class TvPlaybackSession(
 
     private fun postCommand(block: () -> Unit) {
         if (closed) return
+        if (engine is Media3Player) {
+            // ExoPlayer 只能在创建它的应用主线程访问：命令线程直调会抛
+            // IllegalStateException（被 runCatching 静默吞掉），暂停 / seek /
+            // 选轨 / 倍速 / 释放全失效。Media3 的命令本身只是投递给内部播放
+            // 线程，不阻塞主线程，直接回主线程执行。
+            mainHandler.post { if (!closed) runCatching { block() } }
+            return
+        }
         commandQueue.offer(Runnable { block() })
     }
 
@@ -131,9 +148,12 @@ class TvPlaybackSession(
                 else -> engine.setAspect(keepAspect = true, panscan = 0f, aspectOverride = aspectPreference)
             }
         }
-        subtitlePreference?.let { engine.selectTrack(TrackKind.SUB, it) }
+        // 字幕轨独立恢复：与 selectTrack / toggleSubtitle 一致，embed VO 不渲染字幕。
+        if (!embedMpv) subtitlePreference?.let { engine.selectTrack(TrackKind.SUB, it) }
         audioPreference?.let { engine.selectTrack(TrackKind.AUDIO, it) }
-        if (subtitlePreference != null || audioPreference != null) restoreTracksPending = true
+        if ((!embedMpv && subtitlePreference != null) || audioPreference != null) {
+            restoreTracksPending = true
+        }
     }
 
     /** 进度上报节流用的单调时钟。 */
@@ -195,7 +215,7 @@ class TvPlaybackSession(
             handleAudioFocus = true,
             hdrPassthrough = prefs.hdrPassthrough,
         )
-        EngineId.MPV -> MpvPlayer()
+        EngineId.MPV -> MpvPlayer(embed = embedMpv)
     }
 
     init {
@@ -259,9 +279,22 @@ class TvPlaybackSession(
             engine.hdrPassthroughEnabled = prefs.hdrPassthrough
             // 音频直通：按设备声明的编码生成 audio-spdif（AC3/EAC3/DTS/DTS-HD/TrueHD），
             // 必须在 load 之前设；输出端不支持时 mpv 自动回落解码。
+            val audioEncodings = AudioOutputProbe.passthroughEncodings(appContext)
+            // 设备只声明 PCM（HDMI Decode 模式 EDID 常见）：audio-spdif 设了也会被 mpv
+            // 回落软解，而本机 mpv 的 ffmpeg 不带 AC3/EAC3/DTS/TrueHD 解码器 → 无声。
+            // 这种盒子关掉直通（audio-spdif=""）；mpv 侧改走 Android AudioTrack
+            // （GL/embed 都由 audio 链处理：audiotrack 把压缩码流交给系统音频服务，
+            // 由系统 / 功放解码成 PCM 出 HDMI）。
+            val deviceReportsPassthrough = audioEncodings.isNotEmpty()
+            if (prefs.audioPassthrough && !deviceReportsPassthrough) {
+                Log.w(
+                    TAG,
+                    "音频直通：设备未声明 AC3/EAC3/DTS/TrueHD（只报 PCM），关闭 audio-spdif",
+                )
+            }
             engine.setAudioPassthrough(
-                prefs.audioPassthrough,
-                AudioOutputProbe.passthroughEncodings(appContext),
+                enabled = prefs.audioPassthrough && deviceReportsPassthrough,
+                deviceEncodings = audioEncodings,
             )
             // 起播前按显示能力预判 HDR：不支持 / 已关闭就在首帧前定 SDR，消掉直出窗口。
             engine.preDecideHdrOutput()
@@ -335,6 +368,13 @@ class TvPlaybackSession(
 
     fun detach() = postCommand { engine.detach() }
 
+    /**
+     * embed VO 用 Surface 当 wid，surfaceChanged 再 attach 会重建 VO / 重开视频链；
+     * 返回 true 时调用方跳过 surfaceChanged 的 attach（只认 surfaceCreated 那一次）。
+     * 非 embed 或无 Surface 变化时返回 false 走原路径。
+     */
+    fun skipSurfaceReattach(): Boolean = embedMpv
+
     override fun seekTo(positionMs: Long) {
         val wasEnded = _state.value.ended
         postCommand {
@@ -394,6 +434,8 @@ class TvPlaybackSession(
             TrackKind.SUB -> subtitlePreference = id
             else -> Unit
         }
+        // embed VO 不能画字幕 / OSD，字幕轨无论选哪条都画不出来，直接不切。
+        if (kind == TrackKind.SUB && embedMpv) return@postCommand
         engine.selectTrack(kind, id)
     }
 
@@ -423,6 +465,9 @@ class TvPlaybackSession(
      */
     fun setSoftwareDecode(software: Boolean): Boolean {
         if (engine !is MpvPlayer) return false
+        // embed VO 下不支持软解（MediaCodec 直出链路没有 GL 软解帧可上屏）：
+        // 返回 false 让调用方保持原开关状态，不热切。
+        if (mpvEmbed && software) return false
         postCommand {
             val mpv = engine as? MpvPlayer ?: return@postCommand
             val resumeMs = lastPositionMs
@@ -453,6 +498,11 @@ class TvPlaybackSession(
         val subs = _state.value.subtitles
         if (subs.isEmpty()) return false
         val target = if (subs.any { it.selected }) "no" else subs.first().id
+        // embed VO 不渲染字幕：直接选轨会让 mpv 解码一条永远画不出来的字幕（白耗）。
+        if (embedMpv) {
+            subtitlePreference = target
+            return true
+        }
         postCommand {
             subtitlePreference = target
             engine.selectTrack(TrackKind.SUB, target)
@@ -487,7 +537,7 @@ class TvPlaybackSession(
         // 路径），而 snapshot() 要读 mpv 属性（攥核心锁）、engine.close() 要等内核
         // 线程收尾——内核冻住时主线程会跟着死（2026-12 实测换集 ANR + 杀进程）。
         // 绕过 postCommand 的 closed 守卫，直接入队。
-        commandQueue.offer(Runnable {
+        val finish = Runnable {
             // 直播不写续播、不上报（itemId 是 "live:" 占位，进媒体库是脏数据）。
             if (!live) {
                 runCatching {
@@ -502,7 +552,13 @@ class TvPlaybackSession(
                 }
             }
             runCatching { engine.close() }
-        })
+        }
+        if (engine is Media3Player) {
+            // ExoPlayer.release / state 同样要求主线程。
+            mainHandler.post(finish)
+        } else {
+            commandQueue.offer(finish)
+        }
         commandQueue.offer(POISON)
     }
 
