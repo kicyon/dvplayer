@@ -1163,6 +1163,24 @@ private fun PanelToggleRow(
 
 // ------------------------------------------------------------ 进度条 / 信息层 / 抽屉
 
+/** 播放位置游标的三层半径：白核 / 深描边 / 外光晕（TV 远距离口径，见 [TvProgressBar]）。 */
+private val TvProgressKnobCore = 8.dp
+private val TvProgressKnobRing = 10.dp
+private val TvProgressKnobGlow = 13.dp
+
+/** 游标外层容器高度：要容下光晕（上下各 13dp）并留余量，条身在其中垂直居中。 */
+private val TvProgressTrackHeight = 30.dp
+
+/**
+ * 播放进度条：未播底 + 已缓冲段 + 已播段（强调色）+ 播放位置游标。
+ *
+ * 游标（播放位置指示）按 TV 远距离观看口径画：白色实心核 + 深色描边 + 半透明
+ * 外光晕——亮画面靠描边压住、暗画面靠光晕提亮，16dp 白核比旧版 10dp 小点
+ *  Contrast 高一个量级；画法对齐主流 TV 播放器（YouTube / Netflix 系）的进度
+ * 游标语言。游标用 [Canvas] 画在最上层、不受条身 4dp 高度约束，可上下探出
+ * 条身（外层容器留垂直空间）；水平位置 clamp 在轨道内，起点 / 终点不被裁半。
+ * 与既有配色（蓝播放段 / 灰未播段）协调：白核在两段上都高对比。
+ */
 @Composable
 private fun TvProgressBar(
     positionMs: Long,
@@ -1175,35 +1193,45 @@ private fun TvProgressBar(
     Box(
         modifier
             .fillMaxWidth()
-            .height(4.dp)
-            .background(UnbufferedColor, RoundedCornerShape(99.dp)),
+            .height(TvProgressTrackHeight),
     ) {
-        if (durationMs > 0) {
-            Box(
-                Modifier
-                    .fillMaxWidth((bufferedMs.toFloat() / durationMs).coerceIn(0f, 1f))
-                    .fillMaxHeight()
-                    .background(BufferedColor.copy(alpha = 0.55f), RoundedCornerShape(99.dp)),
-            )
-            Box(
-                Modifier
-                    .fillMaxWidth((positionMs.toFloat() / durationMs).coerceIn(0f, 1f))
-                    .fillMaxHeight()
-                    .background(accent, RoundedCornerShape(99.dp)),
-            )
-            if (knob) {
+        Box(
+            Modifier
+                // 条身满宽，水平居中等价于左对齐；垂直居中让游标上下探出对称。
+                .align(Alignment.Center)
+                .fillMaxWidth()
+                .height(4.dp)
+                .background(UnbufferedColor, RoundedCornerShape(99.dp)),
+        ) {
+            if (durationMs > 0) {
                 Box(
                     Modifier
-                        .fillMaxWidth((positionMs.toFloat() / durationMs).coerceIn(0f, 1f)),
-                ) {
-                    Box(
-                        Modifier
-                            .align(Alignment.CenterEnd)
-                            .size(10.dp)
-                            .background(Color.White, CircleShape)
-                            .border(2.dp, Color.Black.copy(alpha = 0.5f), CircleShape),
-                    )
-                }
+                        .fillMaxWidth((bufferedMs.toFloat() / durationMs).coerceIn(0f, 1f))
+                        .fillMaxHeight()
+                        .background(BufferedColor.copy(alpha = 0.55f), RoundedCornerShape(99.dp)),
+                )
+                Box(
+                    Modifier
+                        .fillMaxWidth((positionMs.toFloat() / durationMs).coerceIn(0f, 1f))
+                        .fillMaxHeight()
+                        .background(accent, RoundedCornerShape(99.dp)),
+                )
+            }
+        }
+        if (knob && durationMs > 0) {
+            Canvas(Modifier.fillMaxSize()) {
+                val fraction = (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+                val glow = TvProgressKnobGlow.toPx()
+                // clamp 保证光晕整颗落在轨道内：0% / 100% 端点游标不被裁半。
+                val cx = (size.width * fraction).coerceIn(glow, size.width - glow)
+                val cy = size.height / 2f
+                val center = Offset(cx, cy)
+                // 外光晕：暗画面里的提亮层。
+                drawCircle(Color.White.copy(alpha = 0.20f), radius = glow, center = center)
+                // 深描边：亮画面里压住白核的轮廓。
+                drawCircle(Color.Black.copy(alpha = 0.55f), radius = TvProgressKnobRing.toPx(), center = center)
+                // 白核：远距主识别体。
+                drawCircle(Color.White, radius = TvProgressKnobCore.toPx(), center = center)
             }
         }
     }

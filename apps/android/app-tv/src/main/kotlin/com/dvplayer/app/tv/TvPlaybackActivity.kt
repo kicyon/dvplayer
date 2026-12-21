@@ -1104,12 +1104,34 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             emptyList()
         }
 
+        // 顶栏标题：剧集拼「剧名 S0x E0x 集名」（[episodeTopBarTitle]）；
+        // 电影等保持原标题链——过一遍共享的 PlayerTitles：飞牛 / Emby 刮削
+        // 失败写的「（未命名）」「(未命名)」不算数，退到详情标题，再退到 itemId。
+        val baseTitle = PlayerTitles.realTitle(play.title)
+            ?: PlayerTitles.realTitle(detail?.title)
+            ?: itemId
+        val curRaw = episodeBox.episodes.firstOrNull { it.id == itemId }
+        val title = if (detail?.kind == "episode") {
+            // 集名 / 集号标签与选集抽屉卡同口径（集号串本身不重复摆）。
+            val curCard = mapEpisodes(episodeBox.episodes, itemId, records)
+                .firstOrNull { it.current }
+            episodeTopBarTitle(
+                seriesTitle = episodeBox.seriesTitle
+                    ?: records.firstOrNull { it.itemId == itemId }?.seriesTitle,
+                seasonNumber = curRaw?.seasonNumber
+                    ?: detail?.seasonNumber
+                    ?: episodeBox.seasons.getOrNull(episodeBox.seasonIndex)?.seasonNumber,
+                episodeNumber = curRaw?.episodeNumber ?: detail?.episodeNumber,
+                episodeName = curCard?.name ?: detail?.title,
+                numLabel = curCard?.title,
+                fallback = baseTitle,
+            )
+        } else {
+            baseTitle
+        }
+
         Load.Ready(
-            // 顶栏标题过一遍共享的 PlayerTitles：飞牛 / Emby 刮削失败写的
-            // 「（未命名）」「(未命名)」不算数，退到详情标题，再退到 itemId。
-            title = PlayerTitles.realTitle(play.title)
-                ?: PlayerTitles.realTitle(detail?.title)
-                ?: itemId,
+            title = title,
             sourceId = sourceId,
             play = play,
             engineId = engineId,
@@ -1134,11 +1156,16 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
     }
 }
 
-/** 选集盒子：季列表（无多季容器时为空）、当前季的集、当前季下标。 */
+/**
+ * 选集盒子：季列表（无多季容器时为空）、当前季的集、当前季下标、剧名。
+ * [seriesTitle] 是整部剧的剧名（集 → 季 → 剧上溯解析；上溯不到为 null），
+ * 播放页顶栏「剧名 S0x E0x 集名」用它。
+ */
 private data class EpisodeBox(
     val seasons: List<MediaItem> = emptyList(),
     val episodes: List<MediaItem> = emptyList(),
     val seasonIndex: Int = 0,
+    val seriesTitle: String? = null,
 )
 
 /**
@@ -1162,6 +1189,13 @@ private suspend fun loadEpisodes(repo: DvRepository, detail: MediaDetail?): Epis
         }
         else -> null
     }
+    // 剧名：季容器再上溯一级到整部剧（顶栏「剧名 S0x E0x 集名」用）。
+    // 上溯不到（单层目录等）为 null，顶栏标题再退观看记录 seriesTitle / 原标题链。
+    val seriesTitle = if (seriesId != null && kind != "series") {
+        runCatchingNoCancellation { repo.detail(seriesId).title }.getOrNull()
+    } else {
+        null
+    }
     if (seriesId != null) {
         val seasons = runCatchingNoCancellation { repo.children(seriesId, pageSize = 200).items }
             .getOrDefault(emptyList())
@@ -1171,14 +1205,53 @@ private suspend fun loadEpisodes(repo: DvRepository, detail: MediaDetail?): Epis
             // 分批取全（合并按 Id 去重）：单季可能超一页，以前一次取 500 会截断丢集。
             val eps = runCatchingNoCancellation { repo.childrenAll(seasons[idx].id) }
                 .getOrDefault(emptyList())
-            return EpisodeBox(seasons, eps, idx)
+            return EpisodeBox(seasons, eps, idx, seriesTitle)
         }
     }
     val containerId = seasonId ?: detail?.singleChildId ?: detail?.id ?: return EpisodeBox()
     // 分批取全（合并按 Id 去重）：单层目录可能超一页，以前一次取 500 会截断丢集。
     val eps = runCatchingNoCancellation { repo.childrenAll(containerId) }
         .getOrDefault(emptyList())
-    return EpisodeBox(episodes = eps)
+    return EpisodeBox(episodes = eps, seriesTitle = seriesTitle)
+}
+
+/**
+ * 剧集顶栏标题：「剧名 S0x E0x 集名」（季 / 集号两位补零，如「泪雨王国 S01 E03 决斗：复仇」）。
+ *
+ * 降级原则（数据没有就不摆，别显示怪值）：
+ * - 剧名缺失：省剧名，剩「S01 E03 集名」；
+ * - 季号缺失：省 S（源没给季号不编造 S01；S00 是有效特别篇，保留）；
+ * - 集号缺失或非正：省 E（不显示 E00）；
+ * - 集名是刮削占位（「（未命名）」等，见 [PlayerTitles]）、集号标签串本身、
+ *   或剥掉剧名前缀后剩空：不摆集名；
+ * - 什么都拼不出：回退 [fallback]（原标题链），不摆空标题。
+ */
+internal fun episodeTopBarTitle(
+    seriesTitle: String?,
+    seasonNumber: Int?,
+    episodeNumber: Int?,
+    episodeName: String?,
+    numLabel: String?,
+    fallback: String,
+): String {
+    val series = PlayerTitles.realTitle(seriesTitle)
+    val name = PlayerTitles.realTitle(episodeName)
+        ?.let { raw ->
+            // 源有时把剧名当前缀重复摆进集名（剥掉，同手机端选集卡口径）。
+            if (series != null && raw.startsWith(series)) {
+                raw.removePrefix(series).trim(' ', '-', ':', '：', '·')
+            } else {
+                raw
+            }
+        }
+        ?.takeIf { it.isNotEmpty() && it != numLabel?.trim() }
+    val parts = listOfNotNull(
+        series,
+        seasonNumber?.takeIf { it >= 0 }?.let { "S%02d".format(it) },
+        episodeNumber?.takeIf { it > 0 }?.let { "E%02d".format(it) },
+        name,
+    )
+    return parts.joinToString(" ").ifBlank { fallback }
 }
 
 /** 集列表 → 抽屉卡：过滤可播、按集号排、标当前集、挂观看进度。 */

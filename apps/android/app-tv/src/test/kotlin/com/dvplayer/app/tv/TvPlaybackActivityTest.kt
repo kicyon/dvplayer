@@ -193,4 +193,109 @@ class TvPlaybackActivityTest {
         assertEquals(1, headers.size)
         assertEquals("K", headers[0].name)
     }
+
+    // ------------------------------------------------------------ episodeTopBarTitle
+
+    @Test
+    fun `episodeTopBarTitle 剧名加两位补零季集号加集名`() {
+        assertEquals(
+            "泪雨王国 S01 E03 决斗：复仇",
+            episodeTopBarTitle(
+                seriesTitle = "泪雨王国",
+                seasonNumber = 1,
+                episodeNumber = 3,
+                episodeName = "决斗：复仇",
+                numLabel = "第 3 集",
+                fallback = "旧案重提",
+            ),
+        )
+    }
+
+    @Test
+    fun `episodeTopBarTitle 季集号两位补零`() {
+        assertEquals(
+            "剧 S02 E07 名",
+            episodeTopBarTitle("剧", 2, 7, "名", null, "兜底"),
+        )
+        // 超过两位不截：S01 E103 原样摆。
+        assertEquals(
+            "剧 S01 E103 名",
+            episodeTopBarTitle("剧", 1, 103, "名", null, "兜底"),
+        )
+    }
+
+    @Test
+    fun `episodeTopBarTitle 集名缺失只摆剧名加季集号`() {
+        assertEquals(
+            "泪雨王国 S01 E03",
+            episodeTopBarTitle("泪雨王国", 1, 3, null, "第 3 集", "兜底"),
+        )
+        // 集名是刮削占位同样省。
+        assertEquals(
+            "泪雨王国 S01 E03",
+            episodeTopBarTitle("泪雨王国", 1, 3, "（未命名）", "第 3 集", "兜底"),
+        )
+    }
+
+    @Test
+    fun `episodeTopBarTitle 季号缺失省 S 集号缺失省 E`() {
+        assertEquals(
+            "泪雨王国 E03 决斗：复仇",
+            episodeTopBarTitle("泪雨王国", null, 3, "决斗：复仇", null, "兜底"),
+        )
+        assertEquals(
+            "泪雨王国 S01 决斗：复仇",
+            episodeTopBarTitle("泪雨王国", 1, null, "决斗：复仇", null, "兜底"),
+        )
+        // 集号非正不摆 E00 / E-1。
+        assertEquals(
+            "泪雨王国 S01",
+            episodeTopBarTitle("泪雨王国", 1, 0, null, null, "兜底"),
+        )
+        // S00 是有效特别篇，保留。
+        assertEquals(
+            "泪雨王国 S00 E01 特别篇",
+            episodeTopBarTitle("泪雨王国", 0, 1, "特别篇", null, "兜底"),
+        )
+    }
+
+    @Test
+    fun `episodeTopBarTitle 剧名缺失只摆季集号集名`() {
+        assertEquals(
+            "S01 E03 决斗：复仇",
+            episodeTopBarTitle(null, 1, 3, "决斗：复仇", null, "兜底"),
+        )
+        // 剧名是刮削占位同样省。
+        assertEquals(
+            "S01 E03 决斗：复仇",
+            episodeTopBarTitle("（未命名）", 1, 3, "决斗：复仇", null, "兜底"),
+        )
+    }
+
+    @Test
+    fun `episodeTopBarTitle 集名剥剧名前缀与集号串`() {
+        // 源把剧名当前缀重复摆进集名：剥掉后只剩真集名。
+        assertEquals(
+            "泪雨王国 S01 E03 决斗：复仇",
+            episodeTopBarTitle("泪雨王国", 1, 3, "泪雨王国 决斗：复仇", null, "兜底"),
+        )
+        // 集名就是集号标签串本身：不重复摆。
+        assertEquals(
+            "泪雨王国 S01 E03",
+            episodeTopBarTitle("泪雨王国", 1, 3, "第 3 集", "第 3 集", "兜底"),
+        )
+    }
+
+    @Test
+    fun `episodeTopBarTitle 什么都拼不出回退原标题链`() {
+        assertEquals(
+            "旧案重提",
+            episodeTopBarTitle(null, null, null, null, null, "旧案重提"),
+        )
+        // 占位剧名 + 占位集名 + 无号：全省 → 回退。
+        assertEquals(
+            "旧案重提",
+            episodeTopBarTitle("（未命名）", null, null, "(未知)", "第 3 集", "旧案重提"),
+        )
+    }
 }
