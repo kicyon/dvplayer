@@ -69,3 +69,8 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
     target_link_options(ffmpegJNI PRIVATE "-Wl,-Bsymbolic")
 endif()
 
+# 16KB 页对齐（Android 15+ 要求）：64 位 ABI 的 PT_LOAD 需 ≥ 0x4000。NDK r27
+# 链接默认不开，显式指定——与 build-mpv.sh 的 LDFLAGS 同法，下限与
+# check-apk.sh / build-mpv.sh verify() 一致（64 位 0x4000、armeabi-v7a 0x1000）。
+target_link_options(ffmpegJNI PRIVATE "-Wl,-z,max-page-size=16384")
+
