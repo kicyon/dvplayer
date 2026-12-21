@@ -67,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.dvplayer.design.DvTheme
 import kotlinx.coroutines.delay
 
@@ -81,17 +82,21 @@ private val PanelScrim = Color(0xE60D0E12)
 private val TabSelectedBg = Color(0xFFF2F3F5)
 private val TabSelectedInk = Color(0xFF14151A)
 
-/** 标签行上方内容区的种类（面板 / 选集抽屉 / 信息层）。 */
+/** 标签行下方内容区的种类（面板 / 选集抽屉 / 信息层）。 */
 private enum class TvSheetKind { NONE, INFO, EPISODES, PANEL }
 
 /**
  * TV 播放屏：整屏视频 + 顶部标题 + 底部控制条 + 标签行面板（飞牛播放器口径，2026-12 改）。
  *
+ * 控制区布局（自上而下）：标签行 → 标签内容区（面板开时标签行上移让位、收时回
+ * 原位）→ 进度条 + 提示行。内容在标签行下方向下展开，与 ↓ 方向一致。
+ *
  * 键位（[com.dvplayer.app.tv.routeTvKey] 分发，屏幕只管画）：
  * - 初始控制层隐藏；按上不唤出、任意键也不唤出；
  * - ↓ / MENU 唤出底部标签行（选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息），
- *   焦点落在标签上即自动展开对应内容（滑入动画），不再需要 OK 确认；
- * - 标签行内 ←→ 移焦切标签、↓ 进内容第一项；面板内容内 ↑ 回标签行、OK 确认；
+ *   焦点落在标签上即自动展开对应内容（向下展开动画），不再需要 OK 确认；
+ * - 标签行内 ←→ 移焦切标签、↓ / OK 进内容第一项（选集抽屉 = 当前剧集卡）；
+ *   内容内 ↑ 逐层回标签行（多季抽屉剧集行 ↑ 先回季胶囊行）、OK 确认；
  *   信息标签聚焦即显示信息层；BACK 隐藏控制条；
  * - 非控制态：OK 播放/暂停（出错重试）、←/→ seek ±10s 长按阶梯加速（直播禁用）、
  *   物理媒体键照旧；暂停时屏幕中央显示大播放钮（点按 / OK 继续）；
@@ -194,9 +199,34 @@ fun TvPlaybackScreen(
             ui.focusTag(first)
         }
     }
-    // 面板内容 / 标签行之间的焦点落点（panelFocusTick 自增触发）：
+    // 季胶囊请求器（与标签行 / 面板第一项同一套「屏幕层落焦」约定）：多季抽屉
+    // 剧集行 ↑ 时由下面的 panelFocusTick effect 落当前季胶囊。
+    val seasonRequesters = remember(seasons) { seasons.map { FocusRequester() } }
+
+    // 焦点落当前标签胶囊（面板 / 抽屉 ↑ 回标签行共用）。失败时清焦点标记，
+    // 避免状态停在「以为有焦点」的假象上。
+    fun requestTagRowFocus(ui: TvPlaybackUi) {
+        val requester = ui.tabRequesters[ui.activeTab] ?: return
+        runCatching {
+            requester.requestFocus()
+            ui.barFocused = true
+            ui.tagRowFocused = true
+            ui.panelFocused = false
+            ui.panelContentFocused = false
+        }.onFailure {
+            ui.barFocused = false
+            ui.panelFocused = false
+            ui.tagRowFocused = false
+            ui.panelContentFocused = false
+        }
+    }
+
+    // 面板内容 / 标签行 / 季胶囊之间的焦点落点（panelFocusTick 自增触发）：
     // - panelOnTabRowRequest = true：落当前标签胶囊（面板内容 ↑ 回标签行 / 选完值回标签行）；
-    // - 否则落当前标签内容第一项（标签行 ↓ 进内容）；选集抽屉由 TvEpisodeDrawer 自己落焦点。
+    // - panelOnSeasonsRequest = true：落当前季胶囊（多季抽屉剧集行 ↑；单季没有
+    //   胶囊，回退到标签行落点）；
+    // - 否则落当前标签内容第一项（标签行 ↓ / OK 进内容）；选集抽屉的剧集行由
+    //   TvEpisodeDrawer 自己落焦点（当前集）。
     LaunchedEffect(ui.panelFocusTick) {
         if (!ui.controlsVisible || loadingNow) return@LaunchedEffect
         // 面板 / 抽屉没展开时不动焦点（初始组合 panelFocusTick=0 也会跑到这里）。
@@ -206,35 +236,46 @@ fun TvPlaybackScreen(
         withFrameNanos { }
         val toTabRow = ui.panelOnTabRowRequest
         ui.panelOnTabRowRequest = false
-        if (toTabRow) {
-            val requester = ui.tabRequesters[ui.activeTab] ?: return@LaunchedEffect
-            runCatching {
-                requester.requestFocus()
-                ui.barFocused = true
-                ui.tagRowFocused = true
-                ui.panelFocused = false
-                ui.panelContentFocused = false
-            }.onFailure {
-                ui.barFocused = false
-                ui.panelFocused = false
-                ui.tagRowFocused = false
-                ui.panelContentFocused = false
+        val toSeasons = ui.panelOnSeasonsRequest
+        ui.panelOnSeasonsRequest = false
+        when {
+            toTabRow -> requestTagRowFocus(ui)
+            toSeasons -> {
+                // 单季抽屉没有季胶囊（胶囊行只在多季渲染）：↑ 回退到标签行落点。
+                val seasonRequester =
+                    if (seasons.size > 1) seasonRequesters.getOrNull(activeSeason) else null
+                if (seasonRequester == null) {
+                    requestTagRowFocus(ui)
+                } else {
+                    val r = runCatching { seasonRequester.requestFocus() }
+                    if (r.isSuccess) {
+                        ui.barFocused = false
+                        ui.tagRowFocused = false
+                        ui.panelFocused = true
+                        ui.panelContentFocused = true
+                    } else {
+                        ui.barFocused = false
+                        ui.panelFocused = false
+                        ui.tagRowFocused = false
+                        ui.panelContentFocused = false
+                    }
+                }
             }
-        } else {
-            // 选集标签 = 剧集抽屉：由 TvEpisodeDrawer 自己落焦点（当前集 / 季胶囊）。
-            if (ui.drawerOpen) return@LaunchedEffect
-            val requester = ui.panelFirstRequesters[ui.activeTab] ?: return@LaunchedEffect
-            runCatching {
-                requester.requestFocus()
-                ui.barFocused = false
-                ui.tagRowFocused = false
-                ui.panelFocused = true
-                ui.panelContentFocused = true
-            }.onFailure {
-                ui.barFocused = false
-                ui.panelFocused = false
-                ui.tagRowFocused = false
-                ui.panelContentFocused = false
+            ui.drawerOpen -> Unit
+            else -> {
+                val requester = ui.panelFirstRequesters[ui.activeTab] ?: return@LaunchedEffect
+                runCatching {
+                    requester.requestFocus()
+                    ui.barFocused = false
+                    ui.tagRowFocused = false
+                    ui.panelFocused = true
+                    ui.panelContentFocused = true
+                }.onFailure {
+                    ui.barFocused = false
+                    ui.panelFocused = false
+                    ui.tagRowFocused = false
+                    ui.panelContentFocused = false
+                }
             }
         }
     }
@@ -243,6 +284,7 @@ fun TvPlaybackScreen(
         if (!ui.panelOpen) {
             ui.panelFocused = false
             ui.panelContentFocused = false
+            ui.drawerOnSeasons = false
         }
     }
     // seek 提示 0.9s 后自清。
@@ -346,9 +388,9 @@ fun TvPlaybackScreen(
             }
         }
 
-        // 控制层：标签内容区（面板 / 选集抽屉 / 信息层，从底部滑出，位于标签行上方）+
-        // 底部标签行（选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息，焦点落在标签上
-        // 即自动展开内容）+ 进度条 + 提示行。
+        // 控制层：底部标签行（选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息，焦点落在
+        // 标签上即自动展开内容）+ 标签内容区（面板 / 选集抽屉 / 信息层，在标签行下方
+        // 向下展开；面板开时标签行随整列上移让位、收起时回原位）+ 进度条 + 提示行。
         val chromeVisible = ui.controlsVisible && error == null
         val sheetVisible = chromeVisible && sheetKind != TvSheetKind.NONE
         AnimatedVisibility(
@@ -362,11 +404,21 @@ fun TvPlaybackScreen(
                     .fillMaxWidth()
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)))),
             ) {
-                // 标签内容区：从底部滑出 / 滑入底部（有动画，位置固定在标签行上方）。
+                // 标签行：内容区在它下方向下展开；滑入动画期间内容区从标签行下沿
+                // 探出，zIndex 垫高保证标签行始终盖在内容区上面（观感 = 从标签行
+                // 后面展开）。
+                Box(
+                    Modifier
+                        .padding(horizontal = TvSafeEdgePadding, vertical = 12.dp)
+                        .zIndex(1f),
+                ) {
+                    TvTabRow(ui = ui)
+                }
+                // 标签内容区：从标签行下沿向下展开 / 向上收回（有动画）。
                 AnimatedVisibility(
                     visible = sheetVisible,
-                    enter = slideInVertically(tween(220)) { it } + fadeIn(tween(160)),
-                    exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(120)),
+                    enter = slideInVertically(tween(220)) { -it } + fadeIn(tween(160)),
+                    exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(120)),
                 ) {
                     Box(
                         Modifier
@@ -382,11 +434,13 @@ fun TvPlaybackScreen(
                                 InfoPanel(title = title, state = state, spec = spec)
                             }
                             TvSheetKind.EPISODES -> TvEpisodeDrawer(
+                                ui = ui,
                                 seasons = seasons,
                                 activeSeason = activeSeason,
                                 episodes = episodes,
                                 focusTick = ui.panelFocusTick,
                                 focusContent = ui.panelContentFocused,
+                                seasonRequesters = seasonRequesters,
                                 onSeason = onSeasonSelect,
                                 onPlayEpisode = onPlayEpisode,
                             )
@@ -413,10 +467,6 @@ fun TvPlaybackScreen(
                             TvSheetKind.NONE -> Unit
                         }
                     }
-                }
-                // 底部标签行：去掉后退 / 暂停 / 前进按钮，直接显示各标签；焦点落在标签上自动展开。
-                Box(Modifier.padding(horizontal = TvSafeEdgePadding, vertical = 12.dp)) {
-                    TvTabRow(ui = ui)
                 }
                 // 进度条 + 提示行。
                 Column(
@@ -456,12 +506,17 @@ fun TvPlaybackScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            // 屏上按键提示随键位走（标签行聚焦即展开，↑ 逐层收回标签行）。
+                            // 屏上按键提示随键位走（内容在标签行下方展开：标签行
+                            // ↓/OK 进内容，内容里 ↑ 逐层收回标签行）。
                             when {
-                                ui.panelContentFocused && ui.drawerOpen -> "OK 换集 · ←→ 移焦 · ↑ 回标签行 · BACK 隐藏控制条"
+                                ui.panelContentFocused && ui.drawerOpen && ui.drawerOnSeasons ->
+                                    "OK 选季 · ↓ 进剧集 · ↑ 回标签行 · BACK 隐藏控制条"
+                                ui.panelContentFocused && ui.drawerOpen ->
+                                    if (seasons.size > 1) "OK 换集 · ←→ 移焦 · ↑ 回季胶囊 · BACK 隐藏控制条"
+                                    else "OK 换集 · ←→ 移焦 · ↑ 回标签行 · BACK 隐藏控制条"
                                 ui.panelContentFocused -> "OK 确认 · ↑ 回标签行 · BACK 隐藏控制条"
                                 (ui.barFocused || ui.tagRowFocused) && ui.infoOpen -> "←→ 切标签 · BACK 隐藏控制条"
-                                ui.barFocused || ui.tagRowFocused -> "←→ 切标签 · ↓ 进内容 · ↑ 不隐藏 · BACK 隐藏控制条"
+                                ui.barFocused || ui.tagRowFocused -> "←→ 切标签 · ↓/OK 进内容 · BACK 隐藏控制条"
                                 ui.live -> "OK 播放/暂停 · ↓/MENU 控制条 · 媒体键 播放/停止"
                                 else -> "OK 播放/暂停 · ←/→ 快进/快退（长按加速）· ↓/MENU 控制条"
                             },
@@ -1237,7 +1292,7 @@ private fun TvProgressBar(
 }
 
 /**
- * 信息层（「信息」标签聚焦即显示）：随标签行上方内容区一起从底部滑出 / 收起，
+ * 信息层（「信息」标签聚焦即显示）：随标签行下方内容区一起向下展开 / 收回，
  * 随控制层一起淡出。
  */
 @Composable
@@ -1322,41 +1377,42 @@ internal fun noVideoExplanation(spec: TvSpec?, videoCodec: String?): String {
 }
 
 /**
- * 选集抽屉：季胶囊 + 剧集剧照横滑，当前集强调色标记。
- * 焦点落在「选集」标签上时抽屉已展开但焦点留在标签上；按 ↓ 进内容
- * （[focusContent] = true）才拿焦点。单季：焦点直接落当前集，←→ 移焦、OK 换集；
- * 多季：焦点先落当前季胶囊，←→ 选季、OK 换季、↓ 进剧集行。↑ 回标签行（Activity 路由）。
+ * 选集抽屉：剧集剧照横滑 + 季胶囊行，当前集强调色标记。内容在标签行下方展开。
+ * 焦点落在「选集」标签上时抽屉已展开但焦点留在标签上；按 ↓ / OK 进内容
+ * （[focusContent] = true）焦点直接落当前剧集卡（A2 口径：一次按下进内容）。
+ * 单季：←→ 移焦、OK 换集、↑ 回标签行；多季：季胶囊行是 ↑ 的第一层
+ * （[TvPlaybackUi.focusDrawerSeasons] → 屏幕层落当前季胶囊），胶囊上 ←→ 选季、
+ * OK 换季、↓ 回剧集行。胶囊聚焦时 [TvPlaybackUi.drawerOnSeasons] 置真，
+ * 键路由靠它分 ↑ 的落点。
  */
 @Composable
 private fun TvEpisodeDrawer(
+    ui: TvPlaybackUi,
     seasons: List<TvSeason>,
     activeSeason: Int,
     episodes: List<TvEpisode>,
     focusTick: Int,
     focusContent: Boolean,
+    seasonRequesters: List<FocusRequester>,
     onSeason: (Int) -> Unit,
     onPlayEpisode: (String) -> Unit,
 ) {
     val listState = rememberLazyListState()
     val requesters = remember(episodes) { episodes.map { FocusRequester() } }
-    val seasonRequesters = remember(seasons) { seasons.map { FocusRequester() } }
     val multiSeason = seasons.size > 1
-    // 抽屉内容只在打开时组合：单季滚到当前集再拿焦点；多季焦点先给季胶囊
-    // （不然遥控器够不着换季），↓ 才进剧集行。换季后重落当前季胶囊。
-    // 焦点在标签行（focusContent=false）时不抢焦点；↓ 进内容（focusPanelContent
-    // 递增 focusTick 并置 focusContent=true）才落焦点。
+    // 进内容（focusContent=true）焦点落当前剧集卡：滚到当前集再拿焦点，单多季一致。
+    // ↑ 回季胶囊由屏幕层落焦（panelOnSeasonsRequest 时这里跳过，避免抢焦点）。
+    // 焦点在标签行（focusContent=false）时不抢焦点；换季后当前集不在本季时
+    //（indexOfFirst 落空）不动焦点，焦点留在季胶囊上。
     LaunchedEffect(multiSeason, activeSeason, episodes, focusTick, focusContent) {
         if (!focusContent) return@LaunchedEffect
+        if (ui.panelOnSeasonsRequest) return@LaunchedEffect
         withFrameNanos { }
-        if (multiSeason) {
-            runCatching { seasonRequesters.getOrNull(activeSeason)?.requestFocus() }
-        } else {
-            val current = episodes.indexOfFirst { it.current }
-            if (current >= 0) {
-                listState.scrollToItem(current)
-                withFrameNanos { }
-                runCatching { requesters.getOrNull(current)?.requestFocus() }
-            }
+        val current = episodes.indexOfFirst { it.current }
+        if (current >= 0) {
+            listState.scrollToItem(current)
+            withFrameNanos { }
+            runCatching { requesters.getOrNull(current)?.requestFocus() }
         }
     }
     Column(
@@ -1374,6 +1430,11 @@ private fun TvEpisodeDrawer(
                         label = season.title,
                         focusRequester = seasonRequesters.getOrNull(index),
                         selected = index == activeSeason,
+                        onFocusedChange = { focused ->
+                            // 季胶囊聚焦状态：键路由靠它分 ↑ 的落点（胶囊行 ↑ 回
+                            // 标签行，剧集行 ↑ 先回胶囊行）。
+                            ui.drawerOnSeasons = focused
+                        },
                     ) { onSeason(index) }
                 }
             }
@@ -1407,8 +1468,16 @@ private fun TvEpisodeDrawer(
         }
         // 空态分支自带 8dp 间距；正常分支的 8dp 由 LazyRow contentPadding 底部承担。
         Text(
-            if (multiSeason) "OK 选季 · ↓ 剧集 · ↑ 回标签行"
-            else "OK 换集 · ←→ 移焦 · ↑ 回标签行",
+            // 抽屉内提示随焦点层走：抽屉展开但焦点还在标签行时 ↓ 进剧集行；
+            // 剧集行 ↑ 回季胶囊（多季）/标签行（单季）；胶囊行 ↓ 回剧集行、
+            // ↑ 回标签行。空抽屉没有剧集可进，不给提示。
+            when {
+                episodes.isEmpty() -> ""
+                !focusContent -> "↓ 进剧集"
+                multiSeason && !ui.drawerOnSeasons -> "OK 换集 · ←→ 移焦 · ↑ 回季胶囊"
+                multiSeason -> "OK 选季 · ↓ 进剧集 · ↑ 回标签行"
+                else -> "OK 换集 · ←→ 移焦 · ↑ 回标签行"
+            },
             color = Color.White.copy(alpha = 0.55f),
             fontSize = 11.sp,
         )
@@ -1549,6 +1618,7 @@ private fun TvBarChip(
     label: String,
     focusRequester: FocusRequester? = null,
     selected: Boolean = false,
+    onFocusedChange: (Boolean) -> Unit = {},
     onClick: () -> Unit,
 ) {
     val palette = DvTheme.palette
@@ -1558,7 +1628,10 @@ private fun TvBarChip(
     Box(
         Modifier
             .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocusedChange(it.isFocused)
+            }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .tvFocusRing(focused, shape)
             .background(

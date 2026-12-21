@@ -31,14 +31,17 @@ interface TvPlaybackControls {
  * 判定顺序保持一致）。返回 true = 该键被消费、不进默认分发链；false =
  * 放行进默认链（View 树 / Compose 焦点系统 / OnBackPressedDispatcher）。
  *
- * 键位语义（2026-12 改：标签行聚焦即展开）：
+ * 键位语义（2026-12 改：标签行聚焦即展开；内容在标签行下方展开）：
  * - 初始控制层隐藏；按上不唤出、任意键也不唤出（controlsVisible 只由 ↓ / MENU 置真）；
  * - ↓：控制层没开时唤出底部标签行并把焦点送进第一颗标签（焦点回调自动展开对应
- *   内容）；焦点在标签行时再按 ↓ 进入面板内容第一项（[focusPanelContent]）；
+ *   内容）；焦点在标签行时再按 ↓ 进入面板内容第一项（选集抽屉 = 剧集行，
+ *   [focusPanelContent]）；
  * - MENU：同 ↓（唤出标签行；标签行聚焦时进内容，内容区聚焦时重新落第一项）；
- * - OK：标签行 / 面板 / 抽屉里交给焦点系统（标签点击已自动展开，面板里激活选项）；
- *   非控制态播放 / 暂停（有错重试）；媒体库加载失败时触发重新 load；
- * - ↑：不唤出控制条、不隐藏控制条。面板内容 / 抽屉 → 标签行（内容保持展开）；
+ * - OK：标签行聚焦时进当前标签内容第一项（与 ↓ 同向）；面板 / 抽屉里交给焦点
+ *   系统（选值 / 换集）；非控制态播放 / 暂停（有错重试）；媒体库加载失败时触发
+ *   重新 load；
+ * - ↑：不唤出控制条、不隐藏控制条。逐层回标签行（内容保持展开）：多季抽屉剧集行
+ *   先回季胶囊行（[focusDrawerSeasons]）、胶囊行与其它面板内容直接回标签行；
  *   标签行聚焦时无操作（控制条继续显示）；非控制态消费但不做任何事；
  * - BACK：不在这里消费（放行进默认链的 OnBackPressedDispatcher）；Activity 在
  *   控制条可见时先隐藏控制条，否则退出播放页；
@@ -88,7 +91,13 @@ internal fun routeTvKey(
         }
 
         KeyEvent.KEYCODE_DPAD_CENTER -> {
-            // 控制层 / 面板 / 抽屉开着时 OK 交给焦点系统（标签 / 选值 / 换集）。
+            // 标签行聚焦：OK 进当前标签内容第一项（与 ↓ 同向，内容就在标签行下方）；
+            // 信息标签没有内容，放行给焦点系统（点击 = 重聚焦空操作）。
+            if (ui.barFocused && !ui.infoOpen) {
+                ui.focusPanelContent()
+                return true
+            }
+            // 控制层 / 面板 / 抽屉开着时 OK 交给焦点系统（选值 / 换集）。
             if (ui.drawerOpen || ui.panelOpen || ui.barFocused) {
                 return false
             }
@@ -132,8 +141,13 @@ internal fun routeTvKey(
 
         KeyEvent.KEYCODE_DPAD_UP -> {
             // ↑ 不唤出控制条（非控制态什么都不做）；控制层开着时逐层收：
-            // 面板内容 / 抽屉 → 标签行（内容保持展开）。标签行上无操作（不隐藏）。
+            // 多季抽屉剧集行 → 季胶囊行 → 标签行（内容保持展开）；其它面板内容
+            // / 抽屉直接回标签行。标签行上无操作（不隐藏）。
             if (!ui.controlsVisible) return true
+            if (ui.drawerOpen && ui.panelContentFocused && !ui.drawerOnSeasons) {
+                ui.focusDrawerSeasons()
+                return true
+            }
             if (ui.panelFocused || ui.panelContentFocused || (ui.panelOpen && !ui.barFocused)) {
                 ui.focusTabRow()
             }

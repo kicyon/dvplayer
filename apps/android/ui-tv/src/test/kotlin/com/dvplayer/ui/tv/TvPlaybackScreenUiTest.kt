@@ -539,9 +539,9 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("原画").assertExists()
         compose.onNodeWithText("第 1 集").assertExists()
         compose.onNodeWithText("第 2 集").assertExists()
-        // 当前集角标与单季提示行。
+        // 当前集角标；抽屉展开但焦点还在标签行：提示 ↓ 进剧集。
         compose.onNodeWithText("正在播").assertExists()
-        compose.onNodeWithText("OK 换集 · ←→ 移焦 · ↑ 回标签行").assertExists()
+        compose.onNodeWithText("↓ 进剧集").assertExists()
         // 点集卡换集（卡整体可点）。
         compose.onNodeWithText("第 1 集").performClick()
         assertEquals(listOf("e1"), playedEpisodeCalls)
@@ -562,9 +562,52 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         advanceFrames()
         compose.onNodeWithText("第一季").assertExists()
         compose.onNodeWithText("第二季").assertExists()
-        compose.onNodeWithText("OK 选季 · ↓ 剧集 · ↑ 回标签行").assertExists()
+        // 焦点还在标签行：提示 ↓ 进剧集（进内容后提示随焦点层走，见下一测试）。
+        compose.onNodeWithText("↓ 进剧集").assertExists()
         compose.onNodeWithText("第二季").performClick()
         assertEquals(listOf(1), seasonCalls)
+    }
+
+    @Test
+    fun `drawer hints follow the focused layer`() {
+        // 多季进内容：焦点在剧集行 ↑ 回季胶囊；焦点在季胶囊行 ↑ 回标签行。
+        // drawerOnSeasons 真机由胶囊 onFocusChanged 维护，这里直接置值钉文案。
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            episodesAvailable = true
+            focusTag(TvPlaybackTab.EPISODES)
+            focusPanelContent()
+        }
+        render(
+            ui = ui,
+            seasons = listOf(TvSeason(id = "1", title = "第一季"), TvSeason(id = "2", title = "第二季")),
+            activeSeason = 0,
+            episodes = listOf(TvEpisode(id = "e1", title = "第 1 集", image = null, current = true)),
+        )
+        settle()
+        advanceFrames()
+        compose.onNodeWithText("OK 换集 · ←→ 移焦 · ↑ 回季胶囊").assertExists()
+        ui.drawerOnSeasons = true
+        settle()
+        compose.onNodeWithText("OK 选季 · ↓ 进剧集 · ↑ 回标签行").assertExists()
+    }
+
+    @Test
+    fun `single season drawer content hint goes back to tag row`() {
+        // 单季进内容：没有季胶囊，↑ 直接回标签行。
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            episodesAvailable = true
+            focusTag(TvPlaybackTab.EPISODES)
+            focusPanelContent()
+        }
+        render(
+            ui = ui,
+            episodes = listOf(TvEpisode(id = "e1", title = "第 1 集", image = null, current = true)),
+        )
+        settle()
+        advanceFrames()
+        compose.onNodeWithText("OK 换集 · ←→ 移焦 · ↑ 回标签行").assertExists()
     }
 
     @Test
@@ -700,7 +743,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         // 标签聚焦即自动展开内容（默认第一个标签「原画」）。
         assertTrue("标签聚焦应自动展开面板", ui.panelOpen)
         assertEquals(TvPlaybackTab.ORIGINAL, ui.activeTab)
-        compose.onNodeWithText("←→ 切标签 · ↓ 进内容 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
+        compose.onNodeWithText("←→ 切标签 · ↓/OK 进内容 · BACK 隐藏控制条").assertExists()
     }
 
     @Test
@@ -754,7 +797,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         // 焦点自然移回标签行（胶囊 onFocusChanged 置真，不是请求标记）：提示行随之切到标签行口径。
         ui.focusTabRow()
         settle()
-        compose.onNodeWithText("←→ 切标签 · ↓ 进内容 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
+        compose.onNodeWithText("←→ 切标签 · ↓/OK 进内容 · BACK 隐藏控制条").assertExists()
     }
 
     @Test
@@ -871,7 +914,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
             ui = ui,
             state = TvPlaybackState(positionMs = 0, durationMs = 0, started = true),
         )
-        compose.onNodeWithText("←→ 切标签 · ↓ 进内容 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
+        compose.onNodeWithText("←→ 切标签 · ↓/OK 进内容 · BACK 隐藏控制条").assertExists()
     }
 
     @Test
