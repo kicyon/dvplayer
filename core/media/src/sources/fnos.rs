@@ -14,7 +14,7 @@ use crate::models::{
     MediaLibrary, Paged, PlayRecord, PlaySource, SubtitleTrack,
 };
 use crate::sources::{
-    job_label, language_label, pick_bool, pick_f64, pick_i32, pick_i64, pick_str, MediaSource,
+    auth, job_label, language_label, pick_bool, pick_f64, pick_i32, pick_i64, pick_str, MediaSource,
 };
 
 const API_PREFIX: &str = "/v/api/v1";
@@ -113,7 +113,9 @@ pub struct FnOsSource {
     pub base: String,
     username: String,
     password: String,
-    token: Option<String>,
+    /// 凭据（token）与重登收敛状态机：鉴权类错误后重登一次并重试，
+    /// 见 [`crate::sources::auth`]。
+    auth: auth::Auth,
     http: Client,
     /// 用户设的 HTTP 代理；空表示直连。
     proxy: String,
@@ -162,7 +164,7 @@ impl FnOsSource {
             base: base.trim_end_matches('/').to_string(),
             username,
             password,
-            token: None,
+            auth: auth::Auth::new(),
             media_cache: Mutex::new(HashMap::new()),
             play_cache: Mutex::new(PlayCache::default()),
             play_idle: Condvar::new(),
@@ -174,6 +176,15 @@ impl FnOsSource {
     }
 
     pub fn login(&mut self) -> Result<()> {
+        // 登录流程里的请求遇到鉴权类错误不再触发重登自愈，避免递归。
+        let _guard = auth::LoginGuard::enter();
+        let token = self.login_token()?;
+        self.auth.set(token);
+        Ok(())
+    }
+
+    /// `POST /login` 换 token：初次登录与鉴权失败后的重登共用。
+    fn login_token(&self) -> Result<String> {
         #[derive(Deserialize)]
         struct LoginData {
             #[serde(default)]
@@ -188,15 +199,17 @@ impl FnOsSource {
         let env: ApiEnvelope<LoginData> = self.send(Method::POST, "/login", &BTreeMap::new(), Some(&body))?;
 
         match env.data {
-            Some(d) if !d.token.is_empty() => {
-                self.token = Some(d.token);
-                Ok(())
-            }
+            Some(d) if !d.token.is_empty() => Ok(d.token),
             _ => Err(MediaError::Api {
                 code: env.code,
                 msg: env.msg.unwrap_or_else(|| "login failed".into()),
             }),
         }
+    }
+
+    /// 401 / -2 自愈用的重登：重新 `POST /login` 换 token。
+    fn relogin(&self) -> Result<String> {
+        self.login_token()
     }
 
     pub fn libraries(&self) -> Result<Vec<MediaLibrary>> {
@@ -1649,12 +1662,12 @@ impl FnOsSource {
     }
 
     fn auth_headers(&self) -> Vec<HttpHeader> {
-        self.token
-            .as_ref()
+        self.auth
+            .token()
             .map(|t| {
                 vec![HttpHeader {
                     name: "Authorization".into(),
-                    value: t.clone(),
+                    value: t,
                 }]
             })
             .unwrap_or_default()
@@ -1678,6 +1691,33 @@ impl FnOsSource {
         body_json: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<ApiEnvelope<T>> {
+        // 记下发请求时用的凭据版本号：鉴权类错误后拿它判断凭据是否已被别人刷新。
+        let version = self.auth.version();
+        let result =
+            self.send_once(method.clone(), path, query, body_json, timeout);
+
+        // 鉴权类错误：重登一次，用新 token 重发原请求。飞牛的鉴权失败不走
+        // HTTP 401，而是 HTTP 200 + 信封 `code == -2`（Auth Failed，见
+        // docs/FNOS-API.md §8）；HTTP 401 也一并认（个别接口 / 反代可能直接回）。
+        // 收敛与防递归见 [`crate::sources::auth`]；重试自身不再自愈。
+        match &result {
+            Err(err) if is_fnos_auth_error(err) && !auth::login_busy() => {
+                self.auth.recover(version, || self.relogin())?;
+                return self.send_once(method, path, query, body_json, timeout);
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn send_once<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &BTreeMap<String, String>,
+        body_json: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<ApiEnvelope<T>> {
         let full_path = format!("{}{}", API_PREFIX, path);
         let qs = build_query(query);
         let url = if qs.is_empty() {
@@ -1691,7 +1731,7 @@ impl FnOsSource {
             request = request.timeout(timeout);
         }
 
-        if let Some(token) = &self.token {
+        if let Some(token) = self.auth.token() {
             request = request.header("Authorization", token);
             request = request.header(
                 "authx",
@@ -1735,6 +1775,12 @@ impl FnOsSource {
 
         Ok(envelope)
     }
+}
+
+/// 飞牛的鉴权类错误：信封 `code == -2`（Auth Failed，token 过期 / 无效，
+/// 见 docs/FNOS-API.md §8）或 HTTP 401。原样重试没有意义，重登才有。
+fn is_fnos_auth_error(err: &MediaError) -> bool {
+    auth::is_auth_error(err) || matches!(err, MediaError::Api { code: -2, .. })
 }
 
 /// 按**字符**截断：`&s[..n]` 切在 UTF-8 字符中间会 panic（中文响应很常见）。
@@ -2298,6 +2344,217 @@ mod tests {
             .expect("mock 服务器在时限内没有跑完脚本")
     }
 
+    // —— 鉴权失败自愈：飞牛的回法是 HTTP 200 + 信封 code == -2，不是 401 ——
+    //
+    // token 被同 DeviceId 重登顶掉后（定制服务端实测会
+    // 轮换），飞牛侧表现为 `/item/list` 等接口回 `code: -2`（Auth Failed，
+    // docs/FNOS-API.md §8）。自愈状态机见 [`crate::sources::auth`]。
+
+    /// 有状态的 mock 服务器：`/login` 按次序发 token；业务端点只认当前
+    /// 有效 token（旧 token → HTTP 200 + 信封 `code: -2`），模拟「同
+    /// DeviceId 重登顶掉旧 token」的服务端行为。`relogin_ok = false` 时
+    /// 第二次登录也回 -2（重登失败路径）；第三次及以后的登录一律 500
+    /// （客户端若陷入登录风暴在此截断）。
+    fn fnos_rotating_mock(
+        relogin_ok: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<String>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let valid = std::sync::Arc::new(Mutex::new(String::new()));
+        let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mock_valid = std::sync::Arc::clone(&valid);
+        let mock_requests = std::sync::Arc::clone(&requests);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut logins = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                // 先读完整请求头（\r\n\r\n 分界），再按 Content-Length 把体读完
+                //（登录与 /item/list 都是 POST，带体）。
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(read) = stream.read(&mut buffer) else { break };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&request[..end]).into_owned();
+                        content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        break;
+                    }
+                }
+                if let Some(end) = header_end {
+                    while request.len() < end + 4 + content_length {
+                        let Ok(read) = stream.read(&mut buffer) else { break };
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let first_line = text.lines().next().unwrap_or_default().to_string();
+                let headers = header_end
+                    .map(|end| String::from_utf8_lossy(&request[..end]).into_owned())
+                    .unwrap_or_default();
+                mock_requests.lock().unwrap().push(text);
+
+                let (status, body) = if first_line.contains("/v/api/v1/login") {
+                    logins += 1;
+                    match logins {
+                        1 => {
+                            *mock_valid.lock().unwrap() = "old-token".into();
+                            (
+                                "200 OK",
+                                r#"{"code":0,"msg":null,"data":{"token":"old-token"}}"#
+                                    .to_string(),
+                            )
+                        }
+                        2 if relogin_ok => {
+                            *mock_valid.lock().unwrap() = "new-token".into();
+                            (
+                                "200 OK",
+                                r#"{"code":0,"msg":null,"data":{"token":"new-token"}}"#
+                                    .to_string(),
+                            )
+                        }
+                        // 重登也失败：登录请求本身回 -2（账号被吊销等）。
+                        2 => (
+                            "200 OK",
+                            r#"{"code":-2,"msg":"Auth Failed","data":null}"#.to_string(),
+                        ),
+                        _ => (
+                            "500 Internal Server Error",
+                            r#"{"code":-1,"msg":"login budget exhausted","data":null}"#
+                                .to_string(),
+                        ),
+                    }
+                } else {
+                    // 飞牛的 token 直接放 `Authorization` 头（无 scheme 前缀）。
+                    let presented = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("authorization")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    if presented == *mock_valid.lock().unwrap() {
+                        (
+                            "200 OK",
+                            r#"{"code":0,"msg":null,"data":{"total":7}}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"code":-2,"msg":"Auth Failed","data":null}"#.to_string(),
+                        )
+                    }
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+        (address, valid, requests)
+    }
+
+    /// 数一数收到的请求里有几次登录。
+    fn count_logins(requests: &[String]) -> usize {
+        requests
+            .iter()
+            .filter(|text| text.contains("/v/api/v1/login"))
+            .count()
+    }
+
+    /// token 被顶掉后飞牛回 HTTP 200 + 信封 -2（不是 401）：同样触发一次
+    /// 重登并重发；重登成功后 token 前进，后续请求不再 401/-2。
+    #[test]
+    fn fnos_auth_envelope_triggers_one_relogin_and_retries() {
+        let (address, valid, requests) = fnos_rotating_mock(true);
+        let mut src = FnOsSource::new(
+            "fnos-1".into(),
+            "test".into(),
+            address,
+            "tester".into(),
+            "secret".into(),
+            String::new(),
+        );
+        src.login().unwrap();
+        assert_eq!(src.auth.token().as_deref(), Some("old-token"));
+
+        // 模拟别的实例同 DeviceId 重新登录：服务器轮换 token、旧 token 作废。
+        *valid.lock().unwrap() = "rotated-by-someone-else".into();
+
+        // 旧 token 必然吃 -2（mock 只认当前有效 token），成功只可能来自
+        // 自动重登 + 重试。counts = Movie + TV 各一次统计请求。
+        let counts = src.counts().unwrap();
+        assert_eq!(counts.movies, Some(7));
+        assert_eq!(counts.series, Some(7));
+        assert_eq!(src.auth.token().as_deref(), Some("new-token"));
+
+        let lines = requests.lock().unwrap().clone();
+        assert_eq!(
+            count_logins(&lines),
+            2,
+            "初次登录 + 一次重登，不能再多：{lines:?}"
+        );
+        // /item/list 共 3 次：Movie 首请求（-2）+ 新 token 重发 + TV 请求
+        //（token 已前进，一次过）。
+        let item_lists = lines
+            .iter()
+            .filter(|text| text.contains("/item/list"))
+            .count();
+        assert_eq!(item_lists, 3, "首请求 -2 + 重发 + 第二次统计");
+    }
+
+    /// 重登仍回 -2（账号被吊销类）：错误原样上抛，登录数停在 2
+    /// （初次 + 一次失败的重登），不会陷入登录风暴。
+    #[test]
+    fn fnos_failed_relogin_surfaces_without_a_login_storm() {
+        let (address, valid, requests) = fnos_rotating_mock(false);
+        let mut src = FnOsSource::new(
+            "fnos-1".into(),
+            "test".into(),
+            address,
+            "tester".into(),
+            "secret".into(),
+            String::new(),
+        );
+        src.login().unwrap();
+        *valid.lock().unwrap() = "rotated-by-someone-else".into();
+
+        let err = src.counts().unwrap_err().to_string();
+        assert!(err.contains("Auth Failed"), "重登失败应原样上抛：{err}");
+        assert_eq!(
+            count_logins(&requests.lock().unwrap()),
+            2,
+            "重登失败后不再发起新一轮登录"
+        );
+    }
+
     /// 季集专用接口的固定 fixture（data 直接是数组的实测形态）。
     /// 逐字段核对映射：watched / ts 进度 / 集号 / 父季 / 海报 / 分辨率一个不能丢。
     #[test]
@@ -2427,7 +2684,7 @@ mod tests {
 
         let mut src = source();
         src.base = format!("http://{address}");
-        src.token = Some("test-token".into());
+        src.auth.set("test-token".into());
 
         let paged = src
             .children("season-1", 1, 80, &ListQuery::default())
@@ -2467,7 +2724,7 @@ mod tests {
 
         let mut src = source();
         src.base = format!("http://{address}");
-        src.token = Some("test-token".into());
+        src.auth.set("test-token".into());
 
         let paged = src
             .children("series-9", 1, 80, &ListQuery::default())
@@ -2515,7 +2772,7 @@ mod tests {
 
         let mut src = source();
         src.base = format!("http://{address}");
-        src.token = Some("test-token".into());
+        src.auth.set("test-token".into());
 
         let paged = src
             .children("series-9", 1, 80, &ListQuery::default())
@@ -2543,9 +2800,9 @@ mod tests {
         let full_path = format!("{}{}", API_PREFIX, path);
         let url = format!("{}{}", src.base, full_path);
         let mut request = src.http.request(method.clone(), &url);
-        if let Some(token) = &src.token {
+        if let Some(token) = src.auth.token() {
             request = request
-                .header("Authorization", token)
+                .header("Authorization", &token)
                 .header(
                     "authx",
                     sign(&full_path, &BTreeMap::new(), body, method.as_str()),

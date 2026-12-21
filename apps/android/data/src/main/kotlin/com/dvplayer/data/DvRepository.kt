@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.util.Log
 import android.util.LruCache
 import com.dvplayer.core.CoreException
+import com.dvplayer.core.DvCore
 import com.dvplayer.core.Genre
 import com.dvplayer.core.ImageSource
 import com.dvplayer.core.ItemSource
@@ -24,6 +25,7 @@ import com.dvplayer.core.PlaySource
 import com.dvplayer.core.SearchResult
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.SourceConnection
+import com.dvplayer.core.SourceCounts
 import com.dvplayer.core.config.SourceStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -600,6 +602,25 @@ open class DvRepository(context: Context) {
         }
         hubHandle?.let { return it }
         withContext(Dispatchers.IO) { MediaHub.open() }?.also { hubHandle = it }
+    }
+
+    /**
+     * 刷新库统计：优先走 hub 里该源已登录的实例（另起实例重登顶掉浏览在用的
+     * token，见 [MediaHub.sourceCounts]）；hub 里没有这个源时核心内部就退回
+     * 新建登录，hub 建不出来才退回 [DvCore.sourceCounts]。
+     * 阻塞调用，界面在 IO 线程调。
+     */
+    suspend fun sourceCounts(
+        config: SourceConfig,
+        cacheDir: String,
+        maxAgeMs: Long = 600_000,
+    ): SourceCounts = withContext(Dispatchers.IO) {
+        val hub = ensureHub()
+        if (hub != null) {
+            hub.sourceCounts(config, cacheDir, maxAgeMs)
+        } else {
+            DvCore.sourceCounts(config, cacheDir, maxAgeMs)
+        }
     }
 
     // ---------------------------------------------------------------- 配置

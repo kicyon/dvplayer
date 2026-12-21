@@ -5,6 +5,19 @@ plugins {
 android {
     namespace = "com.dvplayer.player.media3.ffmpeg"
 
+    // FFmpeg 静态库由 scripts/android/build-ffmpeg-audio.sh 只编 arm64-v8a +
+    // armeabi-v7a 两个架构（给 Rockchip 盒/arm 设备补音频解码）。与 player-mpv 的
+    // abiFilters 对齐，把 CMake 限制到这两个架构：否则 AGP 默认建全部 ABI（含
+    // x86/x86_64），而那两个架构没有 .a，CMakeLists 的「找不到 FFmpeg 静态库」
+    // 会 FATAL。无产物的 ABI 不带 libffmpegJNI.so，运行期 FfmpegLibrary.isAvailable()
+    // 为 false、Media3 回落 MediaCodec（与本模块「可选扩展」设计一致）。
+    defaultConfig {
+        ndk {
+            abiFilters.add("arm64-v8a")
+            abiFilters.add("armeabi-v7a")
+        }
+    }
+
     // ffmpeg 静态库（libavcodec.a / libswresample.a / libavutil.a）由
     // scripts/android/build-ffmpeg-audio.sh 产出到 src/main/jni/ffmpeg/android-libs/<abi>/
     // （不进仓库）。没有产出时跳过 CMake：Gradle 照常配置/单测，APK 里没有

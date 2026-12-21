@@ -292,7 +292,8 @@ fun SourceListScreen(
         val fresh = coroutineScope {
             targets.map { config ->
                 async(Dispatchers.IO) {
-                    runCatching { DvCore.sourceCounts(config, cacheDir) }
+                    // 走 repo 的 hub 实例：另起实例重登顶掉浏览在用的 token。
+                    runCatching { repo.sourceCounts(config, cacheDir) }
                         .getOrNull()
                         ?.let { config.id to it }
                 }

@@ -167,18 +167,18 @@ public final class Core: @unchecked Sendable {
     }
 
     /// 拉取库统计并写缓存。缓存还新鲜（`maxAgeMs > 0`）时核心直接回缓存，
-    /// 不联网。阻塞调用，走后台队列。
+    /// 不联网。优先复用 hub 里该源已登录的实例（另起实例重登顶掉浏览在用
+    /// 的 token，见 Rust `dv_hub_source_counts`）。阻塞调用，走后台队列。
     public func sourceCounts(_ config: SourceConfig, cacheDir: String,
                              maxAgeMs: Int64 = 600_000) async throws -> SourceCounts {
         let json = String(data: try JSONEncoder().encode(config), encoding: .utf8) ?? ""
-        let text = try await rawLines {
+        return try await perform { hub in
             json.withCString { configPtr in
                 cacheDir.withCString { dirPtr in
-                    dv_source_counts(configPtr, dirPtr, maxAgeMs)
+                    dv_hub_source_counts(hub, configPtr, dirPtr, maxAgeMs)
                 }
             }
         }
-        return try Self.decodeEnvelope(SourceCounts.self, from: text)
     }
 
     /// 线路接口不依赖 hub 句柄，走同一条并发队列，不挡主线程。

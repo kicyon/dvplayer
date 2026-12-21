@@ -215,6 +215,45 @@ pub extern "C" fn dv_source_counts(
     })
 }
 
+/// 拉取库统计，但优先复用 hub 里该源已登录的实例（见
+/// [`stats::refresh_with`]）。
+///
+/// 为什么需要这个变体：部分服务端对「同 DeviceId 重新登录」会轮换 token 并
+/// 立即作废旧 token。统计若另起实例重新登录，会把正在浏览的实例的 token
+/// 顶掉，之后浏览全部 401。有已连接实例时直接用实例调 `counts`，不再登录；
+/// hub 里没有这个源时才退回 [`dv_source_counts`] 的新建登录路径。
+///
+/// `max_age_ms > 0` 且缓存还新鲜时直接返回缓存、不联网；`<= 0` 强制刷新。
+/// 阻塞调用，界面放后台线程。
+#[no_mangle]
+pub extern "C" fn dv_hub_source_counts(
+    handle: *const HubHandle,
+    config: *const c_char,
+    cache_dir: *const c_char,
+    max_age_ms: i64,
+) -> *mut c_char {
+    guard("dv_hub_source_counts", || {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return reply::<stats::SourceCounts>(Err(MediaError::Other("null handle".into())));
+        };
+        let parsed = read_cstr(config)
+            .ok_or_else(invalid_config)
+            .and_then(|json| serde_json::from_str::<SourceConfig>(&json).map_err(|_| invalid_config()));
+        match parsed {
+            Ok(source) => {
+                let dir = read_cstr(cache_dir).unwrap_or_default();
+                // 读锁覆盖整个刷新（含网络请求）：与 hub 其它查询一致；
+                // 复用实例时 counts 只是一次普通请求，不会卡住添加源。
+                let hub = h.read();
+                let instance = hub.source_instance(&source.id);
+                let _gate = h.queries.enter();
+                reply(stats::refresh_with(&source, &dir, max_age_ms, instance))
+            }
+            Err(error) => reply::<stats::SourceCounts>(Err(error)),
+        }
+    })
+}
+
 /// 支持的适配器类型，返回 `["fnos"]`。界面用它填「添加源」的下拉框。
 #[no_mangle]
 pub extern "C" fn dv_source_kinds() -> *mut c_char {

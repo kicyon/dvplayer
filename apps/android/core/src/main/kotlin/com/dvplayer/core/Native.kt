@@ -59,6 +59,16 @@ object Native {
     /// 联网刷新库统计并写缓存；`maxAgeMs > 0` 且缓存新鲜时核心直接回缓存。
     external fun sourceCounts(config: String, cacheDir: String, maxAgeMs: Long): String
 
+    /// 同上，但优先复用 hub 里该源已登录的实例：部分服务端对同 DeviceId
+    /// 重新登录会轮换 token 并立即作废旧 token，另起实例刷新统计会把浏览
+    /// 在用的 token 顶掉。hub 里没有这个源时退回新建登录。
+    external fun hubSourceCounts(
+        handle: Long,
+        config: String,
+        cacheDir: String,
+        maxAgeMs: Long,
+    ): String
+
     // —— 手动刮削 / WebDAV 同步 ——
     external fun scrapeRun(payload: String): String
     external fun scrapeSource(payload: String): String

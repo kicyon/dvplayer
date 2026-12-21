@@ -44,7 +44,7 @@ use crate::sources::{
     login_error_context, login_parse_failure_note, redirect_note, response_content_type,
     subtitle_extension, MediaSource,
 };
-use crate::sources::routing;
+use crate::sources::{auth, routing};
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
 
@@ -71,7 +71,9 @@ pub struct JellyfinSource {
     pub base: String,
     username: String,
     password: String,
-    token: Option<String>,
+    /// 凭据（token）与重登收敛状态机：鉴权类 401 后重登一次并重试，
+    /// 见 [`crate::sources::auth`]。
+    auth: auth::Auth,
     user_id: Option<String>,
     /// 10.8 及更老的服务器没有 12.x 的 `/UserItems`、`/UserViews`、`/Items/{id}`
     /// 这批端点（实测 10.8.12 分别回 404 / 404 / 405），要用 Emby 时代那套
@@ -117,7 +119,7 @@ impl JellyfinSource {
             base: base.trim_end_matches('/').to_string(),
             username,
             password,
-            token: None,
+            auth: auth::Auth::new(),
             user_id: None,
             legacy: false,
             http: super::authenticated_http_client(&proxy),
@@ -129,6 +131,10 @@ impl JellyfinSource {
     }
 
     pub fn login(&mut self) -> Result<()> {
+        // 登录流程里的请求（查用户、老版本探测、取服务器名）遇到 401
+        // 不再触发重登自愈，避免「登录 → 401 → 又登录」的递归。
+        let _guard = auth::LoginGuard::enter();
+
         if self.username.trim().is_empty() {
             // API Key 模式：把 Key 当 token 用，再查一次当前用户拿 UserId。
             let key = self.password.trim().to_string();
@@ -138,13 +144,32 @@ impl JellyfinSource {
                     self.label
                 )));
             }
-            self.token = Some(key);
+            self.auth.set(key);
             self.user_id = Some(self.current_user_id()?);
             self.legacy = self.detect_legacy();
             self.adopt_public_name();
             return Ok(());
         }
 
+        let (token, user) = self.authenticate()?;
+        self.auth.set(token);
+        self.user_id = match user {
+            Some(id) if !id.is_empty() => Some(id),
+            _ => Some(self.current_user_id()?),
+        };
+        self.legacy = self.detect_legacy();
+        self.adopt_public_name();
+
+        Ok(())
+    }
+
+    /// 用户名 + 密码换 `AccessToken`：`POST /Users/AuthenticateByName`。
+    ///
+    /// 初次登录与 401 后的重登共用。请求的 `Authorization` 只带客户端信息、
+    /// 不带旧 token（登录接口语义如此；重登时旧 token 已作废）。
+    /// 返回 `(AccessToken, 登录响应里的用户 id)`；用户 id 可能缺失，
+    /// 由调用方决定是否补查。
+    fn authenticate(&self) -> Result<(String, Option<String>)> {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct LoginDto {
@@ -160,7 +185,7 @@ impl JellyfinSource {
         });
 
         let url = self.url("/Users/AuthenticateByName", &[]);
-        let client = self.client_header();
+        let client = self.client_header_anonymous();
         let response = self
             .http
             .post(url.clone())
@@ -214,15 +239,29 @@ impl JellyfinSource {
             )));
         }
 
-        self.token = Some(parsed.access_token);
-        self.user_id = match parsed.user {
-            Some(user) if !user.id.is_empty() => Some(user.id),
-            _ => Some(self.current_user_id()?),
-        };
-        self.legacy = self.detect_legacy();
-        self.adopt_public_name();
+        let user = parsed.user.and_then(|user| (!user.id.is_empty()).then_some(user.id));
+        Ok((parsed.access_token, user))
+    }
 
-        Ok(())
+    /// 401 自愈用的重登：换回新 token（见 [`crate::sources::auth`]）。
+    ///
+    /// 账号不变，用户 id 与老版本探测结果沿用现有的；API Key 模式则重新
+    /// 校验 Key（Key 被吊销时这一步会失败，错误原样上抛）。
+    fn relogin(&self) -> Result<String> {
+        if self.username.trim().is_empty() {
+            let key = self.password.trim();
+            if key.is_empty() {
+                return Err(MediaError::Other(format!(
+                    "{}：用户名或 API Key 至少填一个",
+                    self.label
+                )));
+            }
+            self.current_user_id()?;
+            return Ok(key.to_string());
+        }
+
+        let (token, _user) = self.authenticate()?;
+        Ok(token)
     }
 
     /// Emby / Jellyfin 的 `/System/Info/Public` 不需要登录就能读到服务器名。
@@ -1406,8 +1445,8 @@ impl JellyfinSource {
     /// 的列表，两端都要转义（macOS `MpvEngine.loadURL` / Windows
     /// `MpvProcess.BuildArgs`）。
     fn auth_headers(&self) -> Vec<HttpHeader> {
-        self.token
-            .as_ref()
+        self.auth
+            .token()
             .map(|_| {
                 vec![HttpHeader {
                     name: "Authorization".into(),
@@ -1420,6 +1459,15 @@ impl JellyfinSource {
     /// `Authorization` 头的值（MediaBrowser scheme）。有 token 时写进 `Token`；
     /// 登录请求还没有 token，只有客户端信息。
     fn client_header(&self) -> String {
+        self.client_header_with(self.auth.token())
+    }
+
+    /// 不带 token 的客户端标识头：登录 / 重登请求只带客户端信息。
+    fn client_header_anonymous(&self) -> String {
+        self.client_header_with(None)
+    }
+
+    fn client_header_with(&self, token: Option<String>) -> String {
         let mut header = format!(
             "MediaBrowser Client=\"DVPlayer\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"",
             client_device(),
@@ -1427,7 +1475,7 @@ impl JellyfinSource {
             client_version()
         );
 
-        if let Some(token) = &self.token {
+        if let Some(token) = token {
             header.push_str(&format!(", Token=\"{token}\""));
         }
 
@@ -1459,6 +1507,29 @@ impl JellyfinSource {
     }
 
     fn send_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
+        // 记下发请求时用的凭据版本号：401 后拿它判断凭据是否已被别人刷新。
+        let version = self.auth.version();
+        let result = self.send_once(method.clone(), path, query, body, timeout);
+
+        // 鉴权类 401（token 被作废 / 过期）：重登一次，用新 token 重发原请求。
+        // 收敛与防递归见 [`crate::sources::auth`]；重试自身不再自愈。
+        match result {
+            Err(err) if auth::is_auth_error(&err) && !auth::login_busy() => {
+                self.auth.recover(version, || self.relogin())?;
+                self.send_once(method, path, query, body, timeout)
+            }
+            result => result,
+        }
+    }
+
+    fn send_once(
         &self,
         method: Method,
         path: &str,
@@ -2342,6 +2413,229 @@ mod tests {
             .expect("mock 服务器在时限内没有跑完脚本")
     }
 
+    // —— 401 自愈：token 被同 DeviceId 重登顶掉后，自动重登一次并重试 ——
+    //
+    // 与 emby 侧同一套状态机（[`crate::sources::auth`]）；差别只在 token
+    // 的携带方式：Jellyfin 12 只认 `Authorization` 里的 `Token="…"`。
+
+    /// 有状态的 mock 服务器：登录端点按次序发 token；受保护端点只认当前
+    /// 有效 token（旧 token → 401），模拟「同 DeviceId 重登顶掉旧 token」
+    /// 的服务端行为。`relogin_ok = false` 时第二次登录也失败（重登失败
+    /// 路径）；第三次及以后的登录一律 500（客户端若陷入登录风暴在此截断）。
+    fn rotating_mock(
+        relogin_ok: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<String>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let valid = std::sync::Arc::new(Mutex::new(String::new()));
+        let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mock_valid = std::sync::Arc::clone(&valid);
+        let mock_requests = std::sync::Arc::clone(&requests);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut logins = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                // 先读完整请求头（\r\n\r\n 分界），再按 Content-Length 把体读完
+                //（登录是 POST，带体）。
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(read) = stream.read(&mut buffer) else { break };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&request[..end]).into_owned();
+                        content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        break;
+                    }
+                }
+                if let Some(end) = header_end {
+                    while request.len() < end + 4 + content_length {
+                        let Ok(read) = stream.read(&mut buffer) else { break };
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let first_line = text.lines().next().unwrap_or_default().to_string();
+                let headers = header_end
+                    .map(|end| String::from_utf8_lossy(&request[..end]).into_owned())
+                    .unwrap_or_default();
+                mock_requests.lock().unwrap().push(text);
+
+                let (status, body) = if first_line.contains("/Users/AuthenticateByName") {
+                    logins += 1;
+                    match logins {
+                        1 => {
+                            *mock_valid.lock().unwrap() = "old-token".into();
+                            (
+                                "200 OK",
+                                r#"{"AccessToken":"old-token","User":{"Id":"user-1"}}"#
+                                    .to_string(),
+                            )
+                        }
+                        2 if relogin_ok => {
+                            *mock_valid.lock().unwrap() = "new-token".into();
+                            (
+                                "200 OK",
+                                r#"{"AccessToken":"new-token","User":{"Id":"user-1"}}"#
+                                    .to_string(),
+                            )
+                        }
+                        2 => (
+                            "401 Unauthorized",
+                            r#"{"Error":"Invalid credentials"}"#.to_string(),
+                        ),
+                        _ => (
+                            "500 Internal Server Error",
+                            r#"{"Error":"login budget exhausted"}"#.to_string(),
+                        ),
+                    }
+                } else {
+                    // Jellyfin 12 只认 `Authorization: MediaBrowser …, Token="…"`。
+                    let auth = header_value(&headers, "authorization");
+                    let presented = auth
+                        .split_once("Token=\"")
+                        .and_then(|(_, rest)| rest.split('"').next())
+                        .unwrap_or_default()
+                        .to_string();
+                    if presented == *mock_valid.lock().unwrap() {
+                        (
+                            "200 OK",
+                            r#"{"Items":[],"TotalRecordCount":0}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "401 Unauthorized",
+                            r#"{"Error":"Invalid access token"}"#.to_string(),
+                        )
+                    }
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+        (address, valid, requests)
+    }
+
+    /// 大小写不敏感地取请求头里的值。
+    fn header_value(headers: &str, name: &str) -> String {
+        headers
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    /// 数一数收到的请求里有几次登录。
+    fn count_logins(requests: &[String]) -> usize {
+        requests
+            .iter()
+            .filter(|text| text.contains("/Users/AuthenticateByName"))
+            .count()
+    }
+
+    /// token 被同 DeviceId 重登顶掉（服务器只认新 token）后：下一个请求
+    /// 401 → 自动重登一次 → 用新 token 重发成功。登录总数恰为 2
+    /// （初次 + 重登），不再有第三次。
+    #[test]
+    fn rotated_token_triggers_one_relogin_and_retries() {
+        let (address, valid, requests) = rotating_mock(true);
+        let mut src = JellyfinSource::new(
+            "jellyfin-1".into(),
+            "Test".into(),
+            address,
+            "tester".into(),
+            "secret".into(),
+            String::new(),
+        );
+        src.login().unwrap();
+        assert_eq!(src.auth.token().as_deref(), Some("old-token"));
+
+        // 模拟别的实例同 DeviceId 重新登录：服务器轮换 token、旧 token 作废。
+        *valid.lock().unwrap() = "rotated-by-someone-else".into();
+
+        // 旧 token 必然被拒（mock 只认当前有效 token），成功只可能来自
+        // 自动重登 + 重试。
+        assert!(src.libraries().is_ok());
+        assert_eq!(src.auth.token().as_deref(), Some("new-token"));
+
+        let lines = requests.lock().unwrap().clone();
+        assert_eq!(
+            count_logins(&lines),
+            2,
+            "初次登录 + 一次重登，不能再多：{lines:?}"
+        );
+        // /UserViews 共 3 次：登录时的 legacy 探测（成功）+ 原请求（401）
+        // + 新 token 重发（成功）。
+        let views: Vec<&String> = lines
+            .iter()
+            .filter(|text| text.contains("/UserViews"))
+            .collect();
+        assert_eq!(views.len(), 3, "探测 + 原请求 401 + 新 token 重发");
+        assert!(
+            views[2].contains("Token=\"new-token\""),
+            "重发必须带新 token：{}",
+            views[2]
+        );
+    }
+
+    /// 重登失败（服务器一直拒绝）：错误原样上抛，登录数停在 2
+    /// （初次 + 一次失败的重登），不会各自再发起新一轮登录。
+    #[test]
+    fn failed_relogin_surfaces_the_error_without_a_login_storm() {
+        let (address, valid, requests) = rotating_mock(false);
+        let mut src = JellyfinSource::new(
+            "jellyfin-1".into(),
+            "Test".into(),
+            address,
+            "tester".into(),
+            "secret".into(),
+            String::new(),
+        );
+        src.login().unwrap();
+        *valid.lock().unwrap() = "rotated-by-someone-else".into();
+
+        let err = src.libraries().unwrap_err().to_string();
+        assert!(
+            err.contains("Invalid credentials"),
+            "重登失败应原样上抛：{err}"
+        );
+        assert_eq!(
+            count_logins(&requests.lock().unwrap()),
+            2,
+            "重登失败后不再发起新一轮登录"
+        );
+    }
+
     /// 缓存里已有季 → 剧集映射时，children 直接走专用接口；参数是
     /// Jellyfin 的 camelCase 口径，UserData 字段要在 fields 里。
     #[test]
@@ -2368,7 +2662,7 @@ mod tests {
         let mut src = source();
         src.base = format!("http://{address}");
         src.user_id = Some("user-1".into());
-        src.token = Some("test-key".into());
+        src.auth.set("test-key".into());
         src.season_series
             .lock()
             .unwrap()
@@ -2407,7 +2701,7 @@ mod tests {
         let mut src = source();
         src.base = format!("http://{address}");
         src.user_id = Some("user-1".into());
-        src.token = Some("test-key".into());
+        src.auth.set("test-key".into());
         src.season_series
             .lock()
             .unwrap()
@@ -2451,7 +2745,7 @@ mod tests {
         let mut src = source();
         src.base = format!("http://{address}");
         src.user_id = Some("user-1".into());
-        src.token = Some("test-key".into());
+        src.auth.set("test-key".into());
 
         let paged = src
             .children("season-x", 1, 80, &ListQuery::default())
@@ -2488,7 +2782,7 @@ mod tests {
         src.legacy = true;
         src.base = format!("http://{address}");
         src.user_id = Some("user-1".into());
-        src.token = Some("test-key".into());
+        src.auth.set("test-key".into());
 
         let paged = src
             .children("season-x", 1, 80, &ListQuery::default())
@@ -2522,7 +2816,7 @@ mod tests {
         let mut src = source();
         src.base = format!("http://{address}");
         src.user_id = Some("user-1".into());
-        src.token = Some("test-key".into());
+        src.auth.set("test-key".into());
 
         let paged = src
             .children("series-1", 1, 80, &ListQuery::default())

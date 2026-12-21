@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MediaError, Result};
-use crate::sources::{create, SourceConfig};
+use crate::sources::{create, MediaSource, SourceConfig};
 
 /// 缓存放在调用方目录下的这个子目录里，三端用同一套布局。
 pub const CACHE_SUBDIR: &str = "dv-source-stats";
@@ -207,6 +207,29 @@ pub fn fetch(config: &SourceConfig) -> Result<SourceCounts> {
 /// `max_age_ms <= 0` 表示强制刷新。缓存里的数字在刷新失败时不会被清掉：
 /// 界面已经显示着它，等下次成功再更新。
 pub fn refresh(config: &SourceConfig, cache_dir: &str, max_age_ms: i64) -> Result<SourceCounts> {
+    refresh_with(config, cache_dir, max_age_ms, None)
+}
+
+/// 带实例复用的刷新：调用方手里有该源已登录的实例（如 hub 已连上的那个）时，
+/// 直接用实例调 [`MediaSource::counts`]；没有可复用实例才走 [`fetch`] 新建登录。
+///
+/// 为什么必须复用：部分服务端（实测）对「同 DeviceId
+/// 重新登录」会轮换 token 并立即作废旧 token。统计刷新若另起一个实例重新
+/// 登录（同一配置 → 同一 DeviceId），就会把浏览在用的实例的 token 顶掉，
+/// 之后浏览全部 401。复用实例从根上消除这条自伤路径。
+///
+/// 实例的 `counts()` 失败时错误直接上抛、**不**退回新建登录——退回就又踩回
+/// 「顶掉 token」的路径；界面保留旧缓存数字，下次刷新再试。
+pub fn refresh_with(
+    config: &SourceConfig,
+    cache_dir: &str,
+    max_age_ms: i64,
+    instance: Option<&dyn MediaSource>,
+) -> Result<SourceCounts> {
+    if !supported(&config.kind) {
+        return Err(MediaError::Other("这个源没有库统计".into()));
+    }
+
     if max_age_ms > 0 && !cache_dir.trim().is_empty() {
         let path = cache_path(cache_dir, &config.id);
         if let Some(entry) = read_entry(&path) {
@@ -219,9 +242,22 @@ pub fn refresh(config: &SourceConfig, cache_dir: &str, max_age_ms: i64) -> Resul
         }
     }
 
-    let counts = fetch(config)?;
+    let counts = match reusable(config, instance) {
+        Some(source) => source.counts()?,
+        None => fetch(config)?,
+    };
     store(config, cache_dir, &counts);
     Ok(counts)
+}
+
+/// 实例能否给这份配置复用：类型必须一致（源改过类型就不能再用旧实例的
+/// 统计口径）。不一致视同「没有实例」，走新建登录的老路径。
+fn reusable<'a>(
+    config: &SourceConfig,
+    instance: Option<&'a dyn MediaSource>,
+) -> Option<&'a dyn MediaSource> {
+    let source = instance?;
+    (normalize_kind(source.kind()) == normalize_kind(&config.kind)).then_some(source)
 }
 
 #[cfg(test)]
@@ -312,5 +348,184 @@ mod tests {
         let name = path.file_name().unwrap().to_string_lossy();
         assert!(!name.contains('/'), "{name}");
         assert!(name.ends_with(".json"), "{name}");
+    }
+
+    // —— refresh_with：统计刷新复用已登录实例 ——
+    //
+    // 背景：部分服务端对「同 DeviceId 重新登录」会轮换 token 并立即作废旧
+    // token，统计刷新若另起实例重新登录，会把浏览在用的 token 顶掉。
+    // 复用实例的刷新必须只发 counts 请求、绝不再登录。
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    /// 按请求路径应答的迷你服务器：登录、统计可分别控制成败，并记录收到的请求。
+    fn stats_mock(counts_ok: bool) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&requests);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                // 先读完整请求头（\r\n\r\n 分界），再按 Content-Length 把体读完
+                //（登录是 POST，带体）。
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(read) = stream.read(&mut buffer) else { break };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&request[..end]).into_owned();
+                        content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        break;
+                    }
+                }
+                if let Some(end) = header_end {
+                    while request.len() < end + 4 + content_length {
+                        let Ok(read) = stream.read(&mut buffer) else { break };
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let first_line = text.lines().next().unwrap_or_default().to_string();
+                recorded.lock().unwrap().push(first_line.clone());
+
+                let (status, body) = if first_line.contains("/Users/AuthenticateByName") {
+                    (
+                        "200 OK",
+                        r#"{"AccessToken":"mock-token","User":{"Id":"user-1"}}"#.to_string(),
+                    )
+                } else if first_line.contains("/Items/Counts") {
+                    if counts_ok {
+                        ("200 OK", r#"{"MovieCount":7,"SeriesCount":3}"#.to_string())
+                    } else {
+                        ("500 Internal Server Error", r#"{"Error":"boom"}"#.to_string())
+                    }
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+        (address, requests)
+    }
+
+    fn emby_config(id: &str, base: &str) -> SourceConfig {
+        SourceConfig {
+            id: id.into(),
+            name: "源".into(),
+            kind: "emby".into(),
+            base: base.into(),
+            username: "tester".into(),
+            password: "secret".into(),
+            ..SourceConfig::default()
+        }
+    }
+
+    fn count_logins(requests: &Mutex<Vec<String>>) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains("/Users/AuthenticateByName"))
+            .count()
+    }
+
+    /// 有已登录实例时：counts 直接用实例拿，全程不再发生第二次登录
+    /// （否则同 DeviceId 重登会把浏览在用的 token 顶掉）。
+    #[test]
+    fn refresh_with_instance_reuses_it_without_relogin() {
+        let (base, requests) = stats_mock(true);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_string_lossy();
+        let config = emby_config("reuse-1", &base);
+
+        let mut source = create(&config).expect("emby 源应能创建");
+        source.login().unwrap();
+        assert_eq!(count_logins(&requests), 1);
+
+        let counts = refresh_with(&config, &dir, 0, Some(&*source)).unwrap();
+        assert_eq!(counts, SourceCounts::new(Some(7), Some(3)));
+        assert_eq!(count_logins(&requests), 1, "复用实例不该再登录");
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("/Items/Counts")));
+        // 结果照常写缓存。
+        assert_eq!(cached(&config, &dir), Some(SourceCounts::new(Some(7), Some(3))));
+    }
+
+    /// 没有实例时保持老行为：新建实例登录再拿统计。
+    #[test]
+    fn refresh_without_instance_falls_back_to_new_login() {
+        let (base, requests) = stats_mock(true);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_string_lossy();
+        let config = emby_config("reuse-2", &base);
+
+        let counts = refresh_with(&config, &dir, 0, None).unwrap();
+        assert_eq!(counts, SourceCounts::new(Some(7), Some(3)));
+        assert_eq!(count_logins(&requests), 1, "新建路径应登录一次");
+    }
+
+    /// 实例类型与配置不一致（源改过类型）：视同没有实例，走新建登录。
+    #[test]
+    fn refresh_with_mismatched_kind_falls_back() {
+        let (base, requests) = stats_mock(true);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_string_lossy();
+        let config = emby_config("reuse-3", &base);
+
+        let mut source = create(&config).unwrap();
+        source.login().unwrap();
+
+        // 配置改成 jellyfin：emby 实例不能拿来当 jellyfin 源用。
+        let mut changed = config.clone();
+        changed.kind = "jellyfin".into();
+        let counts = refresh_with(&changed, &dir, 0, Some(&*source)).unwrap();
+        assert_eq!(counts, SourceCounts::new(Some(7), Some(3)));
+        // 原有 emby 登录 1 次 + 新建 jellyfin 登录 1 次。
+        assert_eq!(count_logins(&requests), 2);
+    }
+
+    /// 实例的 counts 失败：错误上抛、不退回新建登录（退回就又踩顶 token 的路径）。
+    #[test]
+    fn refresh_with_instance_failure_does_not_fall_back_to_login() {
+        let (base, requests) = stats_mock(false);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_string_lossy();
+        let config = emby_config("reuse-4", &base);
+
+        let mut source = create(&config).unwrap();
+        source.login().unwrap();
+        let logins_before = count_logins(&requests);
+
+        let err = refresh_with(&config, &dir, 0, Some(&*source)).unwrap_err();
+        assert!(err.to_string().contains("boom"), "实际：{err}");
+        assert_eq!(count_logins(&requests), logins_before, "失败后不该再登录");
     }
 }

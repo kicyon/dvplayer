@@ -153,6 +153,34 @@ pub extern "system" fn Java_com_dvplayer_core_Native_sourceCounts<'l>(
     unsafe { take(&mut env, core::dv_source_counts(cstr(&json), cstr(&dir), max_age_ms)) }
 }
 
+/// `com.dvplayer.core.Native.hubSourceCounts(handle, config, cacheDir, maxAgeMs)`
+///
+/// 刷新库统计，优先复用 hub 里该源已登录的实例（避免另起实例重登顶掉
+/// 浏览在用的 token）；阻塞调用，Kotlin 侧放 IO 线程。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_hubSourceCounts<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    config: JString<'l>,
+    cache_dir: JString<'l>,
+    max_age_ms: jlong,
+) -> jstring {
+    let json = read(&mut env, &config);
+    let dir = read(&mut env, &cache_dir);
+    unsafe {
+        take(
+            &mut env,
+            core::dv_hub_source_counts(
+                handle as *const core::HubHandle,
+                cstr(&json),
+                cstr(&dir),
+                max_age_ms,
+            ),
+        )
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_dvplayer_core_Native_sourceCreate<'l>(
     mut env: JNIEnv<'l>,
