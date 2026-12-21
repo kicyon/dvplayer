@@ -4,6 +4,7 @@
 //! 列目录不预取。进度只写本机 `data_dir`，不回写网盘。
 
 use base64::Engine as _;
+use std::sync::Arc;
 use zeroize::Zeroize;
 
 use crate::scrape::cache::ScrapeCache;
@@ -556,6 +557,88 @@ pub(crate) fn catalog_account_for(kind: &str, credential: &str) -> std::result::
         &credential.user_id
     };
     Ok(format!("{:x}", Sha256::digest(identity.as_bytes())))
+}
+
+/// 一次扫描内复用同一个云端 client、连接池和共享限速器。
+///
+/// 会话只借用现有 [`SourceConfig`] 注入凭据；不保存、复制或打印 Cookie。
+/// 扫描任务结束时随会话一起释放。
+pub(crate) struct CloudScanSession {
+    source_id: String,
+    account: String,
+    limiter: Arc<crate::cloud::RateLimiter>,
+    client: Client,
+}
+
+impl std::fmt::Debug for CloudScanSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let account = if self.account.is_empty() { "missing" } else { "bound" };
+        f.debug_struct("CloudScanSession")
+            .field("source_id", &self.source_id)
+            .field("account", &account)
+            .field("limiter", &self.limiter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CloudScanSession {
+    pub(crate) fn open(config: &SourceConfig) -> std::result::Result<Self, String> {
+        let kind = CloudKind::from_str(&config.kind).ok_or("未知网盘类型")?;
+        let client = build_client(kind, config, &config.proxy).map_err(|e| e.to_string())?;
+        let account = catalog_account(config)?;
+        let limiter = client_limiter(&client);
+        Ok(Self {
+            source_id: config.id.clone(),
+            account,
+            limiter,
+            client,
+        })
+    }
+
+    pub(crate) fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    pub(crate) fn max_page_limit(&self) -> u32 {
+        match &self.client {
+            Client::P115(_) => p115::MAX_PAGE_LIMIT,
+            Client::Quark(_) => quark::MAX_PAGE_SIZE,
+        }
+    }
+
+    pub(crate) fn page(
+        &self,
+        raw: &str,
+        cursor: u64,
+        limit: u32,
+        sort: &str,
+        descending: bool,
+    ) -> std::result::Result<crate::catalog::Page, String> {
+        read_catalog_page(&self.client, &self.source_id, raw, cursor, limit, sort, descending)
+    }
+
+    #[cfg(test)]
+    fn test_new(kind: CloudKind, source_id: &str, client: Client) -> Self {
+        let limiter = client_limiter(&client);
+        Self {
+            source_id: source_id.to_owned(),
+            account: format!("{}:test-account", kind.as_str()),
+            limiter,
+            client,
+        }
+    }
+
+    #[cfg(test)]
+    fn limiter(&self) -> Arc<crate::cloud::RateLimiter> {
+        self.limiter.clone()
+    }
+}
+
+fn client_limiter(client: &Client) -> Arc<crate::cloud::RateLimiter> {
+    match client {
+        Client::P115(client) => client.http.limiter.clone(),
+        Client::Quark(client) => client.http.limiter.clone(),
+    }
 }
 
 pub(crate) fn catalog_page(
@@ -1143,6 +1226,49 @@ mod tests {
         assert!(is_video("c.m2ts"));
         assert!(!is_video("d.srt"));
         assert!(!is_video("noext"));
+    }
+
+    #[test]
+    fn scan_session_reuses_client_and_limiter_across_pages() {
+        use crate::cloud::quark::{Credential, Quark, QuarkEndpoints, QuarkOptions};
+        use crate::cloud::test_http::{MockServer, Reply};
+
+        let server = MockServer::start(vec![
+            Reply::json(
+                200,
+                r#"{"status":200,"code":0,"data":{"list":[{"fid":"a","file_name":"film.nfo","file":true}]},"metadata":{"_total":2,"_page":1,"_size":1}}"#,
+            ),
+            Reply::json(
+                200,
+                r#"{"status":200,"code":0,"data":{"list":[{"fid":"b","file_name":"film.mkv","file":true}]},"metadata":{"_total":2,"_page":2,"_size":1}}"#,
+            ),
+        ]);
+        let client = Quark::with_credential(
+            Credential::parse("__puus=secret-cookie-value").unwrap(),
+            QuarkOptions {
+                endpoints: QuarkEndpoints {
+                    uop: server.base().into(),
+                    pan: server.base().into(),
+                    drive: server.base().into(),
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected_limiter = client.http.limiter.clone();
+        let session = CloudScanSession::test_new(CloudKind::Quark, "source", Client::Quark(client));
+        assert_eq!(session.source_id(), "source");
+        assert!(Arc::ptr_eq(&session.limiter(), &expected_limiter));
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("secret-cookie-value"));
+
+        let first = session.page("0", 0, 1, "name", false).unwrap();
+        assert_eq!(first.nodes[0].kind, "nfo");
+        let second = session.page("0", first.next.unwrap(), 1, "name", false).unwrap();
+        assert_eq!(second.nodes[0].kind, "video");
+        assert_eq!(server.requests().len(), 2);
+        assert!(Arc::ptr_eq(&session.limiter(), &expected_limiter));
+        assert!(server.requests().iter().all(|r| r.path.contains("/file/sort?")));
     }
 
     #[test]

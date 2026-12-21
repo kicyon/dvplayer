@@ -35,12 +35,17 @@ fn candidate(item: SearchItem) -> Value {
 }
 impl TmdbClient {
     fn catalog_json(&self, resource: &str, localized: bool) -> Result<Value, String> {
-        let mut url =
-            reqwest::Url::parse(&format!("{API_ROOT}/{resource}")).map_err(|_| "TMDB 地址错误")?;
+        let mut url = reqwest::Url::parse(&format!("{}/{resource}", self.api_root))
+            .map_err(|_| "TMDB 地址错误")?;
         url.query_pairs_mut().append_pair("api_key", &self.api_key);
         if localized {
             url.query_pairs_mut()
                 .append_pair("language", &self.language);
+        }
+        if resource != "authentication" {
+            if let Some(metrics) = &self.metrics {
+                metrics.scrape_details_request();
+            }
         }
         serde_json::from_slice(&self.get(&url)?).map_err(|_| "TMDB 返回格式不正确".into())
     }
@@ -123,17 +128,26 @@ impl TmdbClient {
         let key = store::details_key(kind, id, &self.language);
         if !fresh {
             if let Some(data) = cache.get(&key, store::DETAIL_TTL) {
+                if let Some(metrics) = &self.metrics {
+                    metrics.scrape_cache_hit();
+                }
                 return Ok(data);
             }
         }
-        match self.details(kind, id) {
+        let (data, joined) = cache.single_flight(&key, || match self.details(kind, id) {
             Ok(data) => {
                 cache.put(&key, &data);
                 Ok(data)
             }
             // 请求失败时用过期条目兜底，离线也能看已知资料。
             Err(err) => cache.stale(&key).ok_or(err),
+        })?;
+        if joined {
+            if let Some(metrics) = &self.metrics {
+                metrics.scrape_cache_hit();
+            }
         }
+        Ok(data)
     }
 
     pub(crate) fn posters_cached(
@@ -146,18 +160,31 @@ impl TmdbClient {
         let key = store::posters_key(kind, id);
         if !fresh {
             if let Some(Value::Array(rows)) = cache.get(&key, store::DETAIL_TTL) {
+                if let Some(metrics) = &self.metrics {
+                    metrics.scrape_cache_hit();
+                }
                 return Ok(rows);
             }
         }
-        match self.posters(kind, id) {
+        let (value, joined) = cache.single_flight(&key, || match self.posters(kind, id) {
             Ok(rows) => {
-                cache.put(&key, &Value::Array(rows.clone()));
-                Ok(rows)
+                let value = Value::Array(rows);
+                cache.put(&key, &value);
+                Ok(value)
             }
             Err(err) => match cache.stale(&key) {
-                Some(Value::Array(rows)) => Ok(rows),
+                Some(Value::Array(rows)) => Ok(Value::Array(rows)),
                 _ => Err(err),
             },
+        })?;
+        if joined {
+            if let Some(metrics) = &self.metrics {
+                metrics.scrape_cache_hit();
+            }
+        }
+        match value {
+            Value::Array(rows) => Ok(rows),
+            _ => Err("TMDB 海报列表格式错误".into()),
         }
     }
 
@@ -180,20 +207,30 @@ impl TmdbClient {
             if let Some(data) = cache.get(&key, store::DETAIL_TTL) {
                 // 旧缓存里没有分集标题，当作未命中重取一次。
                 if data.get("name").is_some() {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scrape_cache_hit();
+                    }
                     return Ok(cached(&data));
                 }
             }
         }
-        match self.episode_meta(id, season, episode) {
+        let (data, joined) = cache.single_flight(&key, || match self.episode_meta(id, season, episode) {
             Ok((still, name)) => {
-                cache.put(&key, &json!({"stillPath": still, "name": name}));
-                Ok((still, name))
+                let data = json!({"stillPath": still, "name": name});
+                cache.put(&key, &data);
+                Ok(data)
             }
             Err(err) => match cache.stale(&key) {
-                Some(data) => Ok(cached(&data)),
+                Some(data) => Ok(data),
                 None => Err(err),
             },
+        })?;
+        if joined {
+            if let Some(metrics) = &self.metrics {
+                metrics.scrape_cache_hit();
+            }
         }
+        Ok(cached(&data))
     }
 
     pub(crate) fn candidates_cached(
@@ -207,18 +244,31 @@ impl TmdbClient {
         let key = store::search_key(kind, title, year, &self.language);
         if !fresh {
             if let Some(Value::Array(rows)) = cache.get(&key, store::SEARCH_TTL) {
+                if let Some(metrics) = &self.metrics {
+                    metrics.scrape_cache_hit();
+                }
                 return Ok(rows);
             }
         }
-        match self.candidates(kind, title, year) {
+        let (value, joined) = cache.single_flight(&key, || match self.candidates(kind, title, year) {
             Ok(rows) => {
-                cache.put(&key, &Value::Array(rows.clone()));
-                Ok(rows)
+                let value = Value::Array(rows);
+                cache.put(&key, &value);
+                Ok(value)
             }
             Err(err) => match cache.stale(&key) {
-                Some(Value::Array(rows)) => Ok(rows),
+                Some(Value::Array(rows)) => Ok(Value::Array(rows)),
                 _ => Err(err),
             },
+        })?;
+        if joined {
+            if let Some(metrics) = &self.metrics {
+                metrics.scrape_cache_hit();
+            }
+        }
+        match value {
+            Value::Array(rows) => Ok(rows),
+            _ => Err("TMDB 返回格式不正确".into()),
         }
     }
 
@@ -235,20 +285,30 @@ impl TmdbClient {
         if !fresh {
             if let Some(data) = cache.get(&key, store::IMAGE_TTL) {
                 if let Some(existing) = find_existing(&data) {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scrape_cache_hit();
+                    }
                     return Ok(existing);
                 }
             }
         }
-        match self.image(files, path, art.size) {
+        let (data, joined) = cache.single_flight(&key, || match self.image(files, path, art.size) {
             Ok(file) => {
-                cache.put(&key, &json!({"file": file}));
-                Ok(file)
+                let data = json!({"file": file});
+                cache.put(&key, &data);
+                Ok(data)
             }
             Err(err) => match cache.stale(&key).as_ref().and_then(find_existing) {
-                Some(existing) => Ok(existing),
+                Some(existing) => Ok(json!({"file": existing})),
                 None => Err(err),
             },
+        })?;
+        if joined {
+            if let Some(metrics) = &self.metrics {
+                metrics.scrape_cache_hit();
+            }
         }
+        find_existing(&data).ok_or_else(|| "海报下载失败，请稍后重试".into())
     }
 
     pub(crate) fn image(

@@ -4,6 +4,8 @@ use crate::scrape::tmdb::{Art, TmdbCache, TmdbClient};
 use crate::text::normalize_key;
 mod batch;
 pub(super) use batch::run;
+#[cfg(test)]
+pub(super) use batch::run_with_client;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -15,6 +17,16 @@ pub(super) enum Mode {
     Force,
 }
 impl Mode {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Missing => "missing",
+            Self::Retry => "retry",
+            Self::Update => "update",
+            Self::Posters => "posters",
+            Self::Force => "force",
+        }
+    }
     pub(super) fn parse(q: &Value) -> Res<Self> {
         match q["mode"].as_str() {
             Some("missing") => Ok(Self::Missing),

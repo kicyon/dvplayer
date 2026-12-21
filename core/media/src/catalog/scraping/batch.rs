@@ -1,5 +1,9 @@
 use super::*;
-use std::collections::{HashMap, HashSet};
+use crate::metrics::TaskMetrics;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+#[derive(Clone)]
 struct Item {
     asset: i64,
     root: i64,
@@ -115,29 +119,66 @@ fn stub(row: &Item, local: &Value, kind: &str, id: i64) -> Value {
     d["stub"] = json!(true);
     d
 }
+type SearchKey = (String, String, Option<i32>, String);
+type WorkKey = (String, i64, String);
+
+struct Prepared {
+    local: Value,
+    d: Value,
+    kind: String,
+    id: Option<i64>,
+    title: String,
+    year: Option<i32>,
+    poster: Option<String>,
+    poster_replaced: bool,
+}
+
+enum LocalAction {
+    Done((Value, Option<String>, &'static str)),
+    Continue(Prepared),
+}
+
+enum IdentityAction {
+    Done((Value, Option<String>, &'static str)),
+    Ready(i64),
+}
+
+#[derive(Default)]
+struct MatchCache {
+    values: HashMap<SearchKey, Option<i64>>,
+    seen: HashSet<SearchKey>,
+}
+
+#[derive(Default)]
+struct WorkCache {
+    values: HashMap<WorkKey, (Value, Option<String>)>,
+    seen: HashSet<WorkKey>,
+}
+
 struct Batch<'a> {
     client: Option<TmdbClient>,
+    metrics: Arc<TaskMetrics>,
     prefs: &'a Value,
     cache: ScrapeCache,
+    sidecars: sidecar::SidecarPrefetch,
     tmdb: TmdbCache,
     mode: Mode,
-    works: HashMap<(String, i64), (Value, Option<String>)>,
-    matches: HashMap<(String, String, Option<i32>), Option<i64>>,
-    dropped: HashSet<(String, i64)>,
+    works: Mutex<WorkCache>,
+    matches: Mutex<MatchCache>,
+    dropped: Mutex<HashSet<(String, i64)>>,
     low: bool,
 }
 impl Batch<'_> {
-    fn process(&mut self, row: &Item, local: Value) -> Res<(Value, Option<String>, &'static str)> {
-        let fresh = self.mode == Mode::Force;
+    /// 阶段 A：只使用本地资料（人工锁定、侧车、显式 ID、既有资料/规则）。
+    fn local_stage(&self, row: &Item, local: Value) -> Res<LocalAction> {
         if row.conflict && !row.locked {
-            return Ok((row.old.clone(), None, "ambiguous"));
+            return Ok(LocalAction::Done((row.old.clone(), None, "ambiguous")));
         }
         let local_id = positive(&local["tmdbId"]);
         if !row.locked && local_id.is_some() && row.tmdb.is_some() && local_id != row.tmdb {
-            return Ok((row.old.clone(), None, "ambiguous"));
+            return Ok(LocalAction::Done((row.old.clone(), None, "ambiguous")));
         }
-        let mut poster = local["poster"].as_str().map(str::to_owned);
-        let mut poster_replaced = false;
+        let poster = local["poster"].as_str().map(str::to_owned);
         let mut d = row.old.clone();
         let mut kind = row.kind.as_str();
         let mut id = row.tmdb.or(local_id);
@@ -150,13 +191,13 @@ impl Batch<'_> {
         if kind == "unknown" && id.is_some() && row.old["kind"].is_string() {
             kind = text(&row.old["kind"], "unknown");
         }
-        let title = text(&local["title"], &row.title);
+        let title = text(&local["title"], &row.title).to_owned();
         let year = local["year"].as_i64().map(|y| y as i32).or(row.year);
         if self.mode == Mode::Posters && poster.is_some() {
-            return Ok((d, poster, "ok"));
+            return Ok(LocalAction::Done((d, poster, "ok")));
         }
         if row.locked && row.tmdb.is_none() {
-            return Ok((d, poster, "unmatched"));
+            return Ok(LocalAction::Done((d, poster, "unmatched")));
         }
         if local["title"].is_string()
             && self.mode != Mode::Posters
@@ -169,47 +210,147 @@ impl Batch<'_> {
                 }
             }
             d["kind"] = json!(kind);
-            return Ok((d, poster, "ok"));
+            return Ok(LocalAction::Done((d, poster, "ok")));
         }
         if self.low && self.mode == Mode::Automatic && matches!(kind, "movie" | "tv") {
             // 身份已由目录名、侧车 NFO 或既有匹配确定时，自动刮削不联网就把身份落库。
             if let Some(id) = id {
-                return Ok((stub(row, &local, kind, id), poster, "ok"));
+                return Ok(LocalAction::Done((stub(row, &local, kind, id), poster, "ok")));
             }
         }
-        if let Some(client) = self.client.as_ref() {
-            if !matches!(kind, "movie" | "tv") {
-                return Ok((d, poster, "unmatched"));
+        if self.client.is_none() {
+            if local.as_object().is_none_or(|m| m.is_empty()) {
+                return Err("请配置 TMDB API Key".into());
             }
-            if id.is_none() {
-                let k = (kind.to_owned(), title.to_owned(), year);
-                if let Some(found) = self.matches.get(&k) {
-                    id = *found
-                } else {
-                    id = search(client, &self.tmdb, kind, title, &row.alternate, year, fresh)?;
-                    if self.matches.len() > 512 {
-                        self.matches.clear();
-                    }
-                    self.matches.insert(k, id);
+            for field in ["title", "year", "rating", "overview", "tmdbId"] {
+                if !local[field].is_null() && !row.locked {
+                    d[field] = local[field].clone()
                 }
             }
-            let Some(id) = id else {
-                return Ok((d, poster, "unmatched"));
-            };
-            if self.low && self.mode == Mode::Automatic {
-                return Ok((stub(row, &local, kind, id), poster, "ok"));
-            }
-            let work = (kind.to_owned(), id);
-            if fresh && self.dropped.insert(work.clone()) {
-                self.tmdb.invalidate(&format!("image/{kind}/{id}/"));
-            }
-            let want_poster = !row.poster_locked && poster.is_none();
+            preserve_artwork_refs(&mut d, &row.old, false);
+            return Ok(LocalAction::Done((d, poster, "ok")));
+        }
+        if !matches!(kind, "movie" | "tv") {
+            return Ok(LocalAction::Done((d, poster, "unmatched")));
+        }
+        Ok(LocalAction::Continue(Prepared {
+            local,
+            d,
+            kind: kind.to_owned(),
+            id,
+            title,
+            year,
+            poster,
+            poster_replaced: false,
+        }))
+    }
+
+    /// 阶段 B：只为没有可靠 ID 的唯一搜索键查询 TMDB 身份。
+    fn identity_stage(&self, row: &Item, prepared: &mut Prepared) -> Res<IdentityAction> {
+        if prepared.id.is_none() {
+            let client = self
+                .client
+                .as_ref()
+                .ok_or_else(|| "请配置 TMDB API Key".to_owned())?;
+            let kind = prepared.kind.as_str();
+            let k: SearchKey = (
+                kind.to_owned(),
+                normalize_key(&prepared.title),
+                prepared.year,
+                client.language().to_owned(),
+            );
             let cached = self
-                .works
-                .get(&work)
-                .filter(|(_, p)| !want_poster || p.is_some());
+                .matches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .values
+                .get(&k)
+                .copied();
+            if let Some(found) = cached {
+                self.metrics.scrape_cache_hit();
+                prepared.id = found;
+            } else {
+                let first = self
+                    .matches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .seen
+                    .insert(k.clone());
+                if first {
+                    self.metrics.scrape_unique_search_key();
+                }
+                let found = search(
+                    client,
+                    &self.tmdb,
+                    kind,
+                    &prepared.title,
+                    &row.alternate,
+                    prepared.year,
+                    self.mode == Mode::Force,
+                )?;
+                let mut matches = self
+                    .matches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if matches.values.len() > 512 {
+                    matches.values.clear();
+                }
+                matches.values.insert(k, found);
+                prepared.id = found;
+            }
+        }
+        let Some(id) = prepared.id else {
+            return Ok(IdentityAction::Done((
+                prepared.d.clone(),
+                prepared.poster.clone(),
+                "unmatched",
+            )));
+        };
+        if self.low && self.mode == Mode::Automatic {
+            return Ok(IdentityAction::Done((
+                stub(row, &prepared.local, &prepared.kind, id),
+                prepared.poster.clone(),
+                "ok",
+            )));
+        }
+        Ok(IdentityAction::Ready(id))
+    }
+
+    /// 阶段 C：作品资料、海报、背景图和分集剧照；作品级去重。
+    fn artwork_stage(
+        &self,
+        row: &Item,
+        prepared: &mut Prepared,
+    ) -> Res<(Value, Option<String>, &'static str)> {
+        let fresh = self.mode == Mode::Force;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| "请配置 TMDB API Key".to_owned())?;
+        let kind = prepared.kind.as_str();
+        let id = prepared.id.ok_or_else(|| "尚未匹配到 TMDB 条目".to_owned())?;
+        let work: WorkKey = (kind.to_owned(), id, client.language().to_owned());
+        if fresh
+            && self
+                .dropped
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert((kind.to_owned(), id))
+        {
+            self.tmdb.invalidate(&format!("image/{kind}/{id}/"));
+        }
+        let want_poster = !row.poster_locked && prepared.poster.is_none();
+        let cached = self
+            .works
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values
+            .get(&work)
+            .filter(|(_, p)| !want_poster || p.is_some())
+            .cloned();
         let (mut info, artwork) = if let Some(result) = cached {
-            result.clone()
+            self.metrics.scrape_cache_hit();
+            result
         } else {
             let mut info = details(client, &self.tmdb, kind, id, fresh)?;
             let p = art(
@@ -224,80 +365,374 @@ impl Batch<'_> {
                 self.mode != Mode::Posters,
                 fresh,
             )?;
-            if self.works.len() >= 256 {
-                self.works.clear()
+            let mut works = self
+                .works
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if works.values.len() >= 256 {
+                works.values.clear();
             }
-            self.works.insert(work, (info.clone(), p.clone()));
+            works.values.insert(work.clone(), (info.clone(), p.clone()));
+            let first = works.seen.insert(work);
+            drop(works);
+            if first {
+                self.metrics.scrape_unique_work();
+            }
             (info, p)
         };
         if want_poster {
-            poster_replaced = artwork.is_some();
-            poster = artwork;
+            prepared.poster_replaced = artwork.is_some();
+            prepared.poster = artwork;
         }
         if self.mode == Mode::Posters {
-            preserve_artwork_refs(&mut d, &row.old, poster_replaced);
-            return Ok((d, poster, "ok"));
+            preserve_artwork_refs(&mut prepared.d, &row.old, prepared.poster_replaced);
+            return Ok((prepared.d.clone(), prepared.poster.clone(), "ok"));
         }
-            if kind == "tv" {
-                if let (Some(s), Some(e)) = (row.season, row.episode) {
-                    let (still, episode_title) =
-                        client.episode_cached(&self.tmdb, id, s, e, fresh)?;
-                    if let Some(title) = episode_title {
-                        info["episodeTitle"] = json!(title);
-                    }
-                    if let Some(path) = still {
-                        let size = text(&self.prefs["stillSize"], "w300");
-                        info["still"] = json!(client.image_cached(
-                            &self.cache,
-                            &self.tmdb,
-                            &Art {
-                                kind,
-                                id,
-                                season: Some(s),
-                                episode: Some(e),
-                                size
-                            },
-                            &path,
-                            fresh,
-                        )?);
-                    }
+        if kind == "tv" {
+            if let (Some(s), Some(e)) = (row.season, row.episode) {
+                let (still, episode_title) = client.episode_cached(&self.tmdb, id, s, e, fresh)?;
+                if let Some(title) = episode_title {
+                    info["episodeTitle"] = json!(title);
+                }
+                if let Some(path) = still {
+                    let size = text(&self.prefs["stillSize"], "w300");
+                    info["still"] = json!(client.image_cached(
+                        &self.cache,
+                        &self.tmdb,
+                        &Art {
+                            kind,
+                            id,
+                            season: Some(s),
+                            episode: Some(e),
+                            size
+                        },
+                        &path,
+                        fresh,
+                    )?);
                 }
             }
-            d = info;
-        } else if local.as_object().is_none_or(|m| m.is_empty()) {
-            return Err("请配置 TMDB API Key".into());
         }
+        prepared.d = info;
         for field in ["title", "year", "rating", "overview", "tmdbId"] {
-            if !local[field].is_null() && !row.locked {
-                d[field] = local[field].clone()
+            if !prepared.local[field].is_null() && !row.locked {
+                prepared.d[field] = prepared.local[field].clone()
             }
         }
-        preserve_artwork_refs(&mut d, &row.old, poster_replaced);
-        Ok((d, poster, "ok"))
+        preserve_artwork_refs(&mut prepared.d, &row.old, prepared.poster_replaced);
+        Ok((prepared.d.clone(), prepared.poster.clone(), "ok"))
     }
 }
-fn save(
+const TMDB_WORKERS: usize = 8;
+
+struct SaveOutcome {
+    details: Value,
+    poster: Option<String>,
+    state: &'static str,
+    message: String,
+    identity_state: &'static str,
+    artwork_state: &'static str,
+    identity_event: bool,
+    artwork_event: bool,
+    fatal: bool,
+}
+
+fn artwork_present(details: &Value, poster: Option<&str>) -> bool {
+    poster.is_some_and(|value| !value.trim().is_empty())
+        || super::has_object_ref(details, "posterObject")
+        || super::has_object_ref(details, "backdropObject")
+        || super::has_object_ref(details, "stillObject")
+        || details["backdrop"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+        || details["still"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn fatal_message(message: &str) -> bool {
+    message.contains("429")
+        || message.contains("401")
+        || message.contains("403")
+        || message.contains("API Key")
+        || message.contains("TMDB 请求超时")
+        || message.contains("TMDB 请求失败")
+        || message.contains("HTTP 5")
+}
+
+fn done_outcome(row: &Item, result: &Res<(Value, Option<String>, &'static str)>) -> SaveOutcome {
+    match result {
+        Ok((details, poster, state)) => {
+            let artwork = *state == "ok" && artwork_present(details, poster.as_deref());
+            SaveOutcome {
+                details: details.clone(),
+                poster: poster.clone(),
+                state,
+                message: String::new(),
+                identity_state: if *state == "ok" { "done" } else { "failed" },
+                artwork_state: if artwork { "done" } else { "pending" },
+                identity_event: *state == "ok"
+                    && positive(&details["tmdbId"]).is_some(),
+                artwork_event: artwork,
+                fatal: false,
+            }
+        }
+        Err(error) => SaveOutcome {
+            details: row.old.clone(),
+            poster: None,
+            state: "failed",
+            message: error.clone(),
+            identity_state: "failed",
+            artwork_state: "pending",
+            identity_event: false,
+            artwork_event: false,
+            fatal: fatal_message(error),
+        },
+    }
+}
+
+fn artwork_outcome(
+    identity: Value,
+    identity_poster: Option<String>,
+    result: Res<(Value, Option<String>, &'static str)>,
+) -> SaveOutcome {
+    match result {
+        Ok((details, poster, state)) => {
+            let artwork = state == "ok" && artwork_present(&details, poster.as_deref());
+            SaveOutcome {
+                details,
+                poster,
+                state,
+                message: String::new(),
+                identity_state: "done",
+                artwork_state: if artwork { "done" } else { "pending" },
+                identity_event: false,
+                artwork_event: artwork,
+                fatal: false,
+            }
+        }
+        Err(error) => SaveOutcome {
+            details: identity,
+            poster: identity_poster,
+            state: "failed",
+            message: error.clone(),
+            identity_state: "done",
+            artwork_state: "failed",
+            identity_event: false,
+            artwork_event: false,
+            fatal: fatal_message(&error),
+        },
+    }
+}
+
+struct PendingWrite {
+    row: Item,
+    outcome: SaveOutcome,
+    /// 阶段 A/B 已完成的条目在这里计一次 processed；身份先行落库的中间写入不计。
+    count_now: bool,
+}
+
+fn save_batch(
     db: &mut Connection,
     lib: i64,
     rev: i64,
-    row: &Item,
-    result: Res<(Value, Option<String>, &str)>,
+    writes: &[PendingWrite],
+    metrics: &TaskMetrics,
+    job: &scan::Job,
+    job_id: Option<i64>,
+    cursor: Option<i64>,
 ) -> Res<()> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let started = Instant::now();
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     scan::verify(&tx, lib, rev)?;
-    if store::match_revision(&tx, lib, row.asset)? != row.revision {
-        return Ok(());
+    job.check()?;
+    let mut stmt = tx
+        .prepare_cached(
+            "INSERT INTO catalog_meta(lib,asset,details,poster,state,message,identity_state,artwork_state)
+             VALUES(?,?,?,?,?,?,?,?)
+             ON CONFLICT(lib,asset) DO UPDATE SET details=excluded.details,
+             poster=CASE WHEN poster_locked OR excluded.poster='' THEN catalog_meta.poster ELSE excluded.poster END,
+             state=excluded.state,message=excluded.message,
+             identity_state=excluded.identity_state,artwork_state=excluded.artwork_state",
+        )
+        .map_err(sql_error)?;
+    for write in writes {
+        if store::match_revision(&tx, lib, write.row.asset)? != write.row.revision {
+            continue;
+        }
+        stmt.execute(params![
+            lib,
+            write.row.asset,
+            write.outcome.details.to_string(),
+            write
+                .outcome
+                .poster
+                .as_deref()
+                .unwrap_or(&write.row.poster),
+            write.outcome.state,
+            write.outcome.message,
+            write.outcome.identity_state,
+            write.outcome.artwork_state
+        ])
+        .map_err(sql_error)?;
     }
-    let (details, poster, state, message) = match result {
-        Ok((d, p, s)) => (d, p, s, "".to_owned()),
-        Err(err) => (row.old.clone(), None, "failed", err),
-    };
-    tx.execute("INSERT INTO catalog_meta(lib,asset,details,poster,state,message) VALUES(?,?,?,?,?,?) ON CONFLICT(lib,asset) DO UPDATE SET details=excluded.details,poster=CASE WHEN poster_locked OR excluded.poster='' THEN catalog_meta.poster ELSE excluded.poster END,state=excluded.state,message=excluded.message",params![lib,row.asset,details.to_string(),poster.as_deref().unwrap_or(&row.poster),state,message]).map_err(sql_error)?;
-    tx.commit().map_err(sql_error)
+    drop(stmt);
+    if let Some(job_id) = job_id {
+        let mut processed_delta = 0i64;
+        let mut succeeded_delta = 0i64;
+        let mut failed_delta = 0i64;
+        for write in writes.iter().filter(|write| write.count_now) {
+            processed_delta += 1;
+            match write.outcome.state {
+                "ok" => succeeded_delta += 1,
+                "failed" => failed_delta += 1,
+                _ => {}
+            }
+        }
+        tx.execute(
+            "UPDATE catalog_job SET cursor_or_last_asset=COALESCE(?1,cursor_or_last_asset),
+             processed=processed+?2, succeeded=succeeded+?3, failed=failed+?4, updated_at=?5
+             WHERE id=?6",
+            params![
+                cursor,
+                processed_delta,
+                succeeded_delta,
+                failed_delta,
+                scan::now_secs(),
+                job_id
+            ],
+        )
+        .map_err(sql_error)?;
+    }
+    job.check()?;
+    tx.commit().map_err(sql_error)?;
+    metrics.observe_scrape_db_commit(started.elapsed());
+    Ok(())
 }
-pub(in crate::catalog) fn run(
+
+fn pause_for(batch: &Batch<'_>, db: &Connection, job_id: Option<i64>, error: &str) -> Res<String> {
+    let network = error.contains("TMDB 请求超时")
+        || error.contains("TMDB 请求失败")
+        || error.contains("HTTP 5");
+    let wait = if error.contains("429") {
+        batch
+            .client
+            .as_ref()
+            .map(|client| client.cooldown_remaining())
+            .unwrap_or_default()
+            .max(Duration::from_secs(1))
+    } else if network {
+        Duration::from_secs(10)
+    } else {
+        Duration::ZERO
+    };
+    let message = if wait.is_zero() {
+        error.to_owned()
+    } else {
+        format!("{error}，约 {} 秒后可继续", wait.as_secs(),)
+    };
+    let next_allowed_at = if wait.is_zero() {
+        0
+    } else {
+        scan::now_secs().saturating_add(wait.as_secs().min(3600) as i64)
+    };
+    scan::persist_pause(db, job_id, &message, next_allowed_at)?;
+    Ok(message)
+}
+
+struct Task {
+    row: Item,
+    identity_started: Instant,
+    stage: Stage,
+}
+
+enum Stage {
+    Identify(Prepared),
+    Done(Res<(Value, Option<String>, &'static str)>),
+    Artwork {
+        prepared: Prepared,
+        identity: Value,
+        poster: Option<String>,
+    },
+    Final {
+        result: Res<(Value, Option<String>, &'static str)>,
+        identity: Value,
+        poster: Option<String>,
+    },
+}
+
+fn parallel_map<T: Send, R: Send>(items: Vec<T>, workers: usize, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let len = items.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let queue = Mutex::new(
+        items
+            .into_iter()
+            .enumerate()
+            .collect::<VecDeque<(usize, T)>>(),
+    );
+    let results = Mutex::new(
+        (0..len)
+            .map(|_| None)
+            .collect::<Vec<Option<R>>>(),
+    );
+    let workers = workers.clamp(1, len);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let item = queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pop_front();
+                let Some((index, item)) = item else {
+                    break;
+                };
+                let result = f(item);
+                results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .into_iter()
+        .map(|result| result.expect("TMDB 批处理缺少结果"))
+        .collect()
+}
+
+fn record_outcome(
+    processed: &mut usize,
+    failed: &mut usize,
+    pending: &mut usize,
+    last_error: &mut String,
+    outcome: &SaveOutcome,
+    metrics: &TaskMetrics,
+    count_identity: bool,
+) -> Res<()> {
+    *processed += 1;
+    if outcome.state == "failed" {
+        *failed += 1;
+        *last_error = outcome.message.clone();
+    } else if outcome.state != "ok" {
+        *pending += 1;
+    }
+    if count_identity && outcome.identity_event {
+        metrics.scrape_identity_done();
+    }
+    if outcome.artwork_event {
+        metrics.scrape_artwork_done();
+    }
+    Ok(())
+}
+
+fn run_impl(
     db: &mut Connection,
     lib: i64,
     rev: i64,
@@ -306,26 +741,31 @@ pub(in crate::catalog) fn run(
     scope: Option<&Node>,
     prefs: &Value,
     job: &scan::Job,
+    client: impl FnOnce(&Value) -> Option<TmdbClient>,
 ) -> Res<String> {
     let (_, roots, kind, online, rules) = store::plan(db, lib)?;
     if kind == "home" {
         return Err("家庭视频不自动刮削".into());
     }
-    let client = key(&req.tmdb_key)
-        .ok()
-        .map(|k| TmdbClient::new(k, text(&prefs["language"], "zh-CN"), &req.proxy));
-    let mut batch = Batch {
+    let metrics = job.metrics();
+    let client = client(prefs).map(|client| client.with_metrics(metrics.clone()));
+    let active_job = scan::active_job(db, lib)?;
+    let job_id = active_job.map(|(id, _)| id);
+    let mut last = active_job.map(|(_, cursor)| cursor).unwrap_or(0);
+    scan::mark_job_phase(db, job_id, "scrape")?;
+    let batch = Batch {
         client,
+        metrics: metrics.clone(),
         prefs,
         cache: ScrapeCache::open(Path::new(&req.dir)),
-        mode,
-        works: HashMap::new(),
-        matches: HashMap::new(),
+        sidecars: sidecar::SidecarPrefetch::default(),
         tmdb: TmdbCache::open(Path::new(&req.dir)),
-        dropped: HashSet::new(),
+        mode,
+        works: Mutex::new(WorkCache::default()),
+        matches: Mutex::new(MatchCache::default()),
+        dropped: Mutex::new(HashSet::new()),
         low: low_read(prefs),
     };
-    let mut last = 0;
     let mut processed = 0usize;
     let mut failed = 0;
     let mut pending = 0;
@@ -347,10 +787,12 @@ pub(in crate::catalog) fn run(
         if rows.is_empty() {
             break;
         }
+        let batch_last = rows.last().map(|row| row.asset).unwrap_or(last);
+        let mut tasks = Vec::new();
         for row in rows {
             job.progress(processed)?;
             scan::verify(db, lib, rev)?;
-            last = row.asset;
+            metrics.scrape_item_seen();
             if row.kind == "home"
                 || (!row.allowed && !legacy_safe)
                 || (row.locked && prefs["skipLocked"] != false && mode != Mode::Posters)
@@ -369,29 +811,230 @@ pub(in crate::catalog) fn run(
                     _ => false,
                 }
             {
+                metrics.scrape_item_skipped();
                 skipped += 1;
                 continue;
             }
-            let result = sidecar::lookup(db, req, row.root, row.asset, prefs, &batch.cache)
-                .and_then(|v| batch.process(&row, v));
-            match &result {
-                Err(e) => {
-                    failed += 1;
-                    last_error = e.clone()
+            let identity_started = Instant::now();
+            let local = sidecar::lookup(
+                db,
+                req,
+                row.root,
+                row.asset,
+                prefs,
+                &batch.cache,
+                &batch.sidecars,
+            );
+            let stage = match local {
+                Err(error) => {
+                    metrics.observe_scrape_identity(identity_started.elapsed());
+                    Stage::Done(Err(error))
                 }
-                Ok((_, _, state)) if *state != "ok" => pending += 1,
+                Ok(local) => match batch.local_stage(&row, local) {
+                    Ok(LocalAction::Done(result)) => {
+                        metrics.observe_scrape_identity(identity_started.elapsed());
+                        Stage::Done(Ok(result))
+                    }
+                    Ok(LocalAction::Continue(prepared)) => Stage::Identify(prepared),
+                    Err(error) => {
+                        metrics.observe_scrape_identity(identity_started.elapsed());
+                        Stage::Done(Err(error))
+                    }
+                },
+            };
+            tasks.push(Task {
+                row,
+                identity_started,
+                stage,
+            });
+        }
+        if tasks.is_empty() {
+            scan::advance_job_cursor(db, job_id, batch_last)?;
+            last = batch_last;
+            continue;
+        }
+        job.progress(processed)?;
+        scan::verify(db, lib, rev)?;
+
+        // 阶段 B：并发查询唯一搜索键；并发数受 TMDB_WORKERS 和共享限速器双重约束。
+        let identified = parallel_map(tasks, TMDB_WORKERS, |mut task| {
+            if let Stage::Identify(mut prepared) = task.stage {
+                let result = batch.identity_stage(&task.row, &mut prepared);
+                batch.metrics.observe_scrape_identity(task.identity_started.elapsed());
+                task.stage = match result {
+                    Err(error) => Stage::Done(Err(error)),
+                    Ok(IdentityAction::Done(result)) => Stage::Done(Ok(result)),
+                    Ok(IdentityAction::Ready(id)) => {
+                        prepared.id = Some(id);
+                        let identity = stub(&task.row, &prepared.local, &prepared.kind, id);
+                        let poster = prepared.poster.clone();
+                        Stage::Artwork {
+                            prepared,
+                            identity,
+                            poster,
+                        }
+                    }
+                };
+            }
+            task
+        });
+
+        let mut remaining = Vec::new();
+        let mut writes = Vec::new();
+        let mut fatal = false;
+        for task in identified {
+            let Task {
+                row,
+                identity_started,
+                stage,
+            } = task;
+            match stage {
+                Stage::Done(result) => {
+                    let outcome = done_outcome(&row, &result);
+                    let stop = outcome.fatal;
+                    writes.push(PendingWrite {
+                        row,
+                        outcome,
+                        count_now: true,
+                    });
+                    if stop {
+                        fatal = true;
+                        break;
+                    }
+                }
+                Stage::Artwork {
+                    prepared,
+                    identity,
+                    poster,
+                } => {
+                    // 身份先落库，条目立刻可搜索；图片在后续阶段补齐。
+                    let interim = SaveOutcome {
+                        details: identity.clone(),
+                        poster: poster.clone(),
+                        state: "pending",
+                        message: String::new(),
+                        identity_state: "done",
+                        artwork_state: "running",
+                        identity_event: positive(&identity["tmdbId"]).is_some(),
+                        artwork_event: false,
+                        fatal: false,
+                    };
+                    writes.push(PendingWrite {
+                        row: row.clone(),
+                        outcome: interim,
+                        count_now: false,
+                    });
+                    remaining.push(Task {
+                        row,
+                        identity_started,
+                        stage: Stage::Artwork {
+                            prepared,
+                            identity,
+                            poster,
+                        },
+                    });
+                }
                 _ => {}
             }
-            processed += 1;
+        }
+        if !writes.is_empty() {
+            let advance = if remaining.is_empty() {
+                if fatal {
+                    writes.last().map(|write| write.row.asset)
+                } else {
+                    Some(batch_last)
+                }
+            } else {
+                None
+            };
+            save_batch(db, lib, rev, &writes, &metrics, job, job_id, advance)?;
+            for write in &writes {
+                if write.count_now {
+                    record_outcome(
+                        &mut processed,
+                        &mut failed,
+                        &mut pending,
+                        &mut last_error,
+                        &write.outcome,
+                        &metrics,
+                        true,
+                    )?;
+                } else if write.outcome.identity_event {
+                    metrics.scrape_identity_done();
+                }
+            }
             job.progress(processed)?;
-            let stop = result.as_ref().is_err_and(|e| {
-                e.contains("429") || e.contains("401") || e.contains("403") || e.contains("API Key")
-            });
-            save(db, lib, rev, &row, result)?;
-            if stop {
-                return Err(format!("已暂停：{last_error}，索引保留"));
+        }
+        if fatal {
+            let message = pause_for(&batch, db, job_id, &last_error)?;
+            return Err(format!("已暂停：{message}，索引保留"));
+        }
+        job.progress(processed)?;
+        scan::verify(db, lib, rev)?;
+
+        // 阶段 C：按作品去重取资料和图片，失败不回滚已完成的身份。
+        let finalized = parallel_map(remaining, TMDB_WORKERS, |mut task| {
+            if let Stage::Artwork {
+                mut prepared,
+                identity,
+                poster,
+            } = task.stage
+            {
+                let started = Instant::now();
+                let result = batch.artwork_stage(&task.row, &mut prepared);
+                batch.metrics.observe_scrape_artwork(started.elapsed());
+                task.stage = Stage::Final {
+                    result,
+                    identity,
+                    poster,
+                };
+            }
+            task
+        });
+        let mut writes = Vec::new();
+        let mut fatal = false;
+        for task in finalized {
+            let Task { row, stage, .. } = task;
+            if let Stage::Final {
+                result,
+                identity,
+                poster,
+            } = stage
+            {
+                let outcome = artwork_outcome(identity, poster, result);
+                let stop = outcome.fatal;
+                writes.push(PendingWrite {
+                    row,
+                    outcome,
+                    count_now: true,
+                });
+                if stop {
+                    fatal = true;
+                    break;
+                }
             }
         }
+        if !writes.is_empty() {
+            let advance = if fatal { None } else { Some(batch_last) };
+            save_batch(db, lib, rev, &writes, &metrics, job, job_id, advance)?;
+            for write in &writes {
+                record_outcome(
+                    &mut processed,
+                    &mut failed,
+                    &mut pending,
+                    &mut last_error,
+                    &write.outcome,
+                    &metrics,
+                    false,
+                )?;
+            }
+            job.progress(processed)?;
+        }
+        if fatal {
+            let message = pause_for(&batch, db, job_id, &last_error)?;
+            return Err(format!("已暂停：{message}，索引保留"));
+        }
+        last = batch_last;
     }
     let error = if failed == 0 {
         String::new()
@@ -401,6 +1044,36 @@ pub(in crate::catalog) fn run(
     Ok(format!(
         "刮削完成：处理 {processed}，待确认 {pending}，失败 {failed}，跳过 {skipped}{error}"
     ))
+}
+pub(in crate::catalog) fn run(
+    db: &mut Connection,
+    lib: i64,
+    rev: i64,
+    req: &Request,
+    mode: Mode,
+    scope: Option<&Node>,
+    prefs: &Value,
+    job: &scan::Job,
+) -> Res<String> {
+    run_impl(db, lib, rev, req, mode, scope, prefs, job, |prefs| {
+        key(&req.tmdb_key)
+            .ok()
+            .map(|k| TmdbClient::new(k, text(&prefs["language"], "zh-CN"), &req.proxy))
+    })
+}
+#[cfg(test)]
+pub(in crate::catalog) fn run_with_client(
+    db: &mut Connection,
+    lib: i64,
+    rev: i64,
+    req: &Request,
+    mode: Mode,
+    scope: Option<&Node>,
+    prefs: &Value,
+    job: &scan::Job,
+    client: Option<TmdbClient>,
+) -> Res<String> {
+    run_impl(db, lib, rev, req, mode, scope, prefs, job, |_| client)
 }
 #[cfg(test)]
 mod tests {
@@ -448,5 +1121,130 @@ mod tests {
         assert_eq!(moved["overview"], "NFO 简介");
         assert_eq!(moved["year"], 2021);
         assert_eq!(moved["stub"], true);
+    }
+
+    fn row(asset: i64) -> Item {
+        Item {
+            asset,
+            root: 1,
+            title: "沙丘 (2021)".into(),
+            kind: "movie".into(),
+            year: Some(2021),
+            tmdb: None,
+            alternate: String::new(),
+            conflict: false,
+            season: None,
+            episode: None,
+            locked: false,
+            poster_locked: false,
+            revision: 0,
+            old: json!({"tmdbId": 77, "kind": "movie", "title": "沙丘"}),
+            poster: String::new(),
+            state: "pending".into(),
+            allowed: true,
+        }
+    }
+
+    fn outcome(tmdb: i64) -> SaveOutcome {
+        SaveOutcome {
+            details: json!({"tmdbId": tmdb, "kind": "movie", "title": "沙丘"}),
+            poster: Some("/tmp/poster.jpg".into()),
+            state: "ok",
+            message: String::new(),
+            identity_state: "done",
+            artwork_state: "done",
+            identity_event: true,
+            artwork_event: true,
+            fatal: false,
+        }
+    }
+
+    #[test]
+    fn cancelled_batch_rolls_back_and_success_updates_checkpoint() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::catalog::store::init(&db).unwrap();
+        db.execute(
+            "INSERT INTO library(id,name,mode,online,revision,rules) VALUES(1,'影库','movie',1,1,'[]')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO root(id,lib,source,raw,node) VALUES(1,1,'drive','0','{}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO asset(id,source,raw,node) VALUES(1,'drive','1','{}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO member(root,asset,title,kind,parent,added,seen,online)
+             VALUES(1,1,'沙丘','movie','0',1,1,1)",
+            [],
+        )
+        .unwrap();
+        let metrics = TaskMetrics::default();
+        let cancelled = scan::Job::default();
+        cancelled.cancel_for_test();
+        let write = PendingWrite {
+            row: row(1),
+            outcome: outcome(77),
+            count_now: true,
+        };
+        assert!(save_batch(
+            &mut db,
+            1,
+            1,
+            std::slice::from_ref(&write),
+            &metrics,
+            &cancelled,
+            None,
+            None
+        )
+        .is_err());
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM catalog_meta", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        db.execute(
+            "INSERT INTO catalog_job(id,lib,phase,mode,state,updated_at)
+             VALUES(1,1,'scrape','update','running',0)",
+            [],
+        )
+        .unwrap();
+        let job = scan::Job::default();
+        save_batch(
+            &mut db,
+            1,
+            1,
+            &[write],
+            &metrics,
+            &job,
+            Some(1),
+            Some(1),
+        )
+        .unwrap();
+        let (details, poster, identity_state, artwork_state): (String, String, String, String) =
+            db.query_row(
+                "SELECT details,poster,identity_state,artwork_state FROM catalog_meta WHERE lib=1 AND asset=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&details).unwrap()["tmdbId"], 77);
+        assert_eq!(poster, "/tmp/poster.jpg");
+        assert_eq!(identity_state, "done");
+        assert_eq!(artwork_state, "done");
+        let (cursor, processed, succeeded): (i64, i64, i64) = db
+            .query_row(
+                "SELECT cursor_or_last_asset,processed,succeeded FROM catalog_job WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((cursor, processed, succeeded), (1, 1, 1));
+        assert_eq!(metrics.snapshot()["catalog.scrape.db_commits"], 1);
     }
 }

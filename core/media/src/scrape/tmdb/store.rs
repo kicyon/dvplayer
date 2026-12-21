@@ -5,8 +5,11 @@
 //! 有效期内直接命中，过期后仍能读出来给离线展示用（[`TmdbCache::stale`]），
 //! 显式刷新（强制刮削、手动刷新）会绕过有效期重新请求并覆盖旧条目。
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -23,11 +26,82 @@ pub const SEARCH_TTL: i64 = 60 * 60;
 /// 已下载图片映射的有效期；图片文件本身按内容哈希长期复用。
 pub const IMAGE_TTL: i64 = 30 * 24 * 60 * 60;
 
-#[derive(Serialize, Deserialize)]
+/// 任务级内存索引的条目上限；超过后按插入顺序淘汰旧的未落盘项。
+const MEMORY_ENTRIES: usize = 2048;
+/// 任务级内存索引的近似字节上限，避免大搜索结果长期占用内存。
+const MEMORY_BYTES: usize = 16 * 1024 * 1024;
+const FLUSH_BATCH: usize = 64;
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Entry {
     at: i64,
     data: Value,
 }
+
+struct MemEntry {
+    at: i64,
+    data: Value,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct CacheState {
+    memory: HashMap<String, MemEntry>,
+    order: VecDeque<String>,
+    pending: HashSet<String>,
+    memory_bytes: usize,
+}
+
+impl CacheState {
+    fn value_bytes(value: &Value) -> usize {
+        serde_json::to_vec(value).map(|bytes| bytes.len()).unwrap_or(0)
+    }
+
+    fn remember(&mut self, key: &str, entry: Entry) {
+        let bytes = Self::value_bytes(&entry.data);
+        if let Some(old) = self.memory.get(key) {
+            self.memory_bytes = self.memory_bytes.saturating_sub(old.bytes);
+        } else {
+            self.order.push_back(key.to_owned());
+        }
+        self.memory_bytes = self.memory_bytes.saturating_add(bytes);
+        self.memory.insert(
+            key.to_owned(),
+            MemEntry {
+                at: entry.at,
+                data: entry.data,
+                bytes,
+            },
+        );
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        let mut attempts = self.order.len();
+        while (self.memory.len() > MEMORY_ENTRIES || self.memory_bytes > MEMORY_BYTES)
+            && attempts > 0
+        {
+            attempts -= 1;
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.pending.contains(&oldest) {
+                self.order.push_back(oldest);
+                continue;
+            }
+            if let Some(removed) = self.memory.remove(&oldest) {
+                self.memory_bytes = self.memory_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+struct Flight {
+    done: Mutex<Option<Result<Value, String>>>,
+    wake: Condvar,
+}
+
+static TMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// 一次图片查找的身份：作品、可选的季集、规格。
 #[derive(Clone, Copy)]
@@ -41,18 +115,22 @@ pub struct Art<'a> {
 
 pub struct TmdbCache {
     dir: PathBuf,
+    state: Mutex<CacheState>,
+    flights: Mutex<HashMap<String, Arc<Flight>>>,
 }
 
 impl TmdbCache {
     pub fn open(data_dir: &Path) -> Self {
         Self {
             dir: data_dir.join(CACHE_DIR).join(TMDB_DIR),
+            state: Mutex::new(CacheState::default()),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
     /// 有效期内命中；过期条目仍留在磁盘上，交给 [`Self::stale`]。
     pub fn get(&self, key: &str, ttl: i64) -> Option<Value> {
-        let entry = self.read(key)?;
+        let entry = self.entry(key)?;
         let age = now().saturating_sub(entry.at);
         // 时钟回拨时 age 为负，按“刚写入”处理。
         (age <= ttl).then_some(entry.data)
@@ -60,35 +138,182 @@ impl TmdbCache {
 
     /// 不看有效期，只要写过就读出来；用于离线或请求失败时兜底。
     pub fn stale(&self, key: &str) -> Option<Value> {
-        self.read(key).map(|entry| entry.data)
+        self.entry(key).map(|entry| entry.data)
+    }
+
+    fn entry(&self, key: &str) -> Option<Entry> {
+        if let Some(entry) = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .memory
+            .get(key)
+            .map(|entry| Entry {
+                at: entry.at,
+                data: entry.data.clone(),
+            })
+        {
+            return Some(entry);
+        }
+        let entry = self.read(key)?;
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remember(key, entry.clone());
+        Some(entry)
     }
 
     pub fn put(&self, key: &str, data: &Value) {
-        let path = self.path(key);
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
         let entry = Entry {
             at: now(),
             data: data.clone(),
         };
-        let Ok(bytes) = serde_json::to_vec(&entry) else {
-            return;
-        };
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.remember(key, entry);
+        state.pending.insert(key.to_owned());
+        if state.pending.len() >= FLUSH_BATCH {
+            self.flush_locked(&mut state);
         }
+    }
+
+    /// 把本任务积累的待写条目原子落盘；阶段结束或任务结束调用。
+    pub fn flush(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.flush_locked(&mut state);
+    }
+
+    fn flush_locked(&self, state: &mut CacheState) {
+        if state.pending.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = state.pending.iter().cloned().collect();
+        for key in keys {
+            let Some(entry) = state.memory.get(&key).map(|entry| Entry {
+                at: entry.at,
+                data: entry.data.clone(),
+            }) else {
+                state.pending.remove(&key);
+                continue;
+            };
+            if self.write_entry(&key, &entry) {
+                state.pending.remove(&key);
+            }
+        }
+    }
+
+    fn write_entry(&self, key: &str, entry: &Entry) -> bool {
+        let path = self.path(key);
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+        let Ok(bytes) = serde_json::to_vec(entry) else {
+            return false;
+        };
+        let tmp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            TMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &path).is_ok() {
+            true
+        } else {
+            let _ = fs::remove_file(&tmp);
+            false
+        }
+    }
+
+    /// 同一缓存键同时只允许一个请求在途；其它等待者复用它的结果。
+    pub(crate) fn single_flight(
+        &self,
+        key: &str,
+        load: impl FnOnce() -> Result<Value, String>,
+    ) -> Result<(Value, bool), String> {
+        let leader = {
+            let mut flights = self
+                .flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(flight) = flights.get(key) {
+                Err(flight.clone())
+            } else {
+                let flight = Arc::new(Flight {
+                    done: Mutex::new(None),
+                    wake: Condvar::new(),
+                });
+                flights.insert(key.to_owned(), flight);
+                Ok(())
+            }
+        };
+        if let Err(flight) = leader {
+            let mut done = flight
+                .done
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if let Some(result) = done.as_ref() {
+                    return result.clone().map(|value| (value, true));
+                }
+                done = flight
+                    .wake
+                    .wait(done)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        let outcome = load();
+        if let Some(flight) = self
+            .flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key)
+        {
+            let mut done = flight
+                .done
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *done = Some(outcome.clone());
+            flight.wake.notify_all();
+        }
+        outcome.map(|value| (value, false))
     }
 
     /// 删掉某个前缀下的条目（显式刷新、换匹配后清理旧作品）。
     pub fn invalidate(&self, prefix: &str) -> usize {
+        let memory_keys: Vec<String> = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .memory
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        // 未落盘的内存条目不会出现在目录遍历里，需要单独计数。
+        let memory_only = memory_keys
+            .iter()
+            .filter(|key| !self.path(key).is_file())
+            .count();
         let mut removed = 0;
         self.walk(&self.dir, prefix, &mut removed);
-        removed
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for key in memory_keys {
+            if let Some(entry) = state.memory.remove(&key) {
+                state.memory_bytes = state.memory_bytes.saturating_sub(entry.bytes);
+            }
+            state.pending.remove(&key);
+        }
+        removed + memory_only
     }
 
     fn walk(&self, dir: &Path, prefix: &str, removed: &mut usize) {
@@ -201,6 +426,12 @@ fn now() -> i64 {
         .unwrap_or_default()
 }
 
+impl Drop for TmdbCache {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +454,7 @@ mod tests {
         let cache = TmdbCache::open(&dir);
         let key = details_key("movie", 438631, "zh-CN");
         cache.put(&key, &json!({"id": 438631}));
+        cache.flush();
         assert_eq!(cache.get(&key, DETAIL_TTL).unwrap()["id"], 438631);
         assert!(cache.get(&key, -1).is_none());
         assert_eq!(cache.stale(&key).unwrap()["id"], 438631);
@@ -230,6 +462,7 @@ mod tests {
         let mut entry: Entry = serde_json::from_slice(&fs::read(cache.path(&key)).unwrap()).unwrap();
         entry.at -= DETAIL_TTL + 1;
         fs::write(cache.path(&key), serde_json::to_vec(&entry).unwrap()).unwrap();
+        let cache = TmdbCache::open(&dir);
         assert!(cache.get(&key, DETAIL_TTL).is_none());
         assert_eq!(cache.stale(&key).unwrap()["id"], 438631);
     }
@@ -237,7 +470,9 @@ mod tests {
     fn shares_entries_across_instances() {
         let dir = temp_dir("shared");
         let key = details_key("movie", 603, "zh-CN");
-        TmdbCache::open(&dir).put(&key, &json!({"id": 603}));
+        let cache = TmdbCache::open(&dir);
+        cache.put(&key, &json!({"id": 603}));
+        cache.flush();
         let other = TmdbCache::open(&dir);
         assert_eq!(other.get(&key, DETAIL_TTL).unwrap()["id"], 603);
         assert_eq!(other.invalidate("details/movie/603"), 1);
@@ -296,7 +531,44 @@ mod tests {
         fs::write(&path, b"{not json").unwrap();
         assert!(cache.stale(&key).is_none());
         cache.put(&key, &json!({"items": []}));
+        cache.flush();
         assert!(cache.stale(&key).is_some());
+        assert!(TmdbCache::open(&dir).stale(&key).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesces_inflight_loads_for_one_key() {
+        let dir = temp_dir("flight");
+        let cache = std::sync::Arc::new(TmdbCache::open(&dir));
+        let key = details_key("movie", 1, "zh-CN");
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let key = key.clone();
+            let loads = loads.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache
+                    .single_flight(&key, || {
+                        loads.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        Ok(json!({"id": 1}))
+                    })
+                    .unwrap()
+            }));
+        }
+        let mut joined = 0;
+        for handle in handles {
+            let (value, coalesced) = handle.join().unwrap();
+            assert_eq!(value["id"], 1);
+            joined += usize::from(coalesced);
+        }
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(joined, 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

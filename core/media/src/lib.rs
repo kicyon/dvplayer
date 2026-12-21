@@ -12,6 +12,7 @@ pub mod hub;
 pub mod iptv;
 pub mod layout;
 pub mod lines;
+pub(crate) mod metrics;
 pub mod models;
 pub mod scrape;
 pub mod sources;
