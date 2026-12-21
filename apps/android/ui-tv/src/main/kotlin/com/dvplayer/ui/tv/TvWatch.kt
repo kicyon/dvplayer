@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -220,27 +221,35 @@ private fun TvRecordCard(record: PlayRecord, onPlay: () -> Unit) {
                 widthPx = 480,
             )
             SourceBadge(record.sourceId, Modifier.align(Alignment.TopStart).padding(6.dp))
+            // 进度条收进 thumbnail 内部底边：圆头细条、左右各内缩 8dp、
+            // 底边离下沿 4dp，轨道与填充都按圆角裁切（与首页续播卡同款）。
+            // 原先贴底边整幅绘制且不裁切：方角端头探出图片圆角压在边框上，
+            // 聚焦时又与 2dp 焦点环重叠；收进后焦点 / 非焦点两态都不碰边框。
             if (record.progress > 0.0) {
                 Box(
                     Modifier
                         .align(Alignment.BottomStart)
+                        .padding(start = 8.dp, end = 8.dp, bottom = 4.dp)
                         .fillMaxWidth()
                         .height(3.dp)
+                        .clip(RoundedCornerShape(percent = 50))
                         .background(Color.Black.copy(alpha = 0.5f)),
                 ) {
                     Box(
                         Modifier
                             .fillMaxWidth(record.progress.coerceIn(0.0, 1.0).toFloat())
                             .fillMaxHeight()
+                            .clip(RoundedCornerShape(percent = 50))
                             .background(palette.accent),
                     )
                 }
             }
-            // 剩余时间 / 已看完角标：压在进度条上方右下角。
+            // 剩余时间 / 已看完角标：压在进度条上方右下角；进度条内缩后
+            // 上移 2dp（bottom 7→9），与条顶留 2dp 间距。
             Box(
                 Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 6.dp, bottom = 7.dp)
+                    .padding(end = 6.dp, bottom = 9.dp)
                     .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
                     .padding(horizontal = 5.dp, vertical = 2.dp),
             ) {
