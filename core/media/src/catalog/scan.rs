@@ -1,4 +1,5 @@
 use super::*;
+use crate::cloud::source::CloudScanSession;
 use crate::metrics::TaskMetrics;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
@@ -6,6 +7,43 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, LazyLock, Mutex,
 };
+
+struct ScanSession<'a> {
+    job: &'a Job,
+    sources: &'a [SourceConfig],
+    providers: HashMap<String, CloudScanSession>,
+}
+
+impl<'a> ScanSession<'a> {
+    fn new(job: &'a Job, sources: &'a [SourceConfig]) -> Self {
+        Self {
+            job,
+            sources,
+            providers: HashMap::new(),
+        }
+    }
+
+    fn page(
+        &mut self,
+        node: &Node,
+        cursor: u64,
+        limit: u32,
+        sort: &str,
+        descending: bool,
+    ) -> Res<Page> {
+        self.job.check()?;
+        if !self.providers.contains_key(&node.source) {
+            let config = source(self.sources, &node.source)?;
+            let provider = CloudScanSession::open(config)?;
+            self.providers.insert(provider.source_id().to_owned(), provider);
+        }
+        let provider = self
+            .providers
+            .get(&node.source)
+            .ok_or_else(|| "扫描会话来源不匹配".to_string())?;
+        provider.page(&node.raw, cursor, limit, sort, descending)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Job {
@@ -94,16 +132,12 @@ pub(super) fn start(
                 let online = plan.3;
                 let prefs = scraping::effective(&db, id, &req.prefs)?;
                 if mode.is_none() {
+                    let mut session = ScanSession::new(work.as_ref(), &req.sources);
                     walk(&mut db, &work, id, plan, scope.clone(), |node, cursor| {
-                        catalog_page(
-                            source(&req.sources, &node.source)?,
-                            &node.raw,
-                            cursor,
-                            100,
-                            "name",
-                            false,
-                        )
+                        session.page(&node, cursor, 100, "name", false)
                     })?;
+                    // 扫描页结束后立即释放云端 client 和连接池，再进入刮削。
+                    drop(session);
                     if !online || !initial && prefs["autoAdded"] == false {
                         return Ok("扫描完成".into());
                     }
