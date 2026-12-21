@@ -79,15 +79,42 @@ class TvHomeUiTest : TvScreenTestBase() {
         onPlayItem: (String) -> Unit = {},
         onAddSource: () -> Unit = {},
         sourceLabel: String = "全部源",
+        onOpenLibrary: () -> Unit = {},
     ) {
         compose.setContent {
             CompositionLocalProvider(LocalDvRepo provides repo) {
                 DvTheme(darkTheme = true) {
-                    HomeScreen(feed, onOpenDetail, onPlayItem, onAddSource, FocusRequester(), sourceLabel)
+                    HomeScreen(
+                        feed, onOpenDetail, onPlayItem, onAddSource,
+                        FocusRequester(), sourceLabel, onOpenLibrary = onOpenLibrary,
+                    )
                 }
             }
         }
         settle()
+    }
+
+    @Test
+    fun `library entry card shows in the row area and fires the callback`() {
+        // 有源态行区首行渲染媒体库入口卡；OK 走 onOpenLibrary（宿主开列表页）。
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "源一")
+            makeReady()
+        }
+        var opened = false
+        render(repo, HomeFeed(repo), onOpenLibrary = { opened = true })
+        compose.onNodeWithText("媒体库").assertExists()
+        compose.onNode(hasText("媒体库") and hasClickAction()).performClick()
+        assertTrue(opened)
+    }
+
+    @Test
+    fun `no source guide hides the library entry card`() {
+        // 无源引导态不渲染行区，入口卡也不出现（引导占满视口）。
+        val repo = FakeDvRepo(context).apply { makeReady() }
+        render(repo, HomeFeed(repo))
+        compose.onNodeWithText("还没有源").assertExists()
+        compose.onNodeWithText("媒体库").assertDoesNotExist()
     }
 
     @Test

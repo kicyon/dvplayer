@@ -61,6 +61,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.Text
 import com.dvplayer.data.HomeFeed
 import com.dvplayer.data.HomeHero
+import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
 import kotlinx.coroutines.delay
@@ -101,6 +102,8 @@ fun HomeScreen(
     sourceLabel: String = "全部源",
     /** 源胶囊左侧设置按钮入口：打开侧边抽屉（与遥控器菜单键同一套抽屉）。 */
     onOpenDrawer: () -> Unit = {},
+    /** 行区首行「媒体库」入口卡 OK：进媒体库列表页（路由在宿主 TvRoot）。 */
+    onOpenLibrary: () -> Unit = {},
 ) {
     val palette = DvTheme.palette
     val repo = LocalDvRepo.current
@@ -138,6 +141,17 @@ fun HomeScreen(
     // 下部 wash 色源 = 当前帧展示图（同手机「媒体首页下部 wash」机制）；
     // 无 hero / 无图返回 null，回退页面纯色。
     val ambient = rememberAmbientTint(repo, slides.getOrNull(safeIndex)?.image)
+    // 媒体库入口卡的库数量摘要：异步拉（与网盘工作台同一条 catalog.home 管线），
+    // 不挡首屏；未就绪 / 失败时入口卡只显示「媒体库」不带计数。
+    var libraryCount by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(repo.ready, repo.catalogRevision, repo.configs.size) {
+        if (!repo.ready) {
+            libraryCount = null
+            return@LaunchedEffect
+        }
+        libraryCount = runCatchingNoCancellation { repo.catalog.home() }
+            .getOrNull()?.libraries?.size
+    }
     // 初始焦点：数据就绪后落播放按钮。TvRoot 的窗口焦点监听太早——那时 Hero
     // 还没组合，requestFocus 静默失败，TV 焦点系统把初始环给了当时唯一可聚焦
     // 的顶部胶囊（环干等胶囊）。这里在 Hero 组合出来后补要一次；
@@ -285,6 +299,10 @@ fun HomeScreen(
                         .fillMaxWidth()
                         .padding(horizontal = TvSafeEdge, vertical = 14.dp),
                 ) {
+                // 媒体库入口卡：行区第一行、首屏可见（行区本就留了露出带）；
+                // OK 进媒体库列表页。无源引导态不渲染行区，入口卡随之一并不出现。
+                TvHomeLibraryEntry(libraryCount = libraryCount, onClick = onOpenLibrary)
+                Spacer(Modifier.height(12.dp))
                 if (feed.loading && feed.rows.all { it.cards.isEmpty() }) {
                     Text(text = "正在连接媒体源…", color = palette.faint, fontSize = 13.sp)
                 }
@@ -420,6 +438,62 @@ private fun TvHomeAddSourceButton(
         DvGlyph(DvGlyph.Plus, tint = if (focused) palette.text else palette.muted, sizeDp = 13)
         Spacer(Modifier.width(7.dp))
         Text("添加源", color = if (focused) palette.text else palette.muted, fontSize = 14.sp)
+    }
+}
+
+/**
+ * 首页「媒体库」入口卡：行区第一行的整行玻璃条——图标 + 标题 + 库数量摘要
+ * + 右箭头；OK 进媒体库列表页（路由在宿主 TvRoot）。玻璃底 + 发丝边 + 焦点环
+ * 2dp 主色（同源胶囊 / 添加源按钮的全局口径），聚焦放大走 tvFocusScale 惯例。
+ * 高度克制（单行条），不挤占现有卡片行的首屏露出。
+ */
+@Composable
+private fun TvHomeLibraryEntry(
+    libraryCount: Int?,
+    onClick: () -> Unit,
+) {
+    val palette = DvTheme.palette
+    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .tvFocusScale(focused)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .background(if (focused) palette.glassPill else palette.glass, shape)
+            .border(1.dp, Color.White.copy(alpha = 0.06f), shape)
+            .tvFocusRing(focused, shape)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        DvGlyph(
+            DvGlyph.Folder,
+            tint = if (focused) palette.text else palette.muted,
+            sizeDp = 17,
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            "媒体库",
+            color = if (focused) palette.text else palette.muted,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (libraryCount != null && libraryCount > 0) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "$libraryCount 个库",
+                color = palette.faint,
+                fontSize = 12.sp,
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        DvGlyph(
+            DvGlyph.ChevronRight,
+            tint = if (focused) palette.text else palette.faint,
+            sizeDp = 14,
+        )
     }
 }
 

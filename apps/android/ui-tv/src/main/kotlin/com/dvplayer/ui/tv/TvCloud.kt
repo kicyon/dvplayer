@@ -406,14 +406,13 @@ private suspend fun awaitTvCatalogIdle(repo: DvRepository, libraryId: Long) {
     }
 }
 
-private fun libraryModeLabel(mode: String): String = when (mode) {
+internal fun libraryModeLabel(mode: String): String = when (mode) {
     "movie" -> "电影"
     "tv" -> "剧集"
     "anime" -> "动漫"
     "home" -> "家庭影音"
     else -> "自动识别"
 }
-
 // ------------------------------------------------------------------ 目录浏览
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -716,7 +715,7 @@ private fun TvCloudFiles(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TvCloudLibrary(
+internal fun TvCloudLibrary(
     repo: DvRepository,
     libraryId: Long,
     initialTitle: String,

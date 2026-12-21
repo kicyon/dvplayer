@@ -43,6 +43,13 @@ class FakeDvRepo(context: Context) : DvRepository(context) {
     var searchError: Throwable? = null
     val searchQueries = CopyOnWriteArrayList<String>()
 
+    /**
+     * 空词浏览的返回（首字母索引的拉取数据源）：discover 只在 query 为空时
+     * 改用它（含 [DiscoveryResult.more] 分页语义）；非空查询仍走 [searchResult]。
+     * 未设置时退化为 [searchResult]，既有口径不变。
+     */
+    var browseResult: DiscoveryResult? = null
+
     var recordsResult: List<PlayRecord> = emptyList()
     val recordsCalls = AtomicInteger(0)
 
@@ -77,6 +84,8 @@ class FakeDvRepo(context: Context) : DvRepository(context) {
         searchQueries += query
         gate?.await()
         searchError?.let { throw it }
+        // 空词浏览（索引拉取）走独立注入点，保留其 more 分页语义。
+        if (query.isEmpty()) browseResult?.let { return it }
         val result = searchResult
         return DiscoveryResult(
             items = result.items,

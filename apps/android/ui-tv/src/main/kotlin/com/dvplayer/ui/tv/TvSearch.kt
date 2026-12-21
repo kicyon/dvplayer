@@ -62,10 +62,18 @@ import kotlinx.coroutines.launch
 /**
  * TV 搜索页：搜索框 + 屏幕键盘（[TvKeyboard]）+ 范围胶囊 + 结果网格。
  *
- * 搜索管线与手机侧同一条：300ms 防抖 → [com.dvplayer.data.DvRepository.discover]，
- * 范围取值（全部 / 单个源 / 单个库 / 自定义聚合）与关闭跨源开关复用
- * [com.dvplayer.data.SearchScopePrefs] 落盘；部分源失败通过 [DiscoveryResult.errors]
- * 明示，空词只在范围不是「全部」时浏览该范围（避免空词全库扫）。
+ * 双通道搜索：
+ * - **服务端通道**（原有管线）：300ms 防抖 → [com.dvplayer.data.DvRepository.discover]，
+ *   范围取值（全部 / 单个源 / 单个库 / 自定义聚合）与关闭跨源开关复用
+ *   [com.dvplayer.data.SearchScopePrefs] 落盘；部分源失败通过 [DiscoveryResult.errors]
+ *   明示，空词只在范围不是「全部」时浏览该范围（避免空词全库扫）。
+ * - **本地首字母通道**：hub 就绪后按范围分页拉标题建首字母索引（[TvInitialIndexCache]
+ *   进程级缓存，大库到 [INITIAL_INDEX_ITEM_LIMIT] 即停、不全量硬扫）；查询词为纯字母
+ *   （[isInitialQuery]）时立即按子序列规则（[matchesInitials]）本地过滤，不等防抖。
+ *
+ * 合并口径（[mergeSearchResults]）：本地首字母结果在前先出，服务端结果按条目 id
+ * 去重后补充在后——两路都不出重复条目（搜索重复条目曾崩过页面）。中文查询 /
+ * 拼音键盘上屏的汉字不走本地过滤，仍由服务端通道与键盘候选承担。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -75,7 +83,7 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
     val scopePrefs = repo.searchScopePrefs
     val coroutineScope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var serverResults by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -105,31 +113,77 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
         }.onSuccess { scopeLibraries = it }
     }
 
+    // ---------------------------------------------------------- 本地首字母索引
+    // 汉字→首字母映射：内置词典构建一次，进程内复用（口径见 [buildCharInitials]）。
+    val charInitials = remember { buildCharInitials(PinyinIndex.BUILTIN) }
+    // 索引条目：null = 未就绪（hub 没好 / 范围不可用 / 拉取中）。就绪前本地通道
+    // 不出结果，行为完全退化为原服务端管线。
+    var titleItems by remember { mutableStateOf<List<MediaItem>?>(null) }
+
+    // 索引拉取：hub 就绪后按当前范围分页拉标题，进程级缓存（键 = 范围签名）。
+    // 大库不全量硬扫：拉到 [INITIAL_INDEX_ITEM_LIMIT] 或没有更多即停；首页失败
+    // 不缓存（下次进页面重试），部分成功缓存已拉到的部分。
+    LaunchedEffect(repo.ready, plan) {
+        titleItems = null
+        if (!repo.ready || plan.empty) return@LaunchedEffect
+        val key = initialIndexKey(plan)
+        TvInitialIndexCache.get(key)?.let {
+            titleItems = it
+            return@LaunchedEffect
+        }
+        val fetched = mutableListOf<MediaItem>()
+        var offset = 0
+        var anyPage = false
+        while (fetched.size < INITIAL_INDEX_ITEM_LIMIT) {
+            val page = runCatchingNoCancellation {
+                repo.discover("", plan.sources, plan.libraries, offset, INITIAL_INDEX_PAGE_SIZE)
+            }.getOrNull() ?: break
+            anyPage = true
+            if (page.items.isEmpty()) break
+            fetched += page.items
+            offset += page.items.size
+            if (!page.more) break
+        }
+        val deduped = fetched.distinctBy { it.id }
+        if (anyPage) TvInitialIndexCache.put(key, deduped)
+        titleItems = deduped
+    }
+
+    // 本地首字母结果：查询一变即算（无防抖），先于服务端出。
+    val localResults = remember(query, titleItems, charInitials) {
+        titleItems?.let { filterByInitials(it, query, charInitials) }.orEmpty()
+    }
+    // 双通道合并：本地在前 + 服务端按 id 去重补充（见 [mergeSearchResults]）。
+    val results = remember(localResults, serverResults) {
+        mergeSearchResults(localResults, serverResults)
+    }
+
     // 300ms 防抖：每敲一个字都打一次，Emby 上会很慢（同手机侧）。
     LaunchedEffect(query, plan, scopePrefs.selection) {
         val q = query.trim()
         if (q.isEmpty() && !browsingScope) {
-            results = emptyList()
+            serverResults = emptyList()
             searching = false
             searched = false
             error = null
             return@LaunchedEffect
         }
         if (plan.empty) {
-            results = emptyList()
+            serverResults = emptyList()
             searching = false
             searched = true
             error = "这个范围里还没有可用的媒体库"
             return@LaunchedEffect
         }
-        results = emptyList()
+        serverResults = emptyList()
         searched = false
         searching = true
         delay(300)
         runCatchingNoCancellation {
             repo.discover(q, plan.sources, plan.libraries, 0, 60)
         }.onSuccess { result ->
-            results = result.items
+            // 服务端结果也按 id 去重：同页重复条目会让结果网格 key 冲突崩页。
+            serverResults = result.items.distinctBy { it.id }
             error = if (result.errors.isNotEmpty()) {
                 if (result.errors.size == 1) "有 1 个源没响应" else "有 ${result.errors.size} 个源没响应"
             } else {
@@ -211,42 +265,15 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
                         onPick = { query = it },
                         onClearHistory = { search.clear() },
                     )
-                    searching && results.isEmpty() -> CenterText("搜索中…")
-                    searched && results.isEmpty() -> CenterText(
+                    // 有结果直接上网格：本地首字母结果不等防抖 / 服务端（双通道
+                    // 里本地先出），服务端还在跑也不挡结果展示。
+                    results.isNotEmpty() -> SearchResultsGrid(results, error, onOpenDetail, landingFocus)
+                    searching -> CenterText("搜索中…")
+                    searched -> CenterText(
                         error ?: if (query.isBlank()) "该范围暂无内容" else "没有找到「$query」",
                         color = if (error != null) palette.danger else palette.faint,
                     )
-                    else -> Column(Modifier.fillMaxSize()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "${results.size} 个结果",
-                                color = palette.muted,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            if (error != null) {
-                                Spacer(Modifier.width(8.dp))
-                                Text(error!!, color = palette.warning, fontSize = 13.sp)
-                            }
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = 124.dp),
-                            modifier = Modifier.fillMaxSize(),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                            items(results, key = { it.id }) { item ->
-                                TvPosterCard(
-                                    item = item,
-                                    onClick = { onOpenDetail(item.id) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    focusRequester =
-                                        if (results.firstOrNull()?.id == item.id) landingFocus else null,
-                                )
-                            }
-                        }
-                    }
+                    else -> SearchResultsGrid(results, error, onOpenDetail, landingFocus)
                 }
             }
         }
@@ -305,6 +332,51 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
                 editingAggregate = null
             },
         )
+    }
+}
+
+/**
+ * 搜索结果网格：计数行（+ 部分源失败提示）+ 海报卡网格。首张卡接落焦
+ * 请求器（收键盘后的初始焦点）。
+ */
+@Composable
+private fun SearchResultsGrid(
+    results: List<MediaItem>,
+    error: String?,
+    onOpenDetail: (String) -> Unit,
+    landingFocus: FocusRequester,
+) {
+    val palette = DvTheme.palette
+    Column(Modifier.fillMaxSize()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "${results.size} 个结果",
+                color = palette.muted,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            if (error != null) {
+                Spacer(Modifier.width(8.dp))
+                Text(error!!, color = palette.warning, fontSize = 13.sp)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 124.dp),
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            items(results, key = { it.id }) { item ->
+                TvPosterCard(
+                    item = item,
+                    onClick = { onOpenDetail(item.id) },
+                    modifier = Modifier.fillMaxWidth(),
+                    focusRequester =
+                        if (results.firstOrNull()?.id == item.id) landingFocus else null,
+                )
+            }
+        }
     }
 }
 

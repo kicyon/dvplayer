@@ -197,6 +197,9 @@ internal fun TvRoot(
     var drawerOpen by rememberSaveable { mutableStateOf(false) }
     // 设置页入口计数：递增即触发设置页把焦点送进媒体源区块。
     var sourceFocusTick by rememberSaveable { mutableIntStateOf(0) }
+    // 媒体库列表页覆盖层：首页入口卡 OK 打开，BACK / 返回关回首页。
+    // 不做第七个 tab（导航结构不动），与设置页网盘工作台同款覆盖层接法。
+    var libraryOpen by rememberSaveable { mutableStateOf(false) }
     // 播放按钮焦点请求器：进首页初始焦点落它（信息区第一个可交互元素；
     // 环不能干等顶部胶囊）。
     val heroPlayFocus = remember { FocusRequester() }
@@ -250,6 +253,8 @@ internal fun TvRoot(
                     sourceLabel = repo.configs.firstOrNull { it.id == activeId }?.name ?: "全部源",
                     // 源胶囊左侧设置按钮：开侧边抽屉（与菜单键同一套 TvNavDrawer）。
                     onOpenDrawer = { drawerOpen = true },
+                    // 行区首行媒体库入口卡：开媒体库列表页覆盖层。
+                    onOpenLibrary = { libraryOpen = true },
                 )
             } else {
                 Box(
@@ -273,6 +278,21 @@ internal fun TvRoot(
                         )
                     }
                 }
+            }
+        }
+        // 媒体库列表页覆盖层：首页入口卡打开，盖在页面内容上、抽屉之下；
+        // 页内路由栈（列表 ↔ 库浏览）与 BACK 逐层语义由 TvLibraryScreen 自带。
+        if (libraryOpen) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(palette.background),
+            ) {
+                TvLibraryScreen(
+                    repo = repo,
+                    onOpenDetail = onOpenDetail,
+                    onClose = { libraryOpen = false },
+                )
             }
         }
         // 侧边导航抽屉：菜单键弹出，含品牌标 + 六个页签 + 源管理入口。
