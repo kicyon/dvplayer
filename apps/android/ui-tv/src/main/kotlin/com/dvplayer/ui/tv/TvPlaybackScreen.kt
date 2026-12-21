@@ -471,16 +471,15 @@ fun TvPlaybackScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        // 实际输出规格 chips：内核 / 实际编码 / 分辨率帧率 /
-                        // 动态范围 / 降级原因，拿不到的不占位。
-                        if (spec != null || state.videoCodec != null) {
+                        // 实际输出规格 chips：一项一签（内核 / 解码 / 容器 / 编码 /
+                        // 分辨率 / 帧率 / 动态范围 / 降级原因），拿不到的不占位；
+                        // 路由长文案不进 chips（只在信息层），内核只出现一次。
+                        val pills = remember(spec, state.videoCodec) {
+                            specPillTexts(spec, state.videoCodec)
+                        }
+                        if (pills.isNotEmpty()) {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                spec?.let { SpecPill(it.kernel) }
-                                state.videoCodec?.let { SpecPill(it) }
-                                spec?.resolution?.let { SpecPill(it) }
-                                spec?.dynamicRange?.let { SpecPill(it) }
-                                spec?.degradation?.let { SpecPill(it) }
-                                spec?.note?.let { SpecPill(it) }
+                                pills.forEach { SpecPill(it) }
                             }
                         }
                     }
@@ -999,7 +998,7 @@ private fun SettingsPanel(
         spec?.let { s ->
             PanelHintText(
                 "内核 ${s.kernel} · 视频 " +
-                    listOfNotNull(state.videoCodec, s.resolution, s.dynamicRange)
+                    listOfNotNull(state.videoCodec, s.resolution, s.frameRate, s.dynamicRange)
                         .joinToString(" · ").ifBlank { "—" },
             )
             s.degradation?.let { PanelHintText("降级：$it") }
@@ -1257,10 +1256,14 @@ private fun InfoPanel(
     ) {
         Text(title, color = palette.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(8.dp))
-        spec?.let { infoRow("内核", it.kernel) }
+        spec?.let { s ->
+            infoRow("内核", s.kernel)
+            s.decode?.let { infoRow("解码", it) }
+            s.container?.let { infoRow("容器", it) }
+        }
         infoRow(
             "视频",
-            listOfNotNull(state.videoCodec, spec?.resolution, spec?.dynamicRange)
+            listOfNotNull(state.videoCodec, spec?.resolution, spec?.frameRate, spec?.dynamicRange)
                 .joinToString(" · ")
                 .ifBlank { "—" },
         )

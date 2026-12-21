@@ -15,14 +15,16 @@ import org.junit.Test
 class TvPlaybackTextTest {
 
     private val dvSpec = TvSpec(
-        kernel = "mpv",
-        resolution = "3840×2160 · 23.976fps",
+        kernel = "MPV",
+        resolution = "3840×2160",
+        frameRate = "23.976fps",
         dynamicRange = "Dolby Vision",
         note = null,
     )
     private val hdr10Spec = TvSpec(
-        kernel = "mpv",
-        resolution = "3840×2160 · 23.976fps",
+        kernel = "MPV",
+        resolution = "3840×2160",
+        frameRate = "23.976fps",
         dynamicRange = null,
         note = null,
     )
@@ -46,11 +48,11 @@ class TvPlaybackTextTest {
     fun `实际输出标签带 DV 也点明 Dolby Vision`() {
         // 播放页现在展示内核实际输出标签（如 DV P5 → SDR / DV P8 → HDR10）。
         for (label in listOf("DV P5 → SDR", "DV P8 → HDR10", "DV P8 → SDR")) {
-            val spec = TvSpec(kernel = "mpv", resolution = null, dynamicRange = label, note = null)
+            val spec = TvSpec(kernel = "MPV", resolution = null, dynamicRange = label, note = null)
             val text = noVideoExplanation(spec, "hevc")
             assertTrue("$label 要按 DV 片源解释", text.contains("Dolby Vision"))
         }
-        val hdr = TvSpec(kernel = "mpv", resolution = null, dynamicRange = "HDR10 → SDR", note = null)
+        val hdr = TvSpec(kernel = "MPV", resolution = null, dynamicRange = "HDR10 → SDR", note = null)
         assertFalse(noVideoExplanation(hdr, "hevc").contains("Dolby Vision"))
     }
 
@@ -79,9 +81,64 @@ class TvPlaybackTextTest {
 
     @Test
     fun `空白编码与分辨率不占位`() {
-        val text = noVideoExplanation(TvSpec(kernel = "mpv", resolution = "  ", dynamicRange = null, note = null), "  ")
+        val text = noVideoExplanation(TvSpec(kernel = "MPV", resolution = "  ", dynamicRange = null, note = null), "  ")
         assertFalse(text.contains("（"))
         assertTrue(text.contains("没有出画面"))
+    }
+
+    // ------------------------------------------------------------ 底部规格 chips
+
+    @Test
+    fun `chips 一项一签且路由长文案不占位`() {
+        // 规格行口径：分辨率与帧率分开、内核直接显 MPV + 软解/硬解；
+        // 路由长文案（note）不进 chips，内核只出现一次。
+        val spec = TvSpec(
+            kernel = "MPV",
+            decode = "硬解",
+            container = "MKV",
+            resolution = "1920×1080",
+            frameRate = "23.98fps",
+            dynamicRange = "SDR",
+            note = "MKV → mpv 硬解（seek 可靠）· 正在以软件解码重试…",
+        )
+        val pills = specPillTexts(spec, "h264")
+        assertEquals(
+            listOf("MPV", "硬解", "MKV", "h264", "1920×1080", "23.98fps", "SDR"),
+            pills,
+        )
+        // 去重：路由文案里的内核名 / seek 细节不再上 chips。
+        assertEquals(1, pills.count { it.contains("MPV", ignoreCase = true) })
+        assertTrue(pills.none { it.contains("seek") || it.contains("重试") })
+    }
+
+    @Test
+    fun `chips 拿不到的字段不占位`() {
+        assertEquals(emptyList<String>(), specPillTexts(null, null))
+        // 只有内核与编码：其余全缺。
+        assertEquals(
+            listOf("Media3", "hev1"),
+            specPillTexts(TvSpec(kernel = "Media3", resolution = null, dynamicRange = null), "hev1"),
+        )
+        // 空白字段不占位。
+        assertEquals(
+            listOf("MPV"),
+            specPillTexts(TvSpec(kernel = "MPV", resolution = "  ", dynamicRange = null), "  "),
+        )
+    }
+
+    @Test
+    fun `chips 降级原因保留在末位`() {
+        val spec = TvSpec(
+            kernel = "MPV",
+            decode = "软解",
+            resolution = "1280×720",
+            dynamicRange = null,
+            degradation = "h264 无平台硬解 → mpv 软解",
+        )
+        assertEquals(
+            listOf("MPV", "软解", "h264", "1280×720", "h264 无平台硬解 → mpv 软解"),
+            specPillTexts(spec, "h264"),
+        )
     }
 
     // ------------------------------------------------------------ 进度条时钟

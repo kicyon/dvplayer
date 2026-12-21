@@ -254,7 +254,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         render(
             ui = ui,
             state = TvPlaybackState(positionMs = 0, durationMs = 60_000, started = true, videoCodec = "hev1"),
-            spec = TvSpec(kernel = "mpv", resolution = "3840×2160", dynamicRange = "HDR10", note = null),
+            spec = TvSpec(kernel = "MPV", resolution = "3840×2160", dynamicRange = "HDR10", note = null),
         )
         compose.onNodeWithText("原画").performClick()
         settle()
@@ -388,17 +388,25 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                 videoCodec = "hev1",
             ),
             spec = TvSpec(
-                kernel = "mpv",
-                resolution = "3840×2160 · 23.976fps",
+                kernel = "MPV",
+                decode = "硬解",
+                container = "MKV",
+                resolution = "3840×2160",
+                frameRate = "23.976fps",
                 dynamicRange = "Dolby Vision",
                 note = "DV P5 只播 BL",
             ),
         )
-        compose.onNodeWithText("mpv").assertExists()
+        // 一项一签：内核 / 解码 / 容器 / 编码 / 分辨率 / 帧率 / 动态范围各自独立。
+        compose.onNodeWithText("MPV").assertExists()
+        compose.onNodeWithText("硬解").assertExists()
+        compose.onNodeWithText("MKV").assertExists()
         compose.onNodeWithText("hev1").assertExists()
-        compose.onNodeWithText("3840×2160 · 23.976fps").assertExists()
+        compose.onNodeWithText("3840×2160").assertExists()
+        compose.onNodeWithText("23.976fps").assertExists()
         compose.onNodeWithText("Dolby Vision").assertExists()
-        compose.onNodeWithText("DV P5 只播 BL").assertExists()
+        // 路由长文案不再上 chips（只在信息层展示）。
+        compose.onNodeWithText("DV P5 只播 BL").assertDoesNotExist()
     }
 
     // ------------------------------------------------------------ 信息层
@@ -420,8 +428,11 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                 ),
             ),
             spec = TvSpec(
-                kernel = "mpv",
+                kernel = "MPV",
+                decode = "硬解",
+                container = "MKV",
                 resolution = "1920×1080",
+                frameRate = "23.976fps",
                 dynamicRange = null,
                 note = "降级原因",
             ),
@@ -431,16 +442,21 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         assertTrue(ui.infoOpen)
         advanceFrames()
         compose.onNodeWithText("内核").assertExists()
-        // mpv / 降级原因各两处：控制条的 SpecPill 与信息层同源同值。
-        assertTextCount("mpv", 2)
-        // 视频行：编码 · 分辨率 · 动态范围拼接（动态范围缺省不占位）。
-        compose.onNodeWithText("hev1 · 1920×1080").assertExists()
+        // MPV 两处：控制条的 SpecPill 与信息层「内核」行同源同值（内核只此一处来源）。
+        assertTextCount("MPV", 2)
+        // 解码 / 容器各两处：chips 与信息层行。
+        compose.onNodeWithText("解码").assertExists()
+        assertTextCount("硬解", 2)
+        compose.onNodeWithText("容器").assertExists()
+        assertTextCount("MKV", 2)
+        // 视频行：编码 · 分辨率 · 帧率拼接（动态范围缺省不占位）。
+        compose.onNodeWithText("hev1 · 1920×1080 · 23.976fps").assertExists()
         compose.onNodeWithText("国语音轨").assertExists()
         compose.onNodeWithText("开 / 2 条").assertExists()
-        // note 是非降级说明，信息层归在「说明」行；「降级」行不占位。
+        // note 是路由说明，只进信息层「说明」行，不再上 chips；「降级」行不占位。
         compose.onNodeWithText("说明").assertExists()
         compose.onNodeWithText("降级").assertDoesNotExist()
-        assertTextCount("降级原因", 2)
+        assertTextCount("降级原因", 1)
         // 标签聚焦即显示信息层；点其它标签自动收起信息层。
         compose.onNodeWithText("原画").performClick()
         settle()
@@ -455,7 +471,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
             ui = ui,
             state = TvPlaybackState(positionMs = 0, durationMs = 60_000, started = true),
             spec = TvSpec(
-                kernel = "mpv",
+                kernel = "MPV",
                 resolution = "3840×2160",
                 dynamicRange = "DV P5 → SDR",
                 degradation = "DV P5 → SDR（需代理）",
@@ -467,8 +483,9 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         advanceFrames()
         compose.onNodeWithText("降级").assertExists()
         compose.onNodeWithText("说明").assertExists()
+        // 降级原因还在 chips（异常态要看得见）；路由说明只进信息层，不再上 chips。
         assertTextCount("DV P5 → SDR（需代理）", 2)
-        assertTextCount("DV 原盘 → mpv 整形", 2)
+        assertTextCount("DV 原盘 → mpv 整形", 1)
     }
 
     @Test
@@ -596,7 +613,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                 videoCodec = "dvh1",
             ),
             spec = TvSpec(
-                kernel = "mpv",
+                kernel = "MPV",
                 resolution = "3840×2160",
                 dynamicRange = "Dolby Vision",
                 note = null,

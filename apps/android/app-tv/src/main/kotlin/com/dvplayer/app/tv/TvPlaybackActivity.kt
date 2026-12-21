@@ -337,6 +337,8 @@ private sealed interface Load {
         val records: List<PlayRecord> = emptyList(),
         /** 解码方式展示名（路由结果的 [com.dvplayer.player.DecodeMode]；手动极简覆盖用）。 */
         val decodeMode: String? = null,
+        /** 容器格式标签（探测确认 MKV 才有）；未知 / 非 MKV 为 null。 */
+        val container: String? = null,
         /** 降级原因（DV P5 改路由等），播放页规格 chips / 信息层写清；无降级为 null。 */
         val kernelNote: String?,
     /** 降级说明（如 `DV P5 → SDR（需代理）`）；没降级为 null。 */
@@ -664,23 +666,22 @@ private fun ReadyPlayback(
         onDispose { if (ui.playNeighborEpisode === neighborHandler) ui.playNeighborEpisode = null }
     }
 
-    // 实际输出规格：内核来自路由结果，分辨率 / 帧率来自服务端详情；动态范围
-    // 与实际音频输出优先用内核回报的 [TvPlaybackState.outputVideo] /
-    // [TvPlaybackState.outputAudio]（实际直出 / 降级 / 直通 / 解码），拿不到才
-    // 退回片源声称格式。实际解码编码在 state.videoCodec 里，屏幕层合并展示。
-    val spec = remember(load, state.outputVideo, state.outputAudio, actualEngineId) {
+    // 实际输出规格：内核 / 解码方式一词一签（MPV · 硬解 / 软解），分辨率与帧率
+    // 拆成独立 chips；动态范围与实际音频输出优先用内核回报的
+    // [TvPlaybackState.outputVideo] / [TvPlaybackState.outputAudio]（实际直出 /
+    // 降级 / 直通 / 解码），拿不到才退回片源声称格式。实际解码编码在
+    // state.videoCodec 里，屏幕层合并展示。路由长文案（kernelNote）不进 chips，
+    // 只在信息层 / 设置面板展示。
+    val spec = remember(load, state.outputVideo, state.outputAudio, actualEngineId, ui.softwareDecode) {
         val v = load.info?.video
-        val resolution = if (v?.width != null && v?.height != null) {
-            listOfNotNull(
-                "${v.width}×${v.height}",
-                v.frameRate?.takeIf { it > 0 }?.let(::fpsLabel),
-            ).joinToString(" · ")
-        } else {
-            null
-        }
         TvSpec(
-            kernel = if (actualEngineId == EngineId.MPV) "mpv" else "Media3",
-            resolution = resolution,
+            kernel = if (actualEngineId == EngineId.MPV) "MPV" else "Media3",
+            // 解码方式显实际生效值：软解兜底重建 / 设置面板热切都同步到
+            // ui.softwareDecode；embed / GL 等路由细节不进 chips。
+            decode = if (ui.softwareDecode) "软解" else "硬解",
+            container = load.container,
+            resolution = if (v?.width != null && v?.height != null) "${v.width}×${v.height}" else null,
+            frameRate = v?.frameRate?.takeIf { it > 0 }?.let(::fpsLabel),
             dynamicRange = state.outputVideo
                 // embed 直出没有 EGL / DV 元数据：内核回报前/拿不到时不能退回片源
                 // 声称的 Dolby Vision（实际只输出 BL）；等 outputInfo 给真实标签。
@@ -906,7 +907,9 @@ private fun DirectPlayback(
         onSeasonSelect = {},
         onPlayEpisode = {},
         spec = TvSpec(
-            kernel = "mpv",
+            kernel = "MPV",
+            // 直播直链固定 mpv GL：解码方式同样按实际生效值显硬解 / 软解。
+            decode = if (ui.softwareDecode) "软解" else "硬解",
             resolution = null,
             dynamicRange = state.outputVideo,
             degradation = null,
@@ -972,7 +975,7 @@ private fun playbackSettings(
         hardwareDecode = !ui.softwareDecode,
         // 解码方式热切只有 mpv 支持（Media3 走平台解码器）；embed 直出链路也不
         // 支持热切到软解，禁用。拿不到 spec 时按 mpv 默认放行。
-        decodeSwitchable = !embed && (spec?.kernel == null || spec.kernel == "mpv"),
+        decodeSwitchable = !embed && (spec?.isMpv ?: true),
     )
 }
 
@@ -1037,6 +1040,9 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
         }
         val matroska = probe?.isMatroska // 非 MKV 为 false，探测失败为 null
         val media3Seekable = probe?.takeIf { it.isMatroska == true }?.hasCues
+        // 规格 chips 的容器标签：探测确认 MKV 才标；其余容器没有可靠的源级
+        // 标签（HTTP 直链 URL 也不带扩展名），未知就不标。
+        val container = if (matroska == true) "MKV" else null
         // 设备能力：平台视频硬解集合 + mpv embed 直出（Android 上都按能装出
         // libmpv embed VO 判断；真机 RK3528 上已验证 embed 链路可用）+ GL ES 3.0
         // （[GlesProbe]）：GL3 设备自动路由走 GL 渲染（libplacebo 色彩管理），
@@ -1148,6 +1154,7 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             seasonIndex = episodeBox.seasonIndex,
             records = records,
             decodeMode = decodeMode,
+            container = container,
             kernelNote = kernelNote,
             kernelDegradation = kernelDegradation,
         )
