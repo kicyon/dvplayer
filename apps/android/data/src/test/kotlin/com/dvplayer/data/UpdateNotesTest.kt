@@ -1,4 +1,4 @@
-package com.dvplayer.ui.phone.screens
+package com.dvplayer.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -7,7 +7,7 @@ import org.junit.Test
  * 更新对话框里的说明排版：Release 正文是 markdown，对话框只做轻量解析
  * （分组标题 / 列表项 / 去掉重复的「更新内容」标题）。
  */
-class NotesLinesTest {
+class UpdateNotesTest {
 
     @Test
     fun `去掉 markdown 符号并保留分组`() {

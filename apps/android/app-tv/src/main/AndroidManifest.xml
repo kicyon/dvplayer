@@ -7,6 +7,8 @@
     <!-- :player 的 MediaSessionController 发媒体通知（与手机端同一份）：
          Android 13+ 发通知必须持有 POST_NOTIFICATIONS（lint NotificationPermission）。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 应用内更新：下载新版本 APK 后交给系统安装器。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- TV：必须有 leanback，不要求触摸屏；手机不会装到这个包。 -->
     <uses-feature
@@ -54,5 +56,16 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:exported="false"
             android:theme="@style/Theme.DvPlayer" />
+
+        <!-- 应用内更新下载的 APK 通过它交给系统安装器（不暴露整个缓存目录）。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
     </application>
 </manifest>

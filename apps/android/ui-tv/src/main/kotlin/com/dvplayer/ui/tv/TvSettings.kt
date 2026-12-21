@@ -52,7 +52,9 @@ import com.dvplayer.data.DvRepository
 import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.UpdateChecker
+import com.dvplayer.data.UpdatePrefs
 import com.dvplayer.data.discover.DiscoverApi
+import com.dvplayer.data.notesLines
 import com.dvplayer.data.sourceState
 import com.dvplayer.data.sourceSubtitle
 import com.dvplayer.design.DvAccentPreset
@@ -79,7 +81,8 @@ import kotlinx.coroutines.withContext
  *   音频直通、播完自动下一集；
  * - 外观：主题色（TV 恒深色，没有主题深浅；自定义色只给「恢复默认」，
  *   RGB 滑块编辑器是手机侧的）；
- * - 关于：版本 / 核心 / 检查更新（TV 版本线，Target.Tv）。
+ * - 关于：版本 / 核心 / 下载加速（GitHub 代理前缀，缺省与手机 / 桌面端一致）/
+ *   检查更新（TV 版本线，Target.Tv；弹层只有「下载」「取消」两钮）。
  *
  * 弹幕（TV 精简会话没有弹幕）、字幕样式（编辑器在 ui-phone）、同步
  * （WebDAV，偏好类在 ui-phone）不进 TV 子集。行为语义与手机一致：
@@ -129,8 +132,12 @@ fun TvSettingsScreen(
     val coreVersion = remember { DvCore.version }
 
     // ------------------------------------------------------------ 更新检查
+    // 「下载加速」代理：本页编辑即存，检查 / 下载时读现值（与手机 / 桌面端同一份语义）。
+    val updatePrefs = remember { UpdatePrefs(context) }
     var flow by remember { mutableStateOf<TvUpdateFlow>(TvUpdateFlow.Idle) }
     var updateDialog by remember { mutableStateOf<UpdateChecker.Release?>(null) }
+    // 「下载加速」输入弹层开关。
+    var editProxyField by remember { mutableStateOf(false) }
 
     fun checkUpdate(force: Boolean) {
         if (flow is TvUpdateFlow.Checking || flow is TvUpdateFlow.Downloading) return
@@ -143,6 +150,7 @@ fun TvSettingsScreen(
                     abis = Build.SUPPORTED_ABIS.toList(),
                     target = UpdateChecker.Target.Tv,
                     force = force,
+                    proxy = updatePrefs.githubProxy,
                 )
             }
             flow = when (result) {
@@ -171,7 +179,7 @@ fun TvSettingsScreen(
             try {
                 val apk = withContext(Dispatchers.IO) {
                     ApkUpdater.prune(context, release)
-                    ApkUpdater.download(context, release) { done, total ->
+                    ApkUpdater.download(context, release, proxy = updatePrefs.githubProxy) { done, total ->
                         flow = TvUpdateFlow.Downloading(release, done, total)
                     }
                 }
@@ -444,6 +452,13 @@ fun TvSettingsScreen(
                 TvSettingRow(DvGlyph.Star, "版本", value = version)
                 TvSettingRow(DvGlyph.Grid, "核心", value = coreVersion)
                 TvSettingRow(
+                    DvGlyph.Link,
+                    "下载加速",
+                    value = updatePrefs.githubProxy.ifBlank { "直连" },
+                    hint = "更新包下载走这个 GitHub 加速代理；留空直连。",
+                    onClick = { editProxyField = true },
+                )
+                TvSettingRow(
                     DvGlyph.Refresh,
                     "检查更新",
                     value = flow.rowLabel(),
@@ -529,6 +544,21 @@ fun TvSettingsScreen(
                 if (saved) discoverField = null
             },
             onDismiss = { discoverField = null },
+        )
+    }
+    // 「下载加速」字段输入：键盘弹层（与「发现」组同一套惯例），编辑即存，
+    // 语义同手机 / 桌面端：缺省 gh-proxy 前缀，留空 = 直连。
+    if (editProxyField) {
+        TvInputDialog(
+            title = "下载加速",
+            initial = updatePrefs.githubProxy,
+            symbols = true,
+            onConfirm = { draft ->
+                updatePrefs.saveGithubProxy(draft)
+                Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+                editProxyField = false
+            },
+            onDismiss = { editProxyField = false },
         )
     }
     (updateDialog)?.let { release ->
@@ -855,7 +885,12 @@ private fun TvSwatch(fill: Color, selected: Boolean, onClick: () -> Unit) {
 // 更新弹层是设置页专属，留在这里。
 
 /**
- * 更新弹层：版本号 + 大小 + 说明摘要 + 下载并安装 / 关闭（同手机侧语义）。
+ * 更新弹层：版本号 + 大小 + 更新内容 + 下载 / 取消（同手机侧语义，按钮只留
+ * 这两个——TV 没有浏览器，不做手机端的「下载页」手动下载入口）。
+ *
+ * 更新内容走 [notesLines] 与手机端同一份解析（分组标题 / 圆点条目 / 软换行
+ * 并回）。初始焦点落「下载」；下载中「下载」变「下载中…」且两钮与 BACK 都
+ * 不响应（别让人以为下载停了）。
  * `internal`：弹层显隐与按钮契约的 Robolectric 测试直接组它，不经设置页的
  * 更新检查管线（那条要真实网络）。
  */
@@ -868,16 +903,17 @@ internal fun TvUpdateDialog(
     onDownload: () -> Unit,
 ) {
     val palette = DvTheme.palette
-    BackHandler(enabled = true) { onDismiss() }
-    val notes = release.notes.lineSequence()
-        .map { it.trim() }
-        .filter { it.isNotBlank() && !it.startsWith("#") }
-        .take(6)
-        .toList()
+    val busy = downloading != null
+    BackHandler(enabled = !busy) { onDismiss() }
+    val notes = remember(release) { notesLines(release.notes) }
+    val downloadFocus = remember { FocusRequester() }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        runCatching { downloadFocus.requestFocus() }
+    }
     DialogShell {
         Column(Modifier.widthIn(max = 480.dp)) {
             Text(
-                if (downloading != null) "正在下载 ${release.version}" else "发现新版本 ${release.version}",
+                if (busy) "正在下载 ${release.version}" else "发现新版本 ${release.version}",
                 color = palette.text,
                 fontSize = 17.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -891,10 +927,34 @@ internal fun TvUpdateDialog(
                 color = palette.muted,
                 fontSize = 13.sp,
             )
-            if (downloading != null && downloading.total > 0) {
+            if (busy) {
+                Spacer(Modifier.height(10.dp))
+                // 进度条 + 已下 / 总量；总大小未知时只给已下载量。
+                val fraction = if (downloading.total > 0) {
+                    (downloading.done.toFloat() / downloading.total).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(palette.surfaceAlt),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(fraction)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(palette.accent),
+                    )
+                }
                 Spacer(Modifier.height(6.dp))
+                val done = sizeLabel(downloading.done)
+                val total = sizeLabel(downloading.total)
                 Text(
-                    "${sizeLabel(downloading.done)} / ${sizeLabel(downloading.total)}",
+                    if (total.isNotEmpty()) "$done / $total" else "已下载 $done",
                     color = palette.accentInk,
                     fontSize = 12.sp,
                 )
@@ -906,27 +966,43 @@ internal fun TvUpdateDialog(
                         .fillMaxWidth()
                         .heightIn(max = 150.dp)
                         .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     notes.forEach { line ->
-                        Text(
-                            line,
-                            color = palette.faint,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(bottom = 3.dp),
-                        )
+                        if (line.heading) {
+                            Text(
+                                line.text,
+                                color = palette.accentInk,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        } else {
+                            Row {
+                                Text(
+                                    "·",
+                                    color = palette.faint,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(end = 6.dp),
+                                )
+                                Text(line.text, color = palette.faint, fontSize = 12.sp)
+                            }
+                        }
                     }
                 }
             }
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TvDialogButton(
-                    text = if (downloading != null) "下载中…" else "下载并安装",
+                    text = if (busy) "下载中…" else "下载",
                     onClick = onDownload,
+                    enabled = !busy,
+                    focusRequester = downloadFocus,
                     modifier = Modifier.weight(1f),
                 )
                 TvDialogButton(
-                    text = "关闭",
+                    text = "取消",
                     onClick = onDismiss,
+                    enabled = !busy,
                     modifier = Modifier.weight(1f),
                 )
             }
