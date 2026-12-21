@@ -3,7 +3,8 @@ package com.dvplayer.ui.phone.player
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -37,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +63,7 @@ import com.dvplayer.design.DvType
 import com.dvplayer.design.DvOnImage
 import com.dvplayer.ui.phone.ui.LocalStillLoader
 import com.dvplayer.ui.phone.ui.WatchedBadge
+import kotlin.math.abs
 
 /** 播放页的固定尺寸（UI-DESIGN §5：顶栏 40dp / 底栏 48dp）。 */
 object PlayerDimens {
@@ -385,10 +388,29 @@ fun SpecChip(text: String, accent: Boolean = false) {
     )
 }
 
+/** 进度条圆点（小白色点）视觉半径（dp）：绘制与拖动热区共用同一组常量。 */
+private const val PROGRESS_KNOB_RADIUS_DP = 4.5f
+
+/** 圆点中心距轨道两端的最小间距（dp）：已看比例接近 0 / 1 时圆点不出画。 */
+private const val PROGRESS_KNOB_EDGE_INSET_DP = 5f
+
+/**
+ * 圆点拖动热区半径（dp）：触点与圆点中心的水平距离在这个值以内，按下才进
+ * 拖动候选。32dp 触控目标宽（高于 24dp 的最小规格）；圆点视觉直径只有 9dp，
+ * 向外扩约 11.5dp。轨道命中区本身只有 20dp 高，热区取横向口径、覆盖整条高度。
+ */
+internal const val PROGRESS_KNOB_TOUCH_RADIUS_DP = 16f
+
 /**
  * 三层进度条：已看（主色）/ 已缓冲（亮白）/ 未看（暗白）。
  *
- * 18dp 的命中区，线只有 2dp；按住拖动预览、松手提交。
+ * 18dp 的命中区，线只有 2dp；按住拖动预览、松手提交；点按（总移动小于
+ * [ChapterRules.TAP_MOVEMENT_THRESHOLD_DP]）直接回调 [onTap] 跳到触点比例
+ * （和桌面两端的点按口径一致）。
+ *
+ * 拖动口径：**仅圆点拖**——只有按下落在圆点热区（[PROGRESS_KNOB_TOUCH_RADIUS_DP]
+ * 半径）内才进拖动预览；轨道其他位置按下只作点按候选，移动超过点按阈值即取消
+ * 点按、也不触发拖动。桌面两端是全轨道拖，手机端不跟。
  * 章节导航不在这条上：走按钮行里的「章节 N」按钮打开列表面板
  * （见 [PlayerToolActions]）。
  */
@@ -400,11 +422,16 @@ fun PlayerProgress(
     onSeeking: (Float) -> Unit,
     onSeekStart: () -> Unit = {},
     onSeekEnd: () -> Unit = {},
+    /** 点按轨道：回调触点比例（0..1），调用方换算成位置提交。 */
+    onTap: (Float) -> Unit = {},
     modifier: Modifier = Modifier,
     height: Int = 20,
 ) {
     val total = durationMs.coerceAtLeast(1)
     val played = (positionMs.toFloat() / total).coerceIn(0f, 1f)
+    // 圆点热区跟着当前已看比例走：播放中圆点一直在动，而 pointerInput 的协程
+    // 不随状态重启，用 rememberUpdatedState 保证按下时热区落在圆点当前位置。
+    val playedState = rememberUpdatedState(played)
     val buffered = (bufferedMs.toFloat() / total).coerceIn(played, 1f)
     // 强调色跟设置走：进度条已看部分、选中态都用它。
     val accent = DvTheme.palette.accent
@@ -414,17 +441,57 @@ fun PlayerProgress(
             .fillMaxWidth()
             .height(height.dp)
             .pointerInput(total) {
-                detectDragGestures(
-                    onDragStart = { offset ->
-                        onSeekStart()
-                        onSeeking((offset.x / size.width).coerceIn(0f, 1f))
-                    },
-                    onDrag = { change, _ ->
-                        onSeeking((change.position.x / size.width).coerceIn(0f, 1f))
-                    },
-                    onDragEnd = { onSeekEnd() },
-                    onDragCancel = { onSeekEnd() },
-                )
+                // 不用 detectDragGestures：它要等位移超过系统 touch slop 才启动，
+                // 纯点按（手指没怎么动）一次回调都没有，点按 seek 就落不了地。
+                // 这里自己走一遍手势：总移动小于点按阈值、松手时算点按（跳触点）；
+                // 达到阈值且按下落在圆点热区内才算拖动（预览跟手、松手提交）。
+                // 阈值和桌面两端同一口径；拖动触发范围则只认圆点热区（见下）。
+                val tapThreshold = ChapterRules.TAP_MOVEMENT_THRESHOLD_DP.dp.toPx()
+                val knobTouchRadius = PROGRESS_KNOB_TOUCH_RADIUS_DP.dp.toPx()
+                val knobEdgeInset = PROGRESS_KNOB_EDGE_INSET_DP.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    // 和原来一样：进度条上的手势不穿透给底下全屏手势层。
+                    down.consume()
+                    // 仅圆点拖：只有热区内按下才进拖动候选；轨道其他位置按下
+                    // 只作点按候选（移动超阈值取消点按、也不触发拖动）。
+                    val knobX = (size.width * playedState.value)
+                        .coerceIn(knobEdgeInset, size.width - knobEdgeInset)
+                    val dragCandidate = abs(down.position.x - knobX) <= knobTouchRadius
+                    var dragging = false
+                    var tapCancelled = false
+                    while (true) {
+                        val change = awaitPointerEvent().changes
+                            .firstOrNull { it.id == down.id } ?: continue
+                        if (!change.pressed) {
+                            change.consume()
+                            if (dragging) {
+                                onSeekEnd()
+                            } else if (!tapCancelled) {
+                                onTap((change.position.x / size.width).coerceIn(0f, 1f))
+                            }
+                            break
+                        }
+                        change.consume()
+                        if (!dragging && !ChapterRules.isTapMovement(
+                                down.position.x, down.position.y,
+                                change.position.x, change.position.y,
+                                tapThreshold,
+                            )
+                        ) {
+                            if (dragCandidate) {
+                                dragging = true
+                                onSeekStart()
+                            } else {
+                                // 空白轨道上的按下：移动只取消点按，不触发拖动 seek。
+                                tapCancelled = true
+                            }
+                        }
+                        if (dragging) {
+                            onSeeking((change.position.x / size.width).coerceIn(0f, 1f))
+                        }
+                    }
+                }
             },
     ) {
         // 命中区留高，线画在靠下：视觉上贴近按钮，手指也好点。
@@ -454,8 +521,9 @@ fun PlayerProgress(
             size = Size(size.width * played, line),
             cornerRadius = radius,
         )
-        val knobX = (size.width * played).coerceIn(5.dp.toPx(), size.width - 5.dp.toPx())
-        drawCircle(color = Color.White, radius = 4.5.dp.toPx(), center = Offset(knobX, cy))
+        val inset = PROGRESS_KNOB_EDGE_INSET_DP.dp.toPx()
+        val knobX = (size.width * played).coerceIn(inset, size.width - inset)
+        drawCircle(color = Color.White, radius = PROGRESS_KNOB_RADIUS_DP.dp.toPx(), center = Offset(knobX, cy))
     }
 }
 
@@ -479,6 +547,8 @@ fun PlayerBottomChrome(
     onSeeking: (Float) -> Unit,
     onSeekStart: () -> Unit,
     onSeekEnd: () -> Unit,
+    /** 点按进度条：触点比例（0..1），透传给 [PlayerProgress]。 */
+    onTap: (Float) -> Unit = {},
     onRewind: () -> Unit,
     onToggle: () -> Unit,
     onForward: () -> Unit,
@@ -534,6 +604,7 @@ fun PlayerBottomChrome(
                 onSeeking = onSeeking,
                 onSeekStart = onSeekStart,
                 onSeekEnd = onSeekEnd,
+                onTap = onTap,
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
             )
             Text(

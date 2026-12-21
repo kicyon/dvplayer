@@ -136,6 +136,21 @@ object PlaybackHolder {
                 currentProxy == proxyValue
             if (sameSource) {
                 Log.i(TAG, "复用已有会话：${source.url}")
+                // 上一场会话可能没走关闭路径（按 HOME 离开、画中画退出、焦点
+                // 丢失被系统挂起等）而停在暂停 / 播完态：重进时要复位，否则播放
+                // 窗带着旧状态进来（看着像暂停、点播放行为异常）。用户自己按的
+                // 暂停尊重不动（[PlaybackSession.userPaused]）。
+                val snapshot = existing.state.value
+                if (!existing.userPaused && (snapshot.paused || snapshot.ended)) {
+                    Log.i(
+                        TAG,
+                        "复用会话停在${if (snapshot.ended) "播完" else "暂停"}态，复位播放",
+                    )
+                    // 播完的按起播位置重开（已看完的条目即从头重播）；
+                    // 暂停的留在原位置续上。play() 同时把播放意图同步给焦点逻辑。
+                    if (snapshot.ended) existing.seekTo(startPositionMs)
+                    existing.play()
+                }
                 return existing
             }
             if (currentUrl == source.url) {

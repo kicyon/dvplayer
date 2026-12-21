@@ -1,7 +1,9 @@
 package com.dvplayer.ui.phone.player
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -61,5 +63,22 @@ class ChaptersTest {
         // 缺 / 全空白标题退回「第 N 章」，N = 章号 + 1。
         assertEquals("第 2 章", ChapterRules.displayTitle(PlayerChapter(1, "", 9_000)))
         assertEquals("第 3 章", ChapterRules.displayTitle(PlayerChapter(2, "   ", 27_000)))
+    }
+
+    // MARK: - 点按 / 拖动手势判定
+
+    @Test
+    fun `movement below threshold is a tap`() {
+        // 手指几乎没动（阈值内）= 点按；斜向位移按欧氏距离算。
+        assertTrue(ChapterRules.isTapMovement(100f, 200f, 101f, 200f, 10f))
+        assertTrue(ChapterRules.isTapMovement(0f, 0f, 3f, 4f, 10f))
+    }
+
+    @Test
+    fun `movement at or above threshold is a drag`() {
+        // 达到 / 超过阈值 = 拖动；边界值（等于阈值）不算点按。
+        assertFalse(ChapterRules.isTapMovement(0f, 0f, 6f, 8f, 10f))
+        assertFalse(ChapterRules.isTapMovement(0f, 0f, 0f, 30f, 10f))
+        assertFalse(ChapterRules.isTapMovement(50f, 50f, 200f, 50f, 10f))
     }
 }

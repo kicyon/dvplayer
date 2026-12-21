@@ -290,13 +290,13 @@ fun PlayerScreen(
 
     fun switchPause() {
         // 播完后第一次点播放 = 从头重播。
-        if (ended) {
-            commitSeek(0)
-            if (playback?.paused == true) onTogglePause()
-        } else if (playback != null) {
-            onTogglePause()
-        } else {
-            demoPaused = !demoPaused
+        when (playTapAction(ended, playback != null)) {
+            // seekTo 对 wasEnded 的会话会直接恢复播放（keep-open 语义），这里
+            // 不能再 togglePause：它读内核此刻的状态（已是播放）取反，会把刚
+            // 恢复的播放又按回暂停，点一次播放反而变成暂停。
+            PlayTap.REPLAY -> commitSeek(0)
+            PlayTap.TOGGLE -> onTogglePause()
+            PlayTap.DEMO_TOGGLE -> demoPaused = !demoPaused
         }
     }
 
@@ -761,6 +761,8 @@ fun PlayerScreen(
                     commitSeek(seekPreviewMs)
                     scrubbing = false
                 },
+                // 点按轨道直接跳到触点（commitSeek 自带时长未报出的保护）。
+                onTap = { ratio -> commitSeek((ratio * durationMs).toLong()) },
                 onRewind = { commitSeek(shownPosition - 10_000) },
                 onToggle = {
                     switchPause()
@@ -1276,4 +1278,30 @@ fun PlayerScreen(
             )
         }
     }
+}
+
+/** 播放按钮一次点按触发的动作。 */
+internal enum class PlayTap {
+    /** 播完态：从头重播（seekTo 对 wasEnded 的会话会直接恢复播放）。 */
+    REPLAY,
+
+    /** 接了内核的在播 / 暂停态：暂停 ↔ 恢复。 */
+    TOGGLE,
+
+    /** 演示（无内核）：只翻转本地模拟状态。 */
+    DEMO_TOGGLE,
+}
+
+/**
+ * 播放按钮点按该做什么。纯规则，由 `PlayerTapActionTest` 钉住契约：
+ *
+ * - 播完（[ended]）：点播放 = 从头重播。不能再补一次 togglePause——它读内核此刻
+ *   的状态（seekTo 已恢复播放）取反，会把刚恢复的播放又按回暂停，「点一次播放
+ *   反而变成暂停」，老实现就是这么写的。
+ * - 没接内核（演示 / 截图）：没有真实暂停状态可切，只翻模拟态。
+ */
+internal fun playTapAction(ended: Boolean, hasKernel: Boolean): PlayTap = when {
+    ended -> PlayTap.REPLAY
+    hasKernel -> PlayTap.TOGGLE
+    else -> PlayTap.DEMO_TOGGLE
 }

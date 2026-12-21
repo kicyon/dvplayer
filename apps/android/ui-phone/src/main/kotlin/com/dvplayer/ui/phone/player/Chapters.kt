@@ -1,5 +1,7 @@
 package com.dvplayer.ui.phone.player
 
+import kotlin.math.hypot
+
 /**
  * 章节快照里的一章：[index] 是 0 基章号（内核 `chapter` 属性的同一个数），
  * [startMs] 是该章起点（毫秒，和播放位置同一时间基）。
@@ -37,4 +39,21 @@ object ChapterRules {
         val title = chapter.title.trim()
         return if (title.isEmpty()) "第 ${chapter.index + 1} 章" else title
     }
+
+    /**
+     * 进度条手势总移动小于这个值（dp）算点按（区别于拖动）。
+     *
+     * 和桌面两端的点按口径一致；进度条的自管手势（见 PlayerProgress）用它区分
+     * 「点按 seek」和「拖动预览」。
+     */
+    const val TAP_MOVEMENT_THRESHOLD_DP = 5
+
+    /** 手势总移动小于 [thresholdPx] 才算点按（拖动不受影响）。 */
+    fun isTapMovement(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        thresholdPx: Float,
+    ): Boolean = hypot(endX - startX, endY - startY) < thresholdPx
 }

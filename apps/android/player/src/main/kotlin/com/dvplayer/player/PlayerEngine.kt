@@ -109,6 +109,12 @@ data class TrackInfo(
     val codec: String? = null,
     val selected: Boolean = false,
     val external: Boolean = false,
+    /**
+     * 外挂轨的来源文件名 / 地址（mpv `track-list/N/external-filename`）。
+     * 壳层拿它把 sub-add 进去的外挂字幕和服务端字幕表对上，避免面板重复行。
+     * 内核没报时为 null。
+     */
+    val externalFilename: String? = null,
 )
 
 data class ChapterInfo(

@@ -815,6 +815,9 @@ class MpvPlayer(
                 codec = getProperty("track-list/$i/codec")?.takeIf { it.isNotBlank() },
                 selected = getProperty("track-list/$i/selected") == "yes",
                 external = getProperty("track-list/$i/external") == "yes",
+                // sub-add 进去的外挂字幕靠它对回服务端字幕表（面板去重 / 补标签）。
+                externalFilename = getProperty("track-list/$i/external-filename")
+                    ?.takeIf { it.isNotBlank() },
             )
         }
     }

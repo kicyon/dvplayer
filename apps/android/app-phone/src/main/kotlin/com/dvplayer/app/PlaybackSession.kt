@@ -297,6 +297,30 @@ class PlaybackSession(
      */
     @Volatile private var pendingSeekMs = startPositionMs
 
+    /**
+     * 用户自己按的暂停（区别于焦点丢失 / 拔耳机这类系统挂起）。
+     * [PlaybackHolder] 复用会话重进播放页时按它决定要不要自动续播：
+     * 非用户挂起的接着播，用户自己暂停的不动。
+     */
+    @Volatile
+    var userPaused: Boolean = false
+        private set
+
+    /**
+     * 服务端外挂字幕直链 → 字幕表条目：内核 sub-add 后报的外挂轨
+     * （`external-filename` 就是直链）凭它补语言 / 标题、面板行凭它去重。
+     */
+    private val externalSubTracks: Map<String, com.dvplayer.core.SubtitleTrack> =
+        source.subtitleStreams
+            .filter { it.isExternal && !it.url.isNullOrBlank() }
+            .associateBy { it.url!! }
+
+    /**
+     * 刚选中、还没被内核 track-list 报出来的外挂字幕直链：面板合成行凭它显示
+     * 选中态；内核报出对应轨后清掉（选中态改由内核轨承担）。
+     */
+    @Volatile private var pendingExternalSubtitleUrl: String? = null
+
     /** 详情页的音轨 / 字幕偏好只在第一次拿到轨道列表时应用。 */
     private var appliedPreferredTracks = false
 
@@ -441,17 +465,22 @@ class PlaybackSession(
 
     fun togglePause() {
         engine.togglePause()
+        val paused = engine.state().paused
+        // 用户按出来的暂停 / 播放要记下来：复用会话重进播放页时不自动顶掉。
+        userPaused = paused
         // 让焦点逻辑知道这次是用户自己的意图，别被后续焦点事件反着改。
-        audioControl.setWantsPlay(engine.state().paused.not())
+        audioControl.setWantsPlay(!paused)
     }
 
     fun play() {
         engine.play()
+        userPaused = false
         audioControl.setWantsPlay(true)
     }
 
     fun pause() {
         engine.pause()
+        userPaused = true
         audioControl.setWantsPlay(false)
     }
 
@@ -466,6 +495,9 @@ class PlaybackSession(
         if (closed || _error.value == null) return
         _error.value = null
         appliedPreferredTracks = false
+        // loadfile 会重置轨表：sub-add 进去的外挂字幕也跟着没了，
+        // 合成行的选中态挂起要一并清掉。
+        pendingExternalSubtitleUrl = null
         pendingSeekMs = progress.snapshot().positionMs
         _state.value = _state.value.copy(
             paused = false,
@@ -481,7 +513,28 @@ class PlaybackSession(
 
     fun setSpeed(speed: Float) = engine.setSpeed(speed)
 
-    fun selectTrack(kind: TrackKind, id: String) = engine.selectTrack(kind, id)
+    fun selectTrack(kind: TrackKind, id: String) {
+        // 外挂字幕轨：id 带直链序号（external:<subtitleStreams 下标>，见
+        // [ExternalSubtitleRules]）。sid 只能选已在 track-list 里的轨，服务端
+        // 外挂字幕不在里面，必须走 sub-add；鉴权头走全局的 http-header-fields，
+        // 子轨直链请求能带上。
+        if (kind == TrackKind.SUB && id.startsWith(ExternalSubtitleRules.ID_PREFIX)) {
+            val url = id.removePrefix(ExternalSubtitleRules.ID_PREFIX).toIntOrNull()
+                ?.let { source.subtitleStreams.getOrNull(it)?.url }
+                ?.takeIf { it.isNotBlank() }
+            if (url == null) {
+                Log.w(TAG, "外挂字幕轨不存在：$id")
+                return
+            }
+            Log.i(TAG, "加载外挂字幕：$url")
+            pendingExternalSubtitleUrl = url
+            engine.addSubtitle(url)
+            return
+        }
+        // 选内嵌轨 / 关字幕：之前挂起的外挂合成行不再显示选中态。
+        pendingExternalSubtitleUrl = null
+        engine.selectTrack(kind, id)
+    }
 
     // —— 弹幕 ——
 
@@ -919,13 +972,33 @@ class PlaybackSession(
                         val server = serverAudios.getOrNull(index)
                         track.withServerLabels(server?.language, null)
                     }
-                val serverSubs = serverInfo?.subtitles.orEmpty()
-                val subtitles: List<TrackInfo> = event.tracks
-                    .filter { it.kind == TrackKind.SUB }
-                    .mapIndexed { index, track ->
-                        val server = serverSubs.getOrNull(index)
-                        track.withServerLabels(server?.language, server?.title)
+                // 服务器字幕表可能含外挂轨，而内核 track-list 里没有（外挂字幕要
+                // sub-add 之后才出现）：照下标硬对齐会被外挂轨错位，语言 / 标题
+                // 贴到别的轨上，所以先滤掉外挂轨，再按内嵌轨序对齐。
+                val serverSubs = serverInfo?.subtitles.orEmpty().filter { !it.isExternal }
+                val kernelSubs = event.tracks.filter { it.kind == TrackKind.SUB }
+                // 每条内核字幕轨 + 对应的服务器内嵌表条目（外挂轨不在内嵌表里，为 null）。
+                val subEntries: List<Pair<TrackInfo, com.dvplayer.core.SubtitleInfo?>> =
+                    buildList {
+                        var embedded = 0
+                        for (track in kernelSubs) {
+                            if (track.external) {
+                                // sub-add 进去的外挂轨：`external-filename` 就是直链，
+                                // 凭它查服务端外挂字幕表补语言；外挂表没有标题，不补。
+                                val server = track.externalFilename
+                                    ?.let { externalSubTracks[it] }
+                                add(track.withServerLabels(server?.language, null) to null)
+                            } else {
+                                val server = serverSubs.getOrNull(embedded)
+                                embedded++
+                                add(
+                                    track.withServerLabels(server?.language, server?.title) to
+                                        server,
+                                )
+                            }
+                        }
                     }
+                val subtitles = subEntries.map { it.first }
 
                 // 详情页里选的音轨 / 字幕：拿到轨道后自动套上，只做一次。
                 // 按存的身份找（下标有效且语言 / 标题对得上就用下标；布局变了
@@ -971,9 +1044,25 @@ class PlaybackSession(
                     }
                 }
 
+                // 刚选中、内核还没报出来的外挂字幕已被内核报出：选中态改由内核行
+                // 承担，清掉挂起（合成行也按直链去重，不会再和内核行重复出现）。
+                pendingExternalSubtitleUrl?.let { url ->
+                    if (kernelSubs.any { it.externalFilename == url }) {
+                        pendingExternalSubtitleUrl = null
+                    }
+                }
+
+                // 外挂字幕合成行：服务端外挂轨不在内核 track-list 里，不合成就
+                // 出不了面板；内核已报出的（刚 sub-add 进去的）由内核行承担。
+                val externalEligible = ExternalSubtitleRules.eligible(
+                    source.subtitleStreams,
+                    kernelSubs.mapNotNull { it.externalFilename }.toSet(),
+                )
                 // 字幕标签：「语言 · 标题」，重名的补序号（`中文 1` / `中文 2`）。
+                // 外挂合成行一并参与编号，内核行与合成行重名时也能分清。
                 val subLabels = TrackLabels.subtitleLabels(
-                    subtitles.map { it.language to it.title },
+                    subEntries.map { (track, _) -> track.language to track.title } +
+                        externalEligible.map { (_, track) -> track.language to null },
                 )
                 _state.value = _state.value.copy(
                     audios = audios.mapIndexed { index, track ->
@@ -983,14 +1072,18 @@ class PlaybackSession(
                             serverAudio = serverAudios.getOrNull(index),
                         )
                     },
-                    subtitles = subtitles.mapIndexed { index, track ->
+                    subtitles = subEntries.mapIndexed { index, (track, server) ->
                         track.toUi(
                             fallback = "字幕 ${index + 1}",
                             kind = TrackKind.SUB,
                             label = subLabels.getOrNull(index),
-                            serverSubtitle = serverSubs.getOrNull(index),
+                            serverSubtitle = server,
                         )
-                    },
+                    } + ExternalSubtitleRules.rows(
+                        externalEligible,
+                        subLabels.drop(subEntries.size),
+                        pendingExternalSubtitleUrl,
+                    ),
                     videoCodec = video?.codec ?: _state.value.videoCodec,
                     videoProbe = video?.codec?.let {
                         (_state.value.videoProbe ?: PlayerVideoProbe()).copy(codec = it)
@@ -1077,7 +1170,9 @@ class PlaybackSession(
         }
 
         // 轨上认不出语言：借服务器字幕表。轨序和服务器表一致（都是容器里的顺序）。
-        val server = serverInfo?.subtitles.orEmpty()
+        // 外挂轨要滤掉：算出的下标要回去取内核的内嵌轨序，服务器表含外挂轨时
+        // 下标会错位（和 Tracks handler 的对齐同一套规则）。
+        val server = serverInfo?.subtitles.orEmpty().filter { !it.isExternal }
         if (server.isNotEmpty()) {
             val index = TrackLabels.resolveSubtitle(
                 saved = preferredSubtitleIdentity?.index ?: -1,
