@@ -60,7 +60,7 @@ fun DialogShell(content: @Composable () -> Unit) {
     }
 }
 
-/** 弹层按钮：玻璃胶囊，焦点环 2dp 主色。 */
+/** 弹层按钮：玻璃胶囊，焦点环 2dp 主色；[enabled] = false 时置灰且不可点。 */
 @Composable
 fun TvDialogButton(
     text: String,
@@ -68,6 +68,7 @@ fun TvDialogButton(
     modifier: Modifier = Modifier,
     color: Color? = null,
     focusRequester: FocusRequester? = null,
+    enabled: Boolean = true,
 ) {
     val palette = DvTheme.palette
     var focused by remember { mutableStateOf(false) }
@@ -76,16 +77,22 @@ fun TvDialogButton(
     Box(
         modifier
             .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
-            .onFocusChanged { focused = it.isFocused }
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .background(if (focused) palette.glassPill else palette.glass, shape)
-            .tvFocusRing(focused, shape)
+            .then(if (enabled) Modifier.onFocusChanged { focused = it.isFocused } else Modifier)
+            .then(
+                if (enabled) {
+                    Modifier.clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+                } else {
+                    Modifier
+                },
+            )
+            .background(if (enabled && focused) palette.glassPill else palette.glass, shape)
+            .tvFocusRing(enabled && focused, shape)
             .padding(horizontal = 18.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
-            color = color ?: palette.text,
+            color = (color ?: palette.text).copy(alpha = if (enabled) 1f else 0.45f),
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
         )

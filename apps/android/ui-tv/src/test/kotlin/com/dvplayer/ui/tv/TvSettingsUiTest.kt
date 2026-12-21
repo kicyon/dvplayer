@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import com.dvplayer.data.AppearancePrefs
@@ -16,10 +17,12 @@ import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.UpdateChecker
+import com.dvplayer.data.UpdatePrefs
 import com.dvplayer.design.DvAccentPreset
 import com.dvplayer.design.DvTheme
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -31,8 +34,9 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * 设置页的交互覆盖：媒体源区块（空态 / 源行 / 切源弹层 / 添加入口）、
  * 发现字段输入弹层（落盘与行值翻转）、播放区块（缓存 / 缓冲档位弹层、
- * 两个开关）、外观（自定义色恢复默认、色块选色）、关于区块与自动更新检查
- * （断网落「检查失败」）、更新弹层本体的文案与按钮契约。
+ * 两个开关）、外观（自定义色恢复默认、色块选色）、关于区块（下载加速缺省
+ * 与编辑落盘）与自动更新检查（断网落「检查失败」）、更新弹层本体的文案与
+ * 按钮契约（只有「下载」「取消」，下载中不响应 BACK）。
  *
  * 设置页组合即发更新检查（真实网络）：整类 [blockNetworkFast] 把网络按
  * 死端口接管，检查快速失败、状态确定；[unblockNetwork] 收尾。偏好文件
@@ -55,7 +59,7 @@ class TvSettingsUiTest : TvScreenTestBase() {
     fun setUp() {
         blockNetworkFast()
         clearTvTestState(context)
-        listOf("dv_playback", "dv_appearance").forEach { name ->
+        listOf("dv_playback", "dv_appearance", "dv_update").forEach { name ->
             context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
         }
         repo = FakeDvRepo(context)
@@ -357,6 +361,36 @@ class TvSettingsUiTest : TvScreenTestBase() {
         assertTrue("更新检查应在断网下落到失败态", failed)
     }
 
+    @Test
+    fun `download proxy row defaults to gh-proxy and the input dialog saves an edit`() {
+        renderSettings()
+        scrollSettingsIntoView("下载加速")
+        // 缺省值与手机 / 桌面端一致：gh-proxy 前缀。
+        compose.onNodeWithText("https://gh-proxy.org/").assertExists()
+        compose.onNodeWithText("下载加速").performClick()
+        // 输入弹层：草稿回显当前值。行节点合并了标题 / 说明 / 值三段文本，
+        // 草稿节点只含代理值一段，按这个形状区分（不依赖组合顺序）。
+        compose.onNode(dialogDraftMatcher("https://gh-proxy.org/")).assertExists()
+        // 追加一个字符后保存：落盘 + 行值跟上（编辑即存，同手机侧）。
+        compose.onNodeWithText("z").performClick()
+        compose.onNodeWithText("完成").performClick()
+        settle()
+        assertEquals("https://gh-proxy.org/z", UpdatePrefs(context).githubProxy)
+        compose.onNodeWithText("https://gh-proxy.org/z").assertExists()
+        // BACK / 取消不落盘：重开弹层退出不改值。
+        compose.onNodeWithText("下载加速").performClick()
+        compose.onNode(dialogDraftMatcher("https://gh-proxy.org/z")).assertExists()
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        assertEquals("https://gh-proxy.org/z", UpdatePrefs(context).githubProxy)
+    }
+
+    /** 文本节点只含 [text] 一段（设置行的值节点合并了多段文本，天然区分）。 */
+    private fun dialogDraftMatcher(text: String) = SemanticsMatcher("single-text $text") { node ->
+        SemanticsProperties.Text in node.config &&
+            node.config[SemanticsProperties.Text].singleOrNull()?.text == text
+    }
+
     // ------------------------------------------------------------ 更新弹层（直接组）
 
     private val release = UpdateChecker.Release(
@@ -367,7 +401,7 @@ class TvSettingsUiTest : TvScreenTestBase() {
     )
 
     @Test
-    fun `update dialog shows version size and filtered notes with both buttons`() {
+    fun `update dialog shows version size and parsed notes with download and cancel only`() {
         var dismissed = 0
         var downloaded = 0
         compose.setContent {
@@ -383,18 +417,21 @@ class TvSettingsUiTest : TvScreenTestBase() {
         }
         compose.onNodeWithText("发现新版本 0.2.0").assertExists()
         compose.onNodeWithText("当前 0.1.0 · 安装包 52 MB").assertExists()
-        // 说明摘要：# 行过滤，内容行保留。
-        compose.onNodeWithText("- 修复一").assertExists()
-        compose.onNodeWithText("- 新增二").assertExists()
+        // 更新内容与手机端同一份解析：# 行成标题、列表符剥掉、不再原样透传。
+        compose.onNodeWithText("标题").assertExists()
+        compose.onNodeWithText("修复一").assertExists()
+        compose.onNodeWithText("新增二").assertExists()
         compose.onNodeWithText("# 标题").assertDoesNotExist()
-        compose.onNodeWithText("下载并安装").performClick()
+        compose.onNodeWithText("- 修复一").assertDoesNotExist()
+        // 按钮契约：只有「下载」「取消」，没有手机端的「下载页」手动下载入口。
+        compose.onNodeWithText("下载").performClick()
         assertEquals(1, downloaded)
-        compose.onNodeWithText("关闭").performClick()
+        compose.onNodeWithText("取消").performClick()
         assertEquals(1, dismissed)
     }
 
     @Test
-    fun `update dialog downloading state shows progress`() {
+    fun `update dialog downloading state shows progress and disables both buttons`() {
         compose.setContent {
             DvTheme(darkTheme = true) {
                 TvUpdateDialog(
@@ -413,6 +450,17 @@ class TvSettingsUiTest : TvScreenTestBase() {
         compose.onNodeWithText("正在下载 0.2.0").assertExists()
         compose.onNodeWithText("25 MB / 100 MB").assertExists()
         compose.onNodeWithText("下载中…").assertExists()
+        // 两钮置灰不可点：下载语义下不挂点击（遥控 OK 落上去不触发回调）。
+        assertFalse(
+            "下载中「取消」不该可点",
+            compose.onAllNodes(hasText("取消")).fetchSemanticsNodes()
+                .any { SemanticsActions.OnClick in it.config },
+        )
+        assertFalse(
+            "下载中「下载」不该可点",
+            compose.onAllNodes(hasText("下载中…")).fetchSemanticsNodes()
+                .any { SemanticsActions.OnClick in it.config },
+        )
     }
 
     @Test
@@ -432,5 +480,24 @@ class TvSettingsUiTest : TvScreenTestBase() {
         compose.activity.onBackPressedDispatcher.onBackPressed()
         settle()
         assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `back does not dismiss the update dialog while downloading`() {
+        var dismissed = 0
+        compose.setContent {
+            DvTheme(darkTheme = true) {
+                TvUpdateDialog(
+                    version = "0.1.0",
+                    release = release,
+                    downloading = TvUpdateFlow.Downloading(release, 0, release.sizeBytes),
+                    onDismiss = { dismissed++ },
+                    onDownload = {},
+                )
+            }
+        }
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        assertEquals("下载中 BACK 不该关弹层", 0, dismissed)
     }
 }
