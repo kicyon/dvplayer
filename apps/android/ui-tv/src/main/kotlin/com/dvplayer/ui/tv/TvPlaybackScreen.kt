@@ -20,6 +20,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -1345,14 +1346,24 @@ private fun TvEpisodeDrawer(
                     ) { onSeason(index) }
                 }
             }
-            Spacer(Modifier.height(10.dp))
+            // contentPadding 纵向占去 8dp，收窄到 2dp 补回原 10dp 观感（同 TvCardRow
+            // 口径）；空态分支无 LazyRow，那边单独补回 8dp。
+            Spacer(Modifier.height(2.dp))
         }
         if (episodes.isEmpty()) {
+            if (seasons.size > 1) Spacer(Modifier.height(8.dp))
             Text("这条没有选集", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
+            Spacer(Modifier.height(8.dp))
         } else {
+            // contentPadding 给焦点放大留溢出位：LazyRow 会裁掉视口外的绘制，
+            // 边缘卡聚焦放大（1.08）后探出视口，焦点环和圆角会被切（同 TvCardRow
+            // 口径）。每侧增量实数核算：剧集卡宽 148dp，横向每侧 5.92dp；纵向每侧
+            // ≈4.4dp；8dp 溢出位全覆盖。行间距观感由 Spacer 收窄补齐（同 TvCardRow/
+            // TvHome 口径：contentPadding 占去的间距由相邻 Spacer 减回）。
             LazyRow(
                 state = listState,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             ) {
                 itemsIndexed(episodes) { index, ep ->
                     TvEpisodeCard(
@@ -1363,7 +1374,7 @@ private fun TvEpisodeDrawer(
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
+        // 空态分支自带 8dp 间距；正常分支的 8dp 由 LazyRow contentPadding 底部承担。
         Text(
             if (multiSeason) "OK 选季 · ↓ 剧集 · ↑ 回标签行"
             else "OK 换集 · ←→ 移焦 · ↑ 回标签行",
@@ -1381,7 +1392,12 @@ private fun TvEpisodeDrawer(
 private const val TvEpisodeProgressMin = 0.01f
 private const val TvEpisodeFinishedAt = 0.98f
 
-/** 剧集卡：148dp 宽剧照 + 集号标签；当前集强调色描边 + 「正在播」角标。 */
+/**
+ * 剧集卡：148dp 宽剧照 + 集号标签。焦点态放大（[tvFocusScale]）+ 2dp 主色焦点环，
+ * 同观看页 / 详情页卡片语言；焦点边框只跟焦点走。当前集靠「正在播」角标 + 强调色
+ * 集名表达，不画焦点式描边——否则未聚焦的当前集也像焦点卡，选集弹窗里出现两个
+ * 「选中」观感。
+ */
 @Composable
 private fun TvEpisodeCard(
     ep: TvEpisode,
@@ -1395,6 +1411,7 @@ private fun TvEpisodeCard(
     Column(
         Modifier
             .width(148.dp)
+            .tvFocusScale(focused)
             .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
             .onFocusChanged { focused = it.isFocused }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
@@ -1435,10 +1452,9 @@ private fun TvEpisodeCard(
                     )
                 }
             }
-            // 当前集或聚焦：强调色描边；当前集再压一个角标。
-            if (ep.current || focused) {
-                Box(Modifier.fillMaxSize().border(2.dp, palette.accent, shape))
-            }
+            // 焦点边框由上方 Box 的 tvFocusRing 独家承担（只跟 focused 走）；
+            // 原先这里还有一层「当前集或聚焦」的强调描边，未聚焦的当前集会被
+            // 画成焦点样式，去掉。当前集辨识度交给「正在播」角标与强调色集名。
             if (ep.progress >= TvEpisodeFinishedAt) {
                 Box(
                     Modifier
