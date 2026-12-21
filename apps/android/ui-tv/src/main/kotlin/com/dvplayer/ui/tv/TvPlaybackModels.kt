@@ -17,9 +17,10 @@ import androidx.compose.ui.focus.FocusRequester
  *   焦点落在标签上即自动展开对应内容（[focusTag]，选集 = 剧集抽屉，其它 = 面板
  *   [panelOpen]）；←→ 移焦切标签，内容随之切换；↓ / OK 进内容区；信息标签聚焦
  *   即显示信息层（[infoOpen]）。
- * - 面板内容（[panelFocused] / [panelContentFocused]）：↑ 回标签行；OK 确认 /
- *   选项操作；BACK 隐藏控制条。
- * - [drawerOpen] 选集抽屉（选集标签聚焦即展开：底部剧集横滑卡 + 季胶囊）。
+ * - 面板内容（[panelFocused] / [panelContentFocused]）：↑ 逐层回标签行（多季抽屉
+ *   剧集行 ↑ 先回季胶囊行）；OK 确认 / 选项操作；BACK 隐藏控制条。
+ * - [drawerOpen] 选集抽屉（选集标签聚焦即展开：标签行下方剧集横滑卡 + 季胶囊行；
+ *   进内容焦点落剧集行，[drawerOnSeasons] 标记胶囊行聚焦）。
  */
 class TvPlaybackUi {
     /** 每次有按键自增：控制层已可见时重置 4.5s 自动隐藏计时（不再唤出）。 */
@@ -111,6 +112,18 @@ class TvPlaybackUi {
      */
     var panelOnTabRowRequest by mutableStateOf(false)
 
+    /**
+     * 抽屉焦点在季胶囊行（而不是剧集行）：胶囊 onFocusChanged 维护、剧集行聚焦置假。
+     * 键路由靠它分 ↑ 的落点（剧集行 ↑ 先回季胶囊行，胶囊行 ↑ 回标签行）。
+     */
+    var drawerOnSeasons by mutableStateOf(false)
+
+    /**
+     * 是否请求把焦点落进抽屉季胶囊行：只由 [focusDrawerSeasons] 置位，屏幕层
+     * LaunchedEffect 落焦时消费清零（单季没有胶囊，屏幕层回退落标签行）。
+     */
+    var panelOnSeasonsRequest by mutableStateOf(false)
+
     /** 标签获得焦点：自动展开对应内容（选集 = 抽屉；其它 = 面板），不再需要 OK 确认。 */
     fun focusTag(tab: TvPlaybackTab) {
         activeTab = tab
@@ -122,6 +135,8 @@ class TvPlaybackUi {
         panelFocused = false
         panelContentFocused = false
         panelOnTabRowRequest = false
+        panelOnSeasonsRequest = false
+        drawerOnSeasons = false
     }
 
     /** 底部「信息」标签获得焦点：自动显示信息层，收起面板内容。 */
@@ -134,6 +149,8 @@ class TvPlaybackUi {
         panelFocused = false
         panelContentFocused = false
         panelOnTabRowRequest = false
+        panelOnSeasonsRequest = false
+        drawerOnSeasons = false
     }
 
     /** 打开面板指定标签页并同步清掉信息层（触屏点击 / 测试直接置态）。 */
@@ -154,9 +171,14 @@ class TvPlaybackUi {
         panelContentFocused = false
         panelFocused = false
         panelOnTabRowRequest = false
+        panelOnSeasonsRequest = false
+        drawerOnSeasons = false
     }
 
-    /** 从标签行进入面板内容（↓ / MENU）：请求把焦点落进当前标签内容第一项。 */
+    /**
+     * 从标签行进入面板内容（↓ / OK / MENU）：请求把焦点落进当前标签内容第一项。
+     * 选集抽屉的内容第一项是剧集行（当前集卡），季胶囊行在 ↑ 的第一层才落。
+     */
     fun focusPanelContent() {
         panelOpen = true
         drawerOpen = activeTab == TvPlaybackTab.EPISODES
@@ -166,6 +188,8 @@ class TvPlaybackUi {
         panelFocused = true
         panelContentFocused = true
         panelOnTabRowRequest = false
+        panelOnSeasonsRequest = false
+        drawerOnSeasons = false
         panelFocusTick++
     }
 
@@ -176,6 +200,21 @@ class TvPlaybackUi {
         panelFocused = false
         panelContentFocused = false
         panelOnTabRowRequest = true
+        panelOnSeasonsRequest = false
+        drawerOnSeasons = false
+        panelFocusTick++
+    }
+
+    /**
+     * 抽屉剧集行 ↑ 回季胶囊行（多季才有胶囊；单季由屏幕层回退落标签行）：
+     * 请求标记置位 + 焦点请求自增，屏幕层落焦到当前季胶囊。
+     */
+    fun focusDrawerSeasons() {
+        panelOnSeasonsRequest = true
+        barFocused = false
+        tagRowFocused = false
+        panelFocused = true
+        panelContentFocused = true
         panelFocusTick++
     }
 
@@ -186,6 +225,8 @@ class TvPlaybackUi {
         tagRowFocused = false
         panelContentFocused = false
         panelOnTabRowRequest = false
+        panelOnSeasonsRequest = false
+        drawerOnSeasons = false
         drawerOpen = false
     }
 
@@ -202,6 +243,8 @@ class TvPlaybackUi {
         tagRowFocused = false
         panelContentFocused = false
         panelOnTabRowRequest = false
+        panelOnSeasonsRequest = false
+        drawerOnSeasons = false
         panelOpen = false
         drawerOpen = false
         infoOpen = false
