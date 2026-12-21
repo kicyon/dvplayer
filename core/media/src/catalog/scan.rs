@@ -397,7 +397,7 @@ pub(super) fn persist_pause(
     Ok(())
 }
 
-fn finalize_job(db: &mut Connection, job_id: i64, result: &Res<String>) -> Res<()> {
+pub(super) fn finalize_job(db: &mut Connection, job_id: i64, result: &Res<String>) -> Res<()> {
     let now = now_secs();
     match result {
         Ok(message) => db
@@ -446,9 +446,9 @@ fn finalize_job(db: &mut Connection, job_id: i64, result: &Res<String>) -> Res<(
             )
             .map_err(sql_error)?,
     };
-    if result.is_err() {
-        reset_running_artwork(db, job_id)?;
-    }
+    // 正常完成也复位一次：阶段 B 已提交、阶段 C 因 revision 变化跳过最终写入时，
+    // 会残留 artwork_state='running'，复位后 UI 不会恒显「图片处理中」。
+    reset_running_artwork(db, job_id)?;
     Ok(())
 }
 
