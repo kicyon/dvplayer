@@ -28,7 +28,14 @@ import java.util.Locale
  * 状态推送用 200ms 的轮询线程读 mpv 属性（libmpv 的属性读取本身是线程安全的），
  * 比再往 native 里加一套事件回调简单，也足够驱动进度条。
  */
-class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
+class MpvPlayer(
+    private val verbose: Boolean = false,
+    /**
+     * 走 vo=mediacodec_embed（MediaCodec 直出 Surface，不经 EGL/GPU）。TV 盒子
+     * （RK / Mali）上规避 GPU 采样黑屏与 4K 丢帧，见 docs §10.1。
+     */
+    val embed: Boolean = false,
+) : PlayerEngine {
 
     override val id: EngineId = EngineId.MPV
 
@@ -59,7 +66,7 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         const val CacheRefineTimeoutMs = 30_000L
     }
 
-    private var handle: Long = MpvNative.create(verbose)
+    private var handle: Long = MpvNative.create(verbose, embed)
 
     /** [load] 的时间点（elapsedRealtime）；起播看门狗用。0 = 还没 load 过。 */
     @Volatile
@@ -486,9 +493,12 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
     override fun load(url: String) {
         if (handle == 0L) return
         // 硬解优先：解码热切切回硬解 / 同一实例重开时，把之前强制设置的 hwdec=no
-        // 恢复默认 auto-safe（否则 load 不会改回，界面显示硬解实际仍在软解）。
+        // 恢复默认（否则 load 不会改回，界面显示硬解实际仍在软解）。
+        // 默认值要和 native mpv_gl.cpp 的 create() 一致：Android 上先试 mediacodec
+        // （aimagereader，直出 OES 纹理），不行再 auto-safe。
         if (!forceSoftDecode && dvProfile != 5 && getProperty("hwdec") == "no") {
-            val err = setProperty("hwdec", "auto-safe")
+            // embed VO 下 auto-safe 会把 mediacodec-copy 也当候选（RK 上必崩），只认 mediacodec。
+            val err = setProperty("hwdec", if (embed) "mediacodec" else "mediacodec,auto-safe")
             Log.i(TAG, "硬解优先：恢复默认硬件解码 -> ${err ?: "ok"}")
         }
         // 软解兜底重建实例：起播前切软解（新引擎没在活锁里，setProperty 不会挂）。
@@ -688,6 +698,21 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
         setProperty("keepaspect", if (keepAspect) "yes" else "no")
         setProperty("panscan", panscan.coerceIn(0f, 1f).toString())
         setProperty("video-aspect-override", aspectOverride.ifEmpty { "no" })
+        // vo=mediacodec_embed 忽略 keepaspect/panscan/video-aspect-override（VO 不缩放）：
+        // 用 video-zoom 把画面裁到目标比例。
+        val vp = getProperty("video-params/par")?.toDoubleOrNull() ?: 1.0
+        val vw = getProperty("dwidth")?.toDoubleOrNull() ?: 0.0
+        val vh = getProperty("dheight")?.toDoubleOrNull() ?: 0.0
+        if (!embed || vw <= 0 || vh <= 0) return
+        val src = vw * vp / vh
+        var zoom = 1.0
+        if (panscan > 0f) {
+            zoom += panscan * 0.25
+        } else {
+            val target = aspectOverride.toDoubleOrNull()
+            if (target != null && target > 0.0) zoom = src / target
+        }
+        setProperty("video-zoom", "%.6f".format(zoom))
     }
 
     /** `hwdec-current` 是 mpv 当前真正在用的解码方式；"no" 就是软解。 */
@@ -708,8 +733,17 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
     override fun outputInfo(): OutputInfo? {
         if (handle == 0L) return null
         val gamma = getProperty("video-params/gamma")?.trim()
-        val passthrough = getProperty("target-colorspace-hint")?.trim() == "yes"
-        val video = HdrOutputPolicy.outputLabel(gamma, dvProfile, passthrough)
+        val video = if (embed) {
+            // embed VO 直出 MediaCodec（不经 GPU / EGL）：没有 target-colorspace-hint，
+            // 按片源传递函数 + 显示端能力 / HDR 直出设置给出实际标签。DV 只输出 BL，
+            // 标签是 `DV Px → HDR10` / `DV Px → SDR`，不声称 DV 直出；音频标签照常回报
+            // （embed 走 ao=audiotrack，属性同样可读）。
+            if (gamma.isNullOrEmpty()) null
+            else HdrOutputPolicy.decide(gamma, dvProfile, displayHdr(), hdrPassthroughEnabled).output
+        } else {
+            val passthrough = getProperty("target-colorspace-hint")?.trim() == "yes"
+            HdrOutputPolicy.outputLabel(gamma, dvProfile, passthrough)
+        }
         val audio = audioOutputLabel()
         return if (video == null && audio == null) null else OutputInfo(video = video, audio = audio)
     }
@@ -845,9 +879,9 @@ class MpvPlayer(private val verbose: Boolean = false) : PlayerEngine {
                 )
                 lastDrops = drops
             }
-            // 文件打开后再补上起播前请求的外挂字幕。
+            // 文件打开后再补上起播前请求的外挂字幕（embed VO 不渲染字幕，不加载）。
             val pending = pendingSubtitle
-            if (pending != null && state.durationMs > 0) {
+            if (pending != null && state.durationMs > 0 && !embed) {
                 pendingSubtitle = null
                 command("sub-add", pending, "select")
             }
@@ -892,8 +926,8 @@ internal object MpvNative {
         System.loadLibrary("dvplayer_mpv")
     }
 
-    /** [verbose] 打开 libmpv 的 v 级日志（照进 logcat 的 `DvMpv`）。 */
-    external fun create(verbose: Boolean): Long
+    /** [verbose] 打开 libmpv 的 v 级日志（照进 logcat 的 `DvMpv`）；[embed] 走 vo=mediacodec_embed。 */
+    external fun create(verbose: Boolean, embed: Boolean): Long
 
     /** loadfile 是否已经真正交给 mpv（GL 就绪前会暂存，此时是 false）。 */
     external fun fileIssued(handle: Long): Boolean

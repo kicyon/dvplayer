@@ -14,6 +14,7 @@ import com.dvplayer.data.DvRepoHolder
 import com.dvplayer.data.DvRepository
 import com.dvplayer.design.DvTheme
 import com.dvplayer.ui.tv.LocalDvRepo
+import com.dvplayer.ui.tv.TvDensityScale
 import com.dvplayer.ui.tv.TvDetailScreen
 
 /**
@@ -35,28 +36,30 @@ class TvDetailActivity : ComponentActivity() {
         goFullscreen()
         val itemId = intent.getStringExtra("item").orEmpty()
         setContent {
-            val context = LocalContext.current
-            val repo = DvRepoHolder.repo ?: DvRepository(context).also { DvRepoHolder.repo = it }
-            // 强调色跟着设置走（和 TvApp / 手机侧同款约定）。
-            DvTheme(darkTheme = true, accent = AppearancePrefs.accentOf(this)) {
-                CompositionLocalProvider(LocalDvRepo provides repo) {
-                    TvDetailScreen(
-                        itemId = itemId,
-                        onPlay = { playId ->
-                            startActivity(
-                                Intent(this, TvPlaybackActivity::class.java)
-                                    .putExtra("item", playId),
-                            )
-                            TvTransitions.openPlayback(this)
-                        },
-                        onOpenDetail = { openId ->
-                            startActivity(
-                                Intent(this, TvDetailActivity::class.java)
-                                    .putExtra("item", openId),
-                            )
-                            TvTransitions.openDetail(this)
-                        },
-                    )
+            TvDensityScale {
+                val context = LocalContext.current
+                val repo = DvRepoHolder.repo ?: DvRepository(context).also { DvRepoHolder.repo = it }
+                // 强调色跟着设置走（和 TvApp / 手机侧同款约定）。
+                DvTheme(darkTheme = true, accent = AppearancePrefs.accentOf(this)) {
+                    CompositionLocalProvider(LocalDvRepo provides repo) {
+                        TvDetailScreen(
+                            itemId = itemId,
+                            onPlay = { playId ->
+                                startActivity(
+                                    Intent(this, TvPlaybackActivity::class.java)
+                                        .putExtra("item", playId),
+                                )
+                                TvTransitions.openPlayback(this)
+                            },
+                            onOpenDetail = { openId ->
+                                startActivity(
+                                    Intent(this, TvDetailActivity::class.java)
+                                        .putExtra("item", openId),
+                                )
+                                TvTransitions.openDetail(this)
+                            },
+                        )
+                    }
                 }
             }
         }

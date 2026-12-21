@@ -104,6 +104,10 @@ fun TvSettingsScreen(
     var currentSourceFocused by remember { mutableStateOf(false) }
     // 手动切源弹层开关（原源列表页标题行的能力，搬进媒体源区块）。
     var switchingSource by remember { mutableStateOf(false) }
+    // 档位选择弹层（解码方式 / 缓存时长 / 播放缓冲）：弹层和页面同树（DialogShell
+    // 只是 Box），选完移除子树后 Compose 会把焦点重落到页面第一个可聚焦控件。
+    // 这里记住「是哪个选择器打开的」，关闭时把焦点还给对应行。
+    val pickerFocus = remember { TvPickerFocus() }
     androidx.compose.runtime.LaunchedEffect(sourceFocusTick) {
         if (sourceFocusTick > 0) {
             // 区块行可能晚一两帧才进布局，重试几次把环送进去（成功与否
@@ -303,12 +307,34 @@ fun TvSettingsScreen(
             TvCardBox {
                 TvSettingRow(DvGlyph.Media, "默认内核", value = "自动")
                 TvSettingRow(
+                    DvGlyph.Media,
+                    "解码方式",
+                    value = decodePreferenceLabel(playback.decodePreference),
+                    hint = "自动：MKV → mpv 硬解，其余硬解 → Media3，没硬解 → mpv 软解",
+                    focusRequester = pickerFocus.requesterFor(TvPickerFocus.DECODE),
+                    onFocusedChange = { pickerFocus.onFocused(TvPickerFocus.DECODE, it) },
+                    onClick = {
+                        val options = PlaybackPrefs.DecodePreferences
+                        pickerFocus.remember(TvPickerFocus.DECODE)
+                        picker = TvPickerState(
+                            title = "解码方式",
+                            subtitle = "自动按设备能力与片源容器选引擎；手动选项覆盖自动判断，改完下一次播放生效。",
+                            options = options.map { decodePreferenceLabel(it) },
+                            selected = options.indexOf(playback.decodePreference),
+                            onPick = { picker = null; playback.chooseDecodePreference(options[it]) },
+                        )
+                    },
+                )
+                TvSettingRow(
                     DvGlyph.Clock,
                     "缓存时长",
                     value = PlaybackPrefs.cacheLabel(playback.cacheMinutes),
                     hint = "只预读这些分钟，小片不拉满",
+                    focusRequester = pickerFocus.requesterFor(TvPickerFocus.CACHE),
+                    onFocusedChange = { pickerFocus.onFocused(TvPickerFocus.CACHE, it) },
                     onClick = {
                         val minutes = PlaybackPrefs.CacheMinuteOptions
+                        pickerFocus.remember(TvPickerFocus.CACHE)
                         picker = TvPickerState(
                             title = "缓存时长",
                             subtitle = "只预读这些分钟，小片不拉满；改完下一次播放生效。",
@@ -323,8 +349,11 @@ fun TvSettingsScreen(
                     "播放缓冲",
                     value = PlaybackPrefs.label(playback.bufferSizeMb),
                     hint = "单文件缓存上限，原盘调大",
+                    focusRequester = pickerFocus.requesterFor(TvPickerFocus.BUFFER),
+                    onFocusedChange = { pickerFocus.onFocused(TvPickerFocus.BUFFER, it) },
                     onClick = {
                         val options = PlaybackPrefs.BufferOptions
+                        pickerFocus.remember(TvPickerFocus.BUFFER)
                         picker = TvPickerState(
                             title = "播放缓冲",
                             subtitle = "单文件缓存上限，原盘调大；改完下一次播放生效。",
@@ -431,6 +460,19 @@ fun TvSettingsScreen(
             onDismiss = { picker = null },
         )
     }
+    // 弹层关闭后把焦点还给触发它的那行（选完 / 取消都还）：弹层子树移除时
+    // Compose 会把焦点重落到页面第一个可聚焦控件，等弹层退出组合后再
+    // requestFocus（在组合协程里重试，页面离开时自动取消）。只在「有弹层 →
+    // 无弹层」转换时恢复，首帧（picker 本来为 null）不抢焦点。
+    var pickerWasOpen by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(picker != null) {
+        if (picker != null) {
+            pickerWasOpen = true
+        } else if (pickerWasOpen) {
+            pickerWasOpen = false
+            pickerFocus.restore()
+        }
+    }
     // 源管理：类型弹层 / 添加编辑表单 / 动作菜单 / 删除确认。
     TvSourceManagerDialogs(sourceManager, scope)
     // 切源弹层：第一项「全部源」恢复跨源聚合，其余按名称选源；初始焦点落
@@ -486,6 +528,17 @@ fun TvSettingsScreen(
     }
 }
 
+// ------------------------------------------------------------------ 解码方式标签
+
+/** 「解码方式」行右侧 / 弹层的展示标签（与 `TvRoutePolicy.DecodePreference` 对齐）。 */
+private fun decodePreferenceLabel(name: String): String = when (name) {
+    "MPV_EMBED" -> "mpv 硬解（embed）"
+    "MEDIA3" -> "Media3 硬解"
+    "MPV_GL" -> "mpv 硬解（GL）"
+    "MPV_SOFT" -> "mpv 软解"
+    else -> "自动"
+}
+
 // ------------------------------------------------------------------ 更新状态
 
 /**
@@ -514,6 +567,55 @@ internal sealed interface TvUpdateFlow {
 }
 
 // ------------------------------------------------------------------ 行组件
+
+/**
+ * 档位选择弹层（解码方式 / 缓存时长 / 播放缓冲）的焦点归还：打开时记下是哪一行，
+ * 弹层关闭后把焦点还给该行的 [FocusRequester]。
+ *
+ * 弹层同树（DialogShell 只是 Box），选完子树移除后 Compose 不会把焦点还给触发行，
+ * 而是重新搜页面里第一个可聚焦控件（例如「发现」组的输入框）。这里显式恢复。
+ */
+private class TvPickerFocus {
+    private val requesters = mutableMapOf<Int, FocusRequester>()
+    private val focusedKeys = mutableSetOf<Int>()
+    private var lastKey: Int? = null
+
+    fun requesterFor(key: Int): FocusRequester = requesters.getOrPut(key) { FocusRequester() }
+
+    fun remember(key: Int) {
+        lastKey = key
+    }
+
+    fun onFocused(key: Int, focused: Boolean) {
+        if (focused) focusedKeys += key else focusedKeys -= key
+    }
+
+    /**
+     * 弹层关闭后把焦点还给触发行（选完 / 取消都还）。
+     *
+     * 弹层与设置页在同一棵 Compose 树里（DialogShell 只是 Box），选完 picker=null
+     * 后弹层子树被移除，Compose 会把焦点落到页面里第一个可聚焦控件（发现组的输入框）。
+     * 等弹层退出组合、平台布局走完一帧后再 requestFocus；没落上就重试几次直到
+     * 本行真的持有焦点（真机非触摸模式下 clickable 行可聚焦；脚本用 tap 会进入
+     * 触摸模式，clickable 暂时不可聚焦，属测试手法问题）。
+     */
+    suspend fun restore() {
+        val key = lastKey ?: return
+        lastKey = null
+        val req = requesters[key] ?: return
+        repeat(8) {
+            delay(32)
+            runCatching { req.requestFocus() }
+            if (key in focusedKeys) return
+        }
+    }
+
+    companion object {
+        const val DECODE = 1
+        const val CACHE = 2
+        const val BUFFER = 3
+    }
+}
 
 @Composable
 private fun TvGroupLabel(text: String) {
@@ -564,6 +666,8 @@ private fun TvSettingRow(
     val interactionSource = remember { MutableInteractionSource() }
     val base = Modifier
         .fillMaxWidth()
+        // focusRequester 必须在 clickable 之前：修饰符链从前到后是外层到内层，
+        // requestFocus 沿子节点找焦点目标，放到 clickable 后面就落不到这一行。
         .then(focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
         .then(
             if (onClick != null) {

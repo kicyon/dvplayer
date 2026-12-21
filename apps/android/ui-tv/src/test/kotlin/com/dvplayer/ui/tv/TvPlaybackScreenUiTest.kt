@@ -5,6 +5,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -21,14 +22,14 @@ import org.robolectric.annotation.GraphicsMode
 
 /**
  * 播放屏（[TvPlaybackScreen]，仅 Compose 层）的交互覆盖：控制层初始隐藏、↓ / MENU
- * 唤出控制条后的胶囊回调（seek / 暂停 / 选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息）、
+ * 唤出底部标签行后的标签回调（选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息）、
  * 标签行 + 各内容面板（原画 / 字幕 / 音轨 / 倍速 / 设置）、选集抽屉（季胶囊 / 剧集卡 /
- * 已看完角标）、信息层（随控制层淡出）、黑屏解释层、起播加载层、错误层、4.5s 淡出、
- * seek 提示自清。
+ * 已看完角标）、信息层（随控制层淡出）、暂停居中播放按钮、黑屏解释层、起播加载层、
+ * 错误层、4.5s 淡出（焦点在标签行 / 面板里也淡出）、seek 提示自清。
  *
  * 视频槽传空内容（SurfaceView 在 app-tv 的设备回归域），TvPlaybackUi /
  * 状态全部显式注入；[FakeDvRepo] 只供 SourceBadge 读 configs。键位路由
- * （Activity 分发、焦点进出控制条）不在本层，转真盒清单。
+ * （Activity 分发、焦点进出标签行）不在本层，转真盒清单。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -138,58 +139,55 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     fun `controls start hidden and only appear after a wake key`() {
         val ui = TvPlaybackUi()
         render(ui = ui)
-        // 初始隐藏：标题 / 胶囊 / 时间都不在屏上。
-        compose.onNodeWithText("后退 10s").assertDoesNotExist()
+        // 初始隐藏：标题 / 标签行 / 时间都不在屏上。
+        compose.onNodeWithText("原画").assertDoesNotExist()
+        compose.onNodeWithText("信息").assertDoesNotExist()
         compose.onNodeWithText("某片").assertDoesNotExist()
-        compose.onNodeWithText("播放").assertDoesNotExist()
         // ↓ / MENU 唤出（这里直接翻 controlsVisible，等价于路由结果）。
         ui.controlsVisible = true
         settle()
         advanceFrames()
         compose.onNodeWithText("某片").assertExists()
-        compose.onNodeWithText("后退 10s").assertExists()
-        compose.onNodeWithText("播放").assertExists()
+        compose.onNodeWithText("原画").assertExists()
+        compose.onNodeWithText("信息").assertExists()
     }
 
     // ------------------------------------------------------------ 控制条
 
     @Test
-    fun `control bar shows title badge clock chips and key hint`() {
+    fun `control bar shows title badge clock tag row and key hint`() {
         render(sourceId = "s1")
         compose.onNodeWithText("某片").assertExists()
         compose.onNodeWithText("源一").assertExists()
         compose.onNodeWithText("01:30").assertExists()
         compose.onNodeWithText("45:00").assertExists()
-        compose.onNodeWithText("后退 10s").assertExists()
-        // paused 缺省 true → 传输钮是「播放」。
-        compose.onNodeWithText("播放").assertExists()
-        compose.onNodeWithText("前进 10s").assertExists()
+        // 控制条不再有后退 / 暂停 / 前进胶囊，直接显示标签行。
+        compose.onNodeWithText("后退 10s").assertDoesNotExist()
+        compose.onNodeWithText("前进 10s").assertDoesNotExist()
         compose.onNodeWithText("原画").assertExists()
         compose.onNodeWithText("字幕").assertExists()
         compose.onNodeWithText("音轨").assertExists()
-        compose.onNodeWithText("1.0×").assertExists()
+        compose.onNodeWithText("倍速 · 1.0×").assertExists()
         compose.onNodeWithText("设置").assertExists()
         compose.onNodeWithText("信息").assertExists()
-        // 无选集（episodesAvailable 缺省 false）：选集胶囊不出，别摆死胶囊。
+        // 无选集（episodesAvailable 缺省 false）：选集标签不出，别摆死标签。
         compose.onNodeWithText("选集").assertDoesNotExist()
         compose.onNodeWithText("OK 播放/暂停 · ←/→ 快进/快退（长按加速）· ↓/MENU 控制条")
             .assertExists()
     }
 
     @Test
-    fun `pause chip label follows state and click toggles`() {
-        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000, paused = false, started = true))
-        compose.onNodeWithText("暂停").assertExists()
-        compose.onNodeWithText("暂停").performClick()
-        assertEquals(1, pauseCalls)
+    fun `center play button shows while paused and hides while playing`() {
+        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000, paused = true, started = true))
+        advanceFrames()
+        compose.onNodeWithContentDescription("播放").assertExists()
     }
 
     @Test
-    fun `seek chips invoke onSeek with ten second steps`() {
-        render()
-        compose.onNodeWithText("后退 10s").performClick()
-        compose.onNodeWithText("前进 10s").performClick()
-        assertEquals(listOf(-10_000L, 10_000L), seekCalls)
+    fun `center play button is absent while playing`() {
+        render(state = TvPlaybackState(positionMs = 0, durationMs = 60_000, paused = false, started = true))
+        advanceFrames()
+        compose.onNodeWithContentDescription("播放").assertDoesNotExist()
     }
 
     // ------------------------------------------------------------ 面板：标签行 + 内容
@@ -216,15 +214,16 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         // 标签行出现 + 面板内容有两条音轨。
         compose.onNodeWithText("英语音轨").assertExists()
         compose.onNodeWithText("原画").assertExists()
-        // 选轨：回调带轨道 id，面板收起回到控制条。
+        // 标签聚焦即展开：面板已开，选轨回调带轨道 id；选完面板保持展开。
         compose.onNodeWithText("英语音轨").performClick()
         assertEquals(listOf(TvTrackPanelKind.AUDIO to "a2"), trackCalls)
         settle()
-        assertFalse(ui.panelOpen)
+        assertTrue(ui.panelOpen)
+        assertEquals(TvPlaybackTab.AUDIO, ui.activeTab)
     }
 
     @Test
-    fun `subtitle panel has an off row and closes after selecting`() {
+    fun `subtitle panel has an off row and keeps panel after selecting`() {
         val ui = visibleUi()
         render(
             ui = ui,
@@ -245,6 +244,8 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         // 字幕面板多一行「关」；点它交 null。
         compose.onNodeWithText("关").performClick()
         assertEquals(listOf(TvTrackPanelKind.SUBTITLE to null), trackCalls)
+        settle()
+        assertTrue(ui.panelOpen)
     }
 
     @Test
@@ -270,7 +271,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     fun `speed tab sets speed and restores original`() {
         val ui = visibleUi()
         render(ui = ui)
-        compose.onNodeWithText("1.0×").performClick()
+        compose.onNodeWithText("倍速 · 1.0×").performClick()
         settle()
         assertEquals(TvPlaybackTab.SPEED, ui.activeTab)
         compose.onNodeWithText("1.5×").assertExists()
@@ -279,6 +280,8 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("1.5×").performClick()
         assertEquals(listOf(1.5f), speedCalls)
         assertEquals(1.5f, ui.speed)
+        settle()
+        assertTrue(ui.panelOpen)
     }
 
     @Test
@@ -438,10 +441,11 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("说明").assertExists()
         compose.onNodeWithText("降级").assertDoesNotExist()
         assertTextCount("降级原因", 2)
-        // 胶囊开合：再按一次收起信息面板（信息层并入控制层后的关闭路径）。
-        compose.onNodeWithText("信息").performClick()
+        // 标签聚焦即显示信息层；点其它标签自动收起信息层。
+        compose.onNodeWithText("原画").performClick()
         settle()
         assertFalse(ui.infoOpen)
+        assertTrue(ui.panelOpen)
     }
 
     @Test
@@ -513,13 +517,14 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         ui.drawerOpen = true
         settle()
         advanceFrames()
-        // 抽屉（选集标签）开着时下面胶囊行让位。
+        // 抽屉（选集标签）开着时标签行仍在，旧的胶囊行不复存在。
         compose.onNodeWithText("后退 10s").assertDoesNotExist()
+        compose.onNodeWithText("原画").assertExists()
         compose.onNodeWithText("第 1 集").assertExists()
         compose.onNodeWithText("第 2 集").assertExists()
         // 当前集角标与单季提示行。
         compose.onNodeWithText("正在播").assertExists()
-        compose.onNodeWithText("OK 换集 · ←→ 移焦 · ↑ 收起抽屉").assertExists()
+        compose.onNodeWithText("OK 换集 · ←→ 移焦 · ↑ 回标签行").assertExists()
         // 点集卡换集（卡整体可点）。
         compose.onNodeWithText("第 1 集").performClick()
         assertEquals(listOf("e1"), playedEpisodeCalls)
@@ -540,7 +545,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         advanceFrames()
         compose.onNodeWithText("第一季").assertExists()
         compose.onNodeWithText("第二季").assertExists()
-        compose.onNodeWithText("OK 选季 · ↓ 剧集 · ↑ 收起抽屉").assertExists()
+        compose.onNodeWithText("OK 选季 · ↓ 剧集 · ↑ 回标签行").assertExists()
         compose.onNodeWithText("第二季").performClick()
         assertEquals(listOf(1), seasonCalls)
     }
@@ -632,7 +637,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("按 OK 重试 · BACK 退出").assertExists()
         // 控制层让位。
         advanceFrames()
-        compose.onNodeWithText("后退 10s").assertDoesNotExist()
+        compose.onNodeWithText("原画").assertDoesNotExist()
         compose.onNodeWithText("正在起播…").assertDoesNotExist()
     }
 
@@ -642,23 +647,23 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     fun `controls fade out after 4_5s idle and other keys do not wake them`() {
         val ui = visibleUi()
         render(ui = ui)
-        compose.onNodeWithText("后退 10s").assertExists()
+        compose.onNodeWithText("原画").assertExists()
         // 4.5s 无操作 + 淡出动画走完。
         compose.mainClock.advanceTimeBy(4_600)
         advanceFrames()
-        compose.onNodeWithText("后退 10s").assertDoesNotExist()
+        compose.onNodeWithText("原画").assertDoesNotExist()
         compose.onNodeWithText("某片").assertDoesNotExist()
         assertFalse(ui.controlsVisible)
         // 其它键（tick 自增）不再唤出控制层。
         ui.controlsTick += 1
         settle()
         advanceFrames()
-        compose.onNodeWithText("后退 10s").assertDoesNotExist()
+        compose.onNodeWithText("原画").assertDoesNotExist()
         // 只有 ↓ / MENU 唤出（控制条可见性置真）。
         ui.controlsVisible = true
         settle()
         advanceFrames()
-        compose.onNodeWithText("后退 10s").assertExists()
+        compose.onNodeWithText("原画").assertExists()
     }
 
     @Test
@@ -666,80 +671,95 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         val ui = TvPlaybackUi()
         render(ui = ui)
         settle()
-        // 第一次 ↓：唤出控制层，同时请求把焦点送进播放/暂停胶囊（路由结果）。
+        // 第一次 ↓：唤出控制层，同时请求把焦点送进第一颗标签（路由结果）。
         ui.controlsVisible = true
         ui.focusBarRequested = true
         settle()
         advanceFrames()
-        // Robolectric 触摸模式下 clickable 胶囊不可真实聚焦（requestFocus 静默落空），
+        // Robolectric 触摸模式下标签不可真实聚焦（requestFocus 静默落空），
         // 这里断言请求已在等帧后消费并走成功路径；真焦点落点由真盒清单验证。
         assertFalse("focusBarRequested 应在等帧后被消费", ui.focusBarRequested)
-        assertTrue("请求执行后应标记控制条聚焦", ui.barFocused)
-        compose.onNodeWithText("OK 确认 · ←→ 移焦 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
+        assertTrue("请求执行后应标记标签行聚焦", ui.barFocused)
+        // 标签聚焦即自动展开内容（默认第一个标签「原画」）。
+        assertTrue("标签聚焦应自动展开面板", ui.panelOpen)
+        assertEquals(TvPlaybackTab.ORIGINAL, ui.activeTab)
+        compose.onNodeWithText("←→ 切标签 · ↓ 进内容 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
     }
 
     @Test
-    fun `controls stay put while the bar holds focus`() {
-        val ui = visibleUi().apply { barFocused = true }
+    fun `controls fade out even while the bar holds focus`() {
+        // 长时间不操作控制层自动收起：焦点在标签行里也照常淡出。
+        val ui = visibleUi().apply { focusTag(TvPlaybackTab.ORIGINAL) }
         render(ui = ui)
+        compose.onNodeWithText("原画").assertExists()
         compose.mainClock.advanceTimeBy(4_600)
         advanceFrames()
-        compose.onNodeWithText("后退 10s").assertExists()
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.panelOpen)
+        compose.onNodeWithText("原画").assertDoesNotExist()
     }
 
     @Test
-    fun `panel open stays put past the fade window`() {
-        val ui = visibleUi().apply { openPanel(TvPlaybackTab.SETTINGS) }
+    fun `panel open fades out with the control layer after idle`() {
+        val ui = visibleUi().apply { focusTag(TvPlaybackTab.SETTINGS) }
         render(ui = ui)
-        compose.mainClock.advanceTimeBy(4_600)
-        advanceFrames()
-        assertTrue(ui.controlsVisible)
-        assertTrue(ui.panelOpen)
         compose.onNodeWithText("HDR 直出").assertExists()
+        compose.mainClock.advanceTimeBy(4_600)
+        advanceFrames()
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.panelOpen)
+        compose.onNodeWithText("HDR 直出").assertDoesNotExist()
     }
 
     @Test
-    fun `focus bar transition frame does not start the fade timer`() {
-        val ui = visibleUi().apply { focusBarRequested = true }
+    fun `panel content focus also fades out after idle`() {
+        val ui = visibleUi().apply {
+            focusTag(TvPlaybackTab.ORIGINAL)
+            focusPanelContent()
+        }
         render(ui = ui)
+        compose.onNodeWithText("画面比例").assertExists()
         compose.mainClock.advanceTimeBy(4_600)
         advanceFrames()
-        assertTrue(ui.controlsVisible)
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.panelOpen)
+        assertFalse(ui.panelContentFocused)
     }
 
     @Test
     fun `tab row hint follows real tag row focus not panel content`() {
         val ui = visibleUi().apply {
-            openPanel(TvPlaybackTab.ORIGINAL)
-            panelContentFocused = true
-            tagRowFocused = false
+            focusTag(TvPlaybackTab.ORIGINAL)
+            focusPanelContent()
         }
         render(ui = ui)
-        compose.onNodeWithText("OK 确认 · ←→ 选值 · ↑ 回标签行 · BACK 隐藏控制条").assertExists()
-        // 焦点自然移到标签行（胶囊 onFocusChanged 置真，不是请求标记）：提示行随之切到标签行口径。
-        ui.panelContentFocused = false
-        ui.tagRowFocused = true
+        compose.onNodeWithText("OK 确认 · ↑ 回标签行 · BACK 隐藏控制条").assertExists()
+        // 焦点自然移回标签行（胶囊 onFocusChanged 置真，不是请求标记）：提示行随之切到标签行口径。
+        ui.focusTabRow()
         settle()
-        compose.onNodeWithText("OK 切标签 · ←→ 移焦 · ↓ 进内容 · ↑ 回控制条 · BACK 隐藏控制条").assertExists()
+        compose.onNodeWithText("←→ 切标签 · ↓ 进内容 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
     }
 
     @Test
-    fun `selectTab across drawer and panel branches re-requests tab row focus`() {
-        // 选集抽屉 → 普通面板：标签行换分支重建，需重新请求落焦。
-        val cross = TvPlaybackUi().apply { openPanel(TvPlaybackTab.EPISODES) }
-        cross.panelOnTabRowRequest = false
-        val before = cross.panelFocusTick
-        cross.selectTab(TvPlaybackTab.ORIGINAL)
-        assertEquals(before + 1, cross.panelFocusTick)
-        assertTrue(cross.panelOnTabRowRequest)
-
-        // 普通面板内切标签：同一分支，焦点留在标签行不动。
-        val same = TvPlaybackUi().apply { openPanel(TvPlaybackTab.ORIGINAL) }
-        same.panelOnTabRowRequest = false
-        val tick = same.panelFocusTick
-        same.selectTab(TvPlaybackTab.SUBTITLE)
-        assertEquals(tick, same.panelFocusTick)
-        assertFalse(same.panelOnTabRowRequest)
+    fun `focusing a tag auto opens its content and focusing info shows info panel`() {
+        val ui = TvPlaybackUi().apply { controlsVisible = true }
+        ui.focusTag(TvPlaybackTab.EPISODES)
+        assertTrue(ui.panelOpen)
+        assertTrue(ui.drawerOpen)
+        assertEquals(TvPlaybackTab.EPISODES, ui.activeTab)
+        assertTrue(ui.barFocused)
+        ui.focusTag(TvPlaybackTab.ORIGINAL)
+        assertTrue(ui.panelOpen)
+        assertFalse(ui.drawerOpen)
+        assertEquals(TvPlaybackTab.ORIGINAL, ui.activeTab)
+        ui.focusInfoTag()
+        assertTrue(ui.infoOpen)
+        assertFalse(ui.panelOpen)
+        assertFalse(ui.drawerOpen)
+        ui.focusTag(TvPlaybackTab.SUBTITLE)
+        assertFalse(ui.infoOpen)
+        assertTrue(ui.panelOpen)
+        assertEquals(TvPlaybackTab.SUBTITLE, ui.activeTab)
     }
 
     @Test
@@ -834,7 +854,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
             ui = ui,
             state = TvPlaybackState(positionMs = 0, durationMs = 0, started = true),
         )
-        compose.onNodeWithText("OK 确认 · ←→ 移焦 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
+        compose.onNodeWithText("←→ 切标签 · ↓ 进内容 · ↑ 不隐藏 · BACK 隐藏控制条").assertExists()
     }
 
     @Test

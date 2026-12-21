@@ -615,6 +615,11 @@ build_mpv() {
         # 体积增加很小）。必须显式写：lcms2 特征默认 auto，不写死的话 prefix
         # 里有没有 lcms2.pc 会悄悄改变链接结果，配方就不确定了。
         -Dlcms2=enabled
+        # Android 视频硬解直通：ffmpeg 把解码帧直接渲染进 AImageReader 的
+        # EGLImage（GL_TEXTURE_EXTERNAL_OES），不需要 vo=gpu / --gpu-context=android，
+        # vo=libmpv 下也能用（文档里此前以为必须 vo=gpu 才支持 mediacodec 硬解）。
+        # 默认 auto，显式打开以免 NDK 头检测差异；缺 NdkImageReader.h 时 meson 会报错。
+        -Dandroid-media-ndk=enabled
     )
     # 配方里带上 commit：换了 MPV_COMMIT 会重建（ensure_tar 同名包也会重解）。
     # 还要带 ffmpeg / libplacebo 产物 stamp：libmpv 静态链 libavformat.a 和

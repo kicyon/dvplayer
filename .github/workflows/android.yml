@@ -160,6 +160,35 @@ jobs:
           rustup target add aarch64-linux-android armv7-linux-androideabi
           cargo install cbindgen --locked
 
+      # Media3 的 FFmpeg 音频扩展（:player-media3-ffmpeg）：只编音频解码器
+      # （AC3 / EAC3 / DTS / TrueHD …），给 Media3 补设备缺的软解。缓存只存
+      # build/android-ffmpeg（源码树 + 构建目录 + out/ 产物）。脚本 --stage 会把
+      # 产物拷到模块目录 src/main/jni/ffmpeg/（android-libs + include），下面
+      # Gradle 跑 :app-tv:assembleDebug 时 CMake 据此编出 libffmpegJNI.so。
+      - uses: actions/cache@v4
+        id: ffmpeg-cache
+        with:
+          path: build/android-ffmpeg
+          key: ffmpeg-audio-${{ runner.os }}-${{ hashFiles('scripts/android/build-ffmpeg-audio.sh', 'apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg_jni.cc', 'apps/android/player-media3-ffmpeg/src/main/jni/CMakeLists.txt') }}
+          restore-keys: |
+            ffmpeg-audio-${{ runner.os }}-
+
+      - name: 编译或还原 FFmpeg 音频解码静态库（还原到模块目录）
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
+          if [ "${{ steps.ffmpeg-cache.outputs.cache-hit }}" != "true" ]; then
+            ABIS="arm64-v8a armeabi-v7a" JOBS="$(nproc)" scripts/android/build-ffmpeg-audio.sh --stage
+          else
+            for abi in arm64-v8a armeabi-v7a; do
+              dst="apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/android-libs/$abi"
+              mkdir -p "$dst"
+              cp "build/android-ffmpeg/out/$abi"/lib*.a "$dst/"
+            done
+            mkdir -p apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/include
+            cp -R build/android-ffmpeg/out/include/* apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/include/
+          fi
+          find apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/android-libs -name '*.a' | sort
+
       - name: 编译 libmpv（缓存未命中时）
         if: steps.mpv-cache.outputs.cache-hit != 'true'
         run: |
@@ -323,6 +352,30 @@ jobs:
              apps/android/core/src/main/jniLibs/armeabi-v7a/libmpv.so
           cp build/android-mpv/arm64/prefix/include/mpv/*.h \
              apps/android/player-mpv/src/main/cpp/include/mpv/
+
+      - uses: actions/cache@v4
+        id: ffmpeg-cache
+        with:
+          path: build/android-ffmpeg
+          key: ffmpeg-audio-${{ runner.os }}-${{ hashFiles('scripts/android/build-ffmpeg-audio.sh', 'apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg_jni.cc', 'apps/android/player-media3-ffmpeg/src/main/jni/CMakeLists.txt') }}
+          restore-keys: |
+            ffmpeg-audio-${{ runner.os }}-
+
+      - name: 编译或还原 FFmpeg 音频解码静态库（还原到模块目录）
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
+          if [ "${{ steps.ffmpeg-cache.outputs.cache-hit }}" != "true" ]; then
+            ABIS="arm64-v8a armeabi-v7a" JOBS="$(nproc)" scripts/android/build-ffmpeg-audio.sh --stage
+          else
+            for abi in arm64-v8a armeabi-v7a; do
+              dst="apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/android-libs/$abi"
+              mkdir -p "$dst"
+              cp "build/android-ffmpeg/out/$abi"/lib*.a "$dst/"
+            done
+            mkdir -p apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/include
+            cp -R build/android-ffmpeg/out/include/* apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/include/
+          fi
+          find apps/android/player-media3-ffmpeg/src/main/jni/ffmpeg/android-libs -name '*.a' | sort
 
       - uses: gradle/actions/setup-gradle@v4
 

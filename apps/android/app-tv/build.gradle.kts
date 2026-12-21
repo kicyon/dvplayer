@@ -33,9 +33,9 @@ dependencies {
     implementation(project(":player"))
     implementation(project(":player-mpv"))
     implementation(project(":player-media3"))
+    implementation(project(":player-media3-ffmpeg"))
     // 沉浸式全屏：WindowCompat / WindowInsetsControllerCompat。
     implementation(libs.androidx.core.ktx)
-
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
     implementation(libs.compose.foundation)

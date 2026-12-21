@@ -1,39 +1,59 @@
 package com.dvplayer.player
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** TV 端 DV 路由覆盖：真 DV 设备直出、P5 降级、P7 / P8 留 mpv、代理不切 Media3。 */
+/**
+ * TV 端解码器路由：自动（按设备能力：MKV → mpv 硬解 embed → Media3 硬解 → mpv 软解）、
+ * DV 规则（真 DV 设备 P5/P8 直出、P5 降级、P7/P8 留 mpv）、原盘/代理留 mpv、手动解码方式。
+ */
 class TvRoutePolicyTest {
 
     private val noDv = TvRoutePolicy.Device()
     private val dvDevice = TvRoutePolicy.Device(dvDisplay = true, dvDecoder = true)
+    private val hevcDevice = TvRoutePolicy.Device(hardwareDecoders = setOf("HEVC"), mpvEmbed = true)
+    private val hwAll = TvRoutePolicy.Device(
+        hardwareDecoders = setOf("H264", "HEVC"),
+        mpvEmbed = true,
+    )
+    /** 同 hwAll 但没有 embed 能力：Media3 测试要把非 MKV 的明确送 Media3。 */
+    private val hwAllNoEmbed = hwAll.copy(mpvEmbed = false)
 
     private fun decide(
-        routed: EngineId = EngineId.MPV,
         disc: Boolean = false,
         dvProfile: Int? = null,
         hasProxy: Boolean = false,
         device: TvRoutePolicy.Device = noDv,
         hdrEnabled: Boolean = true,
-    ) = TvRoutePolicy.decide(routed, disc, dvProfile, hasProxy, device, hdrEnabled)
+        videoCodec: String? = null,
+        preference: DecodePreference = DecodePreference.AUTO,
+        hdr10PlusToMedia3: Boolean = true,
+    ) = TvRoutePolicy.decide(
+        disc, dvProfile, hasProxy, device, hdrEnabled, videoCodec,
+        preference, hdr10PlusToMedia3,
+    )
+
+    // ---- DV 规则 ----
 
     @Test
-    fun `非 DV 不动路由`() {
-        val d = decide(routed = EngineId.MEDIA3, device = dvDevice)
+    fun `非 DV 非 MKV 设备有硬解时由 Media3 承接`() {
+        val d = decide(device = hwAllNoEmbed, videoCodec = "H264")
         assertEquals(EngineId.MEDIA3, d.engine)
-        assertNull(d.note)
+        assertEquals("H.264 → Media3 硬解", d.note)
     }
 
     @Test
     fun `真 DV 设备 P5 P8 改交 Media3 直出`() {
-        val p5 = decide(dvProfile = 5, device = dvDevice)
+        // 真 DV 设备无视频硬解且无 embed：DV 规则先判，P5/P8 仍直出 Media3。
+        val p5 = decide(dvProfile = 5, device = dvDevice, videoCodec = "HEVC")
         assertEquals(EngineId.MEDIA3, p5.engine)
         // 直出不是降级：note 留空，实际输出由 Media3.outputInfo 回报（DV P5 直出）。
         assertNull(p5.note)
 
-        val p8 = decide(dvProfile = 8, device = dvDevice)
+        val p8 = decide(dvProfile = 8, device = dvDevice, videoCodec = "HEVC")
         assertEquals(EngineId.MEDIA3, p8.engine)
         assertNull(p8.note)
     }
@@ -68,15 +88,8 @@ class TvRoutePolicyTest {
     }
 
     @Test
-    fun `解码器 profile 未知时退回任意 DV 解码器口径`() {
-        val unknown = TvRoutePolicy.Device(dvDisplay = true, dvDecoder = true, dvProfiles = emptySet())
-        assertEquals(EngineId.MEDIA3, decide(dvProfile = 5, device = unknown).engine)
-        assertEquals(EngineId.MEDIA3, decide(dvProfile = 8, device = unknown).engine)
-    }
-
-    @Test
     fun `无 DV 能力时 P5 仍降级 Media3 只播 BL`() {
-        val d = decide(dvProfile = 5)
+        val d = decide(dvProfile = 5, videoCodec = "HEVC")
         assertEquals(EngineId.MEDIA3, d.engine)
         // 降级文案由 Media3.outputInfo 回报，路由不再重复写 note。
         assertNull(d.note)
@@ -94,10 +107,13 @@ class TvRoutePolicyTest {
     }
 
     @Test
-    fun `P7 始终留 mpv`() {
-        val d = decide(dvProfile = 7, device = dvDevice)
+    fun `P7 始终留 mpv 且硬解优先`() {
+        val d = decide(dvProfile = 7, device = hevcDevice, videoCodec = "HEVC")
         assertEquals(EngineId.MPV, d.engine)
         assertNull(d.note)
+        // 设备支持 embed：P7 的 BL 也走 mpv embed 硬解。
+        assertTrue(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_EMBED, d.mode)
     }
 
     @Test
@@ -107,6 +123,8 @@ class TvRoutePolicyTest {
         assertEquals("DV P5 → SDR（需代理）", p5.degradation)
         assertNull(p5.note)
 
+        // 带代理的源：原盘 / 代理一律留 mpv，不写 DV 说明（note=null）；
+        // P8 的 BL 当 HDR10 兼容层（note=null、degradation=null），P5 标降级。
         val p8 = decide(dvProfile = 8, hasProxy = true, device = dvDevice)
         assertEquals(EngineId.MPV, p8.engine)
         assertNull(p8.note)
@@ -119,5 +137,393 @@ class TvRoutePolicyTest {
         assertEquals(EngineId.MPV, d.engine)
         assertNull(d.degradation)
         assertEquals("DV 原盘 → mpv 整形", d.note)
+    }
+
+    // ---- 自动：硬解可用 ----
+
+    @Test
+    fun `非 MKV 有平台硬解时交 Media3 硬解`() {
+        val hevc = decide(device = hevcDevice.copy(mpvEmbed = false), videoCodec = "HEVC")
+        assertEquals(EngineId.MEDIA3, hevc.engine)
+        assertEquals("HEVC → Media3 硬解", hevc.note)
+        assertNull(hevc.degradation)
+        assertEquals(DecodeMode.MEDIA3, hevc.mode)
+        assertFalse(hevc.mpvEmbed)
+
+        // 各源编码名写法不一：h265 / H.265 / x265 也算 HEVC。
+        assertEquals(EngineId.MEDIA3, decide(device = hevcDevice.copy(mpvEmbed = false), videoCodec = "h265").engine)
+        assertEquals(EngineId.MEDIA3, decide(device = hevcDevice.copy(mpvEmbed = false), videoCodec = " H.265 ").engine)
+
+        // H.264 同理（本机 4K H.264 在 mpv 上会撞 Rockchip OMX 崩溃落软解）。
+        val h264 = decide(device = hwAllNoEmbed, videoCodec = "H264")
+        assertEquals(EngineId.MEDIA3, h264.engine)
+        assertEquals("H.264 → Media3 硬解", h264.note)
+        assertEquals(EngineId.MEDIA3, decide(device = hwAllNoEmbed, videoCodec = "avc1").engine)
+        assertEquals(EngineId.MEDIA3, decide(device = hwAllNoEmbed, videoCodec = "x264").engine)
+    }
+
+    @Test
+    fun `没有平台硬解时走 mpv 软解兜底并写降级说明`() {
+        // 设备只有 HEVC 硬解，H.264 走 mpv 软解。
+        val h264 = decide(device = hevcDevice, videoCodec = "H264")
+        assertEquals(EngineId.MPV, h264.engine)
+        assertTrue(h264.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_SOFT, h264.mode)
+        assertEquals("H.264 无平台硬解 → mpv 软解", h264.degradation)
+
+        val av1 = decide(device = hevcDevice, videoCodec = "AV1")
+        assertEquals(EngineId.MPV, av1.engine)
+        assertTrue(av1.forceSoftDecode)
+        assertEquals("AV1 无平台硬解 → mpv 软解", av1.degradation)
+    }
+
+    @Test
+    fun `编码未知或硬解探测失败时不武断软解`() {
+        // 本地源没有编码元数据（videoCodec=null）：按硬解起播（embed 能力优先），不软解。
+        val localUnknown = TvRoutePolicy.Device(
+            hardwareDecoders = setOf("H264", "HEVC"),
+            mpvEmbed = true,
+        )
+        val unknown = decide(device = localUnknown, videoCodec = null)
+        assertEquals(EngineId.MPV, unknown.engine)
+        assertFalse(unknown.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_EMBED, unknown.mode)
+        assertTrue(unknown.mpvEmbed)
+        assertNull(unknown.degradation)
+
+        // 平台硬解集合为空（探测失败）：同样不武断软解。
+        val emptyHw = decide(device = noDv, videoCodec = "H264")
+        assertEquals(EngineId.MPV, emptyHw.engine)
+        assertFalse(emptyHw.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_HW, emptyHw.mode)
+        assertFalse(emptyHw.mpvEmbed)
+        assertNull(emptyHw.degradation)
+    }
+
+    @Test
+    fun `关闭 HDR 直出时非 DV 也留 mpv 且不用 embed`() {
+        val d = decide(device = hwAll, videoCodec = "HEVC", hdrEnabled = false)
+        assertEquals(EngineId.MPV, d.engine)
+        assertFalse(d.mpvEmbed)
+        assertFalse(d.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_HW, d.mode)
+        assertEquals("HDR 直出关闭 → mpv SDR", d.note)
+
+        // MKV + 关闭 HDR 直出：容器说明与 SDR 说明合并。
+        val mkv = decide(
+            device = hwAll.copy(matroska = true, media3Seekable = true),
+            videoCodec = "HEVC",
+            hdrEnabled = false,
+        )
+        assertEquals(EngineId.MPV, mkv.engine)
+        assertFalse(mkv.mpvEmbed)
+        assertEquals("MKV → mpv 硬解（seek 可靠） · HDR 直出关闭 → mpv SDR", mkv.note)
+    }
+
+    @Test
+    fun `关闭 HDR 直出时无 DV 能力的 P5 也不再交 Media3`() {
+        val d = decide(dvProfile = 5, device = noDv, videoCodec = "HEVC", hdrEnabled = false)
+        assertEquals(EngineId.MPV, d.engine)
+        assertEquals(DecodeMode.MPV_SOFT, d.mode)
+        assertTrue(d.forceSoftDecode)
+        assertFalse(d.mpvEmbed)
+    }
+
+    @Test
+    fun `关闭 HDR10+ 切 Media3 时非 DV 留 mpv`() {
+        val d = decide(
+            device = hwAll, videoCodec = "HEVC", hdr10PlusToMedia3 = false,
+        )
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_EMBED, d.mode)
+        assertEquals("已关闭 HDR10+ 切 Media3 → mpv", d.note)
+        assertNull(d.degradation)
+    }
+
+    @Test
+    fun `原盘或带代理仍留 mpv 硬解`() {
+        val disc = decide(disc = true, device = hwAll, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, disc.engine)
+        // 原盘但非 DV：不带 DV 说明，note 为空。
+        assertNull(disc.note)
+        assertFalse(disc.forceSoftDecode)
+        assertTrue(disc.mpvEmbed)
+        assertEquals(EngineId.MPV, decide(disc = true, device = hwAll, videoCodec = "H264").engine)
+
+        val proxy = decide(hasProxy = true, device = hwAll, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, proxy.engine)
+        assertNull(proxy.note)
+        assertTrue(proxy.mpvEmbed)
+        assertEquals(EngineId.MPV, decide(hasProxy = true, device = hwAll, videoCodec = "H264").engine)
+    }
+
+    @Test
+    fun `关闭 HDR 直出时真 DV 设备 P7 P8 也不用 embed`() {
+        val d = decide(dvProfile = 8, device = hevcDevice, videoCodec = "HEVC", hdrEnabled = false)
+        assertEquals(EngineId.MPV, d.engine)
+        assertFalse(d.mpvEmbed)
+        assertFalse(d.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_HW, d.mode)
+    }
+
+    @Test
+    fun `DV 规则先于 MKV 规则`() {
+        // 无 DV 能力设备的 P8：DV 规则留 mpv（embed 硬解），不因 HEVC 有硬解改交
+        // Media3，也不写 MKV 容器说明。
+        val p8 = decide(
+            dvProfile = 8,
+            device = hevcDevice.copy(matroska = true, media3Seekable = true),
+            videoCodec = "HEVC",
+            hdrEnabled = true,
+        )
+        assertEquals(EngineId.MPV, p8.engine)
+        assertTrue(p8.mpvEmbed)
+        assertEquals(DecodeMode.MPV_EMBED, p8.mode)
+        assertNull(p8.note)
+    }
+
+    // ---- MKV 规则 ----
+
+    @Test
+    fun `MKV 有 Cues 也优先 mpv 硬解 embed（Media3 的 MKV seek 不可靠）`() {
+        val mkv = hevcDevice.copy(matroska = true, media3Seekable = true)
+        val d = decide(device = mkv, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.mpvEmbed)
+        assertFalse(d.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_EMBED, d.mode)
+        assertEquals("MKV → mpv 硬解（embed 直出）", d.note)
+        assertNull(d.degradation)
+
+        // 没有 embed 能力的设备：MKV 走 mpv GL 硬解。
+        val gl = hevcDevice.copy(mpvEmbed = false, matroska = true, media3Seekable = true)
+        val dgl = decide(device = gl, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, dgl.engine)
+        assertFalse(dgl.mpvEmbed)
+        assertEquals(DecodeMode.MPV_HW, dgl.mode)
+    }
+
+    @Test
+    fun `MKV 缺 Cues 索引时即使有平台硬解也留 mpv embed`() {
+        val noCues = hevcDevice.copy(matroska = true, media3Seekable = false)
+        val d = decide(device = noCues, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_EMBED, d.mode)
+        assertEquals("MKV 无索引 → mpv 硬解（seek 可靠）", d.note)
+        assertNull(d.degradation)
+    }
+
+    @Test
+    fun `MKV 非硬解编码走 mpv 软解兜底`() {
+        // 设备探测到硬解集合里没有 HEVC（硬解集合非空但缺该编码）→ mpv 软解。
+        val mkv = hevcDevice.copy(
+            hardwareDecoders = setOf("H264"),
+            matroska = true,
+            media3Seekable = true,
+        )
+        val d = decide(device = mkv, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.forceSoftDecode)
+        assertFalse(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_SOFT, d.mode)
+        assertNull(d.note)
+        assertEquals("HEVC 无平台硬解 → mpv 软解", d.degradation)
+    }
+
+    @Test
+    fun `MKV 缺索引且无该编码硬解也是 mpv 软解`() {
+        val mkv = hevcDevice.copy(
+            hardwareDecoders = setOf("H264"),
+            matroska = true,
+            media3Seekable = false,
+        )
+        val d = decide(device = mkv, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_SOFT, d.mode)
+    }
+
+    @Test
+    fun `硬解能力未知（探测失败）时 mpv 不武断降软解`() {
+        val mkv = TvRoutePolicy.Device(matroska = true, media3Seekable = true, mpvEmbed = false)
+        val d = decide(device = mkv, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, d.engine)
+        assertFalse(d.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_HW, d.mode)
+    }
+
+    @Test
+    fun `容器探测失败未知时保守优先 mpv`() {
+        // 读取失败 / 头部被截断：matroska=null（未知）→ mpv embed 硬解，note 写容器未知。
+        val unknown = hevcDevice.copy(matroska = null, media3Seekable = null)
+        val d = decide(device = unknown, videoCodec = "HEVC")
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_EMBED, d.mode)
+        assertEquals("容器未知 → mpv 硬解（embed 直出）", d.note)
+
+        // 确认非 MKV（matroska=false）且索引探测失败（null）不影响路由：交 Media3。
+        val nonMkv = hevcDevice.copy(matroska = false, media3Seekable = null, mpvEmbed = false)
+        assertEquals(EngineId.MEDIA3, decide(device = nonMkv, videoCodec = "HEVC").engine)
+    }
+
+    // ---- 手动解码方式 ----
+
+    @Test
+    fun `手动 mpv 软解一律 mpv 且强制软解`() {
+        val d = decide(
+            device = hwAll, videoCodec = "HEVC",
+            preference = DecodePreference.MPV_SOFT,
+        )
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.forceSoftDecode)
+        assertFalse(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_SOFT, d.mode)
+        assertEquals("手动：mpv 软解", d.note)
+    }
+
+    @Test
+    fun `手动 mpv GL 一律 mpv 硬解不走 embed，软解时 note 写原因`() {
+        val d = decide(
+            device = hwAll, videoCodec = "HEVC",
+            preference = DecodePreference.MPV_GL,
+        )
+        assertEquals(EngineId.MPV, d.engine)
+        assertFalse(d.mpvEmbed)
+        assertFalse(d.forceSoftDecode)
+        assertEquals(DecodeMode.MPV_HW, d.mode)
+        assertEquals("手动：mpv 硬解（GL）", d.note)
+
+        val p5 = decide(
+            dvProfile = 5, device = hwAll, videoCodec = "HEVC",
+            preference = DecodePreference.MPV_GL,
+        )
+        assertEquals(DecodeMode.MPV_SOFT, p5.mode)
+        assertTrue(p5.forceSoftDecode)
+        assertEquals("手动：mpv 软解（DV P5 需软解）", p5.note)
+
+        val noHw = decide(
+            device = hevcDevice, videoCodec = "H264",
+            preference = DecodePreference.MPV_GL,
+        )
+        assertEquals(DecodeMode.MPV_SOFT, noHw.mode)
+        assertTrue(noHw.forceSoftDecode)
+        assertEquals("手动：mpv 软解（H.264 无平台硬解）", noHw.note)
+        assertEquals("H.264 无平台硬解 → mpv 软解", noHw.degradation)
+    }
+
+    @Test
+    fun `手动 mpv embed 一律 mpv embed（按设备能力），退回或软解 note 跟实际一致`() {
+        val d = decide(
+            device = hwAll, videoCodec = "HEVC",
+            preference = DecodePreference.MPV_EMBED,
+        )
+        assertEquals(EngineId.MPV, d.engine)
+        assertTrue(d.mpvEmbed)
+        assertEquals(DecodeMode.MPV_EMBED, d.mode)
+        assertEquals("手动：mpv 硬解（embed）", d.note)
+
+        // 设备没有 embed 能力：退回 mpv GL 硬解（不强行 embed），note 写 GL。
+        val gl = decide(
+            device = hevcDevice.copy(mpvEmbed = false), videoCodec = "HEVC",
+            preference = DecodePreference.MPV_EMBED,
+        )
+        assertEquals(EngineId.MPV, gl.engine)
+        assertFalse(gl.mpvEmbed)
+        assertEquals(DecodeMode.MPV_HW, gl.mode)
+        assertEquals("手动：mpv 硬解（GL）", gl.note)
+
+        // 关闭 HDR 直出：embed 不能 tone-map 到 SDR，退回 GL。
+        val hdrOff = decide(
+            device = hwAll, videoCodec = "HEVC", hdrEnabled = false,
+            preference = DecodePreference.MPV_EMBED,
+        )
+        assertFalse(hdrOff.mpvEmbed)
+        assertEquals(DecodeMode.MPV_HW, hdrOff.mode)
+        assertEquals("手动：mpv 硬解（GL）", hdrOff.note)
+
+        // DV P5 / 缺硬解：落软解并写清原因。
+        val p5 = decide(
+            dvProfile = 5, device = hwAll, videoCodec = "HEVC",
+            preference = DecodePreference.MPV_EMBED,
+        )
+        assertEquals(DecodeMode.MPV_SOFT, p5.mode)
+        assertTrue(p5.forceSoftDecode)
+        assertFalse(p5.mpvEmbed)
+        assertEquals("手动：mpv 软解（DV P5 需软解）", p5.note)
+
+        val noHw = decide(
+            device = hevcDevice, videoCodec = "H264",
+            preference = DecodePreference.MPV_EMBED,
+        )
+        assertEquals(DecodeMode.MPV_SOFT, noHw.mode)
+        assertTrue(noHw.forceSoftDecode)
+        assertEquals("手动：mpv 软解（H.264 无平台硬解）", noHw.note)
+        assertEquals("H.264 无平台硬解 → mpv 软解", noHw.degradation)
+    }
+
+    @Test
+    fun `手动 Media3 非原盘无代理一律 Media3（含 MKV）；缺索引退回 mpv`() {
+        // 可 seek 的 MKV：手动选 Media3 就交 Media3。
+        val mkv = hevcDevice.copy(matroska = true, media3Seekable = true)
+        val d = decide(
+            device = mkv, videoCodec = "HEVC",
+            preference = DecodePreference.MEDIA3,
+        )
+        assertEquals(EngineId.MEDIA3, d.engine)
+        assertEquals(DecodeMode.MEDIA3, d.mode)
+        assertEquals("手动：Media3 硬解", d.note)
+
+        // 无索引 MKV：Media3 会快进回片头，退回 mpv 硬解。
+        val noIndex = decide(
+            device = hevcDevice.copy(matroska = true, media3Seekable = false),
+            videoCodec = "HEVC",
+            preference = DecodePreference.MEDIA3,
+        )
+        assertEquals(EngineId.MPV, noIndex.engine)
+        assertEquals("MKV 无索引 → mpv 硬解（seek 可靠）", noIndex.note)
+        assertFalse(noIndex.forceSoftDecode)
+
+        // 无索引且没有该编码硬解：退回 mpv 软解，note / 降级都如实写。
+        val noIndexSoft = decide(
+            device = hevcDevice.copy(
+                hardwareDecoders = setOf("H264"),
+                matroska = true,
+                media3Seekable = false,
+            ),
+            videoCodec = "HEVC",
+            preference = DecodePreference.MEDIA3,
+        )
+        assertEquals(EngineId.MPV, noIndexSoft.engine)
+        assertEquals(DecodeMode.MPV_SOFT, noIndexSoft.mode)
+        assertTrue(noIndexSoft.forceSoftDecode)
+        assertEquals("MKV 无索引 → mpv 软解（seek 可靠）", noIndexSoft.note)
+        assertEquals("HEVC 无平台硬解 → mpv 软解", noIndexSoft.degradation)
+
+        // 原盘 / 带代理只能 mpv：退回 mpv 并说明原因。
+        val disc = decide(
+            disc = true, device = hwAll, videoCodec = "HEVC",
+            preference = DecodePreference.MEDIA3,
+        )
+        assertEquals(EngineId.MPV, disc.engine)
+        assertEquals("原盘需 mpv 整形", disc.note)
+
+        val proxy = decide(
+            hasProxy = true, device = hwAll, videoCodec = "HEVC",
+            preference = DecodePreference.MEDIA3,
+        )
+        assertEquals(EngineId.MPV, proxy.engine)
+        assertEquals("代理仅 mpv 支持", proxy.note)
+    }
+
+    @Test
+    fun `默认自动`() {
+        assertEquals(DecodePreference.AUTO, DecodePreference.fromName(null))
+        assertEquals(DecodePreference.AUTO, DecodePreference.fromName("bogus"))
+        assertEquals(DecodePreference.MPV_EMBED, DecodePreference.fromName("MPV_EMBED"))
+        assertEquals("自动", TvRoutePolicy.decodePreferenceLabel("AUTO"))
+        assertEquals("mpv 硬解（embed）", TvRoutePolicy.decodePreferenceLabel("MPV_EMBED"))
     }
 }
