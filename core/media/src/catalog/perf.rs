@@ -89,9 +89,12 @@ fn adaptive_scan(
 ) -> Res<()> {
     let plan = store::plan(db, id)?;
     let metrics = job.metrics();
-    let mut adaptive = scan::AdaptivePageSize::new(max_limit);
+    let adaptive = std::sync::Mutex::new(scan::AdaptivePageSize::new(max_limit));
     scan::walk(db, job, id, plan, None, |parent, cursor| {
-        let limit = adaptive.limit();
+        let limit = adaptive
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .limit();
         metrics.observe_scan_page_limit(limit);
         let started = Instant::now();
         let list = pages
@@ -106,8 +109,40 @@ fn adaptive_scan(
         let nodes = list[start..end].to_vec();
         let count = nodes.len();
         let result = Ok(Page { nodes, next });
-        adaptive.on_success(count, next.is_some(), started.elapsed(), Instant::now());
+        adaptive
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .on_success(count, next.is_some(), started.elapsed(), Instant::now());
         result
+    })
+}
+
+fn scan_with_workers(
+    db: &mut Connection,
+    id: i64,
+    pages: &HashMap<String, Arc<Vec<Node>>>,
+    page_limit: usize,
+    workers: usize,
+    delay: Duration,
+    job: &scan::Job,
+) -> Res<()> {
+    let plan = store::plan(db, id)?;
+    let metrics = job.metrics();
+    scan::walk_with_workers(db, job, id, plan, None, workers, |parent, cursor| {
+        std::thread::sleep(delay);
+        let limit = page_limit as u32;
+        metrics.observe_scan_page_limit(limit);
+        let list = pages
+            .get(&parent.raw)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let start = cursor as usize;
+        let end = start.saturating_add(limit as usize).min(list.len());
+        let next = (end < list.len()).then_some(end as u64);
+        Ok(Page {
+            nodes: list[start..end].to_vec(),
+            next,
+        })
     })
 }
 
@@ -399,6 +434,55 @@ fn synthetic_scan_page_size_matrix() {
             metrics["catalog.scan.videos"],
             (MATRIX_DIRECTORIES * MATRIX_VIDEOS_PER_DIRECTORY) as u64
         );
+    }
+}
+
+#[test]
+#[ignore = "合成性能基线：显式运行 --ignored --nocapture"]
+fn synthetic_scan_concurrency_matrix() {
+    let pages = scan_synthetic_tree();
+    for workers in [1usize, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path().to_str().unwrap()).unwrap();
+        let root = root_node();
+        let id = create_library(&mut db, &root);
+        let job = scan::Job::default();
+        let started = Instant::now();
+        scan_with_workers(
+            &mut db,
+            id,
+            &pages,
+            500,
+            workers,
+            Duration::from_millis(20),
+            &job,
+        )
+        .unwrap();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let metrics = job.metrics().snapshot();
+        println!(
+            "{}",
+            json!({
+                "scenario": format!("scan_workers_{workers}"),
+                "dataset": {
+                    "directories": SCAN_DIRECTORIES + 1,
+                    "videos": SCAN_DIRECTORIES * SCAN_VIDEOS_PER_DIRECTORY,
+                    "sidecars": SCAN_DIRECTORIES * SCAN_SIDECARS_PER_DIRECTORY,
+                    "page_limit": 500,
+                    "simulated_page_delay_ms": 20,
+                },
+                "elapsed_ms": elapsed_ms,
+                "metrics": {
+                    "catalog.scan.pages": metrics["catalog.scan.pages"],
+                    "catalog.scan.page_latency_ms": metrics["catalog.scan.page_latency_ms"],
+                    "catalog.scan.db_batches": metrics["catalog.scan.db_batches"],
+                    "catalog.scan.db_batch_latency_ms": metrics["catalog.scan.db_batch_latency_ms"],
+                    "catalog.scan.videos": metrics["catalog.scan.videos"],
+                }
+            })
+        );
+        assert_eq!(metrics["catalog.scan.pages"], 101);
+        assert_eq!(metrics["catalog.scan.videos"], 10_000);
     }
 }
 

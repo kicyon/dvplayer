@@ -34,9 +34,19 @@ fn list(db: &mut Connection, id: i64) -> Vec<Value> {
         .unwrap()
         .clone()
 }
-fn scan(db: &mut Connection, id: i64, read: impl FnMut(&Node, u64) -> Res<Page>) -> Res<()> {
+fn scan(
+    db: &mut Connection,
+    id: i64,
+    read: impl FnMut(&Node, u64) -> Res<Page> + Send,
+) -> Res<()> {
     let plan = store::plan(db, id)?;
-    scan::walk(db, &Default::default(), id, plan, None, read)
+    let read = std::sync::Mutex::new(read);
+    scan::walk(db, &Default::default(), id, plan, None, move |node, cursor| {
+        let mut read = read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (read)(node, cursor)
+    })
 }
 fn page(nodes: Vec<Node>) -> Res<Page> {
     Ok(Page { nodes, next: None })
@@ -535,6 +545,61 @@ fn adaptive_page_size_downgrades_and_cools_down_after_rate_limit() {
     risk.on_error("RISK_CONTROL: synthetic", now);
     risk.on_success(1000, true, Duration::from_millis(10), now + Duration::from_secs(1));
     assert_eq!(risk.limit(), 1000);
+}
+
+#[test]
+fn concurrent_directories_stay_bounded_and_keep_cursor_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let mut db = db();
+    let id = create(&mut db, &[root()]);
+    let plan = store::plan(&mut db, id).unwrap();
+    let dirs: Vec<Node> = (0..4)
+        .map(|index| {
+            node(
+                "drive",
+                &format!("dir-{index}"),
+                &format!("目录 {index}"),
+                "folder",
+            )
+        })
+        .collect();
+    let root_children = dirs.clone();
+    let in_flight = AtomicUsize::new(0);
+    let max_in_flight = AtomicUsize::new(0);
+    let cursors = Mutex::new(std::collections::HashMap::<String, Vec<u64>>::new());
+    let job = scan::Job::default();
+    scan::walk(&mut db, &job, id, plan, None, |parent, cursor| {
+        if parent.raw == "0" {
+            return Ok(Page {
+                nodes: root_children.clone(),
+                next: None,
+            });
+        }
+        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        max_in_flight.fetch_max(active, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(25));
+        cursors
+            .lock()
+            .unwrap()
+            .entry(parent.raw.clone())
+            .or_default()
+            .push(cursor);
+        in_flight.fetch_sub(1, Ordering::SeqCst);
+        let name = format!("影片-{}-{cursor}.mkv", parent.raw);
+        let raw = format!("video-{}-{cursor}", parent.raw);
+        Ok(Page {
+            nodes: vec![node("drive", &raw, &name, "video")],
+            next: (cursor == 0).then_some(1),
+        })
+    })
+    .unwrap();
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 2);
+    let recorded = cursors.lock().unwrap();
+    assert_eq!(recorded.len(), 4);
+    assert!(recorded.values().all(|values| values.as_slice() == [0, 1]));
+    assert_eq!(job.metrics().snapshot()["catalog.scan.videos"], 8);
 }
 
 #[test]
