@@ -1110,7 +1110,7 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             emptyList()
         }
 
-        // 顶栏标题：剧集拼「剧名 S0x E0x 集名」（[episodeTopBarTitle]）；
+        // 顶栏标题：剧集拼「剧名（第x季 第x集 集名）」（[episodeTopBarTitle]）；
         // 电影等保持原标题链——过一遍共享的 PlayerTitles：飞牛 / Emby 刮削
         // 失败写的「（未命名）」「(未命名)」不算数，退到详情标题，再退到 itemId。
         val baseTitle = PlayerTitles.realTitle(play.title)
@@ -1166,7 +1166,7 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
 /**
  * 选集盒子：季列表（无多季容器时为空）、当前季的集、当前季下标、剧名。
  * [seriesTitle] 是整部剧的剧名（集 → 季 → 剧上溯解析；上溯不到为 null），
- * 播放页顶栏「剧名 S0x E0x 集名」用它。
+ * 播放页顶栏「剧名（第x季 第x集 集名）」用它。
  */
 private data class EpisodeBox(
     val seasons: List<MediaItem> = emptyList(),
@@ -1196,7 +1196,7 @@ private suspend fun loadEpisodes(repo: DvRepository, detail: MediaDetail?): Epis
         }
         else -> null
     }
-    // 剧名：季容器再上溯一级到整部剧（顶栏「剧名 S0x E0x 集名」用）。
+    // 剧名：季容器再上溯一级到整部剧（顶栏「剧名（第x季 第x集 集名）」用）。
     // 上溯不到（单层目录等）为 null，顶栏标题再退观看记录 seriesTitle / 原标题链。
     val seriesTitle = if (seriesId != null && kind != "series") {
         runCatchingNoCancellation { repo.detail(seriesId).title }.getOrNull()
@@ -1223,12 +1223,14 @@ private suspend fun loadEpisodes(repo: DvRepository, detail: MediaDetail?): Epis
 }
 
 /**
- * 剧集顶栏标题：「剧名 S0x E0x 集名」（季 / 集号两位补零，如「泪雨王国 S01 E03 决斗：复仇」）。
+ * 剧集顶栏标题：「剧名（第x季 第x集 集名）」——全角括号无空格、季集号阿拉伯
+ * 数字（如「泪雨王国（第1季 第3集 决斗：复仇）」）。
  *
- * 降级原则（数据没有就不摆，别显示怪值）：
- * - 剧名缺失：省剧名，剩「S01 E03 集名」；
- * - 季号缺失：省 S（源没给季号不编造 S01；S00 是有效特别篇，保留）；
- * - 集号缺失或非正：省 E（不显示 E00）；
+ * 括号跟着剧名走：剧名在且括号内容非空才带全角括号；剧名在但内容空只摆剧名；
+ * 剧名缺失不带括号。降级原则（数据没有就不摆，别显示怪值）：
+ * - 剧名缺失：省剧名也不带括号，剩「第1季 第3集 集名」；
+ * - 季号缺失：省「第x季」（源没给季号不编造第1季；第0季是有效特别篇，保留）；
+ * - 集号缺失或非正：省「第x集」（不显示第0集）；
  * - 集名是刮削占位（「（未命名）」等，见 [PlayerTitles]）、集号标签串本身、
  *   或剥掉剧名前缀后剩空：不摆集名；
  * - 什么都拼不出：回退 [fallback]（原标题链），不摆空标题。
@@ -1252,13 +1254,17 @@ internal fun episodeTopBarTitle(
             }
         }
         ?.takeIf { it.isNotEmpty() && it != numLabel?.trim() }
-    val parts = listOfNotNull(
-        series,
-        seasonNumber?.takeIf { it >= 0 }?.let { "S%02d".format(it) },
-        episodeNumber?.takeIf { it > 0 }?.let { "E%02d".format(it) },
-        name,
-    )
-    return parts.joinToString(" ").ifBlank { fallback }
+    // 季 / 集号中文式「第x季 第x集」（阿拉伯数字、不补零）；缺哪项省哪项，第0季保留。
+    val seasonPart = seasonNumber?.takeIf { it >= 0 }?.let { "第${it}季" }
+    val episodePart = episodeNumber?.takeIf { it > 0 }?.let { "第${it}集" }
+    val inner = listOfNotNull(seasonPart, episodePart, name).joinToString(" ")
+    // 括号跟着剧名走：剧名在且内容非空才带全角括号；内容空只摆剧名；剧名缺失不带括号。
+    return when {
+        series != null && inner.isBlank() -> series
+        series != null -> "$series（$inner）"
+        inner.isNotBlank() -> inner
+        else -> fallback
+    }
 }
 
 /** 集列表 → 抽屉卡：过滤可播、按集号排、标当前集、挂观看进度。 */
