@@ -35,12 +35,17 @@ fn candidate(item: SearchItem) -> Value {
 }
 impl TmdbClient {
     fn catalog_json(&self, resource: &str, localized: bool) -> Result<Value, String> {
-        let mut url =
-            reqwest::Url::parse(&format!("{API_ROOT}/{resource}")).map_err(|_| "TMDB 地址错误")?;
+        let mut url = reqwest::Url::parse(&format!("{}/{resource}", self.api_root))
+            .map_err(|_| "TMDB 地址错误")?;
         url.query_pairs_mut().append_pair("api_key", &self.api_key);
         if localized {
             url.query_pairs_mut()
                 .append_pair("language", &self.language);
+        }
+        if resource != "authentication" {
+            if let Some(metrics) = &self.metrics {
+                metrics.scrape_details_request();
+            }
         }
         serde_json::from_slice(&self.get(&url)?).map_err(|_| "TMDB 返回格式不正确".into())
     }
@@ -123,6 +128,9 @@ impl TmdbClient {
         let key = store::details_key(kind, id, &self.language);
         if !fresh {
             if let Some(data) = cache.get(&key, store::DETAIL_TTL) {
+                if let Some(metrics) = &self.metrics {
+                    metrics.scrape_cache_hit();
+                }
                 return Ok(data);
             }
         }
@@ -146,6 +154,9 @@ impl TmdbClient {
         let key = store::posters_key(kind, id);
         if !fresh {
             if let Some(Value::Array(rows)) = cache.get(&key, store::DETAIL_TTL) {
+                if let Some(metrics) = &self.metrics {
+                    metrics.scrape_cache_hit();
+                }
                 return Ok(rows);
             }
         }
@@ -180,6 +191,9 @@ impl TmdbClient {
             if let Some(data) = cache.get(&key, store::DETAIL_TTL) {
                 // 旧缓存里没有分集标题，当作未命中重取一次。
                 if data.get("name").is_some() {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scrape_cache_hit();
+                    }
                     return Ok(cached(&data));
                 }
             }
@@ -207,6 +221,9 @@ impl TmdbClient {
         let key = store::search_key(kind, title, year, &self.language);
         if !fresh {
             if let Some(Value::Array(rows)) = cache.get(&key, store::SEARCH_TTL) {
+                if let Some(metrics) = &self.metrics {
+                    metrics.scrape_cache_hit();
+                }
                 return Ok(rows);
             }
         }
@@ -235,6 +252,9 @@ impl TmdbClient {
         if !fresh {
             if let Some(data) = cache.get(&key, store::IMAGE_TTL) {
                 if let Some(existing) = find_existing(&data) {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scrape_cache_hit();
+                    }
                     return Ok(existing);
                 }
             }

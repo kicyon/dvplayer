@@ -4,6 +4,8 @@ use crate::scrape::tmdb::{Art, TmdbCache, TmdbClient};
 use crate::text::normalize_key;
 mod batch;
 pub(super) use batch::run;
+#[cfg(test)]
+pub(super) use batch::run_with_client;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {

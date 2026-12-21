@@ -4,11 +4,13 @@
 //! 上限，失败只影响当前条目。API Key 来自三端已有的 TMDB 设置，不进日志。
 
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 
 use super::cache::{CachedScrape, FileKind, ScrapeCache};
+use crate::metrics::TaskMetrics;
 use crate::text::normalize_key;
 
 const API_ROOT: &str = "https://api.themoviedb.org/3";
@@ -23,7 +25,10 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 pub struct TmdbClient {
     api_key: String,
     language: String,
+    api_root: String,
+    image_root: String,
     http: reqwest::blocking::Client,
+    metrics: Option<Arc<TaskMetrics>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,7 +59,31 @@ impl TmdbClient {
         Self {
             api_key: api_key.to_owned(),
             language: language.to_owned(),
+            api_root: API_ROOT.to_owned(),
+            image_root: IMAGE_ROOT.to_owned(),
             http,
+            metrics: None,
+        }
+    }
+
+    pub(crate) fn with_metrics(mut self, metrics: Arc<TaskMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_endpoints(mut self, api_root: &str, image_root: &str) -> Self {
+        self.api_root = api_root.to_owned();
+        self.image_root = image_root.to_owned();
+        self
+    }
+
+    fn record_status(&self, status: u16) {
+        let Some(metrics) = &self.metrics else { return };
+        if status == 429 {
+            metrics.scrape_rate_limited();
+        } else if status == 401 || status == 403 {
+            metrics.scrape_auth_failed();
         }
     }
 
@@ -122,7 +151,7 @@ impl TmdbClient {
         is_tv: bool,
     ) -> Result<Vec<SearchItem>, String> {
         let path = if is_tv { "search/tv" } else { "search/movie" };
-        let mut url = reqwest::Url::parse(&format!("{API_ROOT}/{path}"))
+        let mut url = reqwest::Url::parse(&format!("{}/{path}", self.api_root))
             .map_err(|_| "TMDB 地址".to_owned())?;
         {
             let mut query = url.query_pairs_mut();
@@ -137,6 +166,9 @@ impl TmdbClient {
                 );
             }
         }
+        if let Some(metrics) = &self.metrics {
+            metrics.scrape_search_request();
+        }
         let body = self.get(&url)?;
         let parsed: SearchResponse =
             serde_json::from_slice(&body).map_err(|_| "TMDB 返回格式不正确".to_owned())?;
@@ -147,13 +179,18 @@ impl TmdbClient {
         let response = self.http.get(url.clone()).send().map_err(|error| {
             // 不把 URL 带进错误：查询串里有 api_key。
             if error.is_timeout() {
+                if let Some(metrics) = &self.metrics {
+                    metrics.scrape_timeout();
+                }
                 "TMDB 请求超时".to_owned()
             } else {
                 "TMDB 请求失败".to_owned()
             }
         })?;
+        let status = response.status().as_u16();
+        self.record_status(status);
         if !response.status().is_success() {
-            return Err(format!("TMDB 返回 HTTP {}", response.status().as_u16()));
+            return Err(format!("TMDB 返回 HTTP {status}"));
         }
         read_limited(response, MAX_API_BYTES)
     }
@@ -170,13 +207,25 @@ impl TmdbClient {
         if !catalog::safe_image(path, size) {
             return Err("TMDB 图片路径或规格无效".into());
         }
-        let url = reqwest::Url::parse(&format!("{IMAGE_ROOT}/{size}{path}"))
+        let url = reqwest::Url::parse(&format!("{}/{size}{path}", self.image_root))
             .map_err(|_| "TMDB 图片地址".to_owned())?;
+        if let Some(metrics) = &self.metrics {
+            metrics.scrape_image_request();
+        }
         let response = self
             .http
             .get(url)
             .send()
-            .map_err(|_| "TMDB 海报下载失败".to_owned())?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scrape_timeout();
+                    }
+                }
+                "TMDB 海报下载失败".to_owned()
+            })?;
+        let status = response.status().as_u16();
+        self.record_status(status);
         if !response.status().is_success() {
             return Ok(None);
         }
@@ -342,5 +391,35 @@ mod tests {
         assert_eq!(found.id, 7);
         assert_eq!(found.original_title.as_deref(), Some("Three-Body"));
         assert_eq!(found.year, Some(2023));
+    }
+
+    #[test]
+    fn counts_requests_cache_hits_and_http_errors() {
+        use crate::cloud::test_http::{MockServer, Reply};
+        use crate::metrics::TaskMetrics;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = TmdbCache::open(dir.path());
+        let metrics = Arc::new(TaskMetrics::default());
+        let server = MockServer::start(vec![
+            Reply::text(429, "slow down"),
+            Reply::text(401, "unauthorized"),
+        ]);
+        let client = TmdbClient::new("synthetic-key", "zh-CN", "")
+            .with_metrics(metrics.clone())
+            .with_endpoints(
+                &format!("{}/3", server.base()),
+                &format!("{}/t/p", server.base()),
+            );
+        assert!(client
+            .candidates_cached(&cache, "movie", "x", None, false)
+            .is_err());
+        assert!(client.details_cached(&cache, "movie", 1, false).is_err());
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot["catalog.scrape.search_requests"], 1);
+        assert_eq!(snapshot["catalog.scrape.details_requests"], 1);
+        assert_eq!(snapshot["catalog.scrape.rate_limited"], 1);
+        assert_eq!(snapshot["catalog.scrape.auth_failed"], 1);
     }
 }

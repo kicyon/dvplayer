@@ -1,5 +1,8 @@
 use super::*;
+use crate::metrics::TaskMetrics;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
 struct Item {
     asset: i64,
     root: i64,
@@ -117,6 +120,7 @@ fn stub(row: &Item, local: &Value, kind: &str, id: i64) -> Value {
 }
 struct Batch<'a> {
     client: Option<TmdbClient>,
+    metrics: Arc<TaskMetrics>,
     prefs: &'a Value,
     cache: ScrapeCache,
     tmdb: TmdbCache,
@@ -184,6 +188,7 @@ impl Batch<'_> {
             if id.is_none() {
                 let k = (kind.to_owned(), title.to_owned(), year);
                 if let Some(found) = self.matches.get(&k) {
+                    self.metrics.scrape_cache_hit();
                     id = *found
                 } else {
                     id = search(client, &self.tmdb, kind, title, &row.alternate, year, fresh)?;
@@ -209,6 +214,7 @@ impl Batch<'_> {
                 .get(&work)
                 .filter(|(_, p)| !want_poster || p.is_some());
         let (mut info, artwork) = if let Some(result) = cached {
+            self.metrics.scrape_cache_hit();
             result.clone()
         } else {
             let mut info = details(client, &self.tmdb, kind, id, fresh)?;
@@ -282,7 +288,9 @@ fn save(
     rev: i64,
     row: &Item,
     result: Res<(Value, Option<String>, &str)>,
+    metrics: &TaskMetrics,
 ) -> Res<()> {
+    let started = Instant::now();
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;
@@ -295,9 +303,11 @@ fn save(
         Err(err) => (row.old.clone(), None, "failed", err),
     };
     tx.execute("INSERT INTO catalog_meta(lib,asset,details,poster,state,message) VALUES(?,?,?,?,?,?) ON CONFLICT(lib,asset) DO UPDATE SET details=excluded.details,poster=CASE WHEN poster_locked OR excluded.poster='' THEN catalog_meta.poster ELSE excluded.poster END,state=excluded.state,message=excluded.message",params![lib,row.asset,details.to_string(),poster.as_deref().unwrap_or(&row.poster),state,message]).map_err(sql_error)?;
-    tx.commit().map_err(sql_error)
+    tx.commit().map_err(sql_error)?;
+    metrics.observe_scrape_db_commit(started.elapsed());
+    Ok(())
 }
-pub(in crate::catalog) fn run(
+fn run_impl(
     db: &mut Connection,
     lib: i64,
     rev: i64,
@@ -306,16 +316,17 @@ pub(in crate::catalog) fn run(
     scope: Option<&Node>,
     prefs: &Value,
     job: &scan::Job,
+    client: impl FnOnce(&Value) -> Option<TmdbClient>,
 ) -> Res<String> {
     let (_, roots, kind, online, rules) = store::plan(db, lib)?;
     if kind == "home" {
         return Err("家庭视频不自动刮削".into());
     }
-    let client = key(&req.tmdb_key)
-        .ok()
-        .map(|k| TmdbClient::new(k, text(&prefs["language"], "zh-CN"), &req.proxy));
+    let metrics = job.metrics();
+    let client = client(prefs).map(|client| client.with_metrics(metrics.clone()));
     let mut batch = Batch {
         client,
+        metrics: metrics.clone(),
         prefs,
         cache: ScrapeCache::open(Path::new(&req.dir)),
         mode,
@@ -350,6 +361,7 @@ pub(in crate::catalog) fn run(
         for row in rows {
             job.progress(processed)?;
             scan::verify(db, lib, rev)?;
+            metrics.scrape_item_seen();
             last = row.asset;
             if row.kind == "home"
                 || (!row.allowed && !legacy_safe)
@@ -369,6 +381,7 @@ pub(in crate::catalog) fn run(
                     _ => false,
                 }
             {
+                metrics.scrape_item_skipped();
                 skipped += 1;
                 continue;
             }
@@ -384,10 +397,26 @@ pub(in crate::catalog) fn run(
             }
             processed += 1;
             job.progress(processed)?;
+            let identity_done = matches!(&result, Ok((d, _, state))
+                if *state == "ok" && positive(&d["tmdbId"]).is_some());
+            let artwork_done = matches!(&result, Ok((d, p, state))
+                if *state == "ok"
+                    && (p.as_ref().is_some_and(|s| !s.trim().is_empty())
+                        || super::has_object_ref(d, "posterObject")
+                        || super::has_object_ref(d, "backdropObject")
+                        || super::has_object_ref(d, "stillObject")
+                        || d["backdrop"].as_str().is_some_and(|s| !s.trim().is_empty())
+                        || d["still"].as_str().is_some_and(|s| !s.trim().is_empty())));
             let stop = result.as_ref().is_err_and(|e| {
                 e.contains("429") || e.contains("401") || e.contains("403") || e.contains("API Key")
             });
-            save(db, lib, rev, &row, result)?;
+            save(db, lib, rev, &row, result, &metrics)?;
+            if identity_done {
+                metrics.scrape_identity_done();
+            }
+            if artwork_done {
+                metrics.scrape_artwork_done();
+            }
             if stop {
                 return Err(format!("已暂停：{last_error}，索引保留"));
             }
@@ -401,6 +430,36 @@ pub(in crate::catalog) fn run(
     Ok(format!(
         "刮削完成：处理 {processed}，待确认 {pending}，失败 {failed}，跳过 {skipped}{error}"
     ))
+}
+pub(in crate::catalog) fn run(
+    db: &mut Connection,
+    lib: i64,
+    rev: i64,
+    req: &Request,
+    mode: Mode,
+    scope: Option<&Node>,
+    prefs: &Value,
+    job: &scan::Job,
+) -> Res<String> {
+    run_impl(db, lib, rev, req, mode, scope, prefs, job, |prefs| {
+        key(&req.tmdb_key)
+            .ok()
+            .map(|k| TmdbClient::new(k, text(&prefs["language"], "zh-CN"), &req.proxy))
+    })
+}
+#[cfg(test)]
+pub(in crate::catalog) fn run_with_client(
+    db: &mut Connection,
+    lib: i64,
+    rev: i64,
+    req: &Request,
+    mode: Mode,
+    scope: Option<&Node>,
+    prefs: &Value,
+    job: &scan::Job,
+    client: Option<TmdbClient>,
+) -> Res<String> {
+    run_impl(db, lib, rev, req, mode, scope, prefs, job, |_| client)
 }
 #[cfg(test)]
 mod tests {

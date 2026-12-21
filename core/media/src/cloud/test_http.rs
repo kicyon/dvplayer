@@ -74,6 +74,16 @@ impl Reply {
         }
     }
 
+    pub fn bytes(status: u16, content_type: &str, body: &[u8]) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".into(), content_type.into())],
+            body: body.to_vec(),
+            delay: Duration::ZERO,
+            handler: None,
+        }
+    }
+
     /// 追加响应头（重复调用会叠加），用于 `Set-Cookie` 这类固定头。
     pub fn with_headers(mut self, headers: &[(&str, &str)]) -> Self {
         self.headers.extend(
@@ -99,6 +109,24 @@ pub(crate) struct MockServer {
 
 impl MockServer {
     pub fn start(replies: Vec<Reply>) -> Self {
+        Self::launch(
+            replies
+                .into_iter()
+                .collect::<std::collections::VecDeque<Reply>>(),
+            None,
+        )
+    }
+
+    pub fn start_handler(
+        handler: impl Fn(&Request) -> Reply + Send + Sync + 'static,
+    ) -> Self {
+        Self::launch(std::collections::VecDeque::new(), Some(Arc::new(handler)))
+    }
+
+    fn launch(
+        replies: std::collections::VecDeque<Reply>,
+        default_handler: Option<Arc<dyn Fn(&Request) -> Reply + Send + Sync + 'static>>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("mock server bind");
         listener
             .set_nonblocking(true)
@@ -108,11 +136,7 @@ impl MockServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let recorded = requests.clone();
         let stop = shutdown.clone();
-        let queue = Arc::new(Mutex::new(
-            replies
-                .into_iter()
-                .collect::<std::collections::VecDeque<Reply>>(),
-        ));
+        let queue = Arc::new(Mutex::new(replies));
         let handle = thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -128,6 +152,7 @@ impl MockServer {
                         // 串行 accept 会让后面的请求排在慢连接后面。
                         let queue = queue.clone();
                         let recorded = recorded.clone();
+                        let default_handler = default_handler.clone();
                         thread::spawn(move || {
                             let Some((request, mut stream)) = read_request(stream) else {
                                 return;
@@ -143,6 +168,7 @@ impl MockServer {
                                     Some(handler) => handler(&request),
                                     None => reply,
                                 })
+                                .or_else(|| default_handler.map(|handler| handler(&request)))
                                 .unwrap_or_else(|| Reply::text(500, "mock replies exhausted"));
                             if !reply.delay.is_zero() {
                                 thread::sleep(reply.delay);

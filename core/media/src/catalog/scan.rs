@@ -1,5 +1,7 @@
 use super::*;
+use crate::metrics::TaskMetrics;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Instant;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, LazyLock, Mutex,
@@ -13,8 +15,12 @@ pub(super) struct Job {
     result: Mutex<Option<String>>,
     scraped: AtomicUsize,
     phase: AtomicBool,
+    metrics: Arc<TaskMetrics>,
 }
 impl Job {
+    pub(super) fn metrics(&self) -> Arc<TaskMetrics> {
+        self.metrics.clone()
+    }
     pub(super) fn progress(&self, processed: usize) -> Res<()> {
         self.phase.store(true, Ordering::Release);
         self.scraped.store(processed, Ordering::Relaxed);
@@ -41,7 +47,7 @@ pub(super) fn status(dir: &str, id: i64, cancel: bool) -> Res<Value> {
     }
     let result = job.result.lock().map_err(|_| "无法读取任务状态")?;
     Ok(
-        json!({"running":result.is_none(),"message":result.as_deref().unwrap_or(if job.cancel.load(Ordering::Acquire){"正在停止"}else if job.phase.load(Ordering::Acquire){"正在刮削"}else{"等待或扫描中"}),"files":job.files.load(Ordering::Relaxed),"dirs":job.dirs.load(Ordering::Relaxed),"scraped":job.scraped.load(Ordering::Relaxed)}),
+        json!({"running":result.is_none(),"message":result.as_deref().unwrap_or(if job.cancel.load(Ordering::Acquire){"正在停止"}else if job.phase.load(Ordering::Acquire){"正在刮削"}else{"等待或扫描中"}),"files":job.files.load(Ordering::Relaxed),"dirs":job.dirs.load(Ordering::Relaxed),"scraped":job.scraped.load(Ordering::Relaxed),"metrics":job.metrics.snapshot()}),
     )
 }
 
@@ -151,6 +157,17 @@ pub(super) fn walk(
     mut page: impl FnMut(&Node, u64) -> Res<Page>,
 ) -> Res<()> {
     let (rev, roots, mode, online, rules) = plan;
+    let metrics = job.metrics();
+    let mut fetch_page = |parent: &Node, cursor: u64| -> Res<Page> {
+        let started = Instant::now();
+        let result = page(parent, cursor);
+        let elapsed = started.elapsed();
+        match &result {
+            Ok(batch) => metrics.observe_scan_page(Some(batch.nodes.len()), elapsed, None),
+            Err(error) => metrics.observe_scan_page(None, elapsed, Some(error)),
+        }
+        result
+    };
     // 重叠根按各自规则建立成员，但同一轮不必反复拉相同目录。
     let mut shared = HashMap::<(String, String, u64), Page>::new();
     let mut budget = if roots.len() > 1 { 4096usize } else { 0 };
@@ -203,13 +220,13 @@ pub(super) fn walk(
                 job.check()?;
                 verify(db, id, rev)?;
                 let batch = if budget == 0 && shared.is_empty() {
-                    page(&parent, cursor)?
+                    fetch_page(&parent, cursor)?
                 } else {
                     let key = (parent.source.clone(), parent.raw.clone(), cursor);
                     if let Some(cached) = shared.get(&key) {
                         Page { nodes: cached.nodes.clone(), next: cached.next }
                     } else {
-                        let fetched = page(&parent, cursor)?;
+                        let fetched = fetch_page(&parent, cursor)?;
                         if !fetched.nodes.is_empty() && fetched.nodes.len() <= budget {
                             budget -= fetched.nodes.len();
                             shared.insert(key, Page { nodes: fetched.nodes.clone(), next: fetched.next });
@@ -237,6 +254,12 @@ pub(super) fn walk(
                 if batch.next.is_some_and(|n| n <= cursor) || first_ids.len() > 100_000 {
                     return Err("分页异常，已停止更新".into());
                 }
+                let db_started = Instant::now();
+                let sidecar_count = batch
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n.kind.as_str(), "nfo" | "image"))
+                    .count();
                 let tx = db
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sql_error)?;
@@ -255,12 +278,14 @@ pub(super) fn walk(
                             Some((parent.raw.clone(), parent.name.clone())),
                         ));
                     } else if n.kind == "video" && !metadata::extra(&n.name) {
+                        let parse_started = Instant::now();
                         let hint = metadata::classify(
                             &n,
                             &parent,
                             ancestor.as_ref().map(|v| v.1.as_str()),
                             &kind,
                         );
+                        metrics.observe_scan_parse(parse_started.elapsed());
                         let (title, category, season, episode, year, tmdb_id) = (
                             hint.title,
                             hint.kind,
@@ -341,16 +366,21 @@ pub(super) fn walk(
                 }
                 job.check()?;
                 tx.commit().map_err(sql_error)?;
+                metrics.observe_scan_db_batch(db_started.elapsed());
                 observed |= count > 0;
                 job.files.fetch_add(count, Ordering::Relaxed);
+                metrics.add_scan_videos(count);
+                metrics.add_scan_sidecars(sidecar_count);
                 match batch.next {
                     Some(next) => cursor = next,
                     None => break,
                 }
             }
             job.dirs.fetch_add(1, Ordering::Relaxed);
+            metrics.add_scan_directories(1);
         }
         job.check()?;
+        let cleanup_started = Instant::now();
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(sql_error)?;
@@ -377,6 +407,7 @@ pub(super) fn walk(
         )
         .map_err(sql_error)?;
         tx.commit().map_err(sql_error)?;
+        metrics.observe_scan_db_batch(cleanup_started.elapsed());
     }
     Ok(())
 }

@@ -8,6 +8,8 @@ mod scraping;
 mod sidecar;
 mod store;
 #[cfg(test)]
+mod perf;
+#[cfg(test)]
 mod tests;
 
 use crate::cloud::source::{catalog_account, catalog_page};
