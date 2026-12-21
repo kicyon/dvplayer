@@ -48,6 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -1410,20 +1411,26 @@ private fun TvEpisodeCard(
                 shape = shape,
                 widthPx = 320,
             )
-            // 播放记录（和手机端选集面板、观看页同源）：看图底部一条细进度条；
-            // 已看完不画条（阈值见 TvEpisodeProgressMin / TvEpisodeFinishedAt）。
+            // 播放记录（和手机端选集面板、观看页同源）：看图底部一条细进度条，
+            // 收进 thumbnail 内部底边——圆头细条、左右各内缩 8dp、底边离下沿
+            // 4dp，轨道与填充都按圆角裁切（与首页续播卡同款），方角端头不探出
+            // 图片圆角、聚焦时不与 2dp 焦点环重叠。已看完不画条（阈值见
+            // TvEpisodeProgressMin / TvEpisodeFinishedAt）。
             if (ep.progress > TvEpisodeProgressMin && ep.progress < TvEpisodeFinishedAt) {
                 Box(
                     Modifier
                         .align(Alignment.BottomStart)
+                        .padding(start = 8.dp, end = 8.dp, bottom = 4.dp)
                         .fillMaxWidth()
                         .height(3.dp)
+                        .clip(RoundedCornerShape(percent = 50))
                         .background(Color.Black.copy(alpha = 0.4f)),
                 ) {
                     Box(
                         Modifier
                             .fillMaxWidth(ep.progress.coerceIn(0f, 1f))
                             .fillMaxHeight()
+                            .clip(RoundedCornerShape(percent = 50))
                             .background(palette.accent),
                     )
                 }
@@ -1449,10 +1456,12 @@ private fun TvEpisodeCard(
                 }
             }
             if (ep.current) {
+                // 「正在播」角标：进度条内缩后底距 5→9dp，与条顶留 2dp
+                // 间距，条不从角标底下穿过。
                 Box(
                     Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(5.dp)
+                        .padding(start = 5.dp, top = 5.dp, end = 5.dp, bottom = 9.dp)
                         .background(palette.accent, RoundedCornerShape(4.dp))
                         .padding(horizontal = 5.dp, vertical = 1.dp),
                 ) {
