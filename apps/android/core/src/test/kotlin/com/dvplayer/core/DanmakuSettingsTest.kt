@@ -266,6 +266,21 @@ class DanmakuSettingsTest {
     }
 
     @Test
+    fun `legacy font size migrates against the historical base and percent wins`() {
+        // 旧数据只有 font_size（绝对脚本字号）时，按历史基准 24 换算百分比：
+        // 默认 24 → 100%，在新基准下自动放大；自定义字号保持相对比例。
+        assertEquals(100, DanmakuSettingsCodec.decode(mapOf("font_size" to 24)).fontPercent)
+        assertEquals(150, DanmakuSettingsCodec.decode(mapOf("font_size" to 36)).fontPercent)
+        // 已落盘 font_percent 的用户原样保留（不被旧 font_size 键覆盖）。
+        assertEquals(
+            130,
+            DanmakuSettingsCodec.decode(
+                mapOf("font_percent" to 130, "font_size" to 24),
+            ).fontPercent,
+        )
+    }
+
+    @Test
     fun `codec drops malformed history and sources`() {
         val rawHistory = """[{"title":"  "},{"title":"某剧","episode":0,"year":3000}]"""
         val rawSources = """[{"name":"坏","url":"ftp://x"},{"name":"好","url":"https://ok.example.com/"}]"""

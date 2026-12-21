@@ -28,7 +28,7 @@ data class DanmakuSettings(
     val enabled: Boolean = false,
     /** 显示区域：占画面高度的百分比（10–100）。 */
     val areaPercent: Int = 50,
-    /** 字号倍数（70–150，100 = 默认 24 号 ASS 字 / 面板 16px）。 */
+    /** 字号倍数（70–150，100 = 默认 29 号 ASS 字 / 面板 19px）。 */
     val fontPercent: Int = 100,
     /** 滚动速度（50–200，100 = 260px/s，平均 9 秒划过一屏）。 */
     val speedPercent: Int = 100,
@@ -301,6 +301,8 @@ object DanmakuSettingsCodec {
 
     /** 旧版字号是 ASS 脚本字号（18–54，默认 24），迁到百分比。 */
     const val LEGACY_KEY_FONT_SIZE = "font_size"
+
+    /** 历史基准：旧版落盘的绝对字号相对它换算百分比。固定 24，不随当前默认字号调整。 */
     private const val LEGACY_FONT_BASE = 24.0
 
     fun decode(values: Map<String, Any?>): DanmakuSettings {

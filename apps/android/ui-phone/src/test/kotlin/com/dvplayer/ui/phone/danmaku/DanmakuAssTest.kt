@@ -48,10 +48,10 @@ class DanmakuAssTest {
     }
 
     @Test
-    fun `默认排版字号对应面板16px`() {
+    fun `默认排版字号对应面板19px`() {
         val plan = DanmakuAss.plan(listOf(comment(1.0)), DanmakuSettings())
         assertEquals(DanmakuAss.DEFAULT_FONT_SIZE, plan.events.single().size)
-        assertEquals(16, DanmakuAss.fontPx(plan.events.single().size))
+        assertEquals(19, DanmakuAss.fontPx(plan.events.single().size))
     }
 
     @Test
@@ -62,44 +62,64 @@ class DanmakuAssTest {
             .map { it.groupValues[1] }
             .toSet()
         assertEquals(sizes(100), sizes(25))
-        assertTrue(sizes(25).contains("36"))
+        assertTrue(sizes(25).contains("44"))
     }
 
     @Test
     fun `字号百分比映射到脚本字号`() {
-        assertEquals(24, DanmakuAss.scriptSize(100))
-        assertEquals(36, DanmakuAss.scriptSize(150))
-        // 70% = 16.8 → 17，但脚本字号下限 18。
-        assertEquals(18, DanmakuAss.scriptSize(70))
-        assertEquals(18, DanmakuAss.scriptSize(1))
-        // 百分比上限 150，对应脚本 36（脚本上限 54 只对自带大字号生效）。
-        assertEquals(36, DanmakuAss.scriptSize(500))
+        assertEquals(29, DanmakuAss.scriptSize(100))
+        // 70% = 20.3 → 20、150% = 43.5 → 44：都在脚本字号 18–54 内，不触上下限。
+        assertEquals(20, DanmakuAss.scriptSize(70))
+        assertEquals(44, DanmakuAss.scriptSize(150))
+        assertEquals(20, DanmakuAss.scriptSize(1))
+        // 百分比上限 150，对应脚本 44（脚本上限 54 只对自带大字号生效）。
+        assertEquals(44, DanmakuAss.scriptSize(500))
 
         val ass = DanmakuAss.build(
             listOf(comment(1.0)),
             DanmakuSettings(areaPercent = 100, fontPercent = 150),
         )
-        assertEquals(36, Regex("""\\fs(\d+)""").find(ass)!!.groupValues[1].toInt())
-        // 弹幕自带字号按同一比例缩放：XML 25 → 名义 50，36*50/48 = 37.5 → 38。
+        assertEquals(44, Regex("""\\fs(\d+)""").find(ass)!!.groupValues[1].toInt())
+        // 弹幕自带字号按同一比例缩放：XML 25 → 名义 50，44*50/48 = 45.8 → 46。
         val sized = DanmakuAss.build(
             listOf(comment(1.0, size = 25)),
             DanmakuSettings(areaPercent = 100, fontPercent = 150),
         )
-        assertEquals(38, Regex("""\\fs(\d+)""").find(sized)!!.groupValues[1].toInt())
+        assertEquals(46, Regex("""\\fs(\d+)""").find(sized)!!.groupValues[1].toInt())
     }
 
     @Test
     fun `面板像素与脚本字号互转`() {
-        // 按 720p 基准：默认脚本 24 → 16px，范围 18–54 → 12–36px。
-        assertEquals(24, DanmakuAss.DEFAULT_FONT_SIZE)
-        assertEquals(16, DanmakuAss.fontPx(DanmakuAss.DEFAULT_FONT_SIZE))
-        assertEquals(24, DanmakuAss.fontScript(16))
+        // 按 720p 基准：默认脚本 29 → 19px，范围 18–54 → 12–36px。
+        assertEquals(29, DanmakuAss.DEFAULT_FONT_SIZE)
+        assertEquals(19, DanmakuAss.fontPx(DanmakuAss.DEFAULT_FONT_SIZE))
+        assertEquals(29, DanmakuAss.fontScript(19))
         assertEquals(32, DanmakuAss.fontPx(48))
         assertEquals(12, DanmakuAss.fontPx(18))
         assertEquals(36, DanmakuAss.fontPx(54))
         assertEquals(48, DanmakuAss.fontScript(32))
         assertEquals(18, DanmakuAss.fontScript(12))
         assertEquals(54, DanmakuAss.fontScript(36))
+    }
+
+    @Test
+    fun `默认基准29与70-150百分比边界都不触字号上下限`() {
+        // 基准 24 → 29：默认面板 19px；70%/150% 映射到 20/44，
+        // 都在脚本字号 18–54 与面板 12–36px 内部，滑块两端不会被裁剪。
+        assertEquals(29, DanmakuAss.DEFAULT_FONT_SIZE)
+        assertEquals(19, DanmakuAss.fontPx(DanmakuAss.DEFAULT_FONT_SIZE))
+        assertEquals(29, DanmakuAss.fontScript(19))
+        assertEquals(20, DanmakuAss.scriptSize(DanmakuSettings.MIN_FONT))
+        assertEquals(44, DanmakuAss.scriptSize(DanmakuSettings.MAX_FONT))
+        var last = -1
+        for (percent in DanmakuSettings.MIN_FONT..DanmakuSettings.MAX_FONT) {
+            val script = DanmakuAss.scriptSize(percent)
+            assertTrue("脚本字号 $script 越界", script > DanmakuAss.MIN_FONT_SIZE && script < DanmakuAss.MAX_FONT_SIZE)
+            val px = DanmakuAss.fontPx(script)
+            assertTrue("面板像素 $px 越界", px > DanmakuAss.MIN_FONT_PX && px < DanmakuAss.MAX_FONT_PX)
+            assertTrue("字号不随百分比递增", script >= last)
+            last = script
+        }
     }
 
     @Test
@@ -112,7 +132,7 @@ class DanmakuAssTest {
         val ys = Regex("""\\move\(\d+,(\d+),""").findAll(ass)
             .map { it.groupValues[1].toInt() }
             .toSet().sorted()
-        // 默认脚本 24 行距下限 46，1/4 档（270 脚本像素）排 5 行。
+        // 默认脚本 29 行距仍触 46 下限（29*1.3 < 46），1/4 档（270 脚本像素）排 5 行。
         assertEquals(5, ys.size)
         assertTrue(ys.last() <= 250)
     }
