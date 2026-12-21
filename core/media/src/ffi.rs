@@ -471,6 +471,10 @@ pub struct HubHandle {
     lists: Gate,
     /// 其它查询：详情、媒体信息、海报寻址等，限 8 路。
     queries: Gate,
+    /// 当前应用数据目录；用于把播放进度同时写入统一的 G2 观看记录。
+    data_dir: std::sync::Mutex<String>,
+    /// 每条目最近一次写 WatchRecord 的时间：播放中进度上报很密，磁盘写入节流。
+    watch_writes: std::sync::Mutex<std::collections::HashMap<String, i64>>,
 }
 
 impl HubHandle {
@@ -478,6 +482,238 @@ impl HubHandle {
         self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_data_dir(&self, dir: &str) {
+        if dir.trim().is_empty() {
+            return;
+        }
+        let mut guard = self.data_dir.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            *guard = dir.trim().to_owned();
+        }
+    }
+
+    fn current_data_dir(&self) -> String {
+        self.data_dir.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// 播放器只调用旧 report_progress 时，也生成按内容/来源可合并的观看事件；
+    /// 写失败不影响旧源自己的进度保存。
+    fn record_watch(
+        &self,
+        item_id: &str,
+        position: i64,
+        duration: i64,
+        finished: bool,
+        reset: bool,
+        force: bool,
+    ) {
+        let dir = self.current_data_dir();
+        if dir.is_empty() {
+            return;
+        }
+        let now = crate::sync::state::now_ms();
+        if !force {
+            let mut writes = self.watch_writes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if writes.get(item_id).is_some_and(|last| now.saturating_sub(*last) < 10_000) {
+                return;
+            }
+            writes.insert(item_id.to_owned(), now);
+        }
+        let (source, raw) = item_id.split_once(':').unwrap_or(("", item_id));
+        // 服务端媒体源以服务器进度为准，不写本地统一观看记录。
+        if !self
+            .read()
+            .source_kind(source)
+            .is_some_and(crate::hub::local_progress_kind)
+        {
+            return;
+        }
+        let identity = self.read().content_identity(item_id);
+        let duration_ms = (duration.max(0) as u64).saturating_mul(1000);
+        let record = crate::sync::watch::WatchUpdate {
+            content_key: identity.content_key,
+            variant_key: crate::sync::watch::variant_for_duration(duration_ms),
+            position_ms: if reset { 0 } else { (position.max(0) as u64).saturating_mul(1000) },
+            duration_ms,
+            finished: finished && !reset,
+            reset,
+            origin_source_uid: source.to_owned(),
+            origin_item_id: raw.to_owned(),
+            title: identity.title,
+            series_title: identity.series_title,
+            season: identity.season,
+            episode: identity.episode,
+        };
+        let device = crate::sync::watch::device_id(std::path::Path::new(&dir));
+        let _ = crate::sync::watch::update(
+            std::path::Path::new(&dir),
+            &device,
+            record,
+            now,
+        );
+    }
+
+    fn mark_watch_watched(&self, item_id: &str, watched: bool) {
+        let dir = self.current_data_dir();
+        if dir.is_empty() {
+            return;
+        }
+        let (source, _) = item_id.split_once(':').unwrap_or(("", item_id));
+        if !self
+            .read()
+            .source_kind(source)
+            .is_some_and(crate::hub::local_progress_kind)
+        {
+            return;
+        }
+        let detail = self.read().detail(item_id).ok();
+        let Some(detail) = detail else { return };
+        let Some(tmdb) = detail.tmdb_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) else {
+            return;
+        };
+        let prefixes = match detail.kind {
+            crate::models::MediaKind::Series => vec![format!("tmdb:tv:{tmdb}:")],
+            crate::models::MediaKind::Season => detail
+                .season_number
+                .filter(|season| *season > 0)
+                .map(|season| vec![format!("tmdb:tv:{tmdb}:s{season}:")])
+                .unwrap_or_default(),
+            crate::models::MediaKind::Episode => match (detail.season_number, detail.episode_number) {
+                (Some(season), Some(episode)) if season > 0 && episode > 0 => {
+                    vec![format!("tmdb:tv:{tmdb}:s{season}:e{episode}")]
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        if prefixes.is_empty() {
+            return;
+        }
+        let now = crate::sync::state::now_ms();
+        let device = crate::sync::watch::device_id(std::path::Path::new(&dir));
+        let _ = crate::sync::watch::mark_watched_prefixes(
+            std::path::Path::new(&dir),
+            &device,
+            &prefixes,
+            watched,
+            now,
+        );
+    }
+
+    /// 本地/STRM/网盘源的续播起点以统一观看记录为准；服务端源保持服务器进度。
+    fn apply_watch_resume(&self, item_id: &str, play: &mut PlaySource) {
+        let dir = self.current_data_dir();
+        if dir.is_empty() {
+            return;
+        }
+        let source_id = item_id.split_once(':').map(|(source, _)| source).unwrap_or("");
+        let (identity, local_source) = {
+            let hub = self.read();
+            (
+                hub.content_identity(item_id),
+                hub.source_kind(source_id)
+                    .is_some_and(crate::hub::local_progress_kind),
+            )
+        };
+        if !local_source {
+            return;
+        }
+        let duration_ms = play.duration_seconds.saturating_mul(1000);
+        let Ok(Some(record)) = crate::sync::watch::resume_position(
+            std::path::Path::new(&dir),
+            &identity.content_key,
+            duration_ms,
+        ) else {
+            return;
+        };
+        if record.reset || record.finished {
+            play.position_seconds = 0;
+            return;
+        }
+        if record.position_ms == 0 {
+            return;
+        }
+        if play.duration_seconds == 0 && record.duration_ms > 0 {
+            play.duration_seconds = record.duration_ms / 1000;
+        }
+        let mut position = record.position_ms / 1000;
+        if play.duration_seconds > 0 {
+            position = position.min(play.duration_seconds);
+        }
+        play.position_seconds = position;
+    }
+
+    /// 把同步来的统一观看记录并入继续观看列表；只补充/更新本机负责进度的源，
+    /// 服务端源的记录仍由服务器返回结果决定。
+    fn merge_watch_records(&self, records: &mut Vec<PlayRecord>) {
+        let dir = self.current_data_dir();
+        if dir.is_empty() {
+            return;
+        }
+        let Ok(watches) = crate::sync::watch::list(std::path::Path::new(&dir)) else {
+            return;
+        };
+        let hub = self.read();
+        for record in watches {
+            if record.origin_source_uid.is_empty() || record.origin_item_id.is_empty() {
+                continue;
+            }
+            let Some(kind) = hub.source_kind(&record.origin_source_uid) else {
+                continue;
+            };
+            if !crate::hub::local_progress_kind(kind) {
+                continue;
+            }
+            let item_id = format!("{}:{}", record.origin_source_uid, record.origin_item_id);
+            let event_seconds = record.event_at_ms / 1000;
+            if record.reset || record.finished {
+                records.retain(|existing| {
+                    !(existing.item_id == item_id
+                        && existing.last_played.unwrap_or(0) <= event_seconds)
+                });
+                continue;
+            }
+            if record.position_ms == 0 {
+                continue;
+            }
+            let position = record.position_ms / 1000;
+            let duration = record.duration_ms / 1000;
+            if let Some(existing) = records.iter_mut().find(|existing| existing.item_id == item_id) {
+                let existing_duration_ms = existing.duration_seconds.saturating_mul(1000);
+                if record.event_at_ms >= existing.last_played.unwrap_or(0).saturating_mul(1000)
+                    && record.compatible(existing_duration_ms)
+                {
+                    existing.position_seconds = position;
+                    if duration > 0 {
+                        existing.duration_seconds = duration;
+                    }
+                    existing.last_played = Some(event_seconds.max(1));
+                }
+            } else {
+                records.push(PlayRecord {
+                    item_id,
+                    title: if record.title.is_empty() {
+                        record.origin_item_id.clone()
+                    } else {
+                        record.title.clone()
+                    },
+                    source_id: record.origin_source_uid.clone(),
+                    series_title: (!record.series_title.is_empty()).then(|| record.series_title.clone()),
+                    parent_id: None,
+                    series_id: None,
+                    season_number: (record.season > 0).then_some(record.season as i32),
+                    episode_number: (record.episode > 0).then_some(record.episode as i32),
+                    poster_path: None,
+                    backdrop_path: None,
+                    position_seconds: position,
+                    duration_seconds: duration,
+                    last_played: (record.event_at_ms > 0).then_some(event_seconds.max(1)),
+                });
+            }
+        }
+        records.sort_by(|a, b| b.last_played.unwrap_or(0).cmp(&a.last_played.unwrap_or(0)));
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, MediaHub> {
@@ -559,6 +795,8 @@ pub extern "C" fn dv_hub_new() -> *mut HubHandle {
             inner: std::sync::RwLock::new(MediaHub::new()),
             lists: Gate::new(LIST_CONCURRENCY),
             queries: Gate::new(QUERY_CONCURRENCY),
+            data_dir: std::sync::Mutex::new(String::new()),
+            watch_writes: std::sync::Mutex::new(std::collections::HashMap::new()),
         }))
     }))
     .unwrap_or(ptr::null_mut())
@@ -593,6 +831,7 @@ pub extern "C" fn dv_hub_add(handle: *mut HubHandle, config: *const c_char) -> *
                 return reply::<()>(Err(MediaError::Other(format!("config 解析失败：{err}"))));
             }
         };
+        h.set_data_dir(&parsed.data_dir);
 
         // 登录是网络操作（慢源可能几十秒）：放在写锁外面，别让查询排队等它。
         let mut source = match crate::sources::create(&parsed) {
@@ -644,6 +883,9 @@ pub extern "C" fn dv_hub_add_many(handle: *mut HubHandle, configs: *const c_char
                 )));
             }
         };
+        if let Some(dir) = parsed.iter().map(|config| config.data_dir.as_str()).find(|dir| !dir.trim().is_empty()) {
+            h.set_data_dir(dir);
+        }
 
         // 和流式版本一样逐条挂：即便调用方不等回调，查询也不用整轮连完才通。
         let results = crate::hub::connect_many(&parsed, |config, result, _info| {
@@ -693,6 +935,9 @@ pub extern "C" fn dv_hub_add_many_stream(
                 )));
             }
         };
+        if let Some(dir) = parsed.iter().map(|config| config.data_dir.as_str()).find(|dir| !dir.trim().is_empty()) {
+            h.set_data_dir(dir);
+        }
 
         // *mut c_void 不是 Send/Sync，转成 usize 才能在多线程闭包里用。
         let user = user_data as usize;
@@ -985,7 +1230,11 @@ pub extern "C" fn dv_hub_play_source(
             return reply::<PlaySource>(Err(MediaError::Other("null item id".into())));
         };
         let _gate = h.queries.enter();
-        reply(h.read().play_source(&id))
+        let mut play = h.read().play_source(&id);
+        if let Ok(source) = play.as_mut() {
+            h.apply_watch_resume(&id, source);
+        }
+        reply(play)
     })
 }
 
@@ -1003,7 +1252,11 @@ pub extern "C" fn dv_hub_report_progress(
         let Some(id) = read_cstr(item_id) else {
             return reply::<()>(Err(MediaError::Other("null item id".into())));
         };
-        reply(h.read().report_progress(&id, position, duration))
+        let finished = duration > 0
+            && position.max(0).saturating_mul(100) >= duration.saturating_mul(95);
+        h.record_watch(&id, position, duration, finished, false, finished);
+        let result = h.read().report_progress(&id, position, duration);
+        reply(result)
     })
 }
 
@@ -1021,7 +1274,11 @@ pub extern "C" fn dv_hub_report_stopped(
         let Some(id) = read_cstr(item_id) else {
             return reply::<()>(Err(MediaError::Other("null item id".into())));
         };
-        reply(h.read().report_stopped(&id, position, duration))
+        let finished = duration > 0
+            && position.max(0).saturating_mul(100) >= duration.saturating_mul(95);
+        h.record_watch(&id, position, duration, finished, false, true);
+        let result = h.read().report_stopped(&id, position, duration);
+        reply(result)
     })
 }
 
@@ -1055,7 +1312,11 @@ pub extern "C" fn dv_hub_set_watched(
         let Some(id) = read_cstr(item_id) else {
             return reply::<()>(Err(MediaError::Other("null item id".into())));
         };
-        reply(h.read().set_watched(&id, watched != 0))
+        let watched = watched != 0;
+        h.record_watch(&id, 0, 0, watched, !watched, true);
+        h.mark_watch_watched(&id, watched);
+        let result = h.read().set_watched(&id, watched);
+        reply(result)
     })
 }
 
@@ -1071,7 +1332,9 @@ pub extern "C" fn dv_hub_remove_record(
         let Some(id) = read_cstr(item_id) else {
             return reply::<()>(Err(MediaError::Other("null item id".into())));
         };
-        reply(h.read().remove_play_record(&id))
+        h.record_watch(&id, 0, 0, false, true, true);
+        let result = h.read().remove_play_record(&id);
+        reply(result)
     })
 }
 
@@ -1097,7 +1360,16 @@ pub extern "C" fn dv_hub_records(handle: *const HubHandle) -> *mut c_char {
             return reply::<Vec<PlayRecord>>(Err(MediaError::Other("null handle".into())));
         };
         let _gate = h.queries.enter();
-        reply(h.read().records())
+        // 必须先释放 records() 的读锁，再进 merge_watch_records 取读锁并读磁盘；
+        // 否则并发 add 的写锁等待时，同线程递归读锁可能死锁。
+        let records = h.read().records();
+        match records {
+            Ok(mut records) => {
+                h.merge_watch_records(&mut records);
+                reply(Ok(records))
+            }
+            Err(error) => reply::<Vec<PlayRecord>>(Err(error)),
+        }
     })
 }
 

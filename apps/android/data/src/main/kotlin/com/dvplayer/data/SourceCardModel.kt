@@ -17,10 +17,18 @@ enum class SourceState { Connected, Connecting, Failed, Idle }
  */
 fun sourceState(conn: SourceConnection?, busy: Boolean): SourceState = when {
     busy -> SourceState.Connecting
-    conn?.ok == true -> SourceState.Connected
+    conn?.ok == true || conn?.offlineIndex == true -> SourceState.Connected
     conn != null -> SourceState.Failed
     else -> SourceState.Idle
 }
+
+/** 源能不能进入（正常连接或网盘离线索引）。 */
+fun sourceUsable(conn: SourceConnection?): Boolean =
+    conn?.ok == true || conn?.offlineIndex == true
+
+/** 网盘离线索引提示（与桌面端 AppServices 文案一致）。 */
+fun sourceOfflineIndexText(conn: SourceConnection?): String? =
+    if (conn?.offlineIndex == true) "网盘离线，仅可浏览本机索引" else null
 
 /** 和桌面 `MediaText.sourceKindLabel` 同一套中文名。 */
 fun sourceKindLabel(kind: String): String = when (kind.lowercase()) {

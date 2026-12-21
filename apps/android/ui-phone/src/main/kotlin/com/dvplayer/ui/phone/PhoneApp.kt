@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import com.dvplayer.core.CatalogNode
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvScaffold
@@ -53,6 +54,7 @@ import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.SearchPrefs
 import com.dvplayer.data.discover.DiscoverStore
 import com.dvplayer.ui.phone.data.HomeLibraryPrefs
+import com.dvplayer.ui.phone.data.runAndroidAutoSync
 import com.dvplayer.ui.phone.data.SourceKindCatalog
 import com.dvplayer.ui.phone.data.SubtitleStylePrefs
 import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
@@ -69,6 +71,9 @@ import com.dvplayer.ui.phone.screens.IptvScreen
 import com.dvplayer.ui.phone.screens.SearchScreen
 import com.dvplayer.ui.phone.screens.SettingsScreen
 import com.dvplayer.ui.phone.screens.SourceHomeScreen
+import com.dvplayer.ui.phone.screens.cloud.CloudAccountHomeScreen
+import com.dvplayer.ui.phone.screens.cloud.CloudFolderScreen
+import com.dvplayer.ui.phone.screens.cloud.CloudLibraryScreen
 import com.dvplayer.ui.phone.screens.SourceListScreen
 import com.dvplayer.ui.phone.screens.WatchScreen
 import com.dvplayer.ui.phone.ui.DialogFullscreen
@@ -91,6 +96,10 @@ sealed interface PhoneRoute {
     data class MyMedia(val sourceId: String) : PhoneRoute
     /** 「我的媒体」的排序 / 改名 / 隐藏管理页。 */
     data class ManageMedia(val sourceId: String) : PhoneRoute
+    /** 网盘目录浏览（115 / 夸克 catalog page）。 */
+    data class CloudFolder(val sourceId: String, val node: CatalogNode?) : PhoneRoute
+    /** 自建网盘媒体库海报墙 / 管理工作台。 */
+    data class CloudLibrary(val libraryId: Long, val title: String, val manager: Boolean = false) : PhoneRoute
 }
 
 /** 媒体栈内页面过渡的方向。 */
@@ -187,8 +196,43 @@ fun PhoneApp(
     // 播放页（另一个 Activity）取剧照要复用这个仓库的位图缓存。
     LaunchedEffect(repo) { DvRepoHolder.repo = repo }
     val scope = rememberCoroutineScope()
+    val syncLocalChange: () -> Unit = {
+        scope.launch {
+            runAndroidAutoSync(context, repo, playbackPrefs, subtitleStylePrefs, danmakuPrefs, homePrefs, discoverPrefs, true)
+        }
+    }
 
     LaunchedEffect(Unit) { repo.connect() }
+    // 目录写操作后唤醒现有 WebDAV 自动同步（与源编辑 / 设置同一套 runner）。
+    LaunchedEffect(repo) {
+        repo.onCatalogLocalChange = { syncLocalChange() }
+    }
+    androidx.compose.runtime.DisposableEffect(repo) {
+        onDispose { repo.onCatalogLocalChange = null }
+    }
+    val syncLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var syncResumed by remember { mutableStateOf(false) }
+    androidx.compose.runtime.DisposableEffect(syncLifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> syncResumed = true
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> syncResumed = false
+                else -> Unit
+            }
+        }
+        syncLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { syncLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(syncResumed) {
+        if (!syncResumed) return@LaunchedEffect
+        runAndroidAutoSync(context, repo, playbackPrefs, subtitleStylePrefs, danmakuPrefs, homePrefs, discoverPrefs, true)
+        while (true) {
+            kotlinx.coroutines.delay(60_000)
+            if (syncResumed) {
+                runAndroidAutoSync(context, repo, playbackPrefs, subtitleStylePrefs, danmakuPrefs, homePrefs, discoverPrefs, false)
+            }
+        }
+    }
 
     var tab by remember { mutableStateOf(0) }
     val stack = remember { MediaStack(PhoneRoute.Sources) }
@@ -224,10 +268,18 @@ fun PhoneApp(
     // 用 isImeVisible 而不是量 ime 高度——API 28 上 ime inset 拿不到高度。
     val keyboardOpen = WindowInsets.isImeVisible
 
-    // 源首页 / 详情页整页是大图：从屏幕最顶上铺下来，不能有那 12dp 呼吸。
+    // 只有带大图的源首页 / 详情页从屏幕顶上铺下来；网盘首页没有 hero，必须
+    // 继续由 DvScaffold 让出状态栏，否则「网盘」标题和右上角账号胶囊会钻进
+    // 系统状态栏，下面的内容也会贴着刘海显示。
     val topRoute = stack.routes.lastOrNull()
-    val heroPage = tab == 0 &&
-        (topRoute is PhoneRoute.SourceHome || topRoute is PhoneRoute.Detail)
+    val heroPage = tab == 0 && when (topRoute) {
+        is PhoneRoute.SourceHome -> {
+            val kind = repo.configs.firstOrNull { it.id == topRoute.sourceId }?.kind
+            kind != "p115" && kind != "quark"
+        }
+        is PhoneRoute.Detail -> true
+        else -> false
+    }
 
     // 返回：源首页的页面栈先退，退到只剩根页就交给系统（退出应用）；
     // 其他 tab 一律先回媒体 tab。
@@ -311,6 +363,7 @@ fun PhoneApp(
                                 subtitleStyle = subtitleStylePrefs,
                                 danmaku = danmakuPrefs,
                                 discover = discoverPrefs,
+                                onLocalChange = syncLocalChange,
                                 onAddSource = { openAddPicker(serverKindGroups) },
                                 onReconnect = { scope.launch { repo.reconnect(it) } },
                                 // 设置页里那个旧列表的删除也走同一套二次确认。
@@ -444,6 +497,7 @@ fun PhoneApp(
                             addingSource = false
                             addingKind = null
                             editingSource = null
+                            syncLocalChange()
                             // 编辑就只重连这一条（顺带把新密码 / 新地址用上），
                             // 新增才整体重连——都是一次登录，差别只是别把别的源也重来一遍。
                             scope.launch {
@@ -545,30 +599,56 @@ private fun MediaHost(
                 },
             )
 
-            is PhoneRoute.SourceHome -> SourceHomeScreen(
-                repo = repo,
-                sourceId = current.sourceId,
-                homePrefs = homePrefs,
-                onOpenCategory = { libId, title -> stack.push(PhoneRoute.Category(current.sourceId, libId, title)) },
-                onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
-                onOpenSwitcher = onOpenSwitcher,
-                onOpenMyMedia = { stack.push(PhoneRoute.MyMedia(current.sourceId)) },
-                onOpenWatch = onOpenWatch,
-            )
+            is PhoneRoute.SourceHome -> {
+                val cfg = repo.configs.firstOrNull { it.id == current.sourceId }
+                if (cfg?.kind == "p115" || cfg?.kind == "quark") {
+                    CloudAccountHomeScreen(
+                        repo = repo,
+                        sourceId = current.sourceId,
+                        onOpenSwitcher = onOpenSwitcher,
+                        onOpenFiles = { node -> stack.push(PhoneRoute.CloudFolder(current.sourceId, node)) },
+                        onOpenLibrary = { id, title -> stack.push(PhoneRoute.CloudLibrary(id, title)) },
+                        onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
+                        onOpenWatch = onOpenWatch,
+                    )
+                } else SourceHomeScreen(
+                    repo = repo,
+                    sourceId = current.sourceId,
+                    homePrefs = homePrefs,
+                    onOpenCategory = { libId, title -> stack.push(PhoneRoute.Category(current.sourceId, libId, title)) },
+                    onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
+                    onOpenSwitcher = onOpenSwitcher,
+                    onOpenMyMedia = { stack.push(PhoneRoute.MyMedia(current.sourceId)) },
+                    onOpenWatch = onOpenWatch,
+                )
+            }
 
-            is PhoneRoute.MyMedia -> SourceHomeScreen(
-                repo = repo,
-                sourceId = current.sourceId,
-                homePrefs = homePrefs,
-                onOpenCategory = { libId, title -> stack.push(PhoneRoute.Category(current.sourceId, libId, title)) },
-                onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
-                onOpenSwitcher = onOpenSwitcher,
-                onOpenMyMedia = { stack.push(PhoneRoute.ManageMedia(current.sourceId)) },
-                onOpenWatch = onOpenWatch,
-                myMediaMode = true,
-                onBack = { stack.pop() },
-                onManageMedia = { stack.push(PhoneRoute.ManageMedia(current.sourceId)) },
-            )
+            is PhoneRoute.MyMedia -> {
+                val cfg = repo.configs.firstOrNull { it.id == current.sourceId }
+                if (cfg?.kind == "p115" || cfg?.kind == "quark") {
+                    CloudAccountHomeScreen(
+                        repo = repo,
+                        sourceId = current.sourceId,
+                        onOpenSwitcher = onOpenSwitcher,
+                        onOpenFiles = { node -> stack.push(PhoneRoute.CloudFolder(current.sourceId, node)) },
+                        onOpenLibrary = { id, title -> stack.push(PhoneRoute.CloudLibrary(id, title)) },
+                        onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
+                        onOpenWatch = onOpenWatch,
+                    )
+                } else SourceHomeScreen(
+                    repo = repo,
+                    sourceId = current.sourceId,
+                    homePrefs = homePrefs,
+                    onOpenCategory = { libId, title -> stack.push(PhoneRoute.Category(current.sourceId, libId, title)) },
+                    onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
+                    onOpenSwitcher = onOpenSwitcher,
+                    onOpenMyMedia = { stack.push(PhoneRoute.ManageMedia(current.sourceId)) },
+                    onOpenWatch = onOpenWatch,
+                    myMediaMode = true,
+                    onBack = { stack.pop() },
+                    onManageMedia = { stack.push(PhoneRoute.ManageMedia(current.sourceId)) },
+                )
+            }
 
             is PhoneRoute.ManageMedia -> MyMediaScreen(
                 repo = repo,
@@ -585,6 +665,30 @@ private fun MediaHost(
                 title = current.title,
                 onBack = { stack.pop() },
                 onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
+            )
+
+            is PhoneRoute.CloudFolder -> {
+                val cfg = repo.configs.firstOrNull { it.id == current.sourceId }
+                CloudFolderScreen(
+                    repo = repo,
+                    parentId = current.node?.itemId ?: "${current.sourceId}:root",
+                    title = current.node?.name ?: cfg?.name ?: "我的文件",
+                    onBack = { stack.pop() },
+                    onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
+                    sourceId = current.sourceId,
+                    startNode = current.node,
+                    onOpenLibrary = { id, title, manager -> stack.push(PhoneRoute.CloudLibrary(id, title, manager)) },
+                )
+            }
+
+            is PhoneRoute.CloudLibrary -> CloudLibraryScreen(
+                repo = repo,
+                libraryId = current.libraryId,
+                initialTitle = current.title,
+                initialManager = current.manager,
+                onBack = { stack.pop() },
+                onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
+                onOpenFolder = { node -> stack.push(PhoneRoute.CloudFolder(node.source, node)) },
             )
 
             is PhoneRoute.Detail -> DetailScreen(

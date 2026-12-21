@@ -162,7 +162,10 @@ impl MediaSource for PlexSource {
         let kind = kind(item);
         let playable = matches!(kind, MediaKind::Movie | MediaKind::Episode | MediaKind::Video);
         Ok(MediaDetail { id:id.to_owned(), title:required(item, "title").ok_or_else(invalid)?.into(),
-            kind, original_title:text(item, "originalTitle"), overview:text(item, "summary"),
+            kind,
+            season_number: positive_int(item, "parentIndex"),
+            episode_number: if kind == MediaKind::Episode { positive_int(item, "index") } else { None },
+            original_title:text(item, "originalTitle"), overview:text(item, "summary"),
             poster_path:text(item, "thumb"), backdrop_path:text(item, "art"), logo_path:None,
             rating:rating(item), release_date:text(item, "originallyAvailableAt"),
             runtime_seconds:number(&item["duration"]).map(|ms| ms / 1000),
@@ -293,7 +296,7 @@ impl MediaSource for PlexSource {
         }
         let route = self.routes.pick(false).map_err(ApiError::into_media)?;
         let (url, token) = self.routes.plan_url(&route, path).map_err(ApiError::into_media)?;
-        Ok(ImageSource { url, headers:vec![HttpHeader { name:"X-Plex-Token".into(), value:token.to_str().map_err(|_| invalid())?.into() }], proxy:self.proxy.clone() })
+        Ok(ImageSource { url, headers:vec![HttpHeader { name:"X-Plex-Token".into(), value:token.to_str().map_err(|_| invalid())?.into() }], proxy:self.proxy.clone(), object_id:None })
     }
 }
 

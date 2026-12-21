@@ -1281,6 +1281,7 @@ public partial class SettingsPage : Page
         }
 
         settings.Save();
+        SyncAutoRunner.ScheduleLocalChange();
         StatusText.Text = "已保存";
 
         // 「关闭时最小化到托盘」开关：立刻让托盘图标跟着出现 / 消失。
@@ -1666,6 +1667,7 @@ public partial class SettingsPage : Page
         settings.MoviePilotUrl = NullIfEmpty(MoviePilotUrlBox.Text);
         settings.MoviePilotToken = NullIfEmpty(MoviePilotTokenBox.Value);
         settings.Save();
+        SyncAutoRunner.ScheduleLocalChange();
 
         // Key 填上 / 清空后重抓一次：当天缓存里可能只有豆瓣，
         // 不重抓的话回到推荐页会以为 Key 没生效。

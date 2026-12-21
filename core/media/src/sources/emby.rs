@@ -630,6 +630,8 @@ impl EmbySource {
             id: item_id.to_owned(),
             title: item.title.clone(),
             kind: item.kind,
+            season_number: d.parent_index_number.filter(|v| *v > 0),
+            episode_number: d.index_number.filter(|v| *v > 0),
             original_title: d.original_title.clone(),
             overview: item.overview.clone(),
             poster_path: item.poster_path.clone(),
@@ -1245,6 +1247,7 @@ impl EmbySource {
             ),
             headers: self.auth_headers(),
             proxy: self.proxy.clone(),
+            object_id: None,
         })
     }
 

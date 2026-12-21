@@ -6,6 +6,9 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import android.graphics.BitmapFactory
+import android.util.Base64
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -37,8 +40,9 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,13 +54,18 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -67,6 +76,7 @@ import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.SourceConnection
 import android.widget.Toast
 import com.dvplayer.core.Native
+import com.dvplayer.core.CatalogProfile
 import com.dvplayer.core.SourceCounts
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvPageInset
@@ -89,8 +99,11 @@ import com.dvplayer.data.SourceAddress
 import com.dvplayer.data.SourceState
 import com.dvplayer.data.friendlyError
 import com.dvplayer.data.sourceBrandColor
+import com.dvplayer.data.runCatchingNoCancellation
+import com.dvplayer.data.sourceOfflineIndexText
 import com.dvplayer.data.sourceSubtitle
 import com.dvplayer.data.sourceState
+import com.dvplayer.data.sourceUsable
 import com.dvplayer.data.relativeTime
 import androidx.compose.runtime.rememberCoroutineScope
 import com.dvplayer.design.SourceIcon
@@ -133,7 +146,7 @@ fun SourceListScreen(
     modifier: Modifier = Modifier,
 ) {
     val p = DvTheme.palette
-    val trouble = repo.connections.count { !it.value.ok } +
+    val trouble = repo.connections.count { !it.value.ok && !it.value.offlineIndex } +
         (repo.configs.size - repo.connections.size).coerceAtLeast(0)
 
     // 线路上下文：卡片上的线路胶囊和 ⋯ 菜单都打开同一个弹层。
@@ -148,6 +161,31 @@ fun SourceListScreen(
     val scope = rememberCoroutineScope()
     val discover = remember(context) { DiscoverPrefs(context) }
     val syncJson = remember { Json { encodeDefaults = true; explicitNulls = false } }
+
+    // 网盘账号资料卡：只缓存展示字段（头像 Base64 / 昵称 / 会员 / 容量），离线失败保留旧值并给提示。
+    var cloudProfiles by remember { mutableStateOf<Map<String, CatalogProfile>>(emptyMap()) }
+    var cloudProfileErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var profileTick by remember { mutableIntStateOf(0) }
+    val cloudProfileKey = repo.configs
+        .filter { it.kind == "p115" || it.kind == "quark" }
+        .joinToString("|") { "${it.id}:${it.kind}:${it.name}" }
+    LaunchedEffect(cloudProfileKey, profileTick) {
+        val targets = repo.configs.filter { it.kind == "p115" || it.kind == "quark" }
+        val live = targets.mapTo(mutableSetOf()) { it.id }
+        cloudProfiles = cloudProfiles.filterKeys { it in live }
+        cloudProfileErrors = cloudProfileErrors.filterKeys { it in live }
+        val refresh = profileTick > 0
+        for (cfg in targets) {
+            runCatchingNoCancellation { repo.catalog.profile(cfg.id, refresh) }
+                .onSuccess {
+                    cloudProfiles = cloudProfiles + (cfg.id to it)
+                    cloudProfileErrors = cloudProfileErrors - cfg.id
+                }
+                .onFailure {
+                    cloudProfileErrors = cloudProfileErrors + (cfg.id to "账号资料暂时无法刷新")
+                }
+        }
+    }
 
     fun scrape(config: SourceConfig) {
         // 源级刮削按批跑完整个库；同一 Toast 更新进度，不排队刷屏。
@@ -207,7 +245,7 @@ fun SourceListScreen(
     var sourceCounts by remember { mutableStateOf<Map<String, SourceCounts>>(emptyMap()) }
     /** sourceId → 该源最近一次播放的时间（epoch 毫秒）；没有记录就不放 key。 */
     var lastPlayedBySource by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
-    val connectedKey = repo.connections.filterValues { it.ok }.keys.sorted().joinToString(",")
+    val connectedKey = repo.connections.filterValues { it.ok || it.offlineIndex }.keys.sorted().joinToString(",")
     // lineNames 也要进 key：只改别名时 id / kind / base / lines 都不变，
     // 不拼进去的话卡片会一直滞留旧别名。按 key 排序保证同一状态拼出同一个串。
     val cardDataKey = repo.configs.joinToString("|") {
@@ -305,7 +343,8 @@ fun SourceListScreen(
         }
     }
 
-    // 长按拖动排序：只在同组内换位，拖动即切到「自定义」排序并写回配置。
+    // 长按拖动排序：像手机桌面一样实时把同组卡片挤开；拖动期间只改界面预览，
+    // 松手时一次写回整份顺序并切到「自定义」排序。
     val reorder = remember(repo) {
         SourceReorderState(
             sameGroup = { a, b ->
@@ -313,11 +352,22 @@ fun SourceListScreen(
                 val kb = repo.configs.firstOrNull { it.id == b }?.kind
                 SourceAddress.supportsLines(ka.orEmpty()) == SourceAddress.supportsLines(kb.orEmpty())
             },
-            move = { from, to ->
+            commitOrder = { order ->
                 prefs.chooseSort(LibrarySort.Custom)
-                repo.moveSource(from, to)
+                repo.reorderSources(order)
             },
         )
+    }
+    SideEffect { reorder.updateBaseOrder(ordered.map { it.id }) }
+    val previewOrder = reorder.previewOrder
+    val shown = remember(ordered, previewOrder) {
+        if (previewOrder == null) {
+            ordered
+        } else {
+            val byId = ordered.associateBy { it.id }
+            val next = previewOrder.mapNotNull { byId[it] }
+            if (next.size == ordered.size) next else ordered
+        }
     }
 
     // 删源后旧卡不再组合、矩形没人覆写；残留矩形被拖动指针压住时会调
@@ -331,7 +381,7 @@ fun SourceListScreen(
     Column(modifier = modifier.fillMaxSize()) {
         LibraryHeader(
             total = repo.configs.size,
-            connected = repo.connections.count { it.value.ok },
+            connected = repo.connections.count { it.value.ok || it.value.offlineIndex },
             trouble = trouble,
             connecting = repo.connecting,
             view = prefs.view,
@@ -354,7 +404,7 @@ fun SourceListScreen(
             }
 
             prefs.view == LibraryView.Grid -> LibraryGrid(
-                configs = ordered,
+                configs = shown,
                 repo = repo,
                 lineNames = lineNames,
                 sourceCounts = sourceCounts,
@@ -366,12 +416,15 @@ fun SourceListScreen(
                 onScrapeSource = { scrape(it) },
                 onSwitchLine = onSwitchLine,
                 onOpenLines = { lineSheetConfig = it },
+                cloudProfiles = cloudProfiles,
+                cloudProfileErrors = cloudProfileErrors,
+                onRefreshProfile = { id -> profileTick++; cloudProfileErrors = cloudProfileErrors - id },
                 reorder = reorder,
                 modifier = Modifier.weight(1f),
             )
 
             else -> LibraryList(
-                configs = ordered,
+                configs = shown,
                 repo = repo,
                 lineNames = lineNames,
                 sourceCounts = sourceCounts,
@@ -383,6 +436,9 @@ fun SourceListScreen(
                 onScrapeSource = { scrape(it) },
                 onSwitchLine = onSwitchLine,
                 onOpenLines = { lineSheetConfig = it },
+                cloudProfiles = cloudProfiles,
+                cloudProfileErrors = cloudProfileErrors,
+                onRefreshProfile = { id -> profileTick++; cloudProfileErrors = cloudProfileErrors - id },
                 reorder = reorder,
                 modifier = Modifier.weight(1f),
             )
@@ -627,10 +683,15 @@ private fun LibraryGrid(
     onScrapeSource: ((SourceConfig) -> Unit)? = null,
     onSwitchLine: ((SourceConfig, String) -> Unit)? = null,
     onOpenLines: (SourceConfig) -> Unit = {},
+    cloudProfiles: Map<String, CatalogProfile> = emptyMap(),
+    cloudProfileErrors: Map<String, String> = emptyMap(),
+    onRefreshProfile: ((String) -> Unit)? = null,
     reorder: SourceReorderState,
     modifier: Modifier = Modifier,
 ) {
+    val p = DvTheme.palette
     val window = LocalDvWindow.current
+    val haptics = LocalHapticFeedback.current
     val columns = when {
         window.wide -> 5
         window.expanded -> 4
@@ -640,7 +701,9 @@ private fun LibraryGrid(
     val groups = remember(configs) { groupSources(configs) }
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns),
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { reorder.updateContainer(it.boundsInRoot()) },
         contentPadding = PaddingValues(
             start = DvPageInset,
             end = DvPageInset,
@@ -658,26 +721,54 @@ private fun LibraryGrid(
             }
             items(group.sources, key = { it.id }) { config ->
                 val conn = repo.connections[config.id]
-                SourceGridCard(
-                    config = config,
-                    conn = conn,
-                    busy = busyOf(repo, config.id, conn),
-                    lineName = lineNames[config.id],
-                    stats = sourceCounts[config.id],
-                    lastPlayed = lastPlayedBySource[config.id],
-                    onClick = {
-                        if (conn?.ok == true) onOpenSource(config.id) else onReconnect(config.id)
-                    },
-                    onReconnect = { onReconnect(config.id) },
-                    onEdit = { onEditSource(config) },
-                    onDelete = { onDeleteSource(config) },
-                    onScrape = if (config.kind == "strm") ({ onScrapeSource?.invoke(config) }) else null,
-                    hasLines = onSwitchLine != null &&
-                        SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
-                    onOpenLines = { onOpenLines(config) },
-                    dragModifier = reorder.modifier(config.id),
-                    dragging = reorder.draggingId == config.id,
-                )
+                val dragging = reorder.draggingId == config.id
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (dragging) Modifier else Modifier.animateItem())
+                        .zIndex(if (dragging) 2f else 0f)
+                        .onGloballyPositioned { reorder.updateBounds(config.id, it.boundsInRoot()) },
+                ) {
+                    if (dragging) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clip(RoundedCornerShape(DvRadius.Card))
+                                .background(p.accent.copy(alpha = 0.10f))
+                                .border(
+                                    1.5.dp,
+                                    p.accent.copy(alpha = 0.65f),
+                                    RoundedCornerShape(DvRadius.Card),
+                                ),
+                        )
+                    }
+                    SourceGridCard(
+                        config = config,
+                        conn = conn,
+                        busy = busyOf(repo, config.id, conn),
+                        lineName = lineNames[config.id],
+                        stats = sourceCounts[config.id],
+                        lastPlayed = lastPlayedBySource[config.id],
+                        profile = cloudProfiles[config.id],
+                        profileError = cloudProfileErrors[config.id],
+                        onRefreshProfile = if (config.kind == "p115" || config.kind == "quark") {
+                            { onRefreshProfile?.invoke(config.id) }
+                        } else null,
+                        onClick = {
+                            if (sourceUsable(conn)) onOpenSource(config.id) else onReconnect(config.id)
+                        },
+                        onReconnect = { onReconnect(config.id) },
+                        onEdit = { onEditSource(config) },
+                        onDelete = { onDeleteSource(config) },
+                        onScrape = if (config.kind == "strm") ({ onScrapeSource?.invoke(config) }) else null,
+                        hasLines = onSwitchLine != null &&
+                            SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
+                        onOpenLines = { onOpenLines(config) },
+                        dragModifier = reorder.modifier(config.id, haptics),
+                        dragging = dragging,
+                        dragOffset = if (dragging) reorder.dragOffset else Offset.Zero,
+                    )
+                }
             }
         }
     }
@@ -697,12 +788,19 @@ private fun LibraryList(
     onScrapeSource: ((SourceConfig) -> Unit)? = null,
     onSwitchLine: ((SourceConfig, String) -> Unit)? = null,
     onOpenLines: (SourceConfig) -> Unit = {},
+    cloudProfiles: Map<String, CatalogProfile> = emptyMap(),
+    cloudProfileErrors: Map<String, String> = emptyMap(),
+    onRefreshProfile: ((String) -> Unit)? = null,
     reorder: SourceReorderState,
     modifier: Modifier = Modifier,
 ) {
+    val p = DvTheme.palette
+    val haptics = LocalHapticFeedback.current
     val groups = remember(configs) { groupSources(configs) }
     LazyColumn(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { reorder.updateContainer(it.boundsInRoot()) },
         contentPadding = PaddingValues(
             start = DvPageInset,
             end = DvPageInset,
@@ -716,57 +814,106 @@ private fun LibraryList(
             }
             items(group.sources, key = { it.id }) { config ->
                 val conn = repo.connections[config.id]
-                SourceListRow(
-                    config = config,
-                    conn = conn,
-                    busy = busyOf(repo, config.id, conn),
-                    lineName = lineNames[config.id],
-                    stats = sourceCounts[config.id],
-                    lastPlayed = lastPlayedBySource[config.id],
-                    onClick = {
-                        if (conn?.ok == true) onOpenSource(config.id) else onReconnect(config.id)
-                    },
-                    onReconnect = { onReconnect(config.id) },
-                    onEdit = { onEditSource(config) },
-                    onDelete = { onDeleteSource(config) },
-                    onScrape = if (config.kind == "strm") ({ onScrapeSource?.invoke(config) }) else null,
-                    hasLines = onSwitchLine != null &&
-                        SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
-                    onOpenLines = { onOpenLines(config) },
-                    dragModifier = reorder.modifier(config.id),
-                    dragging = reorder.draggingId == config.id,
-                )
+                val dragging = reorder.draggingId == config.id
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (dragging) Modifier else Modifier.animateItem())
+                        .zIndex(if (dragging) 2f else 0f)
+                        .onGloballyPositioned { reorder.updateBounds(config.id, it.boundsInRoot()) },
+                ) {
+                    if (dragging) {
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clip(RoundedCornerShape(DvRadius.Card))
+                                .background(p.accent.copy(alpha = 0.10f))
+                                .border(
+                                    1.5.dp,
+                                    p.accent.copy(alpha = 0.65f),
+                                    RoundedCornerShape(DvRadius.Card),
+                                ),
+                        )
+                    }
+                    SourceListRow(
+                        config = config,
+                        conn = conn,
+                        busy = busyOf(repo, config.id, conn),
+                        lineName = lineNames[config.id],
+                        stats = sourceCounts[config.id],
+                        lastPlayed = lastPlayedBySource[config.id],
+                        profile = cloudProfiles[config.id],
+                        profileError = cloudProfileErrors[config.id],
+                        onRefreshProfile = if (config.kind == "p115" || config.kind == "quark") {
+                            { onRefreshProfile?.invoke(config.id) }
+                        } else null,
+                        onClick = {
+                            if (sourceUsable(conn)) onOpenSource(config.id) else onReconnect(config.id)
+                        },
+                        onReconnect = { onReconnect(config.id) },
+                        onEdit = { onEditSource(config) },
+                        onDelete = { onDeleteSource(config) },
+                        onScrape = if (config.kind == "strm") ({ onScrapeSource?.invoke(config) }) else null,
+                        hasLines = onSwitchLine != null &&
+                            SourceAddress.supportsLines(config.kind) && config.allLines.size > 1,
+                        onOpenLines = { onOpenLines(config) },
+                        dragModifier = reorder.modifier(config.id, haptics),
+                        dragging = dragging,
+                        dragOffset = if (dragging) reorder.dragOffset else Offset.Zero,
+                    )
+                }
             }
         }
     }
 }
 
-/** 长按拖动排序的临时状态：记录每张卡在根布局里的位置，拖到哪张上就换到哪。
+/** 长按拖动排序的临时状态：像手机桌面一样实时重排同组卡片。
  *
- * 目标变化才 move：move 之后 Lazy 要下一帧才重排并更新 bounds，期间触摸事件
- * （采样率常高于帧率）会多次命中旧矩形的同一目标，没有守卫就会反复换回 /
- * 换过去，最终落位取决于事件与布局的时序。lastTarget 记下最近一次 move 的
- * 目标防重入，拖动手势开始时复位。
+ * 拖动期间只改 [previewOrder]（界面预览），位置由外层 Box 的 `animateItem`
+ * 平滑让位；卡片跟随手指平移，当前落点留描边占位；松手才一次写回顺序。
+ * 目标用被拖卡片中心（不是触点）判断，跨组卡片不参与换位。
  */
 private class SourceReorderState(
     private val sameGroup: (String, String) -> Boolean,
-    private val move: (String, String) -> Unit,
+    private val commitOrder: (List<String>) -> Unit,
 ) {
-    private val bounds = mutableStateMapOf<String, Rect>()
+    private val bounds = mutableMapOf<String, Rect>()
     var draggingId by mutableStateOf<String?>(null)
-    private var pointer = Offset.Zero
-    private var lastTarget: String? = null
+    var dragOffset by mutableStateOf(Offset.Zero)
+    var previewOrder by mutableStateOf<List<String>?>(null)
+    private var baseOrder: List<String> = emptyList()
+    private var containerBounds: Rect? = null
+    private var visualTopLeft = Offset.Zero
+    private var layoutTopLeft = Offset.Zero
+    private var cardSize = Size.Zero
+
+    fun updateBaseOrder(order: List<String>) {
+        if (draggingId == null) baseOrder = order
+    }
+
+    fun updateBounds(id: String, rect: Rect) {
+        bounds[id] = rect
+        if (draggingId == id && (rect.left != layoutTopLeft.x || rect.top != layoutTopLeft.y)) {
+            // 重排后卡片实际落位与预测略有偏差时保持手指下的视觉位置不动。
+            layoutTopLeft = rect.topLeft
+            dragOffset = visualTopLeft - layoutTopLeft
+        }
+    }
+
+    fun updateContainer(rect: Rect) {
+        containerBounds = rect
+    }
 
     /**
-     * 剪掉已不存在的 id 的矩形。删源后旧卡不再组合，矩形没人覆写，残留下来
-     * 会被拖动指针压住：move(id, 已删id) 被 moveSource 静默 no-op，形成指针
-     * 移不开的死区。repo.configs 变化时调用；只写 bounds，组合期没人读它，
-     * 不会引发重组。先收集再删，避免边迭代 SnapshotStateMap 边改。
+     * 剪掉已不存在的 id 的矩形。删源后旧卡不再组合，矩形没人覆写；残留下来
+     * 会被拖动中心命中，形成死区。repo.configs 变化时调用。
      */
     fun prune(live: Set<String>) {
         val stale = bounds.keys.filterNot { it in live }
-        if (stale.isEmpty()) return
-        stale.forEach { bounds.remove(it) }
+        if (stale.isNotEmpty()) stale.forEach { bounds.remove(it) }
+        if (draggingId != null && previewOrder?.any { it !in live } == true) {
+            reset()
+        }
     }
 
     /**
@@ -776,49 +923,110 @@ private class SourceReorderState(
      */
     fun reset() {
         bounds.clear()
-        draggingId = null
-        lastTarget = null
-        pointer = Offset.Zero
+        clearingDrag()
     }
 
-    fun modifier(id: String): Modifier = Modifier
-        .onGloballyPositioned { bounds[id] = it.boundsInRoot() }
+    private fun clearingDrag() {
+        draggingId = null
+        dragOffset = Offset.Zero
+        previewOrder = null
+        containerBounds = null
+        visualTopLeft = Offset.Zero
+        layoutTopLeft = Offset.Zero
+        cardSize = Size.Zero
+    }
+
+    fun modifier(id: String, haptics: HapticFeedback): Modifier = Modifier
         .pointerInput(id) {
+            val margin = 8.dp.toPx()
             detectDragGesturesAfterLongPress(
-                onDragStart = { offset ->
+                onDragStart = { _ ->
+                    val rect = bounds[id] ?: return@detectDragGesturesAfterLongPress
+                    val base = if (id in baseOrder) baseOrder else bounds.keys.toList()
+                    if (base.isEmpty()) return@detectDragGesturesAfterLongPress
                     draggingId = id
-                    lastTarget = null
-                    pointer = (bounds[id]?.topLeft ?: Offset.Zero) + offset
+                    baseOrder = base
+                    previewOrder = base
+                    visualTopLeft = rect.topLeft
+                    layoutTopLeft = rect.topLeft
+                    cardSize = rect.size
+                    dragOffset = Offset.Zero
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 },
                 onDrag = { change, amount ->
                     change.consume()
-                    pointer += amount
-                    // 指针压住多个矩形时取中心距指针最近者、同距按 id 定序：
-                    // SnapshotStateMap 迭代顺序无保证，firstOrNull 选不出
-                    // 稳定目标；「离谁中心近就算谁的」与视觉直觉一致且确定。
-                    val target = bounds.entries
-                        .filter { it.key != id && it.value.contains(pointer) }
-                        .minWith(
-                            compareBy(
-                                { entry ->
-                                    val c = entry.value.center
-                                    (pointer.x - c.x) * (pointer.x - c.x) +
-                                        (pointer.y - c.y) * (pointer.y - c.y)
-                                },
-                                { it.key },
-                            )
-                        )
-                        ?.key
-                    if (target != null && target != lastTarget && sameGroup(id, target)) {
-                        move(id, target)
-                        lastTarget = target
-                    }
+                    visualTopLeft += amount
+                    dragOffset = visualTopLeft - layoutTopLeft
+                    hoverTo(id, margin)
                 },
-                onDragEnd = { draggingId = null },
-                onDragCancel = { draggingId = null },
+                onDragEnd = {
+                    val finalOrder = previewOrder
+                    val changed = finalOrder != null && finalOrder != baseOrder
+                    clearingDrag()
+                    if (changed) commitOrder(finalOrder!!)
+                },
+                onDragCancel = { clearingDrag() },
             )
         }
+
+    private fun hoverTo(id: String, margin: Float) {
+        val current = previewOrder ?: return
+        val container = containerBounds ?: return
+        val center = visualTopLeft + Offset(cardSize.width / 2f, cardSize.height / 2f)
+        if (!container.expandedContains(center, margin * 2f)) return
+        // 指针落在别的分组卡片上时不做换位，避免跨组拖动把本组卡片甩到边缘。
+        val overOther = bounds.any { (key, rect) ->
+            key != id && !sameGroup(id, key) && rect.expandedContains(center, margin)
+        }
+        if (overOther) return
+        val rects = bounds.filter { sameGroup(id, it.key) }.values
+        if (rects.isEmpty()) return
+        val groupOrder = current.filter { sameGroup(id, it) }
+        if (groupOrder.size <= 1) return
+        // 目标按「网格槽位」而不是最近卡片中心判定：两列网格的行距常小于列距，
+        // 拖到末行空白槽时最近中心可能是上一行最后一张卡，导致落不到末尾。
+        val rowTops = mutableListOf<Float>()
+        rects.forEach { rect ->
+            if (rowTops.none { kotlin.math.abs(it - rect.top) <= 4f }) rowTops.add(rect.top)
+        }
+        rowTops.sort()
+        val rowCenters = rowTops.map { top ->
+            val members = rects.filter { kotlin.math.abs(it.top - top) <= 4f }
+            (top + members.maxOf { it.bottom }) / 2f
+        }
+        val colLefts = mutableListOf<Float>()
+        rects.forEach { rect ->
+            if (colLefts.none { kotlin.math.abs(it - rect.left) <= 4f }) colLefts.add(rect.left)
+        }
+        colLefts.sort()
+        val colCenters = colLefts.map { left ->
+            val members = rects.filter { kotlin.math.abs(it.left - left) <= 4f }
+            (left + members.maxOf { it.right }) / 2f
+        }
+        val row = rowCenters.indices.minByOrNull { kotlin.math.abs(rowCenters[it] - center.y) } ?: return
+        val col = colCenters.indices.minByOrNull { kotlin.math.abs(colCenters[it] - center.x) } ?: return
+        val slot = (row * colLefts.size + col).coerceIn(0, groupOrder.lastIndex)
+        val targetId = groupOrder[slot]
+        if (targetId == id) return
+        val from = current.indexOf(id)
+        val to = current.indexOf(targetId)
+        val targetRect = bounds[targetId] ?: return
+        if (from < 0 || to < 0 || from == to) return
+        val next = current.toMutableList()
+        next.add(to, next.removeAt(from))
+        previewOrder = next
+        layoutTopLeft = targetRect.topLeft
+        // 卡片尺寸不变、槽位已确定时立即更新自身矩形，避免下一帧拖动事件仍按旧槽算目标。
+        bounds[id] = Rect(targetRect.topLeft, cardSize)
+        dragOffset = visualTopLeft - layoutTopLeft
+    }
 }
+
+private fun Rect.expandedContains(point: Offset, margin: Float): Boolean =
+    point.x >= left - margin &&
+        point.x <= right + margin &&
+        point.y >= top - margin &&
+        point.y <= bottom + margin
 
 private data class SourceGroup(val title: String, val sources: List<SourceConfig>)
 
@@ -866,6 +1074,7 @@ private val MetaLineHeight = 18.sp
  * inline 在线路行后面（连上了同一位置是延迟）。
  */
 private val GridMetaSlotHeight = 15.dp
+private val GridProfileSlotHeight = 34.dp
 
 /**
  * 宫格源卡（高度统一）：名称行 + 副标题行固定，最后播放 / 计数
@@ -884,6 +1093,9 @@ private fun SourceGridCard(
     lineName: String?,
     stats: SourceCounts?,
     lastPlayed: Long? = null,
+    profile: CatalogProfile? = null,
+    profileError: String? = null,
+    onRefreshProfile: (() -> Unit)? = null,
     onClick: () -> Unit,
     onReconnect: () -> Unit,
     onEdit: () -> Unit,
@@ -893,49 +1105,73 @@ private fun SourceGridCard(
     onOpenLines: () -> Unit = {},
     dragModifier: Modifier = Modifier,
     dragging: Boolean = false,
+    dragOffset: Offset = Offset.Zero,
 ) {
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
     val connected = state == SourceState.Connected
     val tint = sourceBrandColor(config.kind, p.accent)
-    val shape = RoundedCornerShape(DvRadius.Card)
+    val cardShape = RoundedCornerShape(DvRadius.Card)
     val interaction = remember { MutableInteractionSource() }
 
-    // 卡高全状态恒定：meta 两行各占 [GridMetaSlotHeight] 固定槽，
-    // 卡高由内容自然撑定、不另设死高（见函数注释）。
-    // 两列网格卡宽约 160–200dp，统一高度 ~125dp，仍是横扁比例。
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .zIndex(if (dragging) 2f else 0f)
             .graphicsLayer {
                 val scale = if (dragging) 1.04f else 1f
                 scaleX = scale
                 scaleY = scale
+                translationX = if (dragging) dragOffset.x else 0f
+                translationY = if (dragging) dragOffset.y else 0f
+                shadowElevation = if (dragging) 16.dp.toPx() else 0f
+                this.shape = cardShape
+                clip = false
             }
-            .sourceCardSurface(tint, shape)
-            .pressScale(interaction, pressed = 0.98f)
+            .sourceCardSurface(tint, cardShape)
+            .then(
+                if (dragging) {
+                    Modifier.border(1.dp, p.accent.copy(alpha = 0.85f), cardShape)
+                } else {
+                    Modifier
+                },
+            )
+            .then(if (dragging) Modifier else Modifier.pressScale(interaction, pressed = 0.98f))
             .clickableNoRipple(interaction, onClick)
             .then(dragModifier)
-            .padding(12.dp),
+            .padding(10.dp),
     ) {
-        // 图标、名称、状态点、⋯ 同一行且垂直居中：点与标题文字的视觉中心
-        // 落在同一水平线上（图标槽 32dp 是行高的基准）。
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            SourceIcon(config.kind, 32.dp)
+        // 两列窄卡里把状态点叠到图标右下角、⋯收窄到 28dp，名称最多两行；
+        // 避免「MiniSer…」「Debian-…」这种一进页面就被截断的标题。
+        Row(verticalAlignment = Alignment.Top) {
+            Box {
+                SourceIcon(config.kind, 30.dp)
+                CardOnlineDot(
+                    connected,
+                    size = 8.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .border(
+                            1.5.dp,
+                            if (p.isDark) Color(0xFF0B0F16) else p.surface,
+                            CircleShape,
+                        ),
+                )
+            }
             Spacer(Modifier.width(7.dp))
             Text(
                 config.name,
                 fontSize = DvType.Control.fontSize,
+                lineHeight = 17.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = p.text,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).heightIn(min = 34.dp),
             )
-            CardOnlineDot(connected)
             SourceMenu(
                 state = state,
-                hit = 30.dp,
+                hit = 28.dp,
                 glyphSize = 13,
                 onReconnect = onReconnect,
                 onEdit = onEdit,
@@ -943,6 +1179,7 @@ private fun SourceGridCard(
                 onScrape = onScrape,
                 hasLines = hasLines,
                 onOpenLines = if (hasLines) onOpenLines else null,
+                onRefreshProfile = onRefreshProfile,
             )
         }
 
@@ -985,6 +1222,17 @@ private fun SourceGridCard(
                     lineHeight = MetaLineHeight,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+            } else if (conn?.offlineIndex == true) {
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    sourceOfflineIndexText(conn) ?: "网盘离线，仅可浏览本机索引",
+                    fontSize = DvType.Micro.fontSize,
+                    color = p.warning,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = MetaLineHeight,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
             } else if (state == SourceState.Failed) {
                 Spacer(Modifier.width(5.dp))
                 Text(
@@ -1005,21 +1253,40 @@ private fun SourceGridCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 4.dp)
-                .heightIn(min = GridMetaSlotHeight),
+                .heightIn(min = GridProfileSlotHeight),
+            contentAlignment = Alignment.CenterStart,
         ) {
-            // 「最后播放 X 前」：没记录画空文本占住自然行高（见槽注释）。
-            Text(
-                if (lastPlayed != null && lastPlayed > 0) {
-                    "最后播放 ${relativeTime(lastPlayed)}"
-                } else {
-                    ""
-                },
-                fontSize = DvType.Micro.fontSize,
-                color = p.faint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                lineHeight = MetaLineHeight,
-            )
+            // 网盘卡片优先显示账号资料摘要（头像/昵称/会员/容量/提示）；其它源保留「最后播放」。
+            val profileLine = cloudProfileSummary(config, profile, profileError)
+            val avatarProfile = profile?.takeIf { (config.kind == "p115" || config.kind == "quark") && it.avatar.isNotBlank() }
+            if (avatarProfile != null && profileLine != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CloudProfileAvatar(avatarProfile, 18.dp)
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        profileLine,
+                        fontSize = DvType.Micro.fontSize,
+                        color = if (profileError != null) p.warning else p.faint,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        lineHeight = MetaLineHeight,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+            } else {
+                Text(
+                    profileLine ?: if (lastPlayed != null && lastPlayed > 0) {
+                        "最后播放 ${relativeTime(lastPlayed)}"
+                    } else {
+                        ""
+                    },
+                    fontSize = DvType.Micro.fontSize,
+                    color = if (profileError != null) p.warning else p.faint,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = MetaLineHeight,
+                )
+            }
         }
         Box(
             modifier = Modifier
@@ -1041,6 +1308,9 @@ private fun SourceListRow(
     lineName: String?,
     stats: SourceCounts?,
     lastPlayed: Long? = null,
+    profile: CatalogProfile? = null,
+    profileError: String? = null,
+    onRefreshProfile: (() -> Unit)? = null,
     onClick: () -> Unit,
     onReconnect: () -> Unit,
     onEdit: () -> Unit,
@@ -1050,24 +1320,38 @@ private fun SourceListRow(
     onOpenLines: () -> Unit = {},
     dragModifier: Modifier = Modifier,
     dragging: Boolean = false,
+    dragOffset: Offset = Offset.Zero,
 ) {
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
     val connected = state == SourceState.Connected
     val tint = sourceBrandColor(config.kind, p.accent)
-    val shape = RoundedCornerShape(DvRadius.Card)
+    val cardShape = RoundedCornerShape(DvRadius.Card)
     val interaction = remember { MutableInteractionSource() }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .zIndex(if (dragging) 2f else 0f)
             .graphicsLayer {
                 val scale = if (dragging) 1.02f else 1f
                 scaleX = scale
                 scaleY = scale
+                translationX = if (dragging) dragOffset.x else 0f
+                translationY = if (dragging) dragOffset.y else 0f
+                shadowElevation = if (dragging) 14.dp.toPx() else 0f
+                this.shape = cardShape
+                clip = false
             }
-            .sourceCardSurface(tint, shape)
-            .pressScale(interaction, pressed = 0.98f)
+            .sourceCardSurface(tint, cardShape)
+            .then(
+                if (dragging) {
+                    Modifier.border(1.dp, p.accent.copy(alpha = 0.85f), cardShape)
+                } else {
+                    Modifier
+                },
+            )
+            .then(if (dragging) Modifier else Modifier.pressScale(interaction, pressed = 0.98f))
             .clickableNoRipple(interaction, onClick)
             .then(dragModifier)
             .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
@@ -1120,6 +1404,16 @@ private fun SourceListRow(
                         maxLines = 1,
                         modifier = Modifier.weight(1f, fill = false),
                     )
+                } else if (conn?.offlineIndex == true) {
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        sourceOfflineIndexText(conn) ?: "网盘离线，仅可浏览本机索引",
+                        fontSize = DvType.Micro.fontSize,
+                        color = p.warning,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                 } else if (state == SourceState.Failed) {
                     Spacer(Modifier.width(5.dp))
                     Text(
@@ -1132,8 +1426,30 @@ private fun SourceListRow(
                     )
                 }
             }
-            // 「最后播放 X 前」：没记录整行不画，不留占位。
-            if (lastPlayed != null && lastPlayed > 0) {
+            // 网盘卡片显示账号摘要；其它源保留「最后播放 X 前」（没记录整行不画）。
+            val profileLine = cloudProfileSummary(config, profile, profileError)
+            if (profileLine != null) {
+                val avatarProfile = profile?.takeIf {
+                    (config.kind == "p115" || config.kind == "quark") && it.avatar.isNotBlank()
+                }
+                Row(
+                    modifier = Modifier.padding(top = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (avatarProfile != null) {
+                        CloudProfileAvatar(avatarProfile, 20.dp)
+                        Spacer(Modifier.width(5.dp))
+                    }
+                    Text(
+                        profileLine,
+                        fontSize = DvType.Micro.fontSize,
+                        color = if (profileError != null) p.warning else p.faint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+            } else if (lastPlayed != null && lastPlayed > 0) {
                 Text(
                     "最后播放 ${relativeTime(lastPlayed)}",
                     fontSize = DvType.Micro.fontSize,
@@ -1159,6 +1475,7 @@ private fun SourceListRow(
             onDelete = onDelete,
             hasLines = hasLines,
             onOpenLines = if (hasLines) onOpenLines else null,
+            onRefreshProfile = onRefreshProfile,
         )
     }
 }
@@ -1167,11 +1484,15 @@ private fun SourceListRow(
  *  垂直落位由调用方经 [modifier] 决定：网格卡与列表卡都不传偏移，
  *  两视图都靠行内 CenterVertically 与标题 / 计数 / ⋯ 同光心线。 */
 @Composable
-private fun CardOnlineDot(connected: Boolean, modifier: Modifier = Modifier) {
+private fun CardOnlineDot(
+    connected: Boolean,
+    modifier: Modifier = Modifier,
+    size: Dp = 6.dp,
+) {
     val p = DvTheme.palette
     Box(
         modifier
-            .size(6.dp)
+            .size(size)
             .clip(CircleShape)
             .background(if (connected) p.success else p.faint),
     )
@@ -1306,6 +1627,67 @@ private fun LineChip(
     }
 }
 
+/** 网盘账号头像：核心返回的 Base64 直接解码显示，不落盘；失败回退首字。 */
+@Composable
+private fun CloudProfileAvatar(profile: CatalogProfile, size: Dp) {
+    val p = DvTheme.palette
+    val bitmap = remember(profile.avatar) {
+        if (profile.avatar.isBlank()) null else runCatching {
+            val bytes = Base64.decode(profile.avatar.substringAfterLast(',', profile.avatar), Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }.getOrNull()
+    }
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(p.surfaceAlt),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(
+                profile.displayName.trim().take(1).ifBlank { "网" },
+                fontSize = DvType.Micro.fontSize,
+                color = p.muted,
+            )
+        }
+    }
+}
+
+/** 网盘卡片一行摘要：昵称/userId · 会员 · 容量；失败时显示提示。 */
+private fun cloudProfileSummary(
+    config: SourceConfig,
+    profile: CatalogProfile?,
+    error: String?,
+): String? {
+    if (config.kind != "p115" && config.kind != "quark") return null
+    if (error != null) return error
+    if (profile == null) return null
+    return buildString {
+        profile.displayName.takeIf { it.isNotBlank() }?.let { append(it) }
+        profile.membership.takeIf { it.isNotBlank() }?.let {
+            if (isNotEmpty()) append(" · ")
+            append(it)
+        }
+        val total = profile.total
+        val used = profile.used
+        if (total != null && total > 0 && used != null) {
+            if (isNotEmpty()) append(" · ")
+            append("${com.dvplayer.data.CloudNodes.formatSize(used)} / ${com.dvplayer.data.CloudNodes.formatSize(total)}")
+        }
+        profile.warning.takeIf { it.isNotBlank() }?.let {
+            if (isNotEmpty()) append(" · ")
+            append(it)
+        }
+    }.ifEmpty { null }
+}
+
 /** 去掉协议，只留 host:port；卡片上不重复写 https://。 */
 private fun shortAddress(raw: String): String = raw.trim()
     .removePrefix("https://")
@@ -1329,6 +1711,8 @@ private fun SourceMenu(
     /** 多于一条线路时才显示「切换线路」。 */
     hasLines: Boolean = false,
     onOpenLines: (() -> Unit)? = null,
+    /** 网盘源刷新账号资料。 */
+    onRefreshProfile: (() -> Unit)? = null,
 ) {
     val p = DvTheme.palette
     var expanded by remember { mutableStateOf(false) }
@@ -1358,6 +1742,13 @@ private fun SourceMenu(
                 MenuRow("切换线路…", checked = false) {
                     expanded = false
                     onOpenLines()
+                }
+            }
+            if (onRefreshProfile != null) {
+                MenuDivider()
+                MenuRow("刷新账号资料", checked = false) {
+                    expanded = false
+                    onRefreshProfile()
                 }
             }
             if (onScrape != null) {

@@ -49,6 +49,27 @@ fn low_read_defaults_to_identity_only() {
     assert!(low_read(&json!({"read": "low"})));
     assert!(!low_read(&json!({"read": "full"})));
 }
+
+#[test]
+fn object_ref_counts_as_existing_poster_and_survives_refresh() {
+    let object_id = "a".repeat(64);
+    let old = json!({
+        "posterObject": {"objectId": object_id, "size": 1},
+        "backdropObject": {"objectId": object_id, "size": 1},
+        "stillObject": {"objectId": object_id, "size": 1}
+    });
+    assert!(has_poster("", &old));
+    assert!(has_poster(&format!("syncobj:{object_id}"), &json!({})));
+    let mut fresh = json!({"title": "新的详情"});
+    preserve_artwork_refs(&mut fresh, &old, false);
+    assert_eq!(fresh["posterObject"]["objectId"], object_id);
+    assert_eq!(fresh["backdropObject"]["objectId"], object_id);
+    assert_eq!(fresh["stillObject"]["objectId"], object_id);
+    let mut replaced = json!({"title": "换海报"});
+    preserve_artwork_refs(&mut replaced, &old, true);
+    assert!(replaced.get("posterObject").is_none());
+    assert!(replaced.get("backdropObject").is_some());
+}
 fn key(s: &str) -> Res<&str> {
     if s.trim().is_empty() {
         Err("请先在刮削设置中填写 TMDB API Key".into())
@@ -182,6 +203,60 @@ fn rank_posters(rows: &mut [Value], prefs: &Value, original: &str) {
         }
     });
 }
+fn has_object_ref(details: &Value, key: &str) -> bool {
+    details
+        .get(key)
+        .and_then(|value| value.get("objectId"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+/// 判断条目是否已有可用海报：本机文件、远程图片地址或同步对象引用都算。
+pub(super) fn has_poster(poster: &str, details: &Value) -> bool {
+    let poster = poster.trim();
+    (!poster.is_empty() &&
+        (Path::new(poster).is_file() ||
+            crate::sync::object_store::is_remote_image_url(poster) ||
+            poster
+                .strip_prefix("syncobj:")
+                .is_some_and(crate::sync::object_store::is_valid_object_id)))
+        || has_object_ref(details, "posterObject")
+}
+
+/// 刷新详情时保留未重新下载的同步图片对象引用，避免把新设备上的海报抹掉。
+pub(super) fn preserve_artwork_refs(info: &mut Value, old: &Value, poster_replaced: bool) {
+    let Some(object) = info.as_object_mut() else { return };
+    if poster_replaced {
+        object.remove("posterObject");
+    } else if !object.contains_key("posterObject") {
+        if let Some(value) = old.get("posterObject") {
+            object.insert("posterObject".into(), value.clone());
+        }
+    }
+    let backdrop_new = object
+        .get("backdrop")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if !backdrop_new && !object.contains_key("backdropObject") {
+        if let Some(value) = old.get("backdropObject") {
+            object.insert("backdropObject".into(), value.clone());
+        } else if let Some(value) = old.get("backdrop") {
+            object.insert("backdrop".into(), value.clone());
+        }
+    }
+    let still_new = object
+        .get("still")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if !still_new && !object.contains_key("stillObject") {
+        if let Some(value) = old.get("stillObject") {
+            object.insert("stillObject".into(), value.clone());
+        } else if let Some(value) = old.get("still") {
+            object.insert("still".into(), value.clone());
+        }
+    }
+}
+
 fn art(
     client: &TmdbClient,
     files: &ScrapeCache,
@@ -355,7 +430,7 @@ fn read_work(
     if let Some(object) = info.as_object_mut() {
         object.remove("stub");
     }
-    let current = poster.filter(|p| !p.is_empty() && Path::new(p).is_file());
+    let current = has_poster(poster.as_deref().unwrap_or(""), &old);
     let picked = art(
         client,
         files,
@@ -364,10 +439,11 @@ fn read_work(
         kind,
         tmdb,
         &mut info,
-        current.is_none(),
+        !current,
         true,
         fresh,
     )?;
+    preserve_artwork_refs(&mut info, &old, picked.is_some());
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql_error)?;

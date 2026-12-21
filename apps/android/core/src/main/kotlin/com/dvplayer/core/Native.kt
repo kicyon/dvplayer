@@ -134,7 +134,15 @@ object Native {
     ): String
 
     external fun hubSearch(handle: Long, query: String): String
+    /// 范围搜索 / 浏览：payload `{query,sources,libraries,offset,limit}`。
+    external fun hubDiscover(handle: Long, payload: String): String
     external fun hubItemSources(handle: Long, itemId: String): String
+    /// 当前条目的精确版本（可播放资源）列表。
+    external fun hubCurrentVersions(handle: Long, itemId: String): String
+
+    // —— 网盘自建媒体库 ——
+    // 请求 JSON 含 dir / sources / query / tmdbKey / proxy / prefs，返回统一外壳。
+    external fun catalogCall(payload: String): String
     external fun hubChildren(
         handle: Long,
         parentId: String,

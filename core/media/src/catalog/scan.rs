@@ -114,6 +114,7 @@ pub(super) fn start(
                 )
             }))
             .unwrap_or_else(|_| Err("扫描异常终止，请重试".to_string()));
+            crate::sync::catalog_sync::mark_dirty(std::path::Path::new(&req.dir), "scan");
             if let Ok(mut message) = work.result.lock() {
                 *message = Some(result.unwrap_or_else(|e| e));
             }

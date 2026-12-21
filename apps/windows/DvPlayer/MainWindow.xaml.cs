@@ -30,6 +30,8 @@ public partial class MainWindow : FluentWindow
     /// <summary>从托盘菜单退出：重写关闭流程，真的关掉程序。</summary>
     private bool _exiting;
 
+    private readonly DispatcherTimer _syncTimer = new() { Interval = TimeSpan.FromMinutes(1) };
+
     /// <summary>--tray-test 期间允许关闭拦截（其它自检一律跑完就退）。</summary>
     private bool _trayTest;
 
@@ -100,6 +102,17 @@ public partial class MainWindow : FluentWindow
         ContentFrame.Navigating += OnContentNavigating;
 
         Loaded += OnLoaded;
+        _syncTimer.Tick += async (_, _) =>
+        {
+            if (IsActive && (AppServices.Instance.Settings.SyncRefreshMinutes ?? 5) > 0)
+                await SyncAutoRunner.RunIfDueAsync(false);
+        };
+        Activated += async (_, _) =>
+        {
+            _syncTimer.Start();
+            await SyncAutoRunner.RunIfDueAsync(true);
+        };
+        Deactivated += (_, _) => _syncTimer.Stop();
 
         // 第二个实例双击 exe 时会广播 ActivateMessage：把主窗口从托盘叫出来。
         SourceInitialized += OnSourceInitialized;

@@ -775,11 +775,15 @@ private fun recordSub(record: PlayRecord): String {
     val parts = mutableListOf<String>()
     val episode = record.episodeNumber?.takeIf { it > 0 }
     if (episode != null) {
-        val season = record.seasonNumber?.takeIf { it > 0 }
+        // S00 是有效的特别篇，不能过滤成 0；只有无季号时才省略 S。
+        val season = record.seasonNumber?.takeIf { it >= 0 }
         parts += if (season != null) "S%02dE%02d".format(season, episode) else "E%02d".format(episode)
     }
-    val left = (record.durationSeconds - record.positionSeconds).coerceAtLeast(0)
-    parts += if (record.progress >= 0.98 || record.durationSeconds <= 0) {
+    val duration = record.durationSeconds
+    val left = (duration - record.positionSeconds).coerceAtLeast(0)
+    parts += if (duration <= 0) {
+        if (record.positionSeconds > 0) "已看到 ${clockLabel(record.positionSeconds)}" else "时长未知"
+    } else if (record.progress >= 0.98) {
         "已看完"
     } else {
         "还剩 ${clockLabel(left)}"

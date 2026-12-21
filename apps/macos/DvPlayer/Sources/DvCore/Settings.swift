@@ -23,6 +23,16 @@ public struct AppSettings: Codable, Sendable {
     public var lastSourceId: String?
     public var autoConnect: Bool = true
     public var startPage: String = "sources"
+    /// 关闭跨源聚合搜索：全局搜索只查一个源，聚合与「全部」都不再跨源。
+    public var disableCrossSource: Bool = false
+    /// 全局搜索 / 浏览上次用的范围（全部 / 单源 / 单库 / 聚合）。
+    public var searchScope: SearchScopeSelection = SearchScopeSelection()
+    /// 自定义聚合范围：只存对本机源 / 库的引用，不复制数据。
+    public var searchAggregates: [SearchAggregate] = []
+    /// 网盘媒体库 / 刮削的全局偏好（与单库策略互补）。
+    public var scrapePreferences: ScrapePreferences?
+    /// 网盘媒体库在本机的显示别名，键是 `catalog:<编号>`。
+    public var catalogAliases: [String: String] = [:]
     /// 搜索页上次的查询词：切到别的页再回来、重启应用都还在。
     public var searchKeyword: String?
     /// 搜索页的最近搜索记录：最新在前，最多 `SearchPage.historyLimit` 条。
@@ -137,8 +147,15 @@ public struct AppSettings: Codable, Sendable {
     public var syncPassphrase: String?
     /// 勾选的类别 id；nil = 用默认值（见 `SyncCatalog`）。
     public var syncCategories: [String]?
-    /// 服务器配置是否包含登录凭据（加密后上传）。
-    public var syncIncludeCredentials: Bool?
+    /// 前台自动检查间隔（分钟）；0 = 仅应用打开时检查。
+    public var syncRefreshMinutes: Int?
+    /// 升级到一次性重置 cloudAuth 本地基线的版本后是否已完成首次同步。
+    public var syncCloudAuthBaselineReset: Bool?
+    /// 允许明文 HTTP WebDAV（不安全，仅限局域网 / 自建环境）。
+    public var syncAllowHttp: Bool?
+    public var syncRemoteAllowHttp: Bool {
+        syncAllowHttp ?? (syncRemoteUrl ?? "").lowercased().hasPrefix("http://")
+    }
 
     /// MoviePilot 地址（如 https://moviepilot.example.com）与 API Token。
     /// 没匹配到媒体源的推荐条目可以一键推到 MoviePilot 订阅。
@@ -157,6 +174,11 @@ public struct AppSettings: Codable, Sendable {
         // 老配置里的 "libraries"（源首页）现在归一到「服务器」页。
         let rawStartPage = try c.decodeIfPresent(String.self, forKey: .startPage) ?? "sources"
         startPage = rawStartPage == "libraries" ? "sources" : rawStartPage
+        disableCrossSource = try c.decodeIfPresent(Bool.self, forKey: .disableCrossSource) ?? false
+        searchScope = (try? c.decodeIfPresent(SearchScopeSelection.self, forKey: .searchScope)) ?? SearchScopeSelection()
+        searchAggregates = (try? c.decodeIfPresent([SearchAggregate].self, forKey: .searchAggregates)) ?? []
+        scrapePreferences = try? c.decodeIfPresent(ScrapePreferences.self, forKey: .scrapePreferences)
+        catalogAliases = (try? c.decodeIfPresent([String: String].self, forKey: .catalogAliases)) ?? [:]
         searchKeyword = try c.decodeIfPresent(String.self, forKey: .searchKeyword)
         searchHistory = try c.decodeIfPresent([String].self, forKey: .searchHistory) ?? []
         pageSize = try c.decodeIfPresent(Int.self, forKey: .pageSize) ?? 60
@@ -208,7 +230,9 @@ public struct AppSettings: Codable, Sendable {
         syncPassword = try c.decodeIfPresent(String.self, forKey: .syncPassword)
         syncPassphrase = try c.decodeIfPresent(String.self, forKey: .syncPassphrase)
         syncCategories = try c.decodeIfPresent([String].self, forKey: .syncCategories)
-        syncIncludeCredentials = try c.decodeIfPresent(Bool.self, forKey: .syncIncludeCredentials)
+        syncRefreshMinutes = try c.decodeIfPresent(Int.self, forKey: .syncRefreshMinutes)
+        syncCloudAuthBaselineReset = try c.decodeIfPresent(Bool.self, forKey: .syncCloudAuthBaselineReset)
+        syncAllowHttp = try c.decodeIfPresent(Bool.self, forKey: .syncAllowHttp)
         tmdbProxy = try c.decodeIfPresent(String.self, forKey: .tmdbProxy)
         moviePilotUrl = try c.decodeIfPresent(String.self, forKey: .moviePilotUrl)
         moviePilotToken = try c.decodeIfPresent(String.self, forKey: .moviePilotToken)
@@ -235,6 +259,17 @@ public struct AppSettings: Codable, Sendable {
                                legacySpeed: danmakuSpeedPercent).normalized()
     }
 
+    /// 真正生效的全局刮削偏好。
+    public var effectiveScrapePreferences: ScrapePreferences {
+        scrapePreferences ?? ScrapePreferences()
+    }
+
+    public func catalogAlias(for id: Int64) -> String? {
+        let value = catalogAliases["catalog:\(id)"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+
     public static var directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
                                            in: .userDomainMask).first
@@ -249,7 +284,9 @@ public struct AppSettings: Codable, Sendable {
     public static func load() -> AppSettings {
         do {
             let data = try Data(contentsOf: fileURL)
-            let settings = try JSONDecoder().decode(AppSettings.self, from: data)
+            var settings = try JSONDecoder().decode(AppSettings.self, from: data)
+            SearchScopes.normalize(&settings)
+            migrateSyncSecrets(&settings)
             NSLog("[DvPlayer] 配置：\(fileURL.path)（\(settings.sources.count) 个源）")
             return settings
         } catch {
@@ -265,13 +302,63 @@ public struct AppSettings: Codable, Sendable {
         }
     }
 
-    public func save() {
+    private static func migrateSyncSecrets(_ settings: inout AppSettings) {
+        var changed = false
+        let legacyPassword = settings.syncPassword
+        let legacyPassphrase = settings.syncPassphrase
+        if let stored = SyncCredentialStore.load(account: "password"), !stored.isEmpty {
+            settings.syncPassword = stored
+            if legacyPassword != nil { changed = true }
+        } else if let legacyPassword, !legacyPassword.isEmpty {
+            if SyncCredentialStore.save(account: "password", value: legacyPassword) {
+                settings.syncPassword = legacyPassword
+                changed = true
+            }
+        } else if legacyPassword != nil {
+            settings.syncPassword = nil
+            changed = true
+        }
+        if let stored = SyncCredentialStore.load(account: "passphrase"), !stored.isEmpty {
+            settings.syncPassphrase = stored
+            if legacyPassphrase != nil { changed = true }
+        } else if let legacyPassphrase, !legacyPassphrase.isEmpty {
+            if SyncCredentialStore.save(account: "passphrase", value: legacyPassphrase) {
+                settings.syncPassphrase = legacyPassphrase
+                changed = true
+            }
+        } else if legacyPassphrase != nil {
+            settings.syncPassphrase = nil
+            changed = true
+        }
+        if changed { _ = settings.save() }
+    }
+
+    @discardableResult
+    public func save() -> Bool {
+        if let password = syncPassword, !password.isEmpty {
+            guard SyncCredentialStore.save(account: "password", value: password) else {
+                NSLog("[DvPlayer] 写入同步密码到本机凭据存储失败，未保存配置")
+                return false
+            }
+        } else {
+            _ = SyncCredentialStore.delete(account: "password")
+        }
+        if let passphrase = syncPassphrase, !passphrase.isEmpty {
+            guard SyncCredentialStore.save(account: "passphrase", value: passphrase) else {
+                NSLog("[DvPlayer] 写入同步口令到本机凭据存储失败，未保存配置")
+                return false
+            }
+        } else {
+            _ = SyncCredentialStore.delete(account: "passphrase")
+        }
         do {
             try FileManager.default.createDirectory(at: Self.directory,
                                                     withIntermediateDirectories: true)
+            var snapshot = self
+            snapshot.syncPassword = nil
+            snapshot.syncPassphrase = nil
             // 同步散字段：新版写嵌套 subtitleStyle，但旧版本 / 旧播放页仍读
             // subtitleScale 这一组，降级时不至于把字号位置丢回默认。
-            var snapshot = self
             let style = effectiveSubtitleStyle
             snapshot.subtitleScale = style.size
             snapshot.subtitlePosition = style.position
@@ -291,8 +378,10 @@ public struct AppSettings: Codable, Sendable {
             // 默认 0644 会让同机其它本地用户读到，收紧到 0600。
             try? FileManager.default.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: Self.fileURL.path)
+            return true
         } catch {
             NSLog("[DvPlayer] 写入配置失败：\(error.localizedDescription)")
+            return false
         }
     }
 }

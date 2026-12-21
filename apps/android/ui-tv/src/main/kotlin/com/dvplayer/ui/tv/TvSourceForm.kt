@@ -152,6 +152,7 @@ class TvSourceManager {
     var form by mutableStateOf<TvSourceFormTarget?>(null)
     var actionsFor by mutableStateOf<SourceConfig?>(null)
     var deleteTarget by mutableStateOf<SourceConfig?>(null)
+    var cloudSource by mutableStateOf<SourceConfig?>(null)
 
     fun openAdd() {
         kindPicker = true
@@ -176,5 +177,6 @@ class TvSourceManager {
         form = null
         actionsFor = null
         deleteTarget = null
+        cloudSource = null
     }
 }

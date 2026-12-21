@@ -4,6 +4,7 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import java.io.Closeable
 
 /** 核心返回 `{"ok":false}` 时抛出；[code] 是服务端的错误码（HTTP 状态之类）。 */
@@ -101,6 +102,13 @@ object DvCore {
         val json = CoreJson.format.encodeToString(SourceConfig.serializer(), config)
         return decodeEnvelope(Native.linesProbe(json, timeoutMs))
     }
+
+    /**
+     * 自建网盘媒体库统一入口（不依赖 hub）。payload 由调用方按核心 Request
+     * 契约拼好（query.op / dir / sources / tmdbKey / proxy / prefs），返回 data。
+     * 阻塞调用，界面在 IO 线程调。
+     */
+    fun catalogCall(payload: String): JsonElement = decodeEnvelope(Native.catalogCall(payload))
 
     /** 上次缓存的库统计（不联网）；没有缓存返回 null。 */
     fun cachedSourceCounts(config: SourceConfig, cacheDir: String): SourceCounts? {
@@ -206,6 +214,9 @@ class MediaHub private constructor(private var handle: Long) : Closeable {
         return handle
     }
 
+    /** 自建网盘媒体库统一入口：与 [DvCore.catalogCall] 同一份核心调用。 */
+    fun catalogCall(payload: String): JsonElement = DvCore.catalogCall(payload)
+
     // —— 建连 ——
 
     /** 加一个源并登录。失败抛 [CoreException]，已加进来的源不受影响。 */
@@ -260,6 +271,39 @@ class MediaHub private constructor(private var handle: Long) : Closeable {
 
     /** 聚合搜索：按标题去重、合并多来源；失败的源在 `failed` 里，不抛。 */
     fun search(query: String): SearchResult = decodeEnvelope(Native.hubSearch(raw(), query))
+
+    /**
+     * 范围搜索 / 浏览（替代旧的跨源 search）：sources 与 libraries 是并集语义，
+     * 两者都空表示全部；部分源失败进 `errors`。阻塞调用，放 IO 线程。
+     */
+    fun discover(
+        query: String = "",
+        sources: List<String> = emptyList(),
+        libraries: List<String> = emptyList(),
+        offset: Int = 0,
+        limit: Int = 60,
+    ): DiscoveryResult = decodeEnvelope(
+        Native.hubDiscover(
+            raw(),
+            CoreJson.format.encodeToString(
+                DiscoverRequest.serializer(),
+                DiscoverRequest(query = query, sources = sources, libraries = libraries, offset = offset, limit = limit),
+            ),
+        ),
+    )
+
+    /** 当前条目的精确可播放版本（含 label / available）。 */
+    fun currentVersions(itemId: String): List<ItemSource> =
+        decodeEnvelope(Native.hubCurrentVersions(raw(), itemId))
+
+    @kotlinx.serialization.Serializable
+    private data class DiscoverRequest(
+        val query: String,
+        val sources: List<String>,
+        val libraries: List<String>,
+        val offset: Int,
+        val limit: Int,
+    )
 
     /** 同一部片在各源的条目（搜索结果切源用）。 */
     fun itemSources(itemId: String): List<ItemSource> = decodeEnvelope(Native.hubItemSources(raw(), itemId))

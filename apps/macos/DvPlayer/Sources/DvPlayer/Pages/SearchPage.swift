@@ -2,7 +2,8 @@ import SwiftUI
 import AppKit
 import DvCore
 
-/// 「搜索」页：一次搜索覆盖所有已连接源，结果平铺成网格。
+/// 「搜索」页：范围条（全部 / 单源 / 单库 / 自定义聚合）+ 聚合结果网格。
+/// 搜索走共享核心 `discover`（按源与库的并集范围，失败源单独提示）。
 struct SearchPage: View {
     @EnvironmentObject private var state: AppState
 
@@ -14,44 +15,56 @@ struct SearchPage: View {
     }
 
     @State private var results: [MediaItem] = []
-    @State private var failures: [SourceFailure] = []
-    /// 所有源都失败时的错误（单源失败走 failures）。
+    @State private var discoveryErrors: [String] = []
+    /// 所有源都失败时的错误（单源失败走 discoveryErrors）。
     @State private var errorText: String?
     @State private var searching = false
+    @State private var loadingMore = false
     @State private var searched = false
+    @State private var more = false
+    @State private var total = 0
     /// 输入防抖：每次敲字取消上一条待执行的搜索。
     @State private var searchTask: Task<Void, Never>?
     /// 搜索世代号：已经发出去的旧搜索晚到，不能覆盖新词的结果。
     @State private var searchVersion = 0
     /// 最近搜索：最新在前，来源是 `AppSettings.searchHistory`。
     @State private var history: [String] = []
-    /// 最多留多少条。
+    /// 范围条里的库清单（服务端库 + 网盘媒体库）与快捷目录。
+    @State private var scopeLibraries: [ScopeLibrary] = []
+    @State private var scopeLoaded = false
+    @State private var editingAggregate: AggregateEditorRequest?
     private static let historyLimit = 10
 
     private var columns: [GridItem] {
         [GridItem(.adaptive(minimum: 160, maximum: 240), spacing: 16, alignment: .top)]
     }
 
+    private var plan: SearchScopePlan { SearchScopes.resolve(state.settings) }
+
+    private var selection: SearchScopeSelection { state.settings.searchScope }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 查询框挪到顶栏了（v2 全局搜索），这里只剩「最近搜索」。
-            // 页头那一行不再要：顶栏已经有搜索框，重复一个只会把结果往下推。
             PageTitle(text: "搜索")
                 .padding(.leading, state.contentLeading)
                 .padding(.trailing, Theme.pageMargin)
                 .padding(.top, 20)
 
-            // 输入框为空时把「最近搜索」放在标题下面，点一下就能重搜。
+            scopeBar
+                .padding(.leading, state.contentLeading)
+                .padding(.trailing, Theme.pageMargin)
+                .padding(.top, 12)
+
             if showIdle && !history.isEmpty {
                 historyPanel
                     .padding(.leading, state.contentLeading)
                     .padding(.trailing, Theme.pageMargin)
-                    .padding(.top, 14)
+                    .padding(.top, 12)
             }
 
             PageScroll {
                 VStack(alignment: .leading, spacing: 14) {
-                    if searching {
+                    if searching && results.isEmpty {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Caption(text: "正在搜索…")
@@ -64,7 +77,7 @@ struct SearchPage: View {
                                     .foregroundStyle(Theme.danger)
                                     .lineLimit(2)
                             } else {
-                                Caption(text: "没有找到匹配的内容。")
+                                Caption(text: plan.empty ? "这个范围里还没有可用的库" : "没有找到匹配的内容。")
                             }
                             failureNote
                         }
@@ -75,34 +88,66 @@ struct SearchPage: View {
                         }
                     }
 
-                    LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
-                        ForEach(results) { item in
-                            // 多来源不在这里选：进详情页的「资源」里切。
-                            PosterCard(item: item, width: 168) {
-                                state.openDetail(item.id)
+                    if !results.isEmpty {
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
+                            ForEach(results) { item in
+                                // 多来源不在这里选：进详情页的「资源」里切。
+                                PosterCard(item: item, width: 168) {
+                                    state.openDetail(item.id)
+                                }
                             }
                         }
+                        if more {
+                            Button(loadingMore ? "加载中…" : "加载更多") {
+                                Task { await search(append: true) }
+                            }
+                            .buttonStyle(SecondaryButtonStyle())
+                            .disabled(loadingMore)
+                            .frame(maxWidth: .infinity)
+                        }
+                    } else if !searched && !searching && scopeLoaded && !plan.empty {
+                        Caption(text: "当前范围：\(plan.title) · 输入片名、剧名或关键词开始搜索")
                     }
                 }
                 .padding(.leading, state.contentLeading)
                 .padding(.trailing, Theme.pageMargin)
-                .padding(.top, 20)
+                .padding(.top, 18)
                 .padding(.bottom, 40)
             }
             .overlay {
-                if showIdle {
-                    EmptyState(icon: "magnifyingglass", title: "搜索所有已连接的源",
-                               hint: "输入片名、剧名或关键词")
+                if showIdle && results.isEmpty && !searching {
+                    EmptyState(icon: "magnifyingglass",
+                               title: plan.empty ? "这个范围里还没有可用的库" : "搜索 \(plan.title)",
+                               hint: plan.empty ? "换个范围，或先在「服务器」里添加媒体源" : "输入片名、剧名或关键词")
                 }
             }
         }
+        .task {
+            await loadScopes()
+        }
+        .onChange(of: state.catalogRevision) { _ in
+            Task { await loadScopes() }
+        }
+        .onChange(of: state.connectionSerial) { _ in
+            Task { await loadScopes() }
+        }
+        .onChange(of: state.settings.disableCrossSource) { _ in
+            Task { await search() }
+        }
+        .sheet(item: $editingAggregate) { request in
+            ScopeAggregateEditor(existing: request.aggregate,
+                                 libraries: scopeLibraries,
+                                 shortcuts: [] ) { aggregate in
+                saveAggregate(aggregate, replacing: request.aggregate)
+            } onDelete: { id in
+                deleteAggregate(id)
+            }
+            .environmentObject(state)
+        }
         .onAppear {
             history = state.settings.searchHistory
-            // 截图巡检：`DVPLAYER_SEARCH=<关键词>` 优先；
-            // 否则接着上次的查询词，切页回来还在（重启不带，见 AppState）。
             let env = ProcessInfo.processInfo.environment
             if let pick = env["DVPLAYER_SEARCH_PICK"], !pick.isEmpty {
-                // 和点「最近搜索」标签走同一条路径。
                 pickHistory(pick)
             } else if let wanted = env["DVPLAYER_SEARCH"], !wanted.isEmpty {
                 keyword = wanted
@@ -111,17 +156,13 @@ struct SearchPage: View {
                       !saved.trimmingCharacters(in: .whitespaces).isEmpty {
                 keyword = saved
             }
-
             if env["DVPLAYER_SEARCH_CLEAR"] == "1" {
                 clearHistory()
             }
         }
-        // 提交（回车）由顶栏搜索框处理，它不在本页视图树里，`.onSubmit` 收不到；
-        // 词是同一个状态，`onChange` 里的防抖足够把敲字变成查询。
         .onChange(of: keyword) { _ in
             searchTask?.cancel()
             searchTask = Task {
-                // 打完再搜：300ms 内又敲字就作废（取消上一次）。
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 guard !Task.isCancelled else { return }
                 await search()
@@ -129,37 +170,265 @@ struct SearchPage: View {
         }
         .onDisappear {
             searchTask?.cancel()
-            // 在途搜索也作废：页面已经不显示了，别让结果晚到再改状态。
             searchVersion &+= 1
-            // 还没等到防抖就切页：把输入框里现在的词也留下。
             saveKeyword(keyword.trimmingCharacters(in: .whitespaces))
         }
     }
 
-    /// 某个源挂了不影响其它源，但要让用户知道结果不全。
+    // MARK: - 范围条
+
+    private var scopeBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if !state.settings.disableCrossSource {
+                    scopeChip("所有媒体库", active: selection.kind == SearchScopeKinds.all) {
+                        selectScope(SearchScopeSelection())
+                    }
+                }
+                ForEach(state.settings.sources) { source in
+                    sourceChip(source)
+                }
+                if selection.kind == SearchScopeKinds.library {
+                    let title = (selection.title?.isEmpty == false) ? selection.title! : "当前库"
+                    scopeChip("\(title)  ×", active: true) {
+                        selectScope(SearchScopeSelection(
+                            kind: SearchScopeKinds.source,
+                            sourceId: selection.sourceId,
+                            title: SearchScopes.sourceName(state.settings, selection.sourceId)))
+                    }
+                }
+                ForEach(state.settings.searchAggregates) { aggregate in
+                    aggregateChip(aggregate)
+                }
+                scopeChip("+ 聚合", active: false) {
+                    editingAggregate = AggregateEditorRequest(aggregate: nil)
+                }
+                scopeOptionsMenu
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func scopeChip(_ title: String, active: Bool,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: Tokens.caption, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? Theme.accentInk : Theme.muted)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(active ? Theme.accentSoft : Theme.surface,
+                            in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+                .overlay(RoundedRectangle(cornerRadius: Theme.radiusControl)
+                    .stroke(active ? Theme.accent.opacity(0.5) : Theme.hairline, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sourceChip(_ source: SourceConfig) -> some View {
+        let libs = scopeLibraries.filter { $0.sourceId == source.id }
+        let crossing = !state.settings.disableCrossSource
+        let active = selection.kind == SearchScopeKinds.source && selection.sourceId == source.id
+            || (selection.kind == SearchScopeKinds.library && selection.sourceId == source.id && false)
+            || (!crossing && plan.sources == [source.id])
+        return HStack(spacing: 0) {
+            Button {
+                selectScope(SearchScopeSelection(kind: SearchScopeKinds.source,
+                                                 sourceId: source.id, title: source.name))
+            } label: {
+                Text(source.name)
+                    .font(.system(size: Tokens.caption, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? Theme.accentInk : Theme.muted)
+                    .lineLimit(1)
+                    .padding(.leading, 10)
+                    .padding(.trailing, libs.isEmpty ? 10 : 4)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.plain)
+            if !libs.isEmpty && crossing {
+                Menu {
+                    Button("整个源 · \(source.name)") {
+                        selectScope(SearchScopeSelection(kind: SearchScopeKinds.source,
+                                                         sourceId: source.id, title: source.name))
+                    }
+                    ForEach(libs) { library in
+                        if !library.cloud || library.libraryId.hasPrefix("catalog:") {
+                            Button(library.title + (library.cloud ? "（网盘）" : "")) {
+                                selectScope(SearchScopeSelection(
+                                    kind: SearchScopeKinds.library,
+                                    sourceId: library.sourceId,
+                                    libraryId: library.libraryId,
+                                    title: library.title))
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(Theme.faint)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 8)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("按库筛选")
+            }
+        }
+        .background(active ? Theme.accentSoft : Theme.surface,
+                    in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+        .overlay(RoundedRectangle(cornerRadius: Theme.radiusControl)
+            .stroke(active ? Theme.accent.opacity(0.5) : Theme.hairline, lineWidth: 1))
+        .help(source.name)
+    }
+
+    private func aggregateChip(_ aggregate: SearchAggregate) -> some View {
+        let active = selection.kind == SearchScopeKinds.aggregate && selection.aggregateId == aggregate.id
+        return HStack(spacing: 0) {
+            Button {
+                selectScope(SearchScopeSelection(kind: SearchScopeKinds.aggregate,
+                                                 aggregateId: aggregate.id,
+                                                 title: aggregate.name))
+            } label: {
+                Text(aggregate.name)
+                    .font(.system(size: Tokens.caption, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? Theme.accentInk : Theme.muted)
+                    .lineLimit(1)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.plain)
+            Menu {
+                Button("编辑…") { editingAggregate = AggregateEditorRequest(aggregate: aggregate) }
+                Button("上移") {
+                    SearchScopes.move(&state.settings, id: aggregate.id, delta: -1)
+                    state.settings.save()
+                }
+                Button("下移") {
+                    SearchScopes.move(&state.settings, id: aggregate.id, delta: 1)
+                    state.settings.save()
+                }
+                Divider()
+                Button("删除", role: .destructive) { deleteAggregate(aggregate.id) }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.faint)
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 8)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+        .background(active ? Theme.accentSoft : Theme.surface,
+                    in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+        .overlay(RoundedRectangle(cornerRadius: Theme.radiusControl)
+            .stroke(active ? Theme.accent.opacity(0.5) : Theme.hairline, lineWidth: 1))
+    }
+
+    private var scopeOptionsMenu: some View {
+        Menu {
+            Button(state.settings.disableCrossSource ? "启用跨源聚合搜索" : "关闭跨源聚合搜索") {
+                state.settings.disableCrossSource.toggle()
+                state.settings.save()
+            }
+            Button("新建聚合…") { editingAggregate = AggregateEditorRequest(aggregate: nil) }
+            Button("刷新媒体库清单") { Task { await loadScopes() } }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.muted)
+                .frame(width: 28, height: 28)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("搜索范围设置")
+    }
+
+    private func selectScope(_ next: SearchScopeSelection) {
+        var updated = next
+        if updated.kind == SearchScopeKinds.source, (updated.title ?? "").isEmpty {
+            updated.title = SearchScopes.sourceName(state.settings, updated.sourceId)
+        }
+        state.settings.searchScope = updated
+        state.settings.save()
+        searchTask?.cancel()
+        if updated.kind == SearchScopeKinds.all && keyword.trimmingCharacters(in: .whitespaces).isEmpty {
+            results = []
+            discoveryErrors = []
+            errorText = nil
+            searched = false
+            more = false
+        } else {
+            Task { await search() }
+        }
+    }
+
+    private func saveAggregate(_ aggregate: SearchAggregate, replacing existing: SearchAggregate?) {
+        var value = aggregate
+        if value.id.isEmpty {
+            value.id = SearchScopes.newAggregateId(state.settings.searchAggregates)
+        }
+        value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "未命名聚合" : value.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let index = state.settings.searchAggregates.firstIndex(where: { $0.id == value.id }) {
+            state.settings.searchAggregates[index] = value
+        } else {
+            state.settings.searchAggregates.append(value)
+        }
+        SearchScopes.normalize(&state.settings)
+        state.settings.save()
+        selectScope(SearchScopeSelection(kind: SearchScopeKinds.aggregate,
+                                         aggregateId: value.id, title: value.name))
+    }
+
+    private func deleteAggregate(_ id: String) {
+        state.settings.searchAggregates.removeAll { $0.id == id }
+        if state.settings.searchScope.kind == SearchScopeKinds.aggregate,
+           state.settings.searchScope.aggregateId == id {
+            state.settings.searchScope = SearchScopeSelection()
+        }
+        state.settings.save()
+    }
+
+    private func loadScopes() async {
+        let result = await ScopeCatalog.libraries(state: state)
+        scopeLibraries = result.libraries
+        scopeLoaded = true
+        if keyword.trimmingCharacters(in: .whitespaces).isEmpty,
+           state.settings.searchScope.kind != SearchScopeKinds.all {
+            await search()
+        }
+    }
+
+    /// 某个源挂了不影响其它源，但要让用户知道结果不全（核心给中文错误文案）。
     @ViewBuilder
     private var failureNote: some View {
-        if !failures.isEmpty {
-            Text("\(failures.count) 个源没响应："
-                 + failures.map(\.sourceName).joined(separator: "、"))
+        if !discoveryErrors.isEmpty {
+            Text(discoveryErrors.joined(separator: " · "))
                 .font(.system(size: 12.5))
                 .foregroundStyle(Theme.danger)
-                .lineLimit(1)
-                .help(failures.map { "\($0.sourceName)：\($0.error)" }
-                    .joined(separator: "\n"))
+                .lineLimit(2)
+                .help(discoveryErrors.joined(separator: "\n"))
         }
     }
 
     private var sourceCount: Int {
-        Set(results.flatMap { $0.sources.map(\.sourceId) }).count
+        Set(results.flatMap { item -> [String] in
+            item.sources.isEmpty ? [item.sourceId] : item.sources.map(\.sourceId)
+        }).count
     }
 
     /// 空态：还没搜，或输入框被清空。清空输入时立刻显示历史，不等防抖。
     private var showIdle: Bool {
-        keyword.trimmingCharacters(in: .whitespaces).isEmpty || (!searched && !searching)
+        let trimmed = keyword.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty { return false }
+        if selection.kind == SearchScopeKinds.all && !state.settings.disableCrossSource {
+            return true
+        }
+        return results.isEmpty && !searching
     }
 
-    /// 最近搜索：点一下重新搜，右侧可清空。
     private var historyPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
@@ -171,7 +440,6 @@ struct SearchPage: View {
                     .help("清空搜索记录")
                 Spacer(minLength: 0)
             }
-
             FlowChips(items: history.map { ($0, $0) }, active: nil) { word in
                 pickHistory(word)
             }
@@ -179,13 +447,10 @@ struct SearchPage: View {
         .frame(width: 620, alignment: .leading)
     }
 
-    /// 点历史标签：填回搜索框，交给 `onChange` 的防抖去搜（自检 `DVPLAYER_SEARCH_PICK`
-    /// 也走这里）。
     private func pickHistory(_ word: String) {
         keyword = word
     }
 
-    /// 记住这次查询：最新在前、忽略大小写去重、最多 `historyLimit` 条。
     private func remember(_ text: String) {
         guard !text.isEmpty else { return }
         var next = state.settings.searchHistory.filter {
@@ -214,48 +479,209 @@ struct SearchPage: View {
         state.settings.save()
     }
 
-    private func search() async {
+    private func search(append: Bool = false) async {
         let text = keyword.trimmingCharacters(in: .whitespaces)
         saveKeyword(text)
 
-        // 防抖只能取消还没发出去的搜索；已经在核心里跑的那一轮要靠版本号拦。
         searchVersion &+= 1
         let version = searchVersion
+        let currentPlan = SearchScopes.resolve(state.settings)
+        let isAllScope = state.settings.searchScope.kind == SearchScopeKinds.all
 
-        guard !text.isEmpty else {
-            results = []
-            failures = []
-            errorText = nil
-            searched = false
+        if !append {
+            if currentPlan.empty {
+                results = []
+                discoveryErrors = []
+                errorText = nil
+                searched = true
+                more = false
+                return
+            }
+            if text.isEmpty && isAllScope {
+                results = []
+                discoveryErrors = []
+                errorText = nil
+                searched = false
+                more = false
+                return
+            }
+        }
+        guard let core = state.core else {
+            errorText = "共享核心未连接"
             return
         }
-        remember(text)
-
-        guard let core = state.core else { return }
-
-        searching = true
+        if append { loadingMore = true } else { searching = true }
         defer {
             if version == searchVersion {
                 searching = false
+                loadingMore = false
             }
         }
-
+        let offset = append ? results.count : 0
+        let limit = max(1, state.settings.pageSize)
         do {
-            let result = try await core.search(text)
+            let data = try await core.discover(
+                query: text, sources: currentPlan.sources, libraries: currentPlan.libraries,
+                offset: offset, limit: limit)
             guard version == searchVersion else { return }
-            results = result.items
-            failures = result.failed
+            if append {
+                let existing = Set(results.map(\.id))
+                results.append(contentsOf: data.items.filter { !existing.contains($0.id) })
+            } else {
+                results = data.items
+                if !text.isEmpty { remember(text) }
+            }
+            discoveryErrors = data.errors
+            total = data.total
+            more = data.more && !data.items.isEmpty
             errorText = nil
         } catch {
             guard version == searchVersion else { return }
-            // 全失败才抛到这里；单个源失败在 result.failed 里。
-            results = []
-            failures = []
-            errorText = error.localizedDescription
+            if !append {
+                results = []
+                discoveryErrors = []
+                more = false
+                errorText = error.localizedDescription
+            }
         }
-
         guard version == searchVersion else { return }
         searched = true
+    }
+}
+
+private struct AggregateEditorRequest: Identifiable {
+    let id = UUID()
+    let aggregate: SearchAggregate?
+}
+
+/// 自定义聚合范围编辑器：只引用本机已存在的源 / 库，可保存或删除。
+private struct ScopeAggregateEditor: View {
+    @EnvironmentObject private var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    let existing: SearchAggregate?
+    let libraries: [ScopeLibrary]
+    let shortcuts: [ScopeShortcut]
+    let onSave: (SearchAggregate) -> Void
+    let onDelete: (String) -> Void
+
+    @State private var name: String
+    @State private var members: [SearchScopeMember]
+
+    init(existing: SearchAggregate?, libraries: [ScopeLibrary], shortcuts: [ScopeShortcut],
+         onSave: @escaping (SearchAggregate) -> Void,
+         onDelete: @escaping (String) -> Void) {
+        self.existing = existing
+        self.libraries = libraries
+        self.shortcuts = shortcuts
+        self.onSave = onSave
+        self.onDelete = onDelete
+        _name = State(initialValue: existing?.name ?? "")
+        _members = State(initialValue: existing?.members ?? [])
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(existing == nil ? "新建聚合范围" : "编辑聚合范围")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                Spacer()
+                Button(action: { dismiss() }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭")
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            Rectangle().fill(Theme.line).frame(height: 1)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    FieldLabel(text: "聚合名称")
+                    InputField(placeholder: "例如：追番 / 电影合集", text: $name)
+                    Text("只引用本机已存在的源与库，不复制数据，也不能嵌套聚合。")
+                        .font(.system(size: Tokens.caption))
+                        .foregroundStyle(Theme.faint)
+                    ForEach(state.settings.sources) { source in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(source.name)
+                                .font(.system(size: Tokens.caption, weight: .semibold))
+                                .foregroundStyle(Theme.text)
+                            toggle(member: SearchScopeMember(sourceId: source.id, libraryId: nil,
+                                                              title: "整个源"),
+                                   label: "整个源 · \(source.name)")
+                            ForEach(libraries.filter { $0.sourceId == source.id }) { library in
+                                toggle(member: SearchScopeMember(sourceId: source.id,
+                                                                 libraryId: library.libraryId,
+                                                                 title: library.title),
+                                       label: library.title + (library.cloud ? "（网盘）" : ""))
+                            }
+                        }
+                        .padding(10)
+                        .background(Theme.surfaceHover.opacity(0.4),
+                                    in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+            }
+            .frame(maxHeight: 430)
+            Rectangle().fill(Theme.line).frame(height: 1)
+            HStack(spacing: 8) {
+                if let existing {
+                    Button("删除聚合", role: .destructive) {
+                        onDelete(existing.id)
+                        dismiss()
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                }
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(SecondaryButtonStyle())
+                Button("保存") {
+                    onSave(SearchAggregate(id: existing?.id ?? "", name: name,
+                                           members: members))
+                    dismiss()
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || members.isEmpty)
+            }
+            .padding(16)
+        }
+        .frame(width: 560, height: 620)
+        .background(Theme.surface)
+    }
+
+    private func toggle(member: SearchScopeMember, label: String) -> some View {
+        let selected = members.contains {
+            $0.sourceId == member.sourceId && ($0.libraryId ?? "") == (member.libraryId ?? "")
+        }
+        return Button {
+            if selected {
+                members.removeAll {
+                    $0.sourceId == member.sourceId && ($0.libraryId ?? "") == (member.libraryId ?? "")
+                }
+            } else {
+                members.append(member)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(selected ? Theme.accentInk : Theme.muted)
+                Text(label)
+                    .font(.system(size: Tokens.control))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -278,6 +704,7 @@ struct SettingsPage: View {
     /// 字幕样式落盘防抖：拖动 / 方向键改值只改内存，停手 400ms 再写。
     @State private var subtitleSaveTask: Task<Void, Never>?
     @State private var subtitleStyleDirty = false
+    @State private var showScrapePrefs = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -646,6 +1073,28 @@ struct SettingsPage: View {
                         DanmakuSettingsCard()
                     }
 
+                    SurfaceCard() {
+                        VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                            SectionTitle(text: "搜索范围与网盘刮削")
+                            Toggle("关闭跨源聚合搜索", isOn: $state.settings.disableCrossSource)
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.text)
+                                .toggleStyle(DvSwitchStyle())
+                                .help("关闭后全局搜索只查一个源，聚合与「全部」不再跨源；单源与单库范围仍可用")
+                            Text("搜索页范围的库清单同时来自服务端库与网盘自建媒体库；聚合范围只存本机引用。")
+                                .font(.system(size: Tokens.caption))
+                                .foregroundStyle(Theme.faint)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                Button("网盘刮削偏好…") { showScrapePrefs = true }
+                                    .buttonStyle(SecondaryButtonStyle())
+                                Text("自动刮削、语言、海报尺寸与读取范围")
+                                    .font(.system(size: Tokens.caption))
+                                    .foregroundStyle(Theme.faint)
+                            }
+                        }
+                    }
+
                     DailySettingsCard()
 
                     TraktSettingsCard()
@@ -794,6 +1243,7 @@ struct SettingsPage: View {
         .onChange(of: state.settings.showResolution) { _ in state.settings.save() }
         .onChange(of: state.settings.autoConnect) { _ in state.settings.save() }
         .onChange(of: state.settings.startPage) { _ in state.settings.save() }
+        .onChange(of: state.settings.disableCrossSource) { _ in state.settings.save() }
         .onChange(of: state.settings.bufferSizeMb) { _ in state.settings.save() }
         .onChange(of: state.settings.hdrPeakNits) { _ in state.settings.save() }
         .onChange(of: state.settings.playerVolume) { _ in state.settings.save() }
@@ -805,6 +1255,10 @@ struct SettingsPage: View {
         }
         // 离开设置页：还没等到防抖的样式改动立刻写掉。
         .onDisappear { flushSubtitleStyleSave() }
+        .sheet(isPresented: $showScrapePrefs) {
+            CatalogScrapePreferencesSheet(libraryId: nil)
+                .environmentObject(state)
+        }
     }
 
     // MARK: - 主题色
@@ -1215,6 +1669,7 @@ struct SettingsPage: View {
             set: { value in
                 state.settings[keyPath: keyPath] = value.isEmpty ? nil : value
                 state.settings.save()
+                SyncAutoRunner.scheduleLocalChange(state: state)
             })
     }
 

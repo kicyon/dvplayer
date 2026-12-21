@@ -69,6 +69,7 @@ internal enum class SettingsRoute {
     Danmaku,
     Appearance,
     Discover,
+    CloudScrape,
     Sync,
     About,
 }
@@ -87,6 +88,7 @@ fun SettingsScreen(
     subtitleStyle: SubtitleStylePrefs,
     danmaku: DanmakuPrefs,
     discover: DiscoverPrefs,
+    onLocalChange: () -> Unit,
     onAddSource: () -> Unit,
     onReconnect: (String) -> Unit,
     onRemoveSource: (SourceConfig) -> Unit,
@@ -148,6 +150,12 @@ fun SettingsScreen(
 
         SettingsRoute.Discover -> SettingsDiscoverPage(
             discover = discover,
+            onLocalChange = onLocalChange,
+            onBack = { route = null },
+        )
+
+        SettingsRoute.CloudScrape -> CloudScrapeSettingsPage(
+            repo = repo,
             onBack = { route = null },
         )
 
@@ -156,6 +164,7 @@ fun SettingsScreen(
             playback = playback,
             subtitleStyle = subtitleStyle,
             danmaku = danmaku,
+            discover = discover,
             onBack = { route = null },
         )
 
@@ -267,6 +276,14 @@ private fun SettingsHome(
                     label = "发现",
                     subtitle = discoverSummary,
                     onClick = { onOpen(SettingsRoute.Discover) },
+                    trailing = { EntryChevron() },
+                )
+                SettingDivider()
+                SettingRow(
+                    glyph = DvGlyph.Star,
+                    label = "网盘媒体库与刮削",
+                    subtitle = "自动刮削、TMDB 与搜索范围",
+                    onClick = { onOpen(SettingsRoute.CloudScrape) },
                     trailing = { EntryChevron() },
                 )
                 SettingDivider()

@@ -17,6 +17,7 @@ dependencies {
     implementation(project(":design"))
     implementation(project(":core"))
     implementation(libs.androidx.activity.compose)
+    implementation(libs.kotlinx.serialization.json)
 
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

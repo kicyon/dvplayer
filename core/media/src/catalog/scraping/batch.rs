@@ -137,6 +137,7 @@ impl Batch<'_> {
             return Ok((row.old.clone(), None, "ambiguous"));
         }
         let mut poster = local["poster"].as_str().map(str::to_owned);
+        let mut poster_replaced = false;
         let mut d = row.old.clone();
         let mut kind = row.kind.as_str();
         let mut id = row.tmdb.or(local_id);
@@ -207,34 +208,36 @@ impl Batch<'_> {
                 .works
                 .get(&work)
                 .filter(|(_, p)| !want_poster || p.is_some());
-            let (mut info, artwork) = if let Some(result) = cached {
-                result.clone()
-            } else {
-                let mut info = details(client, &self.tmdb, kind, id, fresh)?;
-                let p = art(
-                    client,
-                    &self.cache,
-                    &self.tmdb,
-                    self.prefs,
-                    kind,
-                    id,
-                    &mut info,
-                    want_poster,
-                    self.mode != Mode::Posters,
-                    fresh,
-                )?;
-                if self.works.len() >= 256 {
-                    self.works.clear()
-                }
-                self.works.insert(work, (info.clone(), p.clone()));
-                (info, p)
-            };
-            if want_poster {
-                poster = artwork;
+        let (mut info, artwork) = if let Some(result) = cached {
+            result.clone()
+        } else {
+            let mut info = details(client, &self.tmdb, kind, id, fresh)?;
+            let p = art(
+                client,
+                &self.cache,
+                &self.tmdb,
+                self.prefs,
+                kind,
+                id,
+                &mut info,
+                want_poster,
+                self.mode != Mode::Posters,
+                fresh,
+            )?;
+            if self.works.len() >= 256 {
+                self.works.clear()
             }
-            if self.mode == Mode::Posters {
-                return Ok((d, poster, "ok"));
-            }
+            self.works.insert(work, (info.clone(), p.clone()));
+            (info, p)
+        };
+        if want_poster {
+            poster_replaced = artwork.is_some();
+            poster = artwork;
+        }
+        if self.mode == Mode::Posters {
+            preserve_artwork_refs(&mut d, &row.old, poster_replaced);
+            return Ok((d, poster, "ok"));
+        }
             if kind == "tv" {
                 if let (Some(s), Some(e)) = (row.season, row.episode) {
                     let (still, episode_title) =
@@ -269,6 +272,7 @@ impl Batch<'_> {
                 d[field] = local[field].clone()
             }
         }
+        preserve_artwork_refs(&mut d, &row.old, poster_replaced);
         Ok((d, poster, "ok"))
     }
 }
@@ -354,13 +358,11 @@ pub(in crate::catalog) fn run(
                 || match mode {
                     Mode::Automatic => {
                         row.state != "pending"
-                            || !row.poster.is_empty()
-                                && Path::new(&row.poster).is_file()
+                            || has_poster(&row.poster, &row.old)
                                 && row.old["tmdbId"].is_number()
                     }
                     Mode::Missing => {
-                        !row.poster.is_empty()
-                            && Path::new(&row.poster).is_file()
+                        has_poster(&row.poster, &row.old)
                             && row.old["overview"].is_string()
                     }
                     Mode::Retry => row.state != "failed",

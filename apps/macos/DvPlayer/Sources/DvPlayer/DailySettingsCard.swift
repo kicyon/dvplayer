@@ -90,6 +90,7 @@ struct DailySettingsCard: View {
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 state.settings.tmdbApiKey = trimmed.isEmpty ? nil : trimmed
                 state.settings.save()
+                SyncAutoRunner.scheduleLocalChange(state: state)
                 testStatus = nil
 
                 if old.isEmpty != trimmed.isEmpty {
@@ -108,6 +109,7 @@ struct DailySettingsCard: View {
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 state.settings[keyPath: keyPath] = trimmed.isEmpty ? nil : trimmed
                 state.settings.save()
+                SyncAutoRunner.scheduleLocalChange(state: state)
                 testStatus = nil
             })
     }

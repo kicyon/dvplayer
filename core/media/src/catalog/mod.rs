@@ -63,6 +63,14 @@ fn sql_error(error: rusqlite::Error) -> String {
     format!("无法读写本地媒体库：{error}")
 }
 
+/// 供同步适配器在全新设备上首次应用网盘媒体库快照时初始化本地数据库。
+pub(crate) fn ensure_sync_database(dir: &Path) -> Res<()> {
+    let Some(dir_str) = dir.to_str() else {
+        return Err("媒体库数据目录无效".into());
+    };
+    open(dir_str).map(|_| ())
+}
+
 fn open(dir: &str) -> Res<Connection> {
     if !Path::new(dir).is_absolute() {
         return Err("媒体库数据目录无效".into());
@@ -222,10 +230,18 @@ pub(crate) fn call(mut request: Request) -> Res<Value> {
             match op {
                 "bind" => check(&q["node"], true)?,
                 "preferences" | "savePreferences" => {
-                    return scraping::preferences(&mut db, id, &request, &q)
+                    let result = scraping::preferences(&mut db, id, &request, &q)?;
+                    if op == "savePreferences" {
+                        crate::sync::catalog_sync::mark_dirty(Path::new(&request.dir), "preferences");
+                    }
+                    return Ok(result);
                 }
                 "searchTmdb" | "posters" | "applyMatch" | "applyPoster" | "preview" | "readWork" => {
-                    return scraping::interactive(&mut db, id, &request, &q)
+                    let result = scraping::interactive(&mut db, id, &request, &q)?;
+                    if matches!(op, "applyMatch" | "applyPoster") {
+                        crate::sync::catalog_sync::mark_dirty(Path::new(&request.dir), op);
+                    }
+                    return Ok(result);
                 }
                 "scan" | "scrape" => {
                     let mode = if op == "scrape" {
@@ -251,6 +267,12 @@ pub(crate) fn call(mut request: Request) -> Res<Value> {
         }
     }
     let mut result = store::command(&mut db, &q)?;
+    if matches!(
+        op,
+        "pin" | "shortcut" | "create" | "remove" | "bind" | "unbind" | "match" | "unlock"
+    ) {
+        crate::sync::catalog_sync::mark_dirty(Path::new(&request.dir), op);
+    }
     if op == "home" {
         let visible = |node: &Value| {
             node["source"]

@@ -93,6 +93,17 @@ struct ShellView: View {
                 state.openAddPicker()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            SyncAutoRunner.trigger(state: state)
+        }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                if NSApp.isActive && (state.settings.syncRefreshMinutes ?? 5) > 0 {
+                    SyncAutoRunner.trigger(state: state)
+                }
+            }
+        }
         // 启动检测到新版本：盖在整窗上的更新卡片，可直接更新或自己去下载。
         .overlay {
             if let update = state.updatePrompt {
@@ -405,7 +416,8 @@ private struct RailView: View {
                     selected: state.page == .home && state.scope == connection.id,
                     dot: state.pendingConnections.contains(connection.id)
                         ? Theme.faint
-                        : (connection.ok ? Theme.success : Theme.danger),
+                        : (connection.ok ? Theme.success
+                           : (connection.offlineIndex ? Theme.accent : Theme.danger)),
                     sourceKind: connection.kind,
                     size: 13.5,
                     highlighted: dropTargetId == connection.id
@@ -638,7 +650,12 @@ private struct TopBar: View {
             showSources.toggle()
         } label: {
             HStack(spacing: 7) {
-                if let ok = state.scopeConnected {
+                if state.scopeOfflineIndex {
+                    Circle()
+                        .fill(Theme.accent)
+                        .frame(width: 6, height: 6)
+                        .help("网盘离线，仅可浏览本机索引")
+                } else if let ok = state.scopeConnected {
                     Circle()
                         .fill(ok ? Theme.success : Theme.danger)
                         .frame(width: 6, height: 6)
@@ -670,7 +687,8 @@ private struct TopBar: View {
                 scopeRow(id: connection.id, name: connection.name,
                          kind: connection.kind,
                          ok: state.pendingConnections.contains(connection.id)
-                             ? nil : connection.ok)
+                             ? nil : connection.ok,
+                         offlineIndex: connection.offlineIndex)
             }
 
             Rectangle()
@@ -708,7 +726,8 @@ private struct TopBar: View {
         .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
     }
 
-    private func scopeRow(id: String, name: String, kind: String?, ok: Bool?) -> some View {
+    private func scopeRow(id: String, name: String, kind: String?, ok: Bool?,
+                          offlineIndex: Bool = false) -> some View {
         Button {
             showSources = false
             state.openSource(id)
@@ -730,7 +749,7 @@ private struct TopBar: View {
                 Spacer(minLength: 0)
                 if let ok {
                     Circle()
-                        .fill(ok ? Theme.success : Theme.danger)
+                        .fill(ok ? Theme.success : (offlineIndex ? Theme.accent : Theme.danger))
                         .frame(width: 6, height: 6)
                 }
                 if state.scope == id {
@@ -769,7 +788,7 @@ private struct GlobalSearchField: View {
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.faint)
 
-            TextField("搜索片名、剧名或关键词", text: $text)
+            TextField("搜索全部媒体", text: $text)
                 .textFieldStyle(.plain)
                 .font(.system(size: Tokens.control))
                 .focused($focused)

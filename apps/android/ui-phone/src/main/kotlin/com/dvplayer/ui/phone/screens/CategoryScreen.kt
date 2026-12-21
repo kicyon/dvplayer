@@ -43,6 +43,7 @@ import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
 import com.dvplayer.design.appearStagger
 import com.dvplayer.design.clickableNoRipple
+import com.dvplayer.data.CloudNodes
 import com.dvplayer.data.DvRepository
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.ScreenHeader
@@ -132,12 +133,23 @@ fun CategoryScreen(
     var loading by remember(libraryId) { mutableStateOf(true) }
     var hasMore by remember(libraryId) { mutableStateOf(false) }
     var error by remember(libraryId) { mutableStateOf<String?>(null) }
-    // 网盘源：点目录进入云端文件浏览器，不冒充「剧集详情」。
-    val sourceKind = remember(sourceId) {
-        repo.configs.firstOrNull { it.id == sourceId }?.kind.orEmpty()
-    }
+    // 网盘源：直接进 catalog page 目录浏览器（不拉旧 children、不取直链）。
+    val sourceConfig = remember(sourceId) { repo.configs.firstOrNull { it.id == sourceId } }
+    val sourceKind = sourceConfig?.kind.orEmpty()
     val isCloud = sourceKind == "p115" || sourceKind == "quark"
     var cloudFolder by remember(libraryId) { mutableStateOf<Pair<String, String>?>(null) }
+    if (isCloud && sourceConfig != null) {
+        CloudFolderScreen(
+            repo = repo,
+            parentId = "${sourceConfig.id}:root",
+            title = title.ifBlank { sourceConfig.name },
+            onBack = onBack,
+            onOpenDetail = onOpenDetail,
+            sourceId = sourceConfig.id,
+            startNode = CloudNodes.root(sourceConfig),
+        )
+        return
+    }
 
     val kinds = when (category) {
         "剧集" -> listOf("tv", "series")

@@ -951,6 +951,10 @@ impl FnOsSource {
             #[serde(default)]
             duration: Option<i64>,
             #[serde(default)]
+            season_number: Option<i32>,
+            #[serde(default)]
+            episode_number: Option<i32>,
+            #[serde(default)]
             number_of_seasons: Option<i32>,
             #[serde(default)]
             number_of_episodes: Option<i32>,
@@ -1008,6 +1012,8 @@ impl FnOsSource {
                 .unwrap_or_else(|| item_id.to_string()),
             title,
             kind: MediaKind::from_raw(d.item_type.as_deref().unwrap_or("")),
+            season_number: d.season_number.filter(|v| *v > 0),
+            episode_number: d.episode_number.filter(|v| *v > 0),
             original_title: empty_to_none(d.original_title.unwrap_or_default()),
             overview: empty_to_none(d.overview.unwrap_or_default()),
             poster_path: empty_to_none(d.posters.unwrap_or_default())
@@ -1628,6 +1634,7 @@ impl FnOsSource {
             url: format!("{}/v/api/v1/sys/img{}", self.base, normalized),
             headers: self.auth_headers(),
             proxy: self.proxy.clone(),
+            object_id: None,
         })
     }
 

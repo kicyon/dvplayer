@@ -94,6 +94,7 @@ fun TvSettingsScreen(
     sourcePrefs: TvSourcePrefs,
     /** 源入口跳本页时递增：变化即把焦点送进媒体源区块首行「当前源」。 */
     sourceFocusTick: Int = 0,
+    onOpenDetail: (String) -> Unit = {},
 ) {
     val palette = DvTheme.palette
     val context = LocalContext.current
@@ -246,6 +247,15 @@ fun TvSettingsScreen(
                         Text("还没有源", color = palette.faint, fontSize = 13.sp)
                     }
                 }
+                TvSettingRow(
+                    DvGlyph.Search,
+                    "跨源搜索聚合",
+                    value = if (repo.searchScopePrefs.disableCrossSource) "已关闭" else "开启",
+                    hint = "关闭后全局搜索只查当前源，自定义聚合暂不可用",
+                    onClick = {
+                        repo.searchScopePrefs.chooseDisableCrossSource(!repo.searchScopePrefs.disableCrossSource)
+                    },
+                )
             }
 
             // ---------------------------------------------------------- 发现
@@ -463,14 +473,18 @@ fun TvSettingsScreen(
             symbols = field.symbols,
             secret = field.secret,
             onConfirm = { draft ->
-                when (field) {
+                val saved = when (field) {
                     TvDiscoverField.TmdbKey -> discoverPrefs.saveTmdb(draft, discoverPrefs.tmdbProxy)
                     TvDiscoverField.TmdbProxy -> discoverPrefs.saveTmdb(discoverPrefs.tmdbApiKey, draft)
                     TvDiscoverField.PilotUrl -> discoverPrefs.savePilot(draft, discoverPrefs.moviePilotToken)
                     TvDiscoverField.PilotToken -> discoverPrefs.savePilot(discoverPrefs.moviePilotUrl, draft)
                 }
-                Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
-                discoverField = null
+                Toast.makeText(
+                    context,
+                    if (saved) "已保存" else "保存失败，请检查系统安全存储",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                if (saved) discoverField = null
             },
             onDismiss = { discoverField = null },
         )
@@ -482,6 +496,18 @@ fun TvSettingsScreen(
             downloading = flow as? TvUpdateFlow.Downloading,
             onDismiss = { if (flow !is TvUpdateFlow.Downloading) updateDialog = null },
             onDownload = { downloadAndInstall(release) },
+        )
+    }
+    // 网盘工作台：账号资料 / 快捷入口 / 媒体库 / 目录浏览 / 建库 / 扫描刮削。
+    sourceManager.cloudSource?.let { cfg ->
+        TvCloudHost(
+            repo = repo,
+            sourceId = cfg.id,
+            onClose = { sourceManager.cloudSource = null },
+            onOpenDetail = { id ->
+                sourceManager.cloudSource = null
+                onOpenDetail(id)
+            },
         )
     }
 }

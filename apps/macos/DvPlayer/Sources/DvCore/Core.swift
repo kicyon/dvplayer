@@ -243,6 +243,24 @@ public final class Core: @unchecked Sendable {
         try await perform { hub in keyword.withCString { dv_hub_search(hub, $0) } }
     }
 
+    /// 跨源聚合发现（搜索 / 范围浏览共用）。范围为空数组表示全部源 / 库。
+    public func discover(query: String, sources: [String] = [], libraries: [String] = [],
+                         offset: Int = 0, limit: Int = 60) async throws -> Discovery {
+        let payload: [String: Any] = [
+            "query": query, "sources": sources, "libraries": libraries,
+            "offset": offset, "limit": limit,
+        ]
+        let json = try Core.encodeJSON(payload)
+        return try await perform { hub in
+            json.withCString { dv_hub_discover(hub, $0) }
+        }
+    }
+
+    /// 当前源 / 当前条目的版本行（不跨源搜索，轻量）。下载 / 字体等调用方按需再用。
+    public func currentVersions(_ itemId: String) async throws -> [ItemSource] {
+        try await perform { hub in itemId.withCString { dv_hub_current_versions(hub, $0) } }
+    }
+
     // MARK: - 详情 / 播放
 
     public func detail(_ itemId: String) async throws -> MediaDetail {
@@ -250,8 +268,10 @@ public final class Core: @unchecked Sendable {
     }
 
     /// 详情页「资源」：同一部片在各源的条目（第一项是该片的最佳来源）。
-    public func itemSources(_ itemId: String) async throws -> [ItemSource] {
-        try await perform { hub in itemId.withCString { dv_hub_item_sources(hub, $0) } }
+    /// `currentOnly` 走 `current_versions`（不跨源；关闭跨源搜索时用）。
+    public func itemSources(_ itemId: String, currentOnly: Bool = false) async throws -> [ItemSource] {
+        if currentOnly { return try await currentVersions(itemId) }
+        return try await perform { hub in itemId.withCString { dv_hub_item_sources(hub, $0) } }
     }
 
     public func people(_ itemId: String) async throws -> [Person] {
@@ -398,6 +418,48 @@ public final class Core: @unchecked Sendable {
         try await perform { hub in dv_hub_favorites(hub, Int32(page), Int32(pageSize)) }
     }
 
+    // MARK: - 网盘自建媒体库（catalog）
+
+    /// 目录 / 自建库调用。不依赖 hub 句柄，独立后台队列；返回统一 JSON 外壳解成 DTO。
+    /// payload 由 `MacCatalogClient` 组装（含 dir / sources / tmdbKey / proxy / prefs）。
+    public static func catalog<T: Decodable>(_ payload: [String: Any],
+                                              as type: T.Type) async throws -> T {
+        let json = try encodeJSON(payload)
+        let text: String = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+            catalogQueue.async {
+                let pointer: UnsafeMutablePointer<CChar>? = json.withCString { dv_catalog_call($0) }
+                guard let pointer else {
+                    continuation.resume(throwing: ApiError("核心返回了空指针"))
+                    return
+                }
+                let out = String(cString: pointer)
+                dv_string_free(pointer)
+                continuation.resume(returning: out)
+            }
+        }
+        return try decodeEnvelope(T.self, from: text)
+    }
+
+    private static let catalogQueue =
+        DispatchQueue(label: "com.dvplayer.core.catalog", qos: .userInitiated,
+                      attributes: .concurrent)
+
+    static func encodeJSON(_ payload: [String: Any]) throws -> String {
+        guard JSONSerialization.isValidJSONObject(payload) else {
+            throw ApiError("参数无法序列化")
+        }
+        let data: Data
+        do {
+            data = try JSONSerialization.data(withJSONObject: payload, options: [])
+        } catch {
+            throw ApiError("参数无法序列化：\(error.localizedDescription)")
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ApiError("参数无法序列化")
+        }
+        return text
+    }
+
     // MARK: - FFI 细节
 
     private func json(_ query: ListQuery?) -> String {
@@ -465,7 +527,7 @@ public final class Core: @unchecked Sendable {
         }
     }
 
-    private static func decodeEnvelope<T: Decodable>(_ type: T.Type, from text: String) throws -> T {
+    static func decodeEnvelope<T: Decodable>(_ type: T.Type, from text: String) throws -> T {
         let envelope: Envelope<T>
         do {
             envelope = try JSONDecoder().decode(Envelope<T>.self, from: Data(text.utf8))
