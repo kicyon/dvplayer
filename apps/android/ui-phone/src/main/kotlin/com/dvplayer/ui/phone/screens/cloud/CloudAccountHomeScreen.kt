@@ -138,9 +138,9 @@ fun CloudAccountHomeScreen(
                 // 源胶囊：点开切换账号；与 SourceHomeScreen 同一份切换面板。
                 Row(
                     Modifier
-                        .clip(RoundedCornerShape(99.dp))
+                        .clip(RoundedCornerShape(DvRadius.Capsule))
                         .background(p.surface)
-                        .border(1.dp, p.divider, RoundedCornerShape(99.dp))
+                        .border(1.dp, p.divider, RoundedCornerShape(DvRadius.Capsule))
                         .clickableNoRipple(onOpenSwitcher)
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,

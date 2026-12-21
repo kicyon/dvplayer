@@ -330,14 +330,14 @@ fun CloudProfileCard(
                 Modifier
                     .fillMaxWidth()
                     .height(5.dp)
-                    .clip(RoundedCornerShape(99.dp))
+                    .clip(RoundedCornerShape(DvRadius.Capsule))
                     .background(p.surfaceAlt),
             ) {
                 Box(
                     Modifier
                         .fillMaxWidth(fraction.coerceAtLeast(0.01f))
                         .height(5.dp)
-                        .clip(RoundedCornerShape(99.dp))
+                        .clip(RoundedCornerShape(DvRadius.Capsule))
                         .background(if (fraction > 0.9f) p.warning else p.accent),
                 )
             }
