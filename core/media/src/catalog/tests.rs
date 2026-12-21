@@ -603,6 +603,102 @@ fn concurrent_directories_stay_bounded_and_keep_cursor_order() {
 }
 
 #[test]
+fn unchanged_scan_reuses_hint_and_preserves_metadata() {
+    let mut db = db();
+    let id = create(&mut db, &[root()]);
+    let file = node("drive", "1", "旧标题.2020.mkv", "video");
+    scan(&mut db, id, |parent, _| {
+        page(if parent.raw == "0" { vec![file.clone()] } else { vec![] })
+    })
+    .unwrap();
+    let (asset, root_id): (i64, i64) = db
+        .query_row(
+            "SELECT a.id,m.root FROM asset a JOIN member m ON m.asset=a.id WHERE a.raw='1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    db.execute(
+        "INSERT INTO catalog_meta(lib,asset,details,poster,poster_locked,state,message)
+         VALUES(?1,?2,'{\"title\":\"已刮削\"}','poster.jpg',1,'ok','')",
+        params![id, asset],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO match_override(lib,asset,revision,title,kind,tmdb)
+         VALUES(?1,?2,0,'人工片名','movie',999)",
+        params![id, asset],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE catalog_hint SET alternate='sentinel' WHERE root=?1 AND asset=?2",
+        params![root_id, asset],
+    )
+    .unwrap();
+
+    scan(&mut db, id, |parent, _| {
+        page(if parent.raw == "0" { vec![file.clone()] } else { vec![] })
+    })
+    .unwrap();
+    let (details, poster, locked): (String, String, bool) = db
+        .query_row(
+            "SELECT details,poster,poster_locked FROM catalog_meta WHERE lib=?1 AND asset=?2",
+            params![id, asset],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(details, "{\"title\":\"已刮削\"}");
+    assert_eq!(poster, "poster.jpg");
+    assert!(locked);
+    let alternate: String = db
+        .query_row(
+            "SELECT alternate FROM catalog_hint WHERE root=?1 AND asset=?2",
+            params![root_id, asset],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(alternate, "sentinel");
+    let manual: String = db
+        .query_row(
+            "SELECT title FROM match_override WHERE lib=?1 AND asset=?2",
+            params![id, asset],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(manual, "人工片名");
+
+    let renamed = node("drive", "1", "新标题.2021.mkv", "video");
+    scan(&mut db, id, |parent, _| {
+        page(if parent.raw == "0" {
+            vec![renamed.clone()]
+        } else {
+            vec![]
+        })
+    })
+    .unwrap();
+    let (title, alternate): (String, String) = db
+        .query_row(
+            "SELECT m.title,coalesce(h.alternate,'') FROM member m JOIN catalog_hint h
+             ON h.root=m.root AND h.asset=m.asset WHERE m.root=?1 AND m.asset=?2",
+            params![root_id, asset],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(title, "新标题");
+    assert_eq!(alternate, "");
+    let (details, manual): (String, String) = db
+        .query_row(
+            "SELECT c.details,o.title FROM catalog_meta c JOIN match_override o
+             ON o.lib=c.lib AND o.asset=c.asset WHERE c.lib=?1 AND c.asset=?2",
+            params![id, asset],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(details, "{\"title\":\"已刮削\"}");
+    assert_eq!(manual, "人工片名");
+}
+
+#[test]
 fn exclusions_and_private_directories_are_inherited() {
     let mut db = db();
     let private = node("drive", "x", "录像", "folder");

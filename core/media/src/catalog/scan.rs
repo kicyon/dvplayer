@@ -689,6 +689,54 @@ pub(super) fn walk_with_workers(
                                             outstanding += 1;
                                         }
                                     } else if n.kind == "video" && !metadata::extra(&n.name) {
+                                        let unchanged = tx
+                                            .query_row(
+                                                "SELECT a.id,a.node,m.parent,m.online,h.asset IS NOT NULL
+                                                 FROM asset a
+                                                 LEFT JOIN member m ON m.root=?1 AND m.asset=a.id
+                                                 LEFT JOIN catalog_hint h ON h.root=?1 AND h.asset=a.id
+                                                 WHERE a.source=?2 AND a.raw=?3",
+                                                params![rid, &n.source, &n.raw],
+                                                |r| {
+                                                    Ok((
+                                                        r.get::<_, i64>(0)?,
+                                                        r.get::<_, String>(1)?,
+                                                        r.get::<_, Option<String>>(2)?,
+                                                        r.get::<_, Option<bool>>(3)?,
+                                                        r.get::<_, bool>(4)?,
+                                                    ))
+                                                },
+                                            )
+                                            .optional()
+                                            .map_err(sql_error)?
+                                            .and_then(|(asset, node, parent, online, has_hint)| {
+                                                if has_hint
+                                                    && parent.as_deref() == Some(task.parent.raw.as_str())
+                                                    && online == Some(task.allow)
+                                                {
+                                                    let old: Node =
+                                                        serde_json::from_str(&node).ok()?;
+                                                    (old.source == n.source
+                                                        && old.raw == n.raw
+                                                        && old.kind == n.kind
+                                                        && old.name == n.name
+                                                        && old.size == n.size
+                                                        && old.modified == n.modified)
+                                                        .then_some(asset)
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                        if let Some(asset) = unchanged {
+                                            tx.prepare_cached(
+                                                "UPDATE member SET seen=?1,missing=0 WHERE root=?2 AND asset=?3",
+                                            )
+                                            .map_err(sql_error)?
+                                            .execute(params![epoch, rid, asset])
+                                            .map_err(sql_error)?;
+                                            count += 1;
+                                            continue;
+                                        }
                                         let parse_started = Instant::now();
                                         let hint = metadata::classify(
                                             &n,
@@ -792,6 +840,8 @@ pub(super) fn walk_with_workers(
                                 job.files.fetch_add(count, Ordering::Relaxed);
                                 metrics.add_scan_videos(count);
                                 metrics.add_scan_sidecars(sidecar_count);
+                                job.check()?;
+                                verify(db, id, rev)?;
                                 Ok(())
                             })();
                             if let Err(error) = page_result {
