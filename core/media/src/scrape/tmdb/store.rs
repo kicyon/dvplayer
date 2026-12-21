@@ -101,6 +101,46 @@ struct Flight {
     wake: Condvar,
 }
 
+/// leader 路径的清理 guard：正常结束前发布结果；若 load() panic，
+/// Drop 仍会移除在途记录并以错误唤醒等待者，同键可重试，不会永久挂起。
+struct FlightGuard<'a> {
+    flights: &'a Mutex<HashMap<String, Arc<Flight>>>,
+    key: String,
+    flight: Arc<Flight>,
+}
+
+impl FlightGuard<'_> {
+    /// 发布加载结果并唤醒等待者。
+    fn publish(&self, outcome: Result<Value, String>) {
+        let mut done = self
+            .flight
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = Some(outcome);
+        self.flight.wake.notify_all();
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        self.flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+        let mut done = self
+            .flight
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if done.is_none() {
+            // load() panic 未发布结果：以错误唤醒等待者，避免同键后续请求挂起。
+            *done = Some(Err("并发加载异常退出，请重试".to_string()));
+            self.flight.wake.notify_all();
+        }
+    }
+}
+
 static TMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// 一次图片查找的身份：作品、可选的季集、规格。
@@ -249,39 +289,36 @@ impl TmdbCache {
                     done: Mutex::new(None),
                     wake: Condvar::new(),
                 });
-                flights.insert(key.to_owned(), flight);
-                Ok(())
+                flights.insert(key.to_owned(), flight.clone());
+                Ok(flight)
             }
         };
-        if let Err(flight) = leader {
-            let mut done = flight
-                .done
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            loop {
-                if let Some(result) = done.as_ref() {
-                    return result.clone().map(|value| (value, true));
-                }
-                done = flight
-                    .wake
-                    .wait(done)
+        let flight = match leader {
+            Ok(flight) => flight,
+            // 已有同键请求在途：锁外等待其结果。
+            Err(flight) => {
+                let mut done = flight
+                    .done
+                    .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if let Some(result) = done.as_ref() {
+                        return result.clone().map(|value| (value, true));
+                    }
+                    done = flight
+                        .wake
+                        .wait(done)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
             }
-        }
+        };
+        let guard = FlightGuard {
+            flights: &self.flights,
+            key: key.to_owned(),
+            flight: flight.clone(),
+        };
         let outcome = load();
-        if let Some(flight) = self
-            .flights
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(key)
-        {
-            let mut done = flight
-                .done
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *done = Some(outcome.clone());
-            flight.wake.notify_all();
-        }
+        guard.publish(outcome.clone());
         outcome.map(|value| (value, false))
     }
 
@@ -569,6 +606,81 @@ mod tests {
         }
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         assert_eq!(joined, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_panic_cleans_up_and_allows_retry() {
+        let dir = temp_dir("panic");
+        let cache = std::sync::Arc::new(TmdbCache::open(&dir));
+        let key = details_key("movie", 9, "zh-CN");
+        // load() panic 由 catch_unwind 捕获，guard 应在展开期间清理在途记录。
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.single_flight(&key, || panic!("模拟加载异常"))
+        }));
+        assert!(caught.is_err());
+        // 同键可正常重试，并成为新的 leader。
+        let (value, coalesced) = cache
+            .single_flight(&key, || Ok(json!({"id": 9})))
+            .unwrap();
+        assert_eq!(value["id"], 9);
+        assert!(!coalesced);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follower_is_woken_when_leader_panics() {
+        let dir = temp_dir("panic-follower");
+        let cache = std::sync::Arc::new(TmdbCache::open(&dir));
+        let key = details_key("movie", 10, "zh-CN");
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_leader = entered.clone();
+        let release_leader = release.clone();
+        let cache_leader = cache.clone();
+        let key_leader = key.clone();
+        let leader = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cache_leader.single_flight(&key_leader, || {
+                    entered_leader.store(true, Ordering::SeqCst);
+                    // 等 follower 进入等待后再 panic，确保 follower 确实在等这个键。
+                    while !release_leader.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    panic!("模拟加载异常")
+                })
+            }))
+        });
+        // 等 leader 进入 load：此时该键的在途记录必然已存在。
+        let mut waited = 0;
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            waited += 1;
+            assert!(waited < 5_000, "leader 未进入 load");
+        }
+        // follower 等待同键：leader panic 时应收到错误而不是永久挂起。
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cache_follower = cache.clone();
+        let key_follower = key.clone();
+        std::thread::spawn(move || {
+            let outcome = cache_follower.single_flight(&key_follower, || Ok(json!({"id": 10})));
+            let _ = tx.send(outcome);
+        });
+        // follower 的在途查找是微秒级操作；稍作等待确保其已进入等待，再触发 panic。
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release.store(true, Ordering::SeqCst);
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("follower 挂起：guard 未唤醒等待者");
+        assert!(outcome.is_err());
+        // leader 线程确实以 panic 收场（被 catch_unwind 捕获）。
+        assert!(leader.join().unwrap().is_err());
+        // panic 之后同键可正常重试。
+        let (value, coalesced) = cache
+            .single_flight(&key, || Ok(json!({"id": 10})))
+            .unwrap();
+        assert_eq!(value["id"], 10);
+        assert!(!coalesced);
         let _ = fs::remove_dir_all(&dir);
     }
 }

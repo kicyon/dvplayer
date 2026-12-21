@@ -716,6 +716,57 @@ fn exclusions_and_private_directories_are_inherited() {
         .unwrap());
 }
 
+#[test]
+fn finalize_resets_running_artwork_even_on_success() {
+    let mut db = db();
+    let id = create(&mut db, &[root()]);
+    db.execute(
+        "INSERT INTO asset(id,source,raw,node) VALUES(1,'drive','1','{}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO asset(id,source,raw,node) VALUES(2,'drive','2','{}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO catalog_meta(lib,asset,identity_state,artwork_state)
+         VALUES(?1,1,'done','running')",
+        [id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO catalog_meta(lib,asset,identity_state,artwork_state)
+         VALUES(?1,2,'done','done')",
+        [id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO catalog_job(lib,phase,mode,state,updated_at)
+         VALUES(?1,'scrape','update','running',?)",
+        params![id, scan::now_secs()],
+    )
+    .unwrap();
+    let job_id = db.last_insert_rowid();
+    scan::finalize_job(&mut db, job_id, &Ok("扫描完成".to_string())).unwrap();
+    let (state, leftover, finished): (String, String, String) = db
+        .query_row(
+            "SELECT j.state,
+             (SELECT artwork_state FROM catalog_meta WHERE lib=?1 AND asset=1),
+             (SELECT artwork_state FROM catalog_meta WHERE lib=?1 AND asset=2)
+             FROM catalog_job j WHERE j.id=?2",
+            params![id, job_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "done");
+    // 正常完成也复位残留的 running，UI 不会恒显「图片处理中」。
+    assert_eq!(leftover, "pending");
+    // 已完成的条目不受复位影响。
+    assert_eq!(finished, "done");
+}
+
 mod scrape_pipeline_tests {
     use super::*;
     use crate::cloud::test_http::{MockServer, Reply, Request as MockRequest};
