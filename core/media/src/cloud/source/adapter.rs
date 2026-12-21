@@ -599,6 +599,13 @@ impl CloudScanSession {
         &self.source_id
     }
 
+    pub(crate) fn max_page_limit(&self) -> u32 {
+        match &self.client {
+            Client::P115(_) => p115::MAX_PAGE_LIMIT,
+            Client::Quark(_) => quark::MAX_PAGE_SIZE,
+        }
+    }
+
     pub(crate) fn page(
         &self,
         raw: &str,

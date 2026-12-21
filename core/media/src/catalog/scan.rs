@@ -8,10 +8,98 @@ use std::sync::{
     Arc, LazyLock, Mutex,
 };
 
+const INITIAL_PAGE_LIMIT: u32 = 500;
+const MIN_PAGE_LIMIT: u32 = 250;
+const MAX_SAFE_PAGE_LATENCY: Duration = Duration::from_secs(3);
+const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+pub(super) struct AdaptivePageSize {
+    limit: u32,
+    max: u32,
+    cooldown_until: Option<Instant>,
+}
+
+impl AdaptivePageSize {
+    pub(super) fn new(max: u32) -> Self {
+        let max = max.max(1);
+        Self {
+            limit: INITIAL_PAGE_LIMIT.min(max),
+            max,
+            cooldown_until: None,
+        }
+    }
+
+    pub(super) fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    pub(super) fn on_success(
+        &mut self,
+        items: usize,
+        more: bool,
+        elapsed: Duration,
+        now: Instant,
+    ) {
+        if elapsed > MAX_SAFE_PAGE_LATENCY {
+            self.limit = self.lower();
+            return;
+        }
+        if more && items as u32 >= self.limit && !self.cooling(now) {
+            let next = if self.limit < INITIAL_PAGE_LIMIT {
+                INITIAL_PAGE_LIMIT
+            } else if self.limit < 1000 {
+                1000
+            } else if self.limit < 1150 {
+                1150
+            } else {
+                self.limit
+            };
+            self.limit = next.min(self.max).max(1);
+        }
+    }
+
+    pub(super) fn on_error(&mut self, error: &str, now: Instant) {
+        if error.starts_with("RATE_LIMITED") || error.starts_with("RISK_CONTROL") {
+            self.cooldown_until = Some(now + RATE_LIMIT_COOLDOWN);
+        } else if error.starts_with("RESPONSE_TOO_LARGE")
+            || error.starts_with("PROVIDER_RESPONSE_INVALID")
+        {
+            self.limit = self.lower();
+        }
+    }
+
+    fn cooling(&mut self, now: Instant) -> bool {
+        match self.cooldown_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.cooldown_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn lower(&self) -> u32 {
+        if self.limit > INITIAL_PAGE_LIMIT {
+            INITIAL_PAGE_LIMIT.min(self.max).max(1)
+        } else if self.limit > MIN_PAGE_LIMIT {
+            MIN_PAGE_LIMIT.min(self.max).max(1)
+        } else {
+            self.limit
+        }
+    }
+}
+
+struct ScanProvider {
+    session: CloudScanSession,
+    pages: AdaptivePageSize,
+}
+
 struct ScanSession<'a> {
     job: &'a Job,
     sources: &'a [SourceConfig],
-    providers: HashMap<String, CloudScanSession>,
+    providers: HashMap<String, ScanProvider>,
 }
 
 impl<'a> ScanSession<'a> {
@@ -27,21 +115,38 @@ impl<'a> ScanSession<'a> {
         &mut self,
         node: &Node,
         cursor: u64,
-        limit: u32,
         sort: &str,
         descending: bool,
     ) -> Res<Page> {
         self.job.check()?;
         if !self.providers.contains_key(&node.source) {
             let config = source(self.sources, &node.source)?;
-            let provider = CloudScanSession::open(config)?;
-            self.providers.insert(provider.source_id().to_owned(), provider);
+            let session = CloudScanSession::open(config)?;
+            let pages = AdaptivePageSize::new(session.max_page_limit());
+            self.providers.insert(
+                session.source_id().to_owned(),
+                ScanProvider { session, pages },
+            );
         }
         let provider = self
             .providers
-            .get(&node.source)
+            .get_mut(&node.source)
             .ok_or_else(|| "扫描会话来源不匹配".to_string())?;
-        provider.page(&node.raw, cursor, limit, sort, descending)
+        let limit = provider.pages.limit();
+        self.job.metrics.observe_scan_page_limit(limit);
+        let started = Instant::now();
+        let result = provider
+            .session
+            .page(&node.raw, cursor, limit, sort, descending);
+        let elapsed = started.elapsed();
+        let now = Instant::now();
+        match &result {
+            Ok(page) => provider
+                .pages
+                .on_success(page.nodes.len(), page.next.is_some(), elapsed, now),
+            Err(error) => provider.pages.on_error(error, now),
+        }
+        result
     }
 }
 
@@ -134,7 +239,7 @@ pub(super) fn start(
                 if mode.is_none() {
                     let mut session = ScanSession::new(work.as_ref(), &req.sources);
                     walk(&mut db, &work, id, plan, scope.clone(), |node, cursor| {
-                        session.page(&node, cursor, 100, "name", false)
+                        session.page(&node, cursor, "name", false)
                     })?;
                     // 扫描页结束后立即释放云端 client 和连接池，再进入刮削。
                     drop(session);

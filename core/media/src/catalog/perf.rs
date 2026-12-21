@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 const SCAN_DIRECTORIES: usize = 100;
 const SCAN_VIDEOS_PER_DIRECTORY: usize = 100;
 const SCAN_SIDECARS_PER_DIRECTORY: usize = 20;
-/// 与当前 `catalog::scan::start` 的固定页大小一致。
-const SCAN_PAGE_LIMIT: usize = 100;
+/// 与 `CloudScanSession` 的 115 页大小上限一致。
+const SCAN_MAX_PAGE_LIMIT: u32 = 1150;
+const MATRIX_DIRECTORIES: usize = 4;
+const MATRIX_VIDEOS_PER_DIRECTORY: usize = 2300;
 
 const SCRAPE_MOVIE_TITLES: usize = 600;
 const SCRAPE_MOVIE_COPIES: usize = 2;
@@ -61,7 +63,9 @@ fn paged_scan(
     job: &scan::Job,
 ) -> Res<()> {
     let plan = store::plan(db, id)?;
+    let metrics = job.metrics();
     scan::walk(db, job, id, plan, None, |parent, cursor| {
+        metrics.observe_scan_page_limit(page_limit as u32);
         let list = pages
             .get(&parent.raw)
             .cloned()
@@ -74,6 +78,61 @@ fn paged_scan(
             next,
         })
     })
+}
+
+fn adaptive_scan(
+    db: &mut Connection,
+    id: i64,
+    pages: &HashMap<String, Arc<Vec<Node>>>,
+    max_limit: u32,
+    job: &scan::Job,
+) -> Res<()> {
+    let plan = store::plan(db, id)?;
+    let metrics = job.metrics();
+    let mut adaptive = scan::AdaptivePageSize::new(max_limit);
+    scan::walk(db, job, id, plan, None, |parent, cursor| {
+        let limit = adaptive.limit();
+        metrics.observe_scan_page_limit(limit);
+        let started = Instant::now();
+        let list = pages
+            .get(&parent.raw)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let start = cursor as usize;
+        let end = start
+            .saturating_add(limit as usize)
+            .min(list.len());
+        let next = (end < list.len()).then_some(end as u64);
+        let nodes = list[start..end].to_vec();
+        let count = nodes.len();
+        let result = Ok(Page { nodes, next });
+        adaptive.on_success(count, next.is_some(), started.elapsed(), Instant::now());
+        result
+    })
+}
+
+fn page_size_matrix_tree() -> HashMap<String, Arc<Vec<Node>>> {
+    let mut pages = HashMap::new();
+    let mut root_children = Vec::new();
+    for directory in 0..MATRIX_DIRECTORIES {
+        let raw = format!("matrix-dir-{directory}");
+        let name = format!("矩阵目录 {directory}");
+        root_children.push(node("drive", &raw, &name, "folder"));
+        let entries = (0..MATRIX_VIDEOS_PER_DIRECTORY)
+            .map(|video| {
+                let file_name = format!("矩阵电影 {video:04} (2020).mkv");
+                node(
+                    "drive",
+                    &format!("matrix-v-{directory}-{video:04}"),
+                    &file_name,
+                    "video",
+                )
+            })
+            .collect();
+        pages.insert(raw, Arc::new(entries));
+    }
+    pages.insert("0".into(), Arc::new(root_children));
+    pages
 }
 
 fn scan_synthetic_tree() -> HashMap<String, Arc<Vec<Node>>> {
@@ -117,7 +176,7 @@ fn synthetic_scan_baseline() {
     for run in 1..=2 {
         let job = scan::Job::default();
         let started = Instant::now();
-        paged_scan(&mut db, id, &pages, SCAN_PAGE_LIMIT, &job).unwrap();
+        adaptive_scan(&mut db, id, &pages, SCAN_MAX_PAGE_LIMIT, &job).unwrap();
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let metrics = job.metrics().snapshot();
         println!(
@@ -128,7 +187,8 @@ fn synthetic_scan_baseline() {
                     "directories": SCAN_DIRECTORIES + 1,
                     "videos": SCAN_DIRECTORIES * SCAN_VIDEOS_PER_DIRECTORY,
                     "sidecars": SCAN_DIRECTORIES * SCAN_SIDECARS_PER_DIRECTORY,
-                    "page_limit": SCAN_PAGE_LIMIT,
+                    "page_limit": metrics["catalog.scan.page_limit_max"],
+                    "initial_page_limit": 500,
                 },
                 "elapsed_ms": elapsed_ms,
                 "metrics": metrics,
@@ -296,6 +356,54 @@ fn scrape_dataset(root: &Node) -> (Vec<Node>, HashMap<String, (i64, i32)>, HashM
 
 #[test]
 #[ignore = "合成性能基线：显式运行 --ignored --nocapture"]
+fn synthetic_scan_page_size_matrix() {
+    let pages = page_size_matrix_tree();
+    for (scenario, fixed_limit) in [
+        ("page_limit_500", Some(500u32)),
+        ("page_limit_1000", Some(1000u32)),
+        ("page_limit_1150", Some(1150u32)),
+        ("page_limit_adaptive", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path().to_str().unwrap()).unwrap();
+        let root = root_node();
+        let id = create_library(&mut db, &root);
+        let job = scan::Job::default();
+        let started = Instant::now();
+        match fixed_limit {
+            Some(limit) => paged_scan(&mut db, id, &pages, limit as usize, &job).unwrap(),
+            None => adaptive_scan(&mut db, id, &pages, SCAN_MAX_PAGE_LIMIT, &job).unwrap(),
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let metrics = job.metrics().snapshot();
+        println!(
+            "{}",
+            json!({
+                "scenario": scenario,
+                "dataset": {
+                    "directories": MATRIX_DIRECTORIES + 1,
+                    "videos": MATRIX_DIRECTORIES * MATRIX_VIDEOS_PER_DIRECTORY,
+                },
+                "elapsed_ms": elapsed_ms,
+                "metrics": {
+                    "catalog.scan.pages": metrics["catalog.scan.pages"],
+                    "catalog.scan.page_limit_last": metrics["catalog.scan.page_limit_last"],
+                    "catalog.scan.page_limit_max": metrics["catalog.scan.page_limit_max"],
+                    "catalog.scan.db_batches": metrics["catalog.scan.db_batches"],
+                    "catalog.scan.db_batch_latency_ms": metrics["catalog.scan.db_batch_latency_ms"],
+                    "catalog.scan.videos": metrics["catalog.scan.videos"],
+                }
+            })
+        );
+        assert_eq!(
+            metrics["catalog.scan.videos"],
+            (MATRIX_DIRECTORIES * MATRIX_VIDEOS_PER_DIRECTORY) as u64
+        );
+    }
+}
+
+#[test]
+#[ignore = "合成性能基线：显式运行 --ignored --nocapture"]
 fn synthetic_scrape_baseline() {
     let dir = tempfile::tempdir().unwrap();
     let dir_str = dir.path().to_str().unwrap().to_owned();
@@ -396,6 +504,7 @@ fn metrics_snapshot_exposes_p0_counters_without_private_text() {
     let job = scan::Job::default();
     let metrics = job.metrics();
     metrics.observe_scan_page(Some(3), Duration::from_millis(2), None);
+    metrics.observe_scan_page_limit(500);
     metrics.observe_scan_page(None, Duration::from_millis(4), Some("RATE_LIMITED: synthetic"));
     metrics.add_scan_directories(1);
     metrics.add_scan_videos(3);
@@ -416,6 +525,8 @@ fn metrics_snapshot_exposes_p0_counters_without_private_text() {
     for key in [
         "catalog.scan.pages",
         "catalog.scan.page_items",
+        "catalog.scan.page_limit_last",
+        "catalog.scan.page_limit_max",
         "catalog.scan.page_latency_ms",
         "catalog.scan.directories",
         "catalog.scan.videos",
@@ -436,6 +547,8 @@ fn metrics_snapshot_exposes_p0_counters_without_private_text() {
     }
     assert_eq!(snapshot["catalog.scan.pages"], 2);
     assert_eq!(snapshot["catalog.scan.page_items"], 3);
+    assert_eq!(snapshot["catalog.scan.page_limit_last"], 500);
+    assert_eq!(snapshot["catalog.scan.page_limit_max"], 500);
     assert_eq!(snapshot["catalog.scan.rate_limited"], 1);
     assert_eq!(snapshot["catalog.scrape.items_seen"], 1);
     assert_eq!(snapshot["catalog.scrape.items_skipped"], 1);

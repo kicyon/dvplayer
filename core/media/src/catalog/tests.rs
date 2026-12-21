@@ -486,6 +486,58 @@ fn explicit_versions_keep_targets_and_local_locks_survive_rescan() {
 }
 
 #[test]
+fn adaptive_page_size_starts_at_500_and_respects_provider_max() {
+    let now = std::time::Instant::now();
+    let mut p115 = scan::AdaptivePageSize::new(1150);
+    assert_eq!(p115.limit(), 500);
+    p115.on_success(500, true, Duration::from_millis(10), now);
+    assert_eq!(p115.limit(), 1000);
+    p115.on_success(1000, true, Duration::from_millis(10), now);
+    assert_eq!(p115.limit(), 1150);
+    p115.on_success(1150, true, Duration::from_millis(10), now);
+    assert_eq!(p115.limit(), 1150);
+
+    let mut quark = scan::AdaptivePageSize::new(100);
+    assert_eq!(quark.limit(), 100);
+    quark.on_success(100, true, Duration::from_millis(10), now);
+    assert_eq!(quark.limit(), 100);
+}
+
+#[test]
+fn adaptive_page_size_downgrades_and_cools_down_after_rate_limit() {
+    let now = std::time::Instant::now();
+    let mut pages = scan::AdaptivePageSize::new(1150);
+    pages.on_success(500, true, Duration::from_millis(10), now);
+    assert_eq!(pages.limit(), 1000);
+    pages.on_success(1000, true, Duration::from_secs(4), now);
+    assert_eq!(pages.limit(), 500);
+    pages.on_success(500, true, Duration::from_secs(4), now);
+    assert_eq!(pages.limit(), 250);
+
+    let mut too_large = scan::AdaptivePageSize::new(1150);
+    too_large.on_success(500, true, Duration::from_millis(10), now);
+    assert_eq!(too_large.limit(), 1000);
+    too_large.on_error("RESPONSE_TOO_LARGE: synthetic", now);
+    assert_eq!(too_large.limit(), 500);
+    too_large.on_error("PROVIDER_RESPONSE_INVALID: synthetic", now);
+    assert_eq!(too_large.limit(), 250);
+
+    let mut limited = scan::AdaptivePageSize::new(1150);
+    limited.on_error("RATE_LIMITED: synthetic", now);
+    limited.on_success(500, true, Duration::from_millis(10), now + Duration::from_secs(1));
+    assert_eq!(limited.limit(), 500);
+    limited.on_success(500, true, Duration::from_millis(10), now + Duration::from_secs(31));
+    assert_eq!(limited.limit(), 1000);
+
+    let mut risk = scan::AdaptivePageSize::new(1150);
+    risk.on_success(500, true, Duration::from_millis(10), now);
+    assert_eq!(risk.limit(), 1000);
+    risk.on_error("RISK_CONTROL: synthetic", now);
+    risk.on_success(1000, true, Duration::from_millis(10), now + Duration::from_secs(1));
+    assert_eq!(risk.limit(), 1000);
+}
+
+#[test]
 fn exclusions_and_private_directories_are_inherited() {
     let mut db = db();
     let private = node("drive", "x", "录像", "folder");

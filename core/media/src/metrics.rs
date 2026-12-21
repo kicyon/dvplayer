@@ -81,6 +81,8 @@ impl Latency {
 pub(crate) struct TaskMetrics {
     scan_pages: AtomicU64,
     scan_page_items: AtomicU64,
+    scan_page_limit_last: AtomicU64,
+    scan_page_limit_max: AtomicU64,
     scan_page_errors: AtomicU64,
     scan_rate_limited: AtomicU64,
     scan_risk_control: AtomicU64,
@@ -140,6 +142,12 @@ impl TaskMetrics {
 
     pub(crate) fn observe_scan_parse(&self, elapsed: Duration) {
         self.scan_parse_latency.observe(elapsed);
+    }
+
+    pub(crate) fn observe_scan_page_limit(&self, limit: u32) {
+        let limit = u64::from(limit);
+        self.scan_page_limit_last.store(limit, Ordering::Relaxed);
+        self.scan_page_limit_max.fetch_max(limit, Ordering::Relaxed);
     }
 
     pub(crate) fn add_scan_directories(&self, amount: usize) {
@@ -220,6 +228,8 @@ impl TaskMetrics {
         json!({
             "catalog.scan.pages": load(&self.scan_pages),
             "catalog.scan.page_items": load(&self.scan_page_items),
+            "catalog.scan.page_limit_last": load(&self.scan_page_limit_last),
+            "catalog.scan.page_limit_max": load(&self.scan_page_limit_max),
             "catalog.scan.page_latency_ms": page.total_ms,
             "catalog.scan.page_latency_avg_ms": page.avg_ms,
             "catalog.scan.page_latency_p50_ms": page.p50_ms,
