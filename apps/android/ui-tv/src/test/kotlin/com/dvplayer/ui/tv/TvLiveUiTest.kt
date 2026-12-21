@@ -10,6 +10,7 @@ import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.HomeFeed
 import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.SearchPrefs
+import com.dvplayer.data.TvKeyboardPrefs
 import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.discover.DiscoverStore
 import com.dvplayer.design.DvTheme
@@ -62,6 +63,7 @@ class TvLiveUiTest : TvScreenTestBase() {
                         AppearancePrefs(context),
                         PlaybackPrefs(context),
                         SearchPrefs(context),
+                        TvKeyboardPrefs(context),
                         onOpenDetail = {},
                         onPlayItem = {},
                         liveStore = FakeTvLiveStore(),

@@ -50,6 +50,8 @@ import com.dvplayer.data.AppearancePrefs
 import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.DvRepository
 import com.dvplayer.data.PlaybackPrefs
+import com.dvplayer.data.TvKeyboardMode
+import com.dvplayer.data.TvKeyboardPrefs
 import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.UpdateChecker
 import com.dvplayer.data.UpdatePrefs
@@ -79,6 +81,9 @@ import kotlinx.coroutines.withContext
  *   输入走 [TvKeyboard] 弹层（[TvInputDialog]）；
  * - 播放：默认内核（只读）、缓存时长、播放缓冲、HDR10+ 切 Media3、HDR 直出、
  *   音频直通、播完自动下一集；
+ * - 输入：键盘模式（屏幕键盘（默认，[TvKeyboard] 屏上拼音键盘）/ 系统键盘
+ *   （设备输入法 IME）），改动即时生效；设备没有可用 IME 时系统键盘档
+ *   选不上（提示后留在屏幕键盘，见 [tvHasUsableIme]）；
  * - 外观：主题色（TV 恒深色，没有主题深浅；自定义色只给「恢复默认」，
  *   RGB 滑块编辑器是手机侧的）；
  * - 关于：版本 / 核心 / 下载加速（GitHub 代理前缀，缺省与手机 / 桌面端一致）/
@@ -95,6 +100,8 @@ fun TvSettingsScreen(
     appearance: AppearancePrefs,
     discoverPrefs: DiscoverPrefs,
     sourcePrefs: TvSourcePrefs,
+    /** 键盘模式偏好（设置页「输入」组写它；TvApp 经 LocalTvKeyboardMode 广播）。 */
+    keyboard: TvKeyboardPrefs,
     /** 源入口跳本页时递增：变化即把焦点送进媒体源区块首行「当前源」。 */
     sourceFocusTick: Int = 0,
     onOpenDetail: (String) -> Unit = {},
@@ -200,6 +207,11 @@ fun TvSettingsScreen(
 
     // ------------------------------------------------------------ 弹层状态
     var picker by remember { mutableStateOf<TvPickerState?>(null) }
+    // 「键盘」模式选择弹层（输入组）。
+    var keyboardPicker by remember { mutableStateOf(false) }
+    // 设备有无可用 IME：定「键盘」行的提示文案与「系统键盘」能不能选上。
+    // 模式变化时重算（设置页停留期间 IME 安装 / 卸载少见，不逐帧查）。
+    val imeAvailable = remember(keyboard.mode) { tvHasUsableIme(context) }
     // 源管理弹层组（类型 / 表单 / 动作 / 删除确认），本体由 TvSourceManagerDialogs 渲染。
     val sourceManager = remember { TvSourceManager() }
     // 「发现」组的输入弹层：当前在编辑哪个字段（null = 没开）。
@@ -407,6 +419,25 @@ fun TvSettingsScreen(
                 )
             }
 
+            // ---------------------------------------------------------- 输入
+            // 键盘模式：即时生效——全部文本输入处（搜索页 / 源表单 / 直播
+            // 表单 / 各输入弹层）经 LocalTvKeyboardMode 读当前值。设备没有
+            // 可用 IME 时「系统键盘」选不上（提示后留在屏幕键盘）。
+            TvGroupLabel("输入")
+            TvCardBox {
+                TvSettingRow(
+                    DvGlyph.ListRows,
+                    "键盘",
+                    value = tvKeyboardModeLabel(keyboard.mode),
+                    hint = if (imeAvailable) {
+                        "屏幕键盘：应用内拼音键盘；系统键盘：设备输入法。改动即时生效。"
+                    } else {
+                        "未检测到可用输入法，系统键盘暂不可用；改动即时生效。"
+                    },
+                    onClick = { keyboardPicker = true },
+                )
+            }
+
             // ---------------------------------------------------------- 外观
             TvGroupLabel("外观")
             TvCardBox {
@@ -497,6 +528,26 @@ fun TvSettingsScreen(
             pickerWasOpen = false
             pickerFocus.restore()
         }
+    }
+    // 「键盘」模式选择：选「系统键盘」先查可用 IME——没有就提示并留在
+    // 屏幕键盘（选项仍可见，不留死路）；选「屏幕键盘」无条件落盘。
+    if (keyboardPicker) {
+        TvPickerDialog(
+            title = "键盘",
+            subtitle = "屏幕键盘是应用内拼音键盘；系统键盘使用设备输入法。改动即时生效。",
+            options = TvKeyboardMode.entries.map { tvKeyboardModeLabel(it) },
+            selected = TvKeyboardMode.entries.indexOf(keyboard.mode),
+            onPick = { index ->
+                val picked = TvKeyboardMode.entries[index]
+                if (picked == TvKeyboardMode.System && !tvHasUsableIme(context)) {
+                    Toast.makeText(context, "未检测到可用输入法，保持屏幕键盘", Toast.LENGTH_LONG).show()
+                } else {
+                    keyboard.chooseMode(picked)
+                }
+                keyboardPicker = false
+            },
+            onDismiss = { keyboardPicker = false },
+        )
     }
     // 源管理：类型弹层 / 添加编辑表单 / 动作菜单 / 删除确认。
     TvSourceManagerDialogs(sourceManager, scope)

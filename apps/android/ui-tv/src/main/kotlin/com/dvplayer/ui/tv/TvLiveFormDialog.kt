@@ -38,13 +38,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
 import com.dvplayer.core.IptvSubscription
 import com.dvplayer.design.DvTheme
 import kotlinx.coroutines.launch
 
 /**
  * 直播订阅表单：全屏弹层，照 [TvSourceFormDialog] 的模式（DialogShell +
- * 内部滚动 + OK 逐字段进 [TvKeyboard]，不拉 IME）。
+ * 内部滚动 + OK 逐字段进键盘编辑态：屏幕键盘 [TvKeyboard] / 系统键盘
+ * [TvImeInput]，按设置页「键盘」选项，没有可用 IME 时回退屏幕键盘）。
  *
  * 字段对齐手机侧 IptvEditSheet：配置链接（必填，校验非空 + http(s) 前缀）、
  * 配置名称（留空用核心默认「直播订阅」）、节目单地址、自动刷新 + 九档间隔
@@ -63,6 +65,7 @@ fun TvLiveFormDialog(
     onSave: suspend (subscription: IptvSubscription, refresh: Boolean) -> Unit,
 ) {
     val palette = DvTheme.palette
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var values by remember { mutableStateOf(tvLiveFormValuesOf(initial)) }
     // 键盘编辑态：非空时弹层整体换成「字段回显 + 键盘」。
@@ -78,6 +81,11 @@ fun TvLiveFormDialog(
     var formError by remember { mutableStateOf<String?>(null) }
     // 刷新间隔档位选择弹层。
     var intervalOpen by remember { mutableStateOf(false) }
+
+    // 键盘两档（设置页「键盘」选项）：系统键盘档要求设备有可用 IME，
+    // 没有就回退屏幕键盘并提示；BACK 在 IME 弹出时先收键盘（系统语义）。
+    val useIme = tvUseSystemKeyboard(LocalTvKeyboardMode.current, tvHasUsableIme(context))
+    TvImeFallbackNotice()
 
     // 初始焦点落第一个字段：字段行要等这一轮组合挂完才能 requestFocus，
     // 下一轮再要（同源表单口径）。
@@ -302,34 +310,51 @@ fun TvLiveFormDialog(
         } else {
             // ------------------------------------------------------------ 键盘
             Column(Modifier.widthIn(max = 800.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                if (useIme) {
+                    // 系统键盘档：输入框即回显，「完成」按钮承担屏幕键盘
+                    // 主键的回写语义（commitField）。
                     Text(
                         field.label,
                         color = palette.text,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        // 打字内容实时回显：空串给占位，保证显示条始终可见。
-                        if (draft.isEmpty()) "在这里输入…" else draft,
-                        color = if (draft.isEmpty()) palette.faint else palette.text,
-                        fontSize = 16.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                    Spacer(Modifier.height(10.dp))
+                    TvImeInput(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        onDone = { commitField() },
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            field.label,
+                            color = palette.text,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            // 打字内容实时回显：空串给占位，保证显示条始终可见。
+                            if (draft.isEmpty()) "在这里输入…" else draft,
+                            color = if (draft.isEmpty()) palette.faint else palette.text,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    TvKeyboard(
+                        onType = { key -> draft += key },
+                        onBackspace = { draft = draft.dropLast(1) },
+                        onClear = { draft = "" },
+                        onSearch = { commitField() },
+                        symbols = field.symbols,
+                        chinese = field.chinese,
+                        confirmLabel = "完成",
                     )
                 }
-                Spacer(Modifier.height(10.dp))
-                TvKeyboard(
-                    onType = { key -> draft += key },
-                    onBackspace = { draft = draft.dropLast(1) },
-                    onClear = { draft = "" },
-                    onSearch = { commitField() },
-                    symbols = field.symbols,
-                    chinese = field.chinese,
-                    confirmLabel = "完成",
-                )
             }
         }
     }

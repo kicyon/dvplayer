@@ -15,6 +15,8 @@ import androidx.compose.ui.test.performSemanticsAction
 import com.dvplayer.data.AppearancePrefs
 import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.PlaybackPrefs
+import com.dvplayer.data.TvKeyboardMode
+import com.dvplayer.data.TvKeyboardPrefs
 import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.UpdateChecker
 import com.dvplayer.data.UpdatePrefs
@@ -34,9 +36,10 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * 设置页的交互覆盖：媒体源区块（空态 / 源行 / 切源弹层 / 添加入口）、
  * 发现字段输入弹层（落盘与行值翻转）、播放区块（缓存 / 缓冲档位弹层、
- * 两个开关）、外观（自定义色恢复默认、色块选色）、关于区块（下载加速缺省
- * 与编辑落盘）与自动更新检查（断网落「检查失败」）、更新弹层本体的文案与
- * 按钮契约（只有「下载」「取消」，下载中不响应 BACK）。
+ * 两个开关）、输入区块（键盘行两值展示；无可用 IME 时系统键盘选不上、
+ * 留在屏幕键盘）、外观（自定义色恢复默认、色块选色）、关于区块（下载加速
+ * 缺省与编辑落盘）与自动更新检查（断网落「检查失败」）、更新弹层本体的
+ * 文案与按钮契约（只有「下载」「取消」，下载中不响应 BACK）。
  *
  * 设置页组合即发更新检查（真实网络）：整类 [blockNetworkFast] 把网络按
  * 死端口接管，检查快速失败、状态确定；[unblockNetwork] 收尾。偏好文件
@@ -54,12 +57,13 @@ class TvSettingsUiTest : TvScreenTestBase() {
     private lateinit var appearance: AppearancePrefs
     private lateinit var discoverPrefs: DiscoverPrefs
     private lateinit var sourcePrefs: TvSourcePrefs
+    private lateinit var keyboardPrefs: TvKeyboardPrefs
 
     @Before
     fun setUp() {
         blockNetworkFast()
         clearTvTestState(context)
-        listOf("dv_playback", "dv_appearance", "dv_update").forEach { name ->
+        listOf("dv_playback", "dv_appearance", "dv_update", "dv_tv_keyboard").forEach { name ->
             context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
         }
         repo = FakeDvRepo(context)
@@ -67,6 +71,7 @@ class TvSettingsUiTest : TvScreenTestBase() {
         appearance = AppearancePrefs(context)
         discoverPrefs = DiscoverPrefs(context)
         sourcePrefs = TvSourcePrefs(context)
+        keyboardPrefs = TvKeyboardPrefs(context)
     }
 
     @After
@@ -83,7 +88,7 @@ class TvSettingsUiTest : TvScreenTestBase() {
         compose.setContent {
             CompositionLocalProvider(LocalDvRepo provides repo) {
                 DvTheme(darkTheme = true) {
-                    TvSettingsScreen(repo, playback, appearance, discoverPrefs, sourcePrefs)
+                    TvSettingsScreen(repo, playback, appearance, discoverPrefs, sourcePrefs, keyboardPrefs)
                 }
             }
         }
@@ -301,6 +306,47 @@ class TvSettingsUiTest : TvScreenTestBase() {
         compose.onAllNodes(bareClickables)[3].performClick()
         settle()
         assertEquals("自动下一集开关应翻转", !autoBefore, playback.autoNext)
+    }
+
+    // ------------------------------------------------------------ 输入 / 键盘
+
+    @Test
+    fun `keyboard row defaults to screen keyboard and picker lists both modes`() {
+        renderSettings()
+        scrollSettingsIntoView("键盘")
+        // 缺省档：屏幕键盘。
+        compose.onNodeWithText("屏幕键盘").assertExists()
+        compose.onNodeWithText("键盘").performClick()
+        compose.onNodeWithText("屏幕键盘是应用内拼音键盘；系统键盘使用设备输入法。改动即时生效。").assertExists()
+        // 两个选项都在（没有可用 IME 时「系统键盘」仍可见，选了再提示回退）。
+        compose.onNodeWithText("系统键盘").assertExists()
+        compose.onNodeWithText("取消").performClick()
+        settle()
+    }
+
+    @Test
+    fun `picking system keyboard without a usable ime stays on screen`() {
+        renderSettings()
+        scrollSettingsIntoView("键盘")
+        compose.onNodeWithText("键盘").performClick()
+        compose.onNodeWithText("系统键盘").performClick()
+        settle()
+        // Robolectric 环境没有可用 IME：选项点了也留在屏幕键盘（提示后回退，
+        // 不留死路），弹层收起。
+        assertEquals(TvKeyboardMode.Screen, keyboardPrefs.mode)
+        compose.onNodeWithText("屏幕键盘是应用内拼音键盘；系统键盘使用设备输入法。改动即时生效。")
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun `saved system mode shows on the row`() {
+        // 行值跟着偏好走：已落盘「系统键盘」时行值即系统键盘（可用性判定
+        // 在输入处与选择时各有一道，这里只钉展示）。
+        keyboardPrefs.chooseMode(TvKeyboardMode.System)
+        renderSettings()
+        scrollSettingsIntoView("键盘")
+        compose.onNodeWithText("系统键盘").assertExists()
+        assertEquals("system", keyboardPrefs.mode.id)
     }
 
     // ------------------------------------------------------------ 外观

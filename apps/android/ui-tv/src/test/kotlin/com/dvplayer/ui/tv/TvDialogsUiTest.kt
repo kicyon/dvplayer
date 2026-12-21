@@ -1,10 +1,12 @@
 package com.dvplayer.ui.tv
 
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.dvplayer.data.TvKeyboardMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -13,6 +15,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowToast
 
 /**
  * TvConfirmDialog / TvInputDialog 的按钮点击、输入回填与取消试点。
@@ -121,5 +124,23 @@ class TvDialogsUiTest {
         compose.activity.onBackPressedDispatcher.onBackPressed()
         assertEquals(1, dismissed)
         assertNull(saved)
+    }
+
+    @Test
+    fun `system keyboard mode falls back to screen keyboard without a usable ime`() {
+        // Robolectric 环境没有可用 IME：选了系统键盘也回退屏幕键盘
+        //（键面照常可用），并提示一次——不留「弹不出来且无提示」的死路。
+        var saved: String? = null
+        compose.setContent {
+            CompositionLocalProvider(LocalTvKeyboardMode provides TvKeyboardMode.System) {
+                TvInputDialog(title = "改名称", initial = "ab", onConfirm = { saved = it }, onDismiss = {})
+            }
+        }
+        compose.onNodeWithText("ab").assertExists()
+        compose.onNodeWithText("c").performClick()
+        compose.onNodeWithText("abc").assertExists()
+        compose.onNodeWithText("完成").performClick()
+        assertEquals("abc", saved)
+        assertEquals("未检测到可用输入法，已使用屏幕键盘", ShadowToast.getTextOfLatestToast())
     }
 }

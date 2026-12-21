@@ -28,6 +28,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -220,13 +221,19 @@ fun TvConfirmDialog(
 }
 
 /**
- * 文本输入弹层：标题 + 草稿实时回显 + [TvKeyboard]，OK 逐键输入、
- * 「完成」键保存（[onSave]），BACK 不保存直接收。
+ * 文本输入弹层：标题 + 草稿实时回显 + 键盘，OK 逐键输入、
+ * 「完成」保存（[onSave]），BACK 不保存直接收。
  *
- * 与源表单的键盘编辑态同一套惯例（不拉 IME、焦点自动落键盘首键）：
- * 弹层宽度按键盘三行最宽（数字行 763dp）给到 800dp，键不被裁。
- * [secret] 只影响回显（• 替代字符），不影响存储；草稿有内容时回显框
- * 右侧给眼睛切换目标（DPAD 可达、OK 切明文 / 脱敏），切换只改显示；
+ * 键盘按设置页「键盘」选项分两档（[LocalTvKeyboardMode]）：
+ * - 屏幕键盘（默认）：[TvKeyboard] 弹层，与源表单的键盘编辑态同一套
+ *   惯例（不拉 IME、焦点自动落键盘首键）；弹层宽度按键盘三行最宽
+ *   （数字行 763dp）给到 800dp，键不被裁。
+ * - 系统键盘：设备 IME（[TvImeInput]），焦点落输入框拉起键盘；设备
+ *   没有可用 IME 时回退屏幕键盘并提示（[TvImeFallbackNotice]）。
+ *
+ * [secret] 只影响回显（屏幕键盘档 • 替代字符 + 眼睛切换；系统键盘档走
+ * 密码视觉变换），不影响存储；草稿有内容时回显框右侧给眼睛切换目标
+ * （DPAD 可达、OK 切明文 / 脱敏），切换只改显示；
  * [symbols] 开符号层（地址 / 代理 / Token 这类要 `. : /` 的字段用）；
  * [chinese] 开屏上拼音候选层（目前调用方都是 ASCII 字段，默认关）。
  */
@@ -242,54 +249,69 @@ fun TvInputDialog(
     confirmLabel: String = "完成",
 ) {
     val palette = DvTheme.palette
+    val context = LocalContext.current
     var draft by remember { mutableStateOf(initial) }
     // 敏感草稿的明文切换态：只影响回显，不改草稿。
     var revealed by remember { mutableStateOf(false) }
+    // 系统键盘档：用户选了且设备有可用 IME 才走 IME；否则回退屏幕键盘。
+    val useIme = tvUseSystemKeyboard(LocalTvKeyboardMode.current, tvHasUsableIme(context))
+    TvImeFallbackNotice()
     BackHandler(enabled = true) { onDismiss() }
     DialogShell {
         Column(Modifier.widthIn(max = 800.dp)) {
             Text(title, color = palette.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(12.dp))
-            // 草稿回显：空串给占位保证输入框「在」，secret 显示 •。
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .background(palette.surfaceAlt, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = when {
-                            draft.isEmpty() -> "在这里输入…"
-                            secret -> tvSecretEcho(draft, revealed)
-                            else -> draft
-                        },
-                        color = if (draft.isEmpty()) palette.faint else palette.text,
-                        fontSize = 15.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    // 敏感草稿有内容时给眼睛切换目标（没内容没有可切换的东西）。
-                    if (secret && draft.isNotEmpty()) {
-                        Spacer(Modifier.width(8.dp))
-                        TvSecretEyeToggle(
-                            revealed = revealed,
-                            onToggle = { revealed = !revealed },
+            if (useIme) {
+                // 系统键盘档：输入框即回显（敏感字段密码视觉变换），
+                // 「完成」按钮承担屏幕键盘主键的保存语义。
+                TvImeInput(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    onDone = { onConfirm(draft) },
+                    secret = secret,
+                )
+            } else {
+                // 草稿回显：空串给占位保证输入框「在」，secret 显示 •。
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(palette.surfaceAlt, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = when {
+                                draft.isEmpty() -> "在这里输入…"
+                                secret -> tvSecretEcho(draft, revealed)
+                                else -> draft
+                            },
+                            color = if (draft.isEmpty()) palette.faint else palette.text,
+                            fontSize = 15.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        // 敏感草稿有内容时给眼睛切换目标（没内容没有可切换的东西）。
+                        if (secret && draft.isNotEmpty()) {
+                            Spacer(Modifier.width(8.dp))
+                            TvSecretEyeToggle(
+                                revealed = revealed,
+                                onToggle = { revealed = !revealed },
+                            )
+                        }
                     }
                 }
+                Spacer(Modifier.height(16.dp))
+                TvKeyboard(
+                    onType = { draft += it },
+                    onBackspace = { draft = draft.dropLast(1) },
+                    onClear = { draft = "" },
+                    onSearch = { onConfirm(draft) },
+                    symbols = symbols,
+                    chinese = chinese,
+                    confirmLabel = confirmLabel,
+                )
             }
-            Spacer(Modifier.height(16.dp))
-            TvKeyboard(
-                onType = { draft += it },
-                onBackspace = { draft = draft.dropLast(1) },
-                onClear = { draft = "" },
-                onSearch = { onConfirm(draft) },
-                symbols = symbols,
-                chinese = chinese,
-                confirmLabel = confirmLabel,
-            )
         }
     }
 }

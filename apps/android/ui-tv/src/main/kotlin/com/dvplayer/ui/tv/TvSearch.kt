@@ -40,6 +40,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,7 +61,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * TV 搜索页：搜索框 + 屏幕键盘（[TvKeyboard]）+ 范围胶囊 + 结果网格。
+ * TV 搜索页：搜索框 + 键盘 + 范围胶囊 + 结果网格。
+ *
+ * 键盘按设置页「键盘」选项分两档（[LocalTvKeyboardMode]）：屏幕键盘
+ * （默认，[TvKeyboard]）/ 系统键盘（设备 IME，[TvImeInput]）；没有可用
+ * IME 时回退屏幕键盘并提示。搜索管线两档共用。
  *
  * 双通道搜索：
  * - **服务端通道**（原有管线）：300ms 防抖 → [com.dvplayer.data.DvRepository.discover]，
@@ -80,6 +85,10 @@ import kotlinx.coroutines.launch
 fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
     val repo = LocalDvRepo.current
     val palette = DvTheme.palette
+    val context = LocalContext.current
+    // 系统键盘档：用户选了且设备有可用 IME 才走 IME；否则回退屏幕键盘。
+    val useIme = tvUseSystemKeyboard(LocalTvKeyboardMode.current, tvHasUsableIme(context))
+    TvImeFallbackNotice()
     val scopePrefs = repo.searchScopePrefs
     val coroutineScope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
@@ -249,13 +258,26 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
 
             if (inputOpen) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    TvKeyboard(
-                        onType = { query += it },
-                        onBackspace = { query = query.dropLast(1) },
-                        onClear = { query = "" },
-                        onSearch = { inputOpen = false },
-                        chinese = true,
-                    )
+                    if (useIme) {
+                        // 系统键盘档：输入框即搜索词回显（防抖搜索照常随
+                        // 输入触发）；「搜索」键收输入态，与屏幕键盘主键同语义。
+                        TvImeInput(
+                            value = query,
+                            onValueChange = { query = it },
+                            onDone = { inputOpen = false },
+                            modifier = Modifier.widthIn(max = 640.dp),
+                            placeholder = "搜索剧集、电影、演员",
+                            doneLabel = "搜索",
+                        )
+                    } else {
+                        TvKeyboard(
+                            onType = { query += it },
+                            onBackspace = { query = query.dropLast(1) },
+                            onClear = { query = "" },
+                            onSearch = { inputOpen = false },
+                            chinese = true,
+                        )
+                    }
                 }
             } else {
                 val showHistory = query.isBlank() && !searched && !browsingScope && search.history.isNotEmpty()

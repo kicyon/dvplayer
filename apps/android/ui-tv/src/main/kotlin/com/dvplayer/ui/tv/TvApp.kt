@@ -54,6 +54,7 @@ import com.dvplayer.data.DvRepoHolder
 import com.dvplayer.data.DvRepository
 import com.dvplayer.data.HomeFeed
 import com.dvplayer.data.PlaybackPrefs
+import com.dvplayer.data.TvKeyboardPrefs
 import com.dvplayer.data.SearchPrefs
 import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.discover.DiscoverStore
@@ -106,10 +107,16 @@ fun TvApp(
     val appearance = remember { AppearancePrefs(context) }
     val playback = remember { PlaybackPrefs(context) }
     val searchPrefs = remember { SearchPrefs(context) }
+    // 键盘模式（屏幕键盘 / 系统键盘）：设置页切换即时生效，当前值经
+    // LocalTvKeyboardMode 喂给全部文本输入处。
+    val keyboardPrefs = remember { TvKeyboardPrefs(context) }
     androidx.compose.runtime.LaunchedEffect(Unit) { repo.connect() }
     TvHomeFeedEffect(repo, sourcePrefs, feed)
     DvTheme(darkTheme = true, accent = appearance.accentBase) {
-        CompositionLocalProvider(LocalDvRepo provides repo) {
+        CompositionLocalProvider(
+            LocalDvRepo provides repo,
+            LocalTvKeyboardMode provides keyboardPrefs.mode,
+        ) {
             TvRoot(
                 feed,
                 sourcePrefs,
@@ -118,6 +125,7 @@ fun TvApp(
                 appearance,
                 playback,
                 searchPrefs,
+                keyboardPrefs,
                 onOpenDetail,
                 onPlayItem,
                 onPlayLive = onPlayLive,
@@ -177,6 +185,7 @@ internal fun TvRoot(
     appearance: AppearancePrefs,
     playback: PlaybackPrefs,
     searchPrefs: SearchPrefs,
+    keyboard: TvKeyboardPrefs,
     onOpenDetail: (String) -> Unit,
     onPlayItem: (String) -> Unit,
     liveStore: TvLiveStore? = null,
@@ -273,6 +282,7 @@ internal fun TvRoot(
                             appearance = appearance,
                             discoverPrefs = discoverPrefs,
                             sourcePrefs = sourcePrefs,
+                            keyboard = keyboard,
                             sourceFocusTick = sourceFocusTick,
                             onOpenDetail = onOpenDetail,
                         )

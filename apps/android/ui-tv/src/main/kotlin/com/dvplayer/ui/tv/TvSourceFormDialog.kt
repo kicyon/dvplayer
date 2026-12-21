@@ -55,7 +55,8 @@ import kotlinx.coroutines.launch
 // ------------------------------------------------------------------ 添加 / 编辑表单
 
 /**
- * 添加 / 编辑源表单：居中卡片，字段竖排滚动，OK 逐字段进 [TvKeyboard]。
+ * 添加 / 编辑源表单：居中卡片，字段竖排滚动，OK 逐字段进键盘编辑态
+ * （屏幕键盘 [TvKeyboard] / 系统键盘 [TvImeInput]，按设置页「键盘」选项）。
  *
  * 提交 = 校验 → 落盘（[com.dvplayer.data.DvRepository.addSource]）→ 当场
  * 测连（[com.dvplayer.data.DvRepository.reconnect]，同手机侧「添加并连接」
@@ -165,6 +166,12 @@ fun TvSourceFormDialog(
     var formError by remember { mutableStateOf<String?>(null) }
     // 本次弹层会话已落盘的源 id：测连失败再提交时复用（见 [submitSourceId]）。
     var savedId by remember { mutableStateOf<String?>(null) }
+
+    // 键盘两档（设置页「键盘」选项）：系统键盘档要求设备有可用 IME，
+    // 没有就回退屏幕键盘并提示；BACK 在 IME 弹出时先收键盘（系统语义），
+    // 再按下面的 BackHandler 收编辑态。
+    val useIme = tvUseSystemKeyboard(LocalTvKeyboardMode.current, tvHasUsableIme(context))
+    TvImeFallbackNotice()
 
     val isLocal = TvSourceKinds.isLocal(kind)
     val usesServerName = TvSourceKinds.usesServerName(kind)
@@ -392,7 +399,8 @@ fun TvSourceFormDialog(
         }
     }
 
-    // BACK：键盘开着先收键盘（字段 / 线路地址 / 线路别名）；测试连接中不撤
+    // BACK：键盘开着先收键盘（字段 / 线路地址 / 线路别名；系统键盘档
+    // IME 弹出时 BACK 先收键盘是系统语义，收完再到这里）；测试连接中不撤
     //（reconnect 绑在弹层的 scope 上）。
     BackHandler(enabled = !testing) {
         val lineId = editingLine
@@ -727,77 +735,99 @@ fun TvSourceFormDialog(
                 nameLineId != null -> lineDrafts.indexOfFirst { it.id == nameLineId }
                 else -> -1
             }
+            val titleText = field?.label
+                ?: "备用线路 ${lineIndex + 1} · " +
+                    if (nameLineId != null) "别名" else "地址"
+            val hintText = when {
+                field == TvSourceField.Port -> "只收数字；留空用该类型的默认端口"
+                field == TvSourceField.Password && editing -> "不改动直接「完成」，保持原密码"
+                field == TvSourceField.Dir -> "手动输入只在浏览器找不到路径时用"
+                nameLineId != null -> "别名（留空用核心默认名）"
+                field != null -> ""
+                else -> "主机、主机:端口 或完整 URL；不写协议按 http"
+            }
             Column(Modifier.widthIn(max = 760.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                if (useIme) {
+                    // 系统键盘档：输入框即回显（敏感字段密码视觉变换，没有
+                    // 眼睛切换），「完成」按钮承担屏幕键盘主键的回写语义；
+                    // 端口等字段的字符过滤在 commitField 写回时做（IME 可输入
+                    // 任意字符，写回按字段口径清洗）。
                     Text(
-                        field?.label
-                            ?: "备用线路 ${lineIndex + 1} · " +
-                                if (nameLineId != null) "别名" else "地址",
+                        titleText,
                         color = palette.text,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        // 打字内容实时回显在这里：空串也给出占位，保证显示条始终可见。
-                        when {
-                            secret -> tvSecretEcho(draft, secretRevealed, maxDots = 24)
-                            draft.isEmpty() -> "在这里输入…"
-                            else -> draft
-                        },
-                        color = if (draft.isEmpty()) palette.faint else palette.text,
-                        fontSize = 16.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    // 敏感草稿有内容时给眼睛切换目标（DPAD 可达、OK 切明文）。
-                    if (secret && draft.isNotEmpty()) {
-                        Spacer(Modifier.width(8.dp))
-                        TvSecretEyeToggle(
-                            revealed = secretRevealed,
-                            onToggle = { secretRevealed = !secretRevealed },
-                        )
+                    if (hintText.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(hintText, color = palette.faint, fontSize = 11.5.sp)
                     }
-                }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    when {
-                        field == TvSourceField.Port -> "只收数字；留空用该类型的默认端口"
-                        field == TvSourceField.Password && editing -> "不改动直接「完成」，保持原密码"
-                        field == TvSourceField.Dir -> "手动输入只在浏览器找不到路径时用"
-                        nameLineId != null -> "别名（留空用核心默认名）"
-                        field != null -> ""
-                        else -> "主机、主机:端口 或完整 URL；不写协议按 http"
-                    },
-                    color = palette.faint,
-                    fontSize = 11.5.sp,
-                )
-                Spacer(Modifier.height(10.dp))
-                TvKeyboard(
-                    onType = { key ->
-                        // 端口只收数字，符号层也不给开。
-                        if (field != TvSourceField.Port || key.all { it.isDigit() }) {
-                            draft += key
+                    Spacer(Modifier.height(10.dp))
+                    TvImeInput(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        onDone = { commitField() },
+                        secret = secret,
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            titleText,
+                            color = palette.text,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            // 打字内容实时回显在这里：空串也给出占位，保证显示条始终可见。
+                            when {
+                                secret -> tvSecretEcho(draft, secretRevealed, maxDots = 24)
+                                draft.isEmpty() -> "在这里输入…"
+                                else -> draft
+                            },
+                            color = if (draft.isEmpty()) palette.faint else palette.text,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        // 敏感草稿有内容时给眼睛切换目标（DPAD 可达、OK 切明文）。
+                        if (secret && draft.isNotEmpty()) {
+                            Spacer(Modifier.width(8.dp))
+                            TvSecretEyeToggle(
+                                revealed = secretRevealed,
+                                onToggle = { secretRevealed = !secretRevealed },
+                            )
                         }
-                    },
-                    onBackspace = { draft = draft.dropLast(1) },
-                    onClear = { draft = "" },
-                    onSearch = { commitField() },
-                    // 别名开中文层（拼音候选）、不开符号层；线路地址与主地址
-                    // 同配置（`. : /` 打得出端口和 URL）。
-                    symbols = when {
-                        nameLineId != null -> false
-                        field != null -> field.symbols
-                        else -> true
-                    },
-                    chinese = when {
-                        nameLineId != null -> true
-                        field != null -> field.chinese
-                        else -> false
-                    },
-                    confirmLabel = "完成",
-                )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(hintText, color = palette.faint, fontSize = 11.5.sp)
+                    Spacer(Modifier.height(10.dp))
+                    TvKeyboard(
+                        onType = { key ->
+                            // 端口只收数字，符号层也不给开。
+                            if (field != TvSourceField.Port || key.all { it.isDigit() }) {
+                                draft += key
+                            }
+                        },
+                        onBackspace = { draft = draft.dropLast(1) },
+                        onClear = { draft = "" },
+                        onSearch = { commitField() },
+                        // 别名开中文层（拼音候选）、不开符号层；线路地址与主地址
+                        // 同配置（`. : /` 打得出端口和 URL）。
+                        symbols = when {
+                            nameLineId != null -> false
+                            field != null -> field.symbols
+                            else -> true
+                        },
+                        chinese = when {
+                            nameLineId != null -> true
+                            field != null -> field.chinese
+                            else -> false
+                        },
+                        confirmLabel = "完成",
+                    )
+                }
             }
         }
     }
