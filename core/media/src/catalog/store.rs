@@ -41,7 +41,17 @@ pub(super) fn init(db: &Connection) -> Res<()> {
     CREATE TABLE IF NOT EXISTS catalog_meta(
         lib INTEGER NOT NULL REFERENCES library ON DELETE CASCADE,asset INTEGER NOT NULL REFERENCES asset,
         details TEXT NOT NULL DEFAULT '{}',poster TEXT NOT NULL DEFAULT '',poster_locked INTEGER NOT NULL DEFAULT 0,
-        state TEXT NOT NULL DEFAULT 'pending',message TEXT NOT NULL DEFAULT '',PRIMARY KEY(lib,asset));
+        state TEXT NOT NULL DEFAULT 'pending',message TEXT NOT NULL DEFAULT '',
+        identity_state TEXT NOT NULL DEFAULT 'pending',artwork_state TEXT NOT NULL DEFAULT 'pending',
+        PRIMARY KEY(lib,asset));
+    CREATE TABLE IF NOT EXISTS catalog_job(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,lib INTEGER NOT NULL REFERENCES library ON DELETE CASCADE,
+        root_scope TEXT NOT NULL DEFAULT '',phase TEXT NOT NULL,mode TEXT NOT NULL,
+        cursor_or_last_asset INTEGER NOT NULL DEFAULT 0,processed INTEGER NOT NULL DEFAULT 0,
+        succeeded INTEGER NOT NULL DEFAULT 0,failed INTEGER NOT NULL DEFAULT 0,
+        next_allowed_at INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT 'pending',
+        message TEXT NOT NULL DEFAULT '',updated_at INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS catalog_job_lib ON catalog_job(lib,id DESC);
     CREATE TABLE IF NOT EXISTS epoch(id INTEGER PRIMARY KEY AUTOINCREMENT);",
     )
     .map_err(sql_error)?;

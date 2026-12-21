@@ -106,6 +106,10 @@ pub(crate) struct TaskMetrics {
     scrape_auth_failed: AtomicU64,
     scrape_identity_done: AtomicU64,
     scrape_artwork_done: AtomicU64,
+    scrape_unique_search_keys: AtomicU64,
+    scrape_unique_works: AtomicU64,
+    scrape_identity_latency: Latency,
+    scrape_artwork_latency: Latency,
     scrape_db_commits: AtomicU64,
     scrape_db_commit_latency: Latency,
 }
@@ -213,6 +217,22 @@ impl TaskMetrics {
         Self::add(&self.scrape_artwork_done, 1);
     }
 
+    pub(crate) fn scrape_unique_search_key(&self) {
+        Self::add(&self.scrape_unique_search_keys, 1);
+    }
+
+    pub(crate) fn scrape_unique_work(&self) {
+        Self::add(&self.scrape_unique_works, 1);
+    }
+
+    pub(crate) fn observe_scrape_identity(&self, elapsed: Duration) {
+        self.scrape_identity_latency.observe(elapsed);
+    }
+
+    pub(crate) fn observe_scrape_artwork(&self, elapsed: Duration) {
+        self.scrape_artwork_latency.observe(elapsed);
+    }
+
     pub(crate) fn observe_scrape_db_commit(&self, elapsed: Duration) {
         Self::add(&self.scrape_db_commits, 1);
         self.scrape_db_commit_latency.observe(elapsed);
@@ -224,8 +244,10 @@ impl TaskMetrics {
         let parse = self.scan_parse_latency.summary();
         let scan_batch = self.scan_db_batch_latency.summary();
         let scrape_commit = self.scrape_db_commit_latency.summary();
+        let identity = self.scrape_identity_latency.summary();
+        let artwork = self.scrape_artwork_latency.summary();
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        json!({
+        let mut snapshot = json!({
             "catalog.scan.pages": load(&self.scan_pages),
             "catalog.scan.page_items": load(&self.scan_page_items),
             "catalog.scan.page_limit_last": load(&self.scan_page_limit_last),
@@ -266,6 +288,57 @@ impl TaskMetrics {
             "catalog.scrape.db_commit_latency_p50_ms": scrape_commit.p50_ms,
             "catalog.scrape.db_commit_latency_p95_ms": scrape_commit.p95_ms,
             "catalog.scrape.db_commit_latency_max_ms": scrape_commit.max_ms,
-        })
+        });
+        if let Some(map) = snapshot.as_object_mut() {
+            map.insert(
+                "catalog.scrape.unique_search_keys".into(),
+                json!(load(&self.scrape_unique_search_keys)),
+            );
+            map.insert(
+                "catalog.scrape.unique_works".into(),
+                json!(load(&self.scrape_unique_works)),
+            );
+            map.insert(
+                "catalog.scrape.identity_latency_ms".into(),
+                json!(identity.total_ms),
+            );
+            map.insert(
+                "catalog.scrape.identity_latency_avg_ms".into(),
+                json!(identity.avg_ms),
+            );
+            map.insert(
+                "catalog.scrape.identity_latency_p50_ms".into(),
+                json!(identity.p50_ms),
+            );
+            map.insert(
+                "catalog.scrape.identity_latency_p95_ms".into(),
+                json!(identity.p95_ms),
+            );
+            map.insert(
+                "catalog.scrape.identity_latency_max_ms".into(),
+                json!(identity.max_ms),
+            );
+            map.insert(
+                "catalog.scrape.artwork_latency_ms".into(),
+                json!(artwork.total_ms),
+            );
+            map.insert(
+                "catalog.scrape.artwork_latency_avg_ms".into(),
+                json!(artwork.avg_ms),
+            );
+            map.insert(
+                "catalog.scrape.artwork_latency_p50_ms".into(),
+                json!(artwork.p50_ms),
+            );
+            map.insert(
+                "catalog.scrape.artwork_latency_p95_ms".into(),
+                json!(artwork.p95_ms),
+            );
+            map.insert(
+                "catalog.scrape.artwork_latency_max_ms".into(),
+                json!(artwork.max_ms),
+            );
+        }
+        snapshot
     }
 }

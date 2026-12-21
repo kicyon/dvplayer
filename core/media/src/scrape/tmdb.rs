@@ -3,9 +3,10 @@
 //! 只手动刮削显式开启时才用；不开不产生任何请求。请求串行、带超时和大小
 //! 上限，失败只影响当前条目。API Key 来自三端已有的 TMDB 设置，不进日志。
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -21,6 +22,208 @@ pub(crate) use store::{Art, TmdbCache};
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const MAX_POSTER_BYTES: u64 = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(8);
+/// 初始目标速率（req/s）；连续成功后逐步升到 [`TMDB_RATE_MAX`]。
+const TMDB_RATE_START: f64 = 20.0;
+const TMDB_RATE_MAX: f64 = 30.0;
+const TMDB_RATE_RAMP_STEP: f64 = 5.0;
+const TMDB_RATE_RAMP_SUCCESSES: u32 = 20;
+const TMDB_RATE_FLOOR: f64 = 5.0;
+const TMDB_COOLDOWN_DEFAULT: Duration = Duration::from_secs(30);
+const TMDB_COOLDOWN_MAX: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone)]
+struct TmdbHttpError {
+    status: Option<u16>,
+    retry_after: Option<Duration>,
+    retryable: bool,
+}
+
+impl TmdbHttpError {
+    fn status(status: u16, retry_after: Option<Duration>) -> Self {
+        Self {
+            status: Some(status),
+            retry_after,
+            retryable: status == 429 || status >= 500,
+        }
+    }
+
+    fn timeout() -> Self {
+        Self {
+            status: None,
+            retry_after: None,
+            retryable: true,
+        }
+    }
+
+    fn message(&self, prefix: &str) -> String {
+        match self.status {
+            Some(status) => {
+                let retry = if self.retryable {
+                    self.retry_after.map(|wait| {
+                        format!("（{} 秒后可重试）", wait.as_secs().max(1))
+                    })
+                } else {
+                    None
+                };
+                format!(
+                    "{prefix} HTTP {status}{}",
+                    retry.unwrap_or_default()
+                )
+            }
+            None => prefix.to_owned(),
+        }
+    }
+}
+
+struct RateState {
+    rate: f64,
+    next_slot: Instant,
+    cooldown_until: Instant,
+    consecutive_ok: u32,
+}
+
+struct TmdbLimiter {
+    state: Mutex<RateState>,
+    wake: Condvar,
+    max_rate: f64,
+}
+
+fn key_hash(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+static LIMITERS: LazyLock<Mutex<HashMap<String, Weak<TmdbLimiter>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn limiter_for(api_key: &str, api_root: &str) -> Arc<TmdbLimiter> {
+    // 同一个 API key + API host 全进程共用一个速率池，避免多任务叠加超限；
+    // 键里只保留 key 的哈希，不把 API key 写进全局表。
+    let key = format!("{}#{:016x}", api_root, key_hash(api_key));
+    let mut limiters = LIMITERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = limiters.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let limiter = Arc::new(TmdbLimiter::with_rate(TMDB_RATE_START, TMDB_RATE_MAX));
+    limiters.insert(key, Arc::downgrade(&limiter));
+    if limiters.len() > 32 {
+        limiters.retain(|_, value| value.strong_count() > 0);
+    }
+    limiter
+}
+
+impl TmdbLimiter {
+    fn with_rate(start_rate: f64, max_rate: f64) -> Self {
+        let now = Instant::now();
+        Self {
+            state: Mutex::new(RateState {
+                rate: start_rate,
+                next_slot: now,
+                cooldown_until: now,
+                consecutive_ok: 0,
+            }),
+            wake: Condvar::new(),
+            max_rate,
+        }
+    }
+
+    fn interval(rate: f64) -> Duration {
+        Duration::from_secs_f64(1.0 / rate.max(TMDB_RATE_FLOOR))
+    }
+
+    fn acquire(&self) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            let now = Instant::now();
+            if state.cooldown_until > now {
+                let remaining = state.cooldown_until.saturating_duration_since(now);
+                return Err(format!(
+                    "TMDB 返回 HTTP 429（冷却中，{} 秒后可重试）",
+                    remaining.as_secs().max(1)
+                ));
+            }
+            if state.next_slot <= now {
+                state.next_slot = now + Self::interval(state.rate);
+                return Ok(());
+            }
+            let wait = state.next_slot.saturating_duration_since(now);
+            let (guard, _) = self
+                .wake
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
+    }
+
+    fn on_response(&self, status: u16, retry_after: Option<Duration>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        if status == 429 {
+            state.rate = (state.rate * 0.5).max(TMDB_RATE_FLOOR);
+            state.consecutive_ok = 0;
+            let wait = retry_after
+                .unwrap_or(TMDB_COOLDOWN_DEFAULT)
+                .clamp(Duration::from_secs(1), TMDB_COOLDOWN_MAX);
+            let until = now + wait;
+            if until > state.cooldown_until {
+                state.cooldown_until = until;
+            }
+            self.wake.notify_all();
+        } else if status == 401 || status == 403 {
+            state.consecutive_ok = 0;
+        } else if (200..300).contains(&status) {
+            state.consecutive_ok = state.consecutive_ok.saturating_add(1);
+            if state.consecutive_ok >= TMDB_RATE_RAMP_SUCCESSES {
+                state.consecutive_ok = 0;
+                state.rate = (state.rate + TMDB_RATE_RAMP_STEP)
+                    .min(self.max_rate)
+                    .max(state.rate.min(self.max_rate));
+            }
+        } else {
+            state.consecutive_ok = 0;
+        }
+    }
+
+    fn cooldown_remaining(&self) -> Duration {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.cooldown_until.saturating_duration_since(Instant::now())
+    }
+
+    #[cfg(test)]
+    fn rate_per_sec(&self) -> f64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .rate
+    }
+
+    #[cfg(test)]
+    fn reset_rate_test(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.rate = TMDB_RATE_START.min(self.max_rate);
+        state.consecutive_ok = 0;
+        state.next_slot = Instant::now();
+        state.cooldown_until = Instant::now();
+    }
+}
 
 pub struct TmdbClient {
     api_key: String,
@@ -29,6 +232,7 @@ pub struct TmdbClient {
     image_root: String,
     http: reqwest::blocking::Client,
     metrics: Option<Arc<TaskMetrics>>,
+    limiter: Arc<TmdbLimiter>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,13 +260,16 @@ impl TmdbClient {
         let http = builder
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let api_root = API_ROOT.to_owned();
+        let limiter = limiter_for(api_key, &api_root);
         Self {
             api_key: api_key.to_owned(),
             language: language.to_owned(),
-            api_root: API_ROOT.to_owned(),
+            api_root,
             image_root: IMAGE_ROOT.to_owned(),
             http,
             metrics: None,
+            limiter,
         }
     }
 
@@ -71,10 +278,25 @@ impl TmdbClient {
         self
     }
 
+    pub(crate) fn language(&self) -> &str {
+        &self.language
+    }
+
     #[cfg(test)]
     pub(crate) fn with_endpoints(mut self, api_root: &str, image_root: &str) -> Self {
         self.api_root = api_root.to_owned();
         self.image_root = image_root.to_owned();
+        self.limiter = limiter_for(&self.api_key, &self.api_root);
+        self
+    }
+
+    pub(crate) fn cooldown_remaining(&self) -> Duration {
+        self.limiter.cooldown_remaining()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_rate_limits(mut self, start: f64, max: f64) -> Self {
+        self.limiter = Arc::new(TmdbLimiter::with_rate(start, max));
         self
     }
 
@@ -85,6 +307,18 @@ impl TmdbClient {
         } else if status == 401 || status == 403 {
             metrics.scrape_auth_failed();
         }
+    }
+
+    fn retry_after(response: &reqwest::blocking::Response) -> Option<Duration> {
+        response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(Duration::from_secs)
     }
 
     /// `enrich` 的海报写盘版本；手动刮削走这个入口。
@@ -176,21 +410,26 @@ impl TmdbClient {
     }
 
     fn get(&self, url: &reqwest::Url) -> Result<Vec<u8>, String> {
+        self.limiter.acquire()?;
         let response = self.http.get(url.clone()).send().map_err(|error| {
             // 不把 URL 带进错误：查询串里有 api_key。
             if error.is_timeout() {
+                let error = TmdbHttpError::timeout();
                 if let Some(metrics) = &self.metrics {
                     metrics.scrape_timeout();
                 }
-                "TMDB 请求超时".to_owned()
+                error.message("TMDB 请求超时")
             } else {
                 "TMDB 请求失败".to_owned()
             }
         })?;
         let status = response.status().as_u16();
+        let retry_after = Self::retry_after(&response);
+        self.limiter.on_response(status, retry_after);
         self.record_status(status);
         if !response.status().is_success() {
-            return Err(format!("TMDB 返回 HTTP {status}"));
+            let error = TmdbHttpError::status(status, retry_after);
+            return Err(error.message("TMDB 返回"));
         }
         read_limited(response, MAX_API_BYTES)
     }
@@ -212,6 +451,7 @@ impl TmdbClient {
         if let Some(metrics) = &self.metrics {
             metrics.scrape_image_request();
         }
+        self.limiter.acquire()?;
         let response = self
             .http
             .get(url)
@@ -225,8 +465,14 @@ impl TmdbClient {
                 "TMDB 海报下载失败".to_owned()
             })?;
         let status = response.status().as_u16();
+        let retry_after = Self::retry_after(&response);
+        self.limiter.on_response(status, retry_after);
         self.record_status(status);
         if !response.status().is_success() {
+            if matches!(status, 401 | 403 | 429) {
+                let error = TmdbHttpError::status(status, retry_after);
+                return Err(error.message("TMDB 返回"));
+            }
             return Ok(None);
         }
         let ext = match response
@@ -394,6 +640,28 @@ mod tests {
     }
 
     #[test]
+    fn limiter_ramps_and_cools_down_after_429() {
+        let limiter = TmdbLimiter::with_rate(TMDB_RATE_START, TMDB_RATE_MAX);
+        assert_eq!(limiter.rate_per_sec(), 20.0);
+        for _ in 0..TMDB_RATE_RAMP_SUCCESSES {
+            limiter.on_response(200, None);
+        }
+        assert_eq!(limiter.rate_per_sec(), 25.0);
+        for _ in 0..TMDB_RATE_RAMP_SUCCESSES {
+            limiter.on_response(200, None);
+        }
+        assert_eq!(limiter.rate_per_sec(), 30.0);
+        limiter.on_response(429, Some(Duration::from_secs(2)));
+        assert_eq!(limiter.rate_per_sec(), 15.0);
+        assert!(limiter.cooldown_remaining() > Duration::ZERO);
+        let error = limiter.acquire().unwrap_err();
+        assert!(error.contains("429"));
+        let parsed = TmdbHttpError::status(429, Some(Duration::from_secs(2)));
+        assert!(parsed.retryable);
+        assert!(parsed.message("TMDB 返回").contains("2 秒后可重试"));
+    }
+
+    #[test]
     fn counts_requests_cache_hits_and_http_errors() {
         use crate::cloud::test_http::{MockServer, Reply};
         use crate::metrics::TaskMetrics;
@@ -415,6 +683,9 @@ mod tests {
         assert!(client
             .candidates_cached(&cache, "movie", "x", None, false)
             .is_err());
+        assert!(client.cooldown_remaining() > Duration::ZERO);
+        // 冷却期间请求不重试；显式清掉冷却后再验证 401 计数。
+        client.limiter.reset_rate_test();
         assert!(client.details_cached(&cache, "movie", 1, false).is_err());
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot["catalog.scrape.search_requests"], 1);

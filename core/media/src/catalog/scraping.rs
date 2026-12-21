@@ -17,6 +17,16 @@ pub(super) enum Mode {
     Force,
 }
 impl Mode {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Missing => "missing",
+            Self::Retry => "retry",
+            Self::Update => "update",
+            Self::Posters => "posters",
+            Self::Force => "force",
+        }
+    }
     pub(super) fn parse(q: &Value) -> Res<Self> {
         match q["mode"].as_str() {
             Some("missing") => Ok(Self::Missing),

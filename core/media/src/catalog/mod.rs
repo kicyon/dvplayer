@@ -82,12 +82,13 @@ fn open(dir: &str) -> Res<Connection> {
     let existed = path.is_file();
     let db = Connection::open(&path).map_err(sql_error)?;
     db.busy_timeout(Duration::from_secs(3)).map_err(sql_error)?;
+    const CURRENT_VERSION: i32 = 2;
     let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(sql_error)?;
-    if version > 1 {
+    if version > CURRENT_VERSION {
         return Err("媒体库来自更新版本，请升级 DVPlayer 后再打开".into());
     }
-    if version == 0 && existed {
-        let backup = path.with_extension("v0.sqlite3");
+    if version < CURRENT_VERSION && existed {
+        let backup = path.with_extension(format!("v{version}.sqlite3"));
         if !backup.exists() {
             let temp = tempfile_path(&path);
             db.execute("VACUUM INTO ?", [temp.to_string_lossy().as_ref()]).map_err(sql_error)?;
@@ -96,7 +97,7 @@ fn open(dir: &str) -> Res<Connection> {
             }).map_err(|e| format!("无法保存媒体库升级备份：{e}"))?;
         }
     }
-    if version == 1 {
+    if version == CURRENT_VERSION {
         db.execute_batch("PRAGMA foreign_keys=ON").map_err(sql_error)?;
         return Ok(db);
     }
@@ -106,7 +107,29 @@ fn open(dir: &str) -> Res<Connection> {
     )
     .map_err(sql_error)?;
     store::init(&db)?;
-    db.execute_batch("PRAGMA user_version=1; COMMIT").map_err(sql_error)?;
+    if version < 2 {
+        let has_column = |name: &str| -> Res<bool> {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('catalog_meta') WHERE name=?)",
+                [name],
+                |r| r.get(0),
+            )
+            .map_err(sql_error)
+        };
+        if !has_column("identity_state")? {
+            db.execute_batch(
+                "ALTER TABLE catalog_meta ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'pending';",
+            )
+            .map_err(sql_error)?;
+        }
+        if !has_column("artwork_state")? {
+            db.execute_batch(
+                "ALTER TABLE catalog_meta ADD COLUMN artwork_state TEXT NOT NULL DEFAULT 'pending';",
+            )
+            .map_err(sql_error)?;
+        }
+    }
+    db.execute_batch("PRAGMA user_version=2; COMMIT").map_err(sql_error)?;
     Ok(db)
 }
 
@@ -261,6 +284,8 @@ pub(crate) fn call(mut request: Request) -> Res<Value> {
                             .filter(|v| !v.is_null())
                             .map(folder)
                             .transpose()?,
+                        q["resume"] == true,
+                        q["restart"] == true,
                     );
                 }
                 "status" | "cancel" => return scan::status(&request.dir, id, op == "cancel"),

@@ -715,3 +715,691 @@ fn exclusions_and_private_directories_are_inherited() {
         .query_row("SELECT online FROM member", [], |r| r.get::<_, bool>(0))
         .unwrap());
 }
+
+mod scrape_pipeline_tests {
+    use super::*;
+    use crate::cloud::test_http::{MockServer, Reply, Request as MockRequest};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn request(dir: &std::path::Path) -> Request {
+        serde_json::from_value(json!({
+            "dir": dir.to_str().unwrap(),
+            "sources": [],
+            "query": {},
+            "prefs": {}
+        }))
+        .unwrap()
+    }
+
+    fn client(server: &MockServer) -> crate::scrape::tmdb::TmdbClient {
+        crate::scrape::tmdb::TmdbClient::new("synthetic-key", "zh-CN", "")
+            .with_endpoints(&format!("{}/3", server.base()), &format!("{}/t/p", server.base()))
+            .with_rate_limits(1000.0, 1000.0)
+    }
+
+    fn movie_handler(
+        delay: Duration,
+        search_ids: Option<Arc<HashMap<String, i64>>>,
+    ) -> impl Fn(&MockRequest) -> Reply + Send + Sync + 'static {
+        move |request: &MockRequest| {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            movie_reply(request, search_ids.as_deref())
+        }
+    }
+
+    fn movie_reply(request: &MockRequest, search_ids: Option<&HashMap<String, i64>>) -> Reply {
+        let Ok(url) = reqwest::Url::parse(&format!("http://mock{}", request.path)) else {
+            return Reply::text(400, "bad url");
+        };
+        let path = url.path();
+        let query: HashMap<String, String> = url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        match (segments.as_slice(), path) {
+            (_, "/3/search/movie") => {
+                let term = query.get("query").cloned().unwrap_or_default();
+                let id = search_ids
+                    .and_then(|map| map.get(&term).copied())
+                    .unwrap_or_else(|| {
+                        term.strip_prefix("Movie ")
+                            .and_then(|n| n.parse::<i64>().ok())
+                            .map(|n| 2000 + n)
+                            .unwrap_or(438631)
+                    });
+                let year = if term == "Dune" { 2021 } else { 2020 };
+                Reply::json(
+                    200,
+                    &json!({"results": [{
+                        "id": id,
+                        "title": term,
+                        "release_date": format!("{year}-01-01"),
+                        "overview": "简介",
+                        "vote_average": 7.5,
+                        "poster_path": format!("/poster{id}.jpg")
+                    }]})
+                    .to_string(),
+                )
+            }
+            (["3", "movie", id], _) => {
+                let Ok(id) = id.parse::<i64>() else { return Reply::text(404, "no"); };
+                Reply::json(
+                    200,
+                    &json!({
+                        "id": id,
+                        "title": "Dune",
+                        "original_title": "Dune",
+                        "release_date": "2021-01-01",
+                        "overview": "简介",
+                        "vote_average": 7.5,
+                        "poster_path": format!("/poster{id}.jpg"),
+                        "backdrop_path": format!("/backdrop{id}.jpg"),
+                        "original_language": "en"
+                    })
+                    .to_string(),
+                )
+            }
+            (["3", "movie", id, "images"], _) => {
+                let Ok(id) = id.parse::<i64>() else { return Reply::text(404, "no"); };
+                Reply::json(
+                    200,
+                    &json!({"posters": [{
+                        "file_path": format!("/poster{id}.jpg"),
+                        "iso_639_1": "en",
+                        "width": 780,
+                        "height": 1170,
+                        "vote_average": 7.0
+                    }]})
+                    .to_string(),
+                )
+            }
+            (["t", "p", _size, _file], _) => {
+                Reply::bytes(200, "image/jpeg", b"\xff\xd8\xff\xe0synthetic-image")
+            }
+            _ => Reply::text(404, "not found"),
+        }
+    }
+
+    #[test]
+    fn low_read_only_searches_and_full_splits_identity_artwork() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = db();
+        let id = create(&mut db, &[root()]);
+        scan(&mut db, id, |parent, _| {
+            page(if parent.raw == "0" { vec![movie()] } else { vec![] })
+        })
+        .unwrap();
+        let server = MockServer::start_handler(movie_handler(Duration::ZERO, None));
+        let req = request(dir.path());
+        let job = scan::Job::default();
+        let rev = store::plan(&db, id).unwrap().0;
+        let low_prefs = json!({"language": "zh-CN", "read": "low"});
+        scraping::run_with_client(
+            &mut db,
+            id,
+            rev,
+            &req,
+            scraping::Mode::Automatic,
+            None,
+            &low_prefs,
+            &job,
+            Some(client(&server)),
+        )
+        .unwrap();
+        assert_eq!(server.requests().len(), 1);
+        let snapshot = job.metrics().snapshot();
+        assert_eq!(snapshot["catalog.scrape.search_requests"], 1);
+        assert_eq!(snapshot["catalog.scrape.details_requests"], 0);
+        assert_eq!(snapshot["catalog.scrape.image_requests"], 0);
+        assert_eq!(snapshot["catalog.scrape.identity_done"], 1);
+        assert_eq!(snapshot["catalog.scrape.artwork_done"], 0);
+        let (details, identity_state, artwork_state): (String, String, String) = db
+            .query_row(
+                "SELECT details,identity_state,artwork_state FROM catalog_meta WHERE lib=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let details: Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["tmdbId"], 438631);
+        assert_eq!(details["stub"], true);
+        assert_eq!(identity_state, "done");
+        assert_eq!(artwork_state, "pending");
+
+        let full_prefs = json!({
+            "language": "zh-CN",
+            "read": "full",
+            "posterLanguage": "zh",
+            "fallback": "en",
+            "last": "any",
+            "movieSize": "w342",
+            "tvSize": "w342",
+            "backdropSize": "w780",
+            "stillSize": "w300"
+        });
+        let full_job = scan::Job::default();
+        scraping::run_with_client(
+            &mut db,
+            id,
+            rev,
+            &req,
+            scraping::Mode::Update,
+            None,
+            &full_prefs,
+            &full_job,
+            Some(client(&server)),
+        )
+        .unwrap();
+        let snapshot = full_job.metrics().snapshot();
+        assert_eq!(server.requests().len(), 5);
+        assert_eq!(snapshot["catalog.scrape.search_requests"], 0);
+        assert_eq!(snapshot["catalog.scrape.details_requests"], 2);
+        assert_eq!(snapshot["catalog.scrape.image_requests"], 2);
+        assert_eq!(snapshot["catalog.scrape.unique_works"], 1);
+        assert_eq!(snapshot["catalog.scrape.artwork_done"], 1);
+        assert_eq!(snapshot["catalog.scrape.db_commits"], 2);
+        let (details, poster, identity_state, artwork_state): (String, String, String, String) =
+            db.query_row(
+                "SELECT details,poster,identity_state,artwork_state FROM catalog_meta WHERE lib=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let details: Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["tmdbId"], 438631);
+        assert!(details.get("stub").is_none());
+        assert!(!poster.is_empty());
+        assert_eq!(identity_state, "done");
+        assert_eq!(artwork_state, "done");
+    }
+
+    #[test]
+    fn local_identity_paths_do_not_search_tmdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = db();
+        let id = create(&mut db, &[root()]);
+        let videos = [
+            node("drive", "v0", "Alpha (2020).mkv", "video"),
+            node("drive", "v1", "Beta (2020).mkv", "video"),
+            node("drive", "v2", "Gamma (2020).mkv", "video"),
+            node("drive", "v3", "Delta (2020).mkv", "video"),
+        ];
+        let nfo = node("drive", "n0", "Gamma (2020).nfo", "nfo");
+        scan(&mut db, id, |parent, _| {
+            page(if parent.raw == "0" {
+                let mut nodes = videos.to_vec();
+                nodes.push(nfo.clone());
+                nodes
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+        let asset = |db: &Connection, raw: &str| -> (i64, i64) {
+            db.query_row(
+                "SELECT a.id,m.root FROM asset a JOIN member m ON m.asset=a.id WHERE a.raw=?",
+                [raw],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let (a0, root0) = asset(&db, "v0");
+        let (a1, _) = asset(&db, "v1");
+        let (a2, _) = asset(&db, "v2");
+        let (a3, _) = asset(&db, "v3");
+        db.execute(
+            "UPDATE catalog_hint SET tmdb=101 WHERE root=? AND asset=?",
+            params![root0, a0],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO match_override(lib,asset,revision,title,kind,tmdb)
+             VALUES(?1,?2,0,'Beta','movie',202)",
+            params![id, a1],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE sidecar SET cached=? WHERE name='gamma (2020).nfo'",
+            [json!({"title": "Gamma", "tmdbId": 303}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO catalog_meta(lib,asset,details,state)
+             VALUES(?1,?2,?3,'pending')",
+            params![
+                id,
+                a3,
+                json!({"tmdbId": 404, "kind": "movie", "title": "Delta"}).to_string()
+            ],
+        )
+        .unwrap();
+        let server = MockServer::start_handler(movie_handler(Duration::ZERO, None));
+        let req = request(dir.path());
+        let job = scan::Job::default();
+        let rev = store::plan(&db, id).unwrap().0;
+        let prefs = json!({"language": "zh-CN", "read": "low", "skipLocked": false});
+        scraping::run_with_client(
+            &mut db,
+            id,
+            rev,
+            &req,
+            scraping::Mode::Automatic,
+            None,
+            &prefs,
+            &job,
+            Some(client(&server)),
+        )
+        .unwrap();
+        assert_eq!(server.requests().len(), 0);
+        let snapshot = job.metrics().snapshot();
+        assert_eq!(snapshot["catalog.scrape.search_requests"], 0);
+        assert_eq!(snapshot["catalog.scrape.details_requests"], 0);
+        assert_eq!(snapshot["catalog.scrape.image_requests"], 0);
+        assert_eq!(snapshot["catalog.scrape.identity_done"], 4);
+        for asset in [a0, a1, a2, a3] {
+            let (details, identity_state): (String, String) = db
+                .query_row(
+                    "SELECT details,identity_state FROM catalog_meta WHERE lib=? AND asset=?",
+                    params![id, asset],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let details: Value = serde_json::from_str(&details).unwrap();
+            assert!(details["tmdbId"].as_i64().unwrap() > 0);
+            assert_eq!(identity_state, "done");
+        }
+    }
+
+    #[test]
+    fn full_scrape_deduplicates_search_and_work_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = db();
+        let id = create(&mut db, &[root()]);
+        let nodes: Vec<Node> = (0..12)
+            .map(|index| {
+                node(
+                    "drive",
+                    &format!("copy-{index:02}"),
+                    "Dune.2021.1080p.mkv",
+                    "video",
+                )
+            })
+            .collect();
+        scan(&mut db, id, |parent, _| {
+            page(if parent.raw == "0" { nodes.clone() } else { vec![] })
+        })
+        .unwrap();
+        let mut ids = HashMap::new();
+        ids.insert("Dune".to_owned(), 438631);
+        let server =
+            MockServer::start_handler(movie_handler(Duration::ZERO, Some(Arc::new(ids))));
+        let req = request(dir.path());
+        let job = scan::Job::default();
+        let rev = store::plan(&db, id).unwrap().0;
+        let prefs = json!({
+            "language": "zh-CN",
+            "read": "full",
+            "posterLanguage": "zh",
+            "fallback": "en",
+            "last": "any",
+            "movieSize": "w342",
+            "tvSize": "w342",
+            "backdropSize": "w780",
+            "stillSize": "w300"
+        });
+        scraping::run_with_client(
+            &mut db,
+            id,
+            rev,
+            &req,
+            scraping::Mode::Update,
+            None,
+            &prefs,
+            &job,
+            Some(client(&server)),
+        )
+        .unwrap();
+        let snapshot = job.metrics().snapshot();
+        assert_eq!(server.requests().len(), 5);
+        assert_eq!(snapshot["catalog.scrape.search_requests"], 1);
+        assert_eq!(snapshot["catalog.scrape.details_requests"], 2);
+        assert_eq!(snapshot["catalog.scrape.image_requests"], 2);
+        assert_eq!(snapshot["catalog.scrape.unique_search_keys"], 1);
+        assert_eq!(snapshot["catalog.scrape.unique_works"], 1);
+        assert_eq!(snapshot["catalog.scrape.identity_done"], 12);
+        assert_eq!(snapshot["catalog.scrape.artwork_done"], 12);
+        assert_eq!(snapshot["catalog.scrape.db_commits"], 2);
+    }
+
+    #[test]
+    fn search_workers_stay_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = db();
+        let id = create(&mut db, &[root()]);
+        let nodes: Vec<Node> = (0..12)
+            .map(|index| {
+                node(
+                    "drive",
+                    &format!("movie-{index:02}"),
+                    &format!("Movie {index:02} (2020).mkv"),
+                    "video",
+                )
+            })
+            .collect();
+        scan(&mut db, id, |parent, _| {
+            page(if parent.raw == "0" { nodes.clone() } else { vec![] })
+        })
+        .unwrap();
+        let max = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let delay = Duration::from_millis(25);
+        let counter = max.clone();
+        let in_flight = active.clone();
+        let server = MockServer::start_handler(move |request: &MockRequest| {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            counter.fetch_max(now, Ordering::SeqCst);
+            let reply = movie_reply(request, None);
+            std::thread::sleep(delay);
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            reply
+        });
+        let req = request(dir.path());
+        let job = scan::Job::default();
+        let rev = store::plan(&db, id).unwrap().0;
+        let prefs = json!({"language": "zh-CN", "read": "low"});
+        scraping::run_with_client(
+            &mut db,
+            id,
+            rev,
+            &req,
+            scraping::Mode::Automatic,
+            None,
+            &prefs,
+            &job,
+            Some(client(&server)),
+        )
+        .unwrap();
+        let snapshot = job.metrics().snapshot();
+        assert_eq!(server.requests().len(), 12);
+        assert_eq!(snapshot["catalog.scrape.search_requests"], 12);
+        assert_eq!(snapshot["catalog.scrape.details_requests"], 0);
+        assert!(max.load(Ordering::SeqCst) >= 2);
+        assert!(max.load(Ordering::SeqCst) <= 8);
+    }
+
+    #[test]
+    fn rate_limit_pauses_with_cooldown_and_blocks_early_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = db();
+        let id = create(&mut db, &[root()]);
+        scan(&mut db, id, |parent, _| {
+            page(if parent.raw == "0" {
+                vec![node("drive", "one", "Solo.2020.mkv", "video")]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+        db.execute(
+            "INSERT INTO catalog_job(lib,phase,mode,state,updated_at)
+             VALUES(?1,'scrape','update','running',?)",
+            params![id, scan::now_secs()],
+        )
+        .unwrap();
+        let server = MockServer::start_handler(|_| {
+            Reply::text(429, "slow down").with_headers(&[("Retry-After", "5")])
+        });
+        let req = request(dir.path());
+        let job = scan::Job::default();
+        let rev = store::plan(&db, id).unwrap().0;
+        let prefs = json!({"language": "zh-CN", "read": "full"});
+        let client = client(&server);
+        let error = scraping::run_with_client(
+            &mut db,
+            id,
+            rev,
+            &req,
+            scraping::Mode::Update,
+            None,
+            &prefs,
+            &job,
+            Some(client),
+        )
+        .unwrap_err();
+        assert!(error.contains("已暂停"));
+        assert_eq!(server.requests().len(), 1);
+        assert!(job.metrics().snapshot()["catalog.scrape.rate_limited"] == 1);
+        let (state, next, processed): (String, i64, i64) = db
+            .query_row(
+                "SELECT state,next_allowed_at,processed FROM catalog_job WHERE lib=? ORDER BY id DESC LIMIT 1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "paused");
+        assert!(next > scan::now_secs());
+        assert_eq!(processed, 1);
+
+        let blocked = scan::prepare_job(
+            &mut db,
+            id,
+            None,
+            Some(scraping::Mode::Update),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(blocked.contains("冷却"));
+        db.execute(
+            "UPDATE catalog_job SET next_allowed_at=0 WHERE lib=?",
+            [id],
+        )
+        .unwrap();
+        let conflict = scan::prepare_job(
+            &mut db,
+            id,
+            None,
+            Some(scraping::Mode::Missing),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(conflict.contains("未完成"));
+        let resumed = scan::prepare_job(
+            &mut db,
+            id,
+            None,
+            Some(scraping::Mode::Update),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(resumed.state, "running");
+        let restarted = scan::prepare_job(
+            &mut db,
+            id,
+            None,
+            Some(scraping::Mode::Update),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_ne!(restarted.id, resumed.id);
+        assert_eq!(restarted.cursor, 0);
+    }
+
+    #[test]
+    fn server_error_pauses_with_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = db();
+        let id = create(&mut db, &[root()]);
+        scan(&mut db, id, |parent, _| {
+            page(if parent.raw == "0" {
+                vec![node("drive", "one", "Solo.2020.mkv", "video")]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+        db.execute(
+            "INSERT INTO catalog_job(lib,phase,mode,state,updated_at)
+             VALUES(?1,'scrape','update','running',?)",
+            params![id, scan::now_secs()],
+        )
+        .unwrap();
+        let server = MockServer::start_handler(|_| Reply::text(500, "busy"));
+        let req = request(dir.path());
+        let job = scan::Job::default();
+        let rev = store::plan(&db, id).unwrap().0;
+        let prefs = json!({"language": "zh-CN", "read": "full"});
+        let error = scraping::run_with_client(
+            &mut db,
+            id,
+            rev,
+            &req,
+            scraping::Mode::Update,
+            None,
+            &prefs,
+            &job,
+            Some(client(&server)),
+        )
+        .unwrap_err();
+        assert!(error.contains("已暂停"));
+        assert!(error.contains("10 秒后可继续"));
+        assert_eq!(server.requests().len(), 1);
+        let (state, next, message): (String, i64, String) = db
+            .query_row(
+                "SELECT state,next_allowed_at,message FROM catalog_job WHERE lib=? ORDER BY id DESC LIMIT 1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "paused");
+        assert!(next > scan::now_secs());
+        assert!(message.contains("10 秒后可继续"));
+    }
+
+    #[test]
+    fn auth_failure_pauses_without_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = db();
+        let id = create(&mut db, &[root()]);
+        scan(&mut db, id, |parent, _| {
+            page(if parent.raw == "0" {
+                vec![node("drive", "one", "Solo.2020.mkv", "video")]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+        db.execute(
+            "INSERT INTO catalog_job(lib,phase,mode,state,updated_at)
+             VALUES(?1,'scrape','update','running',?)",
+            params![id, scan::now_secs()],
+        )
+        .unwrap();
+        let server = MockServer::start_handler(|_| Reply::text(401, "unauthorized"));
+        let req = request(dir.path());
+        let job = scan::Job::default();
+        let rev = store::plan(&db, id).unwrap().0;
+        let prefs = json!({"language": "zh-CN", "read": "full"});
+        let error = scraping::run_with_client(
+            &mut db,
+            id,
+            rev,
+            &req,
+            scraping::Mode::Update,
+            None,
+            &prefs,
+            &job,
+            Some(client(&server)),
+        )
+        .unwrap_err();
+        assert!(error.contains("已暂停"));
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(job.metrics().snapshot()["catalog.scrape.auth_failed"], 1);
+        let (state, next): (String, i64) = db
+            .query_row(
+                "SELECT state,next_allowed_at FROM catalog_job WHERE lib=? ORDER BY id DESC LIMIT 1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "paused");
+        assert_eq!(next, 0);
+    }
+
+    #[test]
+    fn persistent_job_survives_restart_and_status_reports_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path().to_str().unwrap()).unwrap();
+        let id = create(&mut db, &[root()]);
+        db.execute(
+            "INSERT INTO catalog_job(lib,root_scope,phase,mode,cursor_or_last_asset,
+             processed,succeeded,failed,next_allowed_at,state,message,updated_at)
+             VALUES(?1,'','scrape','update',5,7,6,1,0,'running','',?)",
+            params![id, scan::now_secs()],
+        )
+        .unwrap();
+        let status = scan::status(dir.path().to_str().unwrap(), id, false).unwrap();
+        assert_eq!(status["running"], false);
+        assert_eq!(status["jobState"], "interrupted");
+        assert_eq!(status["resumable"], true);
+        assert!(status["message"].as_str().unwrap().contains("中断"));
+        let resumed = scan::prepare_job(
+            &mut db,
+            id,
+            None,
+            Some(scraping::Mode::Update),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(resumed.cursor, 5);
+        assert_eq!(resumed.state, "running");
+    }
+
+    #[test]
+    fn upgrades_v1_database_with_backup_and_split_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud-library.sqlite3");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE catalog_meta(
+                lib INTEGER NOT NULL,asset INTEGER NOT NULL,details TEXT NOT NULL DEFAULT '{}',
+                poster TEXT NOT NULL DEFAULT '',poster_locked INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending',message TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(lib,asset));
+             PRAGMA user_version=1;",
+        )
+        .unwrap();
+        drop(old);
+        let db = open(dir.path().to_str().unwrap()).unwrap();
+        let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 2);
+        assert!(path.with_extension("v1.sqlite3").is_file());
+        let columns: Vec<String> = db
+            .prepare("PRAGMA table_info('catalog_meta')")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(columns.contains(&"identity_state".to_owned()));
+        assert!(columns.contains(&"artwork_state".to_owned()));
+        let has_job: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_job')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_job);
+    }
+}

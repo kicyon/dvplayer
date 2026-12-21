@@ -179,29 +179,373 @@ impl Job {
         self.scraped.store(processed, Ordering::Relaxed);
         self.check()
     }
-    fn check(&self) -> Res<()> {
+    pub(super) fn check(&self) -> Res<()> {
         if self.cancel.load(Ordering::Acquire) {
             Err("扫描已取消，已入库内容保留".into())
         } else {
             Ok(())
         }
     }
+    #[cfg(test)]
+    pub(super) fn cancel_for_test(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 type Jobs = HashMap<(String, i64), Arc<Job>>;
 static JOBS: LazyLock<Mutex<Jobs>> = LazyLock::new(Default::default);
 
+pub(super) fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct StoredJob {
+    pub(super) id: i64,
+    pub(super) root_scope: String,
+    pub(super) phase: String,
+    pub(super) mode: String,
+    pub(super) cursor: i64,
+    pub(super) processed: i64,
+    pub(super) succeeded: i64,
+    pub(super) failed: i64,
+    pub(super) next_allowed_at: i64,
+    pub(super) state: String,
+    pub(super) message: String,
+}
+
+fn load_job(db: &Connection, lib: i64) -> Res<Option<StoredJob>> {
+    db.query_row(
+        "SELECT id,root_scope,phase,mode,cursor_or_last_asset,processed,succeeded,failed,
+         next_allowed_at,state,message FROM catalog_job WHERE lib=? ORDER BY id DESC LIMIT 1",
+        [lib],
+        |r| {
+            Ok(StoredJob {
+                id: r.get(0)?,
+                root_scope: r.get(1)?,
+                phase: r.get(2)?,
+                mode: r.get(3)?,
+                cursor: r.get(4)?,
+                processed: r.get(5)?,
+                succeeded: r.get(6)?,
+                failed: r.get(7)?,
+                next_allowed_at: r.get(8)?,
+                state: r.get(9)?,
+                message: r.get(10)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql_error)
+}
+
+fn scope_key(scope: Option<&Node>) -> String {
+    scope
+        .map(|node| format!("{}:{}", node.source, node.raw))
+        .unwrap_or_default()
+}
+
+pub(super) fn prepare_job(
+    db: &mut Connection,
+    lib: i64,
+    scope: Option<&Node>,
+    mode: Option<scraping::Mode>,
+    resume: bool,
+    restart: bool,
+) -> Res<StoredJob> {
+    let now = now_secs();
+    let phase = if mode.is_some() { "scrape" } else { "scan" };
+    let mode_name = mode.map(|mode| mode.as_str().to_owned()).unwrap_or_default();
+    let root_scope = scope_key(scope);
+    if let Some(job) = load_job(db, lib)? {
+        if job.state == "running" {
+            // 进程内没有活动任务；说明上次应用退出时任务中断了。
+            db.execute(
+                "UPDATE catalog_job SET state='interrupted', message=?, updated_at=? WHERE id=?",
+                params!["任务已中断，可继续或重新开始", now, job.id],
+            )
+            .map_err(sql_error)?;
+        }
+        let job = load_job(db, lib)?.unwrap_or(job);
+        if matches!(job.state.as_str(), "paused" | "interrupted") {
+            if restart {
+                db.execute(
+                    "UPDATE catalog_job SET state='cancelled', message=?, updated_at=? WHERE id=?",
+                    params!["已重新开始", now, job.id],
+                )
+                .map_err(sql_error)?;
+            } else {
+                if job.next_allowed_at > now {
+                    let remaining = job.next_allowed_at - now;
+                    return Err(format!("任务冷却中，{remaining} 秒后可继续"));
+                }
+                let same_scope = job.root_scope == root_scope;
+                let same_phase = job.phase == phase;
+                let same_mode = job.mode == mode_name;
+                if !resume && !(same_scope && same_phase && same_mode) {
+                    return Err("已有未完成任务，请继续或重新开始".into());
+                }
+                db.execute(
+                    "UPDATE catalog_job SET state='running', message='', updated_at=? WHERE id=?",
+                    params![now, job.id],
+                )
+                .map_err(sql_error)?;
+                return Ok(StoredJob {
+                    state: "running".into(),
+                    message: String::new(),
+                    ..job
+                });
+            }
+        }
+    }
+    db.execute(
+        "DELETE FROM catalog_job WHERE lib=? AND state NOT IN ('running','paused','interrupted')",
+        [lib],
+    )
+    .map_err(sql_error)?;
+    db.execute(
+        "INSERT INTO catalog_job(lib,root_scope,phase,mode,cursor_or_last_asset,processed,
+         succeeded,failed,next_allowed_at,state,message,updated_at)
+         VALUES(?,?,?,?,0,0,0,0,0,'running','',?)",
+        params![lib, root_scope, phase, mode_name, now],
+    )
+    .map_err(sql_error)?;
+    let id = db.last_insert_rowid();
+    load_job(db, lib)?.ok_or_else(|| "无法读取任务状态".into()).map(|_| StoredJob {
+        id,
+        root_scope,
+        phase: phase.to_owned(),
+        mode: mode_name,
+        cursor: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        next_allowed_at: 0,
+        state: "running".into(),
+        message: String::new(),
+    })
+}
+
+pub(super) fn active_job(db: &Connection, lib: i64) -> Res<Option<(i64, i64)>> {
+    let Some(job) = load_job(db, lib)? else {
+        return Ok(None);
+    };
+    if matches!(job.state.as_str(), "running" | "paused" | "interrupted") {
+        Ok(Some((job.id, job.cursor)))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn mark_job_phase(db: &Connection, job_id: Option<i64>, phase: &str) -> Res<()> {
+    if let Some(job_id) = job_id {
+        db.execute(
+            "UPDATE catalog_job SET phase=?, updated_at=? WHERE id=?",
+            params![phase, now_secs(), job_id],
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+pub(super) fn advance_job_cursor(
+    db: &Connection,
+    job_id: Option<i64>,
+    cursor: i64,
+) -> Res<()> {
+    if let Some(job_id) = job_id {
+        db.execute(
+            "UPDATE catalog_job SET cursor_or_last_asset=?, updated_at=? WHERE id=?",
+            params![cursor, now_secs(), job_id],
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+fn reset_running_artwork(db: &Connection, job_id: i64) -> Res<()> {
+    let lib: Option<i64> = db
+        .query_row("SELECT lib FROM catalog_job WHERE id=?", [job_id], |r| r.get(0))
+        .optional()
+        .map_err(sql_error)?;
+    if let Some(lib) = lib {
+        db.execute(
+            "UPDATE catalog_meta SET artwork_state='pending' WHERE lib=? AND artwork_state='running'",
+            [lib],
+        )
+        .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+pub(super) fn persist_pause(
+    db: &Connection,
+    job_id: Option<i64>,
+    message: &str,
+    next_allowed_at: i64,
+) -> Res<()> {
+    if let Some(job_id) = job_id {
+        db.execute(
+            "UPDATE catalog_job SET state='paused', message=?, next_allowed_at=?, updated_at=? WHERE id=?",
+            params![message, next_allowed_at, now_secs(), job_id],
+        )
+        .map_err(sql_error)?;
+        reset_running_artwork(db, job_id)?;
+    }
+    Ok(())
+}
+
+fn finalize_job(db: &mut Connection, job_id: i64, result: &Res<String>) -> Res<()> {
+    let now = now_secs();
+    match result {
+        Ok(message) => db
+            .execute(
+                "UPDATE catalog_job SET state='done', message=?, next_allowed_at=0, updated_at=? WHERE id=?",
+                params![message, now, job_id],
+            )
+            .map_err(sql_error)?,
+        Err(error) if error.starts_with("已暂停") => db
+            .execute(
+                "UPDATE catalog_job SET state='paused', message=?, updated_at=? WHERE id=?",
+                params![error, now, job_id],
+            )
+            .map_err(sql_error)?,
+        Err(error) if error.contains("取消") => db
+            .execute(
+                "UPDATE catalog_job SET state='cancelled', message=?, next_allowed_at=0, updated_at=? WHERE id=?",
+                params![error, now, job_id],
+            )
+            .map_err(sql_error)?,
+        Err(error)
+            if error.contains("429")
+                || error.contains("RATE_LIMITED")
+                || error.contains("RISK_CONTROL") =>
+        {
+            let wait = RATE_LIMIT_COOLDOWN.as_secs() as i64;
+            let next = now + wait;
+            let message = format!("{error}，约 {wait} 秒后可继续");
+            db.execute(
+                "UPDATE catalog_job SET state='paused', message=?, next_allowed_at=CASE WHEN next_allowed_at>? THEN next_allowed_at ELSE ? END, updated_at=? WHERE id=?",
+                params![message, now, next, now, job_id],
+            )
+            .map_err(sql_error)?
+        }
+        Err(error) if error.contains("401") || error.contains("403") || error.contains("API Key") => {
+            db.execute(
+                "UPDATE catalog_job SET state='paused', message=?, next_allowed_at=0, updated_at=? WHERE id=?",
+                params![error, now, job_id],
+            )
+            .map_err(sql_error)?
+        }
+        Err(error) => db
+            .execute(
+                "UPDATE catalog_job SET state='failed', message=?, next_allowed_at=0, updated_at=? WHERE id=?",
+                params![error, now, job_id],
+            )
+            .map_err(sql_error)?,
+    };
+    if result.is_err() {
+        reset_running_artwork(db, job_id)?;
+    }
+    Ok(())
+}
+
 pub(super) fn status(dir: &str, id: i64, cancel: bool) -> Res<Value> {
-    let jobs = JOBS.lock().map_err(|_| "任务状态不可用")?;
-    let Some(job) = jobs.get(&(dir.to_owned(), id)) else {
+    let live = {
+        let jobs = JOBS.lock().map_err(|_| "任务状态不可用")?;
+        let live = jobs.get(&(dir.to_owned(), id)).cloned();
+        if let Some(job) = &live {
+            if cancel {
+                job.cancel.store(true, Ordering::Release);
+            }
+        }
+        live
+    };
+    if let Some(job) = live {
+        let result = job.result.lock().map_err(|_| "无法读取任务状态")?;
+        let running = result.is_none();
+        let message = result
+            .as_deref()
+            .unwrap_or(if job.cancel.load(Ordering::Acquire) {
+                "正在停止"
+            } else if job.phase.load(Ordering::Acquire) {
+                "正在刮削"
+            } else {
+                "等待或扫描中"
+            })
+            .to_owned();
+        drop(result);
+        let mut payload = json!({
+            "running": running,
+            "message": message,
+            "files": job.files.load(Ordering::Relaxed),
+            "dirs": job.dirs.load(Ordering::Relaxed),
+            "scraped": job.scraped.load(Ordering::Relaxed),
+            "metrics": job.metrics.snapshot(),
+            "jobState": if running { "running" } else { "done" },
+            "resumable": false
+        });
+        if !running {
+            if let Ok(db) = open(dir) {
+                if let Ok(Some(stored)) = load_job(&db, id) {
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("jobState".into(), json!(stored.state));
+                        object.insert("phase".into(), json!(stored.phase));
+                        object.insert(
+                            "resumable".into(),
+                            json!(matches!(stored.state.as_str(), "paused" | "interrupted")),
+                        );
+                        object.insert("nextAllowedAt".into(), json!(stored.next_allowed_at));
+                        object.insert("processed".into(), json!(stored.processed));
+                        object.insert("succeeded".into(), json!(stored.succeeded));
+                        object.insert("failed".into(), json!(stored.failed));
+                    }
+                }
+            }
+        }
+        return Ok(payload);
+    }
+    let Ok(db) = open(dir) else {
         return Ok(json!({"running":false,"message":"","files":0,"dirs":0}));
     };
-    if cancel {
-        job.cancel.store(true, Ordering::Release);
+    let Some(mut job) = load_job(&db, id)? else {
+        return Ok(json!({"running":false,"message":"","files":0,"dirs":0,"jobState":"none","resumable":false}));
+    };
+    if job.state == "running" {
+        job.state = "interrupted".into();
+        job.message = "任务已中断，可继续或重新开始".into();
+        db.execute(
+            "UPDATE catalog_job SET state='interrupted', message=?, updated_at=? WHERE id=?",
+            params![job.message, now_secs(), job.id],
+        )
+        .map_err(sql_error)?;
     }
-    let result = job.result.lock().map_err(|_| "无法读取任务状态")?;
-    Ok(
-        json!({"running":result.is_none(),"message":result.as_deref().unwrap_or(if job.cancel.load(Ordering::Acquire){"正在停止"}else if job.phase.load(Ordering::Acquire){"正在刮削"}else{"等待或扫描中"}),"files":job.files.load(Ordering::Relaxed),"dirs":job.dirs.load(Ordering::Relaxed),"scraped":job.scraped.load(Ordering::Relaxed),"metrics":job.metrics.snapshot()}),
-    )
+    if cancel && matches!(job.state.as_str(), "paused" | "interrupted") {
+        job.state = "cancelled".into();
+        job.message = "任务已取消，已入库内容保留".into();
+        db.execute(
+            "UPDATE catalog_job SET state='cancelled', message=?, next_allowed_at=0, updated_at=? WHERE id=?",
+            params![job.message, now_secs(), job.id],
+        )
+        .map_err(sql_error)?;
+    }
+    let resumable = matches!(job.state.as_str(), "paused" | "interrupted");
+    Ok(json!({
+        "running": false,
+        "message": job.message,
+        "files": 0,
+        "dirs": 0,
+        "scraped": job.processed,
+        "jobState": job.state,
+        "phase": job.phase,
+        "resumable": resumable,
+        "nextAllowedAt": job.next_allowed_at,
+        "processed": job.processed,
+        "succeeded": job.succeeded,
+        "failed": job.failed
+    }))
 }
 
 pub(super) fn start(
@@ -211,6 +555,8 @@ pub(super) fn start(
     mode: Option<scraping::Mode>,
     initial: bool,
     scope: Option<Node>,
+    resume: bool,
+    restart: bool,
 ) -> Res<Value> {
     if scope
         .as_ref()
@@ -226,6 +572,10 @@ pub(super) fn start(
     {
         return Err("此库已有扫描任务".into());
     }
+    let mut db = open(&req.dir)?;
+    let stored = prepare_job(&mut db, id, scope.as_ref(), mode, resume, restart)?;
+    let job_row_id = stored.id;
+    drop(db);
     // 用有界队列串行访问网盘，避免批量拆库时同时请求几十个目录。
     type Work = Box<dyn FnOnce() + Send>;
     static WORKER: LazyLock<std::sync::mpsc::SyncSender<Work>> = LazyLock::new(|| {
@@ -239,43 +589,56 @@ pub(super) fn start(
     });
     let job = Arc::new(Job::default());
     let work = job.clone();
-    WORKER
-        .try_send(Box::new(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut db = open(&req.dir)?;
-                let rev = plan.0;
-                let online = plan.3;
-                let prefs = scraping::effective(&db, id, &req.prefs)?;
-                if mode.is_none() {
-                    let session = ScanSession::new(work.as_ref(), &req.sources);
-                    walk(&mut db, &work, id, plan, scope.clone(), |node, cursor| {
-                        session.page(&node, cursor, "name", false)
-                    })?;
-                    // 扫描页结束后立即释放云端 client 和连接池，再进入刮削。
-                    drop(session);
-                    if !online || !initial && prefs["autoAdded"] == false {
-                        return Ok("扫描完成".into());
-                    }
+    jobs.insert(key.clone(), job.clone());
+    let enqueued = WORKER.try_send(Box::new(move || {
+        let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut db = open(&req.dir)?;
+            let rev = plan.0;
+            let online = plan.3;
+            let prefs = scraping::effective(&db, id, &req.prefs)?;
+            if mode.is_none() {
+                let session = ScanSession::new(work.as_ref(), &req.sources);
+                walk(&mut db, &work, id, plan, scope.clone(), |node, cursor| {
+                    session.page(&node, cursor, "name", false)
+                })?;
+                // 扫描页结束后立即释放云端 client 和连接池，再进入刮削。
+                drop(session);
+                mark_job_phase(&db, Some(job_row_id), "scrape")?;
+                if !online || !initial && prefs["autoAdded"] == false {
+                    return Ok("扫描完成".into());
                 }
-                scraping::run(
-                    &mut db,
-                    id,
-                    rev,
-                    &req,
-                    mode.unwrap_or(scraping::Mode::Automatic),
-                    scope.as_ref(),
-                    &prefs,
-                    &work,
-                )
-            }))
-            .unwrap_or_else(|_| Err("扫描异常终止，请重试".to_string()));
-            crate::sync::catalog_sync::mark_dirty(std::path::Path::new(&req.dir), "scan");
-            if let Ok(mut message) = work.result.lock() {
-                *message = Some(result.unwrap_or_else(|e| e));
+            } else {
+                mark_job_phase(&db, Some(job_row_id), "scrape")?;
             }
+            scraping::run(
+                &mut db,
+                id,
+                rev,
+                &req,
+                mode.unwrap_or(scraping::Mode::Automatic),
+                scope.as_ref(),
+                &prefs,
+                &work,
+            )
         }))
-        .map_err(|_| "扫描队列已满，请稍后重试")?;
-    jobs.insert(key, job);
+        .unwrap_or_else(|_| Err("扫描异常终止，请重试".to_string()));
+        if let Ok(mut db) = open(&req.dir) {
+            if let Err(error) = finalize_job(&mut db, job_row_id, &result) {
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+        }
+        crate::sync::catalog_sync::mark_dirty(std::path::Path::new(&req.dir), "scan");
+        if let Ok(mut message) = work.result.lock() {
+            *message = Some(result.unwrap_or_else(|e| e));
+        }
+    }));
+    if enqueued.is_err() {
+        jobs.remove(&key);
+        return Err("扫描队列已满，请稍后重试".into());
+    }
+    drop(jobs);
     Ok(json!({"id":id}))
 }
 
