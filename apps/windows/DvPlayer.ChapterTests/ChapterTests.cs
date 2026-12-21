@@ -3,11 +3,11 @@ using DvPlayer.Player;
 using Xunit;
 
 /// <summary>
-/// 章节快照派生与进度条刻度命中 / 抽稀（macOS ChaptersTests 同构，覆盖同一组场景）：
+/// 章节快照解析与章节列表面板展示规则（macOS ChaptersTests / Android ChaptersTest
+/// 同构，覆盖同一组场景）：
 /// 1. mpv chapter-list 的解析（正常 / 缺 title / 坏数据 / 空）；
-/// 2. 刻度绘制清单：起点为 0 的首章不画、越界不画、密集抽稀；
-/// 3. 点击命中：刻度附近取最近章、半径外不命中、无章节不命中；
-/// 4. 悬停信息文本：标题 / 「第 N 章」+ 时间区间、片长未知只给起点。
+/// 2. 正在播的章：按播放位置取「起点不超过位置」的最后一章，边界 / 空表 / 首章前；
+/// 3. 行标题：章节标题原样，全空白退回「第 N 章」。
 /// </summary>
 public class ChapterTests
 {
@@ -61,166 +61,59 @@ public class ChapterTests
         Assert.Empty(Chapters.Parse(default));
     }
 
-    // MARK: - 刻度绘制清单
+    // MARK: - 正在播的章
+
+    private static readonly List<ChapterMark> Sample =
+    [
+        new(0, "OP", 0),
+        new(1, "本文", 9),
+        new(2, "ED", 27),
+    ];
 
     [Fact]
-    public void DrawableSkipsZeroStartChapter()
+    public void CurrentIndexFollowsPosition()
     {
-        // 起点为 0 的首章不画刻度（进度条左缘就是起点），后面的章照画。
-        var marks = new List<ChapterMark>
-        {
-            new(0, "OP", 0),
-            new(1, "本文", 9),
-            new(2, "ED", 27),
-        };
-        var drawn = Chapters.ForDrawing(marks, 30, 300);
-        Assert.Equal([1, 2], drawn.Select(mark => mark.Index));
+        // 位置落在哪一章，高亮就是哪一章（起点 ≤ 位置的最后一章）。
+        Assert.Equal(0, Chapters.CurrentIndex(Sample, 0));
+        Assert.Equal(0, Chapters.CurrentIndex(Sample, 5));
+        Assert.Equal(1, Chapters.CurrentIndex(Sample, 9));
+        Assert.Equal(1, Chapters.CurrentIndex(Sample, 26.9));
+        Assert.Equal(2, Chapters.CurrentIndex(Sample, 27));
+        Assert.Equal(2, Chapters.CurrentIndex(Sample, 30));
     }
 
     [Fact]
-    public void DrawableDropsOutOfRangeChapters()
+    public void CurrentIndexBeforeFirstChapterIsNull()
     {
-        var marks = new List<ChapterMark>
-        {
-            new(0, "早", -5),
-            new(1, "晚", 999),
-        };
-        Assert.Empty(Chapters.ForDrawing(marks, 30, 300));
+        // 首章不从 0 开始、位置还在它前面：没有「正在播的章」，不高亮。
+        var marks = new List<ChapterMark> { new(0, "A", 5) };
+        Assert.Null(Chapters.CurrentIndex(marks, 4.9));
+        Assert.Equal(0, Chapters.CurrentIndex(marks, 5));
     }
 
     [Fact]
-    public void DrawableThinsDenseChapters()
+    public void CurrentIndexEmptyChaptersIsNull()
     {
-        // 300 像素宽、30 秒：每 0.1 秒一章 = 每 1 像素一章，远小于 3 像素最小间距，
-        // 抽稀后相邻刻度间距必须 >= 3 像素。
-        var marks = Enumerable.Range(0, 300)
-            .Select(i => new ChapterMark(i, $"c{i}", i / 10.0))
-            .ToList();
-        var drawn = Chapters.ForDrawing(marks, 30, 300);
-        Assert.NotEmpty(drawn);
-        Assert.True(drawn.Count < marks.Count);
+        // 无章节：任何位置都没有高亮（章节按钮此时也不出现）。
+        Assert.Null(Chapters.CurrentIndex([], 10));
+        Assert.Null(Chapters.CurrentIndex([], 0));
+    }
 
-        double? last = null;
-        foreach (var chapter in drawn)
-        {
-            var x = 300.0 * chapter.StartSeconds / 30;
-            if (last is { } previous)
-            {
-                Assert.True(x - previous >= Chapters.MinTickSpacingPx);
-            }
+    // MARK: - 行标题
 
-            last = x;
-        }
+    [Fact]
+    public void DisplayTitleUsesChapterTitle()
+    {
+        // 有标题用标题（两端空白裁掉）。
+        Assert.Equal("本文", Chapters.DisplayTitle(new ChapterMark(1, "本文", 9)));
+        Assert.Equal("OP", Chapters.DisplayTitle(new ChapterMark(0, "  OP  ", 0)));
     }
 
     [Fact]
-    public void DrawableEmptyWithoutDurationOrWidth()
+    public void DisplayTitleFallsBackToChapterNumber()
     {
-        var marks = new List<ChapterMark> { new(1, "x", 9) };
-        Assert.Empty(Chapters.ForDrawing(marks, 0, 300));
-        Assert.Empty(Chapters.ForDrawing(marks, 30, 0));
-        Assert.Empty(Chapters.ForDrawing([], 30, 300));
-    }
-
-    // MARK: - 点击命中
-
-    [Fact]
-    public void HitIndexFindsNearestTick()
-    {
-        // 300 像素宽、30 秒：章起点 9s / 27s 落在 90 / 270 像素。
-        var marks = new List<ChapterMark>
-        {
-            new(0, "OP", 0),
-            new(1, "本文", 9),
-            new(2, "ED", 27),
-        };
-        Assert.Equal(1, Chapters.HitIndex(marks, 30, 92, 300));
-        Assert.Equal(2, Chapters.HitIndex(marks, 30, 268, 300));
-        // 起点为 0 的章也算命中目标（点最左边 = 回到开头）。
-        Assert.Equal(0, Chapters.HitIndex(marks, 30, 2, 300));
-    }
-
-    [Fact]
-    public void HitIndexPicksNearestAmongDense()
-    {
-        // 两条刻度挨着时取更近的那条。
-        var marks = new List<ChapterMark>
-        {
-            new(0, "A", 10),
-            new(1, "B", 10.5),
-        };
-        // 300 像素宽、30 秒：10s=100 像素、10.5s=105 像素；103 像素离 B 更近。
-        Assert.Equal(1, Chapters.HitIndex(marks, 30, 103, 300));
-        Assert.Equal(0, Chapters.HitIndex(marks, 30, 101, 300));
-    }
-
-    [Fact]
-    public void HitIndexOutsideRadiusMisses()
-    {
-        var marks = new List<ChapterMark> { new(1, "本文", 9) };
-        // 90 像素处有刻度；半径 6 像素外不命中（按普通点击 seek 处理）。
-        Assert.Null(Chapters.HitIndex(marks, 30, 97, 300));
-        Assert.Null(Chapters.HitIndex(marks, 30, 83, 300));
-        // 半径内命中（边界值算命中）。
-        Assert.Equal(1, Chapters.HitIndex(marks, 30, 90 + Chapters.TickHitRadiusPx, 300));
-    }
-
-    [Fact]
-    public void HitIndexEmptyChaptersMisses()
-    {
-        // 无章节视频：任何位置都不命中，交互与现状完全一致。
-        Assert.Null(Chapters.HitIndex([], 30, 90, 300));
-        Assert.Null(Chapters.HitIndex([new ChapterMark(0, "a", 0)], 0, 90, 300));
-        Assert.Null(Chapters.HitIndex([new ChapterMark(0, "a", 0)], 30, 90, 0));
-    }
-
-    // MARK: - 悬停信息文本
-
-    private static string Sec(double seconds) => ((long)seconds).ToString();
-
-    [Fact]
-    public void HoverTextShowsTitleAndChapterRange()
-    {
-        // 有标题：标题 + 起点–终点，终点是下一章起点。
-        var marks = new List<ChapterMark>
-        {
-            new(0, "OP", 0),
-            new(1, "本文", 9),
-            new(2, "ED", 27),
-        };
-        Assert.Equal("本文 · 9–27", Chapters.HoverText(marks[1], marks, 30, Sec));
-    }
-
-    [Fact]
-    public void HoverTextFallsBackToChapterNumberWithoutTitle()
-    {
-        // 无标题（缺 / 全空白）退回「第 N 章」，N = 章号 + 1。
-        var marks = new List<ChapterMark>
-        {
-            new(0, "OP", 0),
-            new(1, "", 9),
-            new(2, "   ", 27),
-        };
-        Assert.Equal("第 2 章 · 9–27", Chapters.HoverText(marks[1], marks, 30, Sec));
-        // 最后一章没下一章：终点取总片长。
-        Assert.Equal("第 3 章 · 27–30", Chapters.HoverText(marks[2], marks, 30, Sec));
-    }
-
-    [Fact]
-    public void HoverTextTrimsTitle()
-    {
-        var marks = new List<ChapterMark> { new(0, "  OP  ", 0), new(1, " 本文 ", 9) };
-        Assert.Equal("OP · 0–9", Chapters.HoverText(marks[0], marks, 30, Sec));
-        Assert.Equal("本文 · 9–30", Chapters.HoverText(marks[1], marks, 30, Sec));
-    }
-
-    [Fact]
-    public void HoverTextUnknownDurationShowsStartOnly()
-    {
-        // 片长未知（<=0）又是最后一章：只给起点，不编终点。
-        var marks = new List<ChapterMark> { new(0, "A", 0), new(1, "B", 12) };
-        Assert.Equal("B · 12", Chapters.HoverText(marks[1], marks, 0, Sec));
-        // 有下一章时区间仍然成立（终点不依赖片长）。
-        Assert.Equal("A · 0–12", Chapters.HoverText(marks[0], marks, 0, Sec));
+        // 缺 / 全空白标题退回「第 N 章」，N = 章号 + 1。
+        Assert.Equal("第 2 章", Chapters.DisplayTitle(new ChapterMark(1, "", 9)));
+        Assert.Equal("第 3 章", Chapters.DisplayTitle(new ChapterMark(2, "   ", 27)));
     }
 }

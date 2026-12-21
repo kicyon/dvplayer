@@ -212,6 +212,13 @@ fun formatTime(ms: Long): String {
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
 }
 
+/**
+ * 播放页列表面板的「直接组合所有行」上限：条目不超过它时用 Column +
+ * verticalScroll（面板跟着内容收），多了才走 LazyColumn。
+ * 选集列表（PlayerChrome）和章节列表（PlayerPanels）共用。
+ */
+internal const val EAGER_ROW_LIMIT = 10
+
 /** 静态截图 / 预览用的假数据。同一个结构以后由核心填充。 */
 object PlayerDemo {
 

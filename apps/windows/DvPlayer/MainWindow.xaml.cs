@@ -730,7 +730,7 @@ public partial class MainWindow : FluentWindow
             }
             else if (ArgumentAfter("--play-chapter-probe") is { Length: > 0 } chapterDir)
             {
-                // 章节刻度探针：悬停显章节信息 + 点按跳章起点（结果写 player.log）。
+                // 章节探针：章节按钮 / 章节面板 / 点行跳章起点（结果写 player.log）。
                 Directory.CreateDirectory(chapterDir);
                 await Task.Delay(9000);
                 await filePlayer.RunChapterProbeAsync(chapterDir);

@@ -226,6 +226,7 @@ final class PlayerSession: ObservableObject {
     enum Panel {
         case none
         case episodes
+        case chapters
         case info
         case subtitles
         case subtitleStyle
@@ -1917,21 +1918,15 @@ final class PlayerSession: ObservableObject {
         showChrome()
     }
 
-    /// 进度条手势收尾的统一入口（PlayerView 的 DragGesture.onEnded 调这里，
-    /// 自检探针也走同一条判定）：点按（总移动 < 阈值）且落在章节刻度附近
-    /// → 跳该章起点；拖动和不带刻度的点按保持原来的 seek 逻辑。
-    func handleSeekBarGestureEnd(start: CGPoint, end: CGPoint, width: CGFloat) {
-        let total = max(1, duration)
-        if Chapters.isTap(start: start, end: end),
-           let index = Chapters.hitIndex(chapters: chapters, total: total,
-                                         x: end.x, width: width) {
-            seekToChapter(index)
-        } else {
-            setScrubbing(false)
+    /// 章节列表行点按：跳到该章起点，顺手收掉章节面板（和选集面板点一集同一交互）。
+    func pickChapter(_ index: Int) {
+        if panel == .chapters {
+            panel = .none
         }
+        seekToChapter(index)
     }
 
-    /// 进度条章节刻度点按：跳到该章起点（`set_property chapter`，0 基章号）。
+    /// 跳到章节起点（`set_property chapter`，0 基章号）。
     /// 拖动状态直接收掉：真正的跳转走章节通道，不再走 seek(to:)。
     func seekToChapter(_ index: Int) {
         guard mpv.chapters.indices.contains(index) else { return }

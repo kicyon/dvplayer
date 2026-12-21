@@ -13,11 +13,6 @@ struct PlayerView: View {
     @State private var viewWidth: CGFloat = 0
     /// 浮层高度：右侧面板高度跟着它走，矮窗口里别被上下切掉。
     @State private var viewHeight: CGFloat = 0
-    /// 进度条章节刻度悬停：光标命中的章（刻度半径内）；非 nil 时在进度条
-    /// 上方浮出章节信息（与 Windows 悬停胶囊同文本口径）。
-    @State private var seekHoverChapter: ChapterMark?
-    /// 悬停浮层实测宽度：中心点夹在进度条宽度内用；首帧量出，避免长标题出界。
-    @State private var seekHoverBubbleWidth: CGFloat = 0
     /// 弹幕面板：手动搜索 / 关键词输入。
     @State private var danmakuSearchOpen = false
     @State private var danmakuSearchTitle = ""
@@ -175,6 +170,13 @@ struct PlayerView: View {
 
             if session.panel == .episodes && !session.discMenuActive {
                 episodesPanel
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .padding(.trailing, 74)
+                    .padding(.vertical, panelInsetV)
+            }
+
+            if session.panel == .chapters && !session.discMenuActive {
+                chaptersPanel
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .padding(.trailing, 74)
                     .padding(.vertical, panelInsetV)
@@ -348,6 +350,14 @@ struct PlayerView: View {
                     session.togglePanel(.episodes)
                 }
             }
+            // 章节按钮：有章节才出现（无章节的文件不摆点了是空面板的按钮），
+            // 章数挂在角标上，点开章节列表面板。
+            if !session.chapters.isEmpty {
+                PlayerChapterButton(count: session.chapters.count,
+                                    active: session.panel == .chapters) {
+                    session.togglePanel(.chapters)
+                }
+            }
         }
         .opacity(session.chromeVisible || session.panel != .none ? 1 : 0)
         .animation(.easeOut(duration: 0.15), value: session.chromeVisible)
@@ -457,8 +467,6 @@ struct PlayerView: View {
 
     /// 三层进度条：已观看（主色）/ 已缓冲（亮白）/ 未观看（暗白）。
     /// 用自绘而不是 Slider，才能把缓存那一段单独染色；拖动和点击都还行。
-    /// 有章节的文件在章起点画细竖线刻度；点刻度跳该章起点，悬停刻度浮出
-    /// 章节信息（见 chapterHoverBubble），拖动不受影响。
     private var seekBar: some View {
         GeometryReader { proxy in
             let width = max(1, proxy.size.width)
@@ -482,18 +490,6 @@ struct PlayerView: View {
                     .fill(Theme.accent)
                     .frame(width: playedWidth, height: 4)
 
-                // 章节刻度：章起点的细竖线（无章节就没有；起点为 0 的首章不画）。
-                // 压在拖动把手下面，把手永远不挡。
-                ForEach(Chapters.drawable(chapters: session.chapters,
-                                          total: total, width: width)) { chapter in
-                    Rectangle()
-                        .fill(Color.white.opacity(0.85))
-                        .frame(width: 2, height: 10)
-                        .position(x: min(max(width * chapter.startSeconds / total, 1),
-                                         width - 1),
-                                  y: 9)
-                }
-
                 Circle()
                     .fill(Color.white)
                     .frame(width: session.isScrubbing ? 11 : 9,
@@ -512,71 +508,13 @@ struct PlayerView: View {
                         let ratio = Double(value.location.x / width)
                         session.seekPosition = min(max(ratio, 0), 1) * total
                     }
-                    .onEnded { value in
-                        // 点按 / 拖动的收尾判定在 session 里（和自检探针同一个入口）。
-                        session.handleSeekBarGestureEnd(start: value.startLocation,
-                                                        end: value.location,
-                                                        width: width)
+                    .onEnded { _ in
+                        // 松手提交拖动到的位置；章节跳转走右侧章节按钮的面板。
+                        session.setScrubbing(false)
                     }
             )
-            .onContinuousHover { phase in
-                updateSeekBarHover(phase, width: width, total: total)
-            }
-            .overlay(alignment: .topLeading) {
-                // 章节悬停浮层：光标落在刻度命中半径内时浮出章节信息
-                // （与 Windows 悬停胶囊同口径）；切集后旧章不在新列表里就不画。
-                if session.chromeVisible, let chapter = seekHoverChapter,
-                   session.chapters.contains(chapter) {
-                    chapterHoverBubble(chapter, width: width, total: total)
-                }
-            }
         }
         .frame(height: 18)
-    }
-
-    /// 进度条章节刻度悬停：光标在刻度命中半径内（与点击同一判定）记下命中的
-    /// 章；离开 / 拖动 / 控制条藏着都收起浮层。
-    private func updateSeekBarHover(_ phase: HoverPhase, width: CGFloat, total: Double) {
-        guard case .active(let point) = phase,
-              session.chromeVisible, !session.isScrubbing,
-              let index = Chapters.hitIndex(chapters: session.chapters, total: total,
-                                            x: Double(point.x), width: Double(width))
-        else {
-            seekHoverChapter = nil
-            return
-        }
-        seekHoverChapter = session.chapters.first(where: { $0.index == index })
-    }
-
-    /// 章节刻度悬停浮层：刻度正上方、夹在进度条宽度内；不挡鼠标。
-    /// 文本走 `Chapters.hoverText`，和 Windows 悬停胶囊同一格式。
-    private func chapterHoverBubble(_ chapter: ChapterMark, width: CGFloat,
-                                    total: Double) -> some View {
-        let text = Chapters.hoverText(chapter, chapters: session.chapters,
-                                      total: total, formatTime: timeText)
-        let tickX = min(max(width * chapter.startSeconds / total, 1), width - 1)
-        let halfWidth = max(seekHoverBubbleWidth, 1) / 2
-        return Text(text)
-            .font(.system(size: 11.5))
-            .foregroundStyle(Color.white.opacity(0.95))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Color.black.opacity(0.9),
-                        in: RoundedRectangle(cornerRadius: Theme.radiusBadge))
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.radiusBadge)
-                    .stroke(Color.white.opacity(0.2), lineWidth: 1)
-            )
-            .fixedSize()
-            .allowsHitTesting(false)
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear { seekHoverBubbleWidth = geo.size.width }
-                        .onChange(of: geo.size.width) { seekHoverBubbleWidth = $0 }
-                }
-            )
-            .position(x: min(max(tickX, halfWidth), width - halfWidth), y: -9)
     }
 
     private var toolsRow: some View {
@@ -1512,6 +1450,88 @@ struct PlayerView: View {
         .buttonStyle(.plain)
     }
 
+    /// 章节列表面板：和选集面板同一套版式（右侧弹出、同样的卡片底），
+    /// 一行一章：起点时间 + 标题；正在播的章主色淡底衬高亮，点一行跳章并收起。
+    private var chaptersPanel: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("章节")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                Spacer()
+                Text("\(session.chapters.count) 章")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.faint)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            if session.chapters.isEmpty {
+                Text("这部片没有章节")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.faint)
+                    .padding(.vertical, 30)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(session.chapters) { chapter in
+                                chapterRow(chapter)
+                                    .id(chapter.index)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 10)
+                    }
+                    .onAppear {
+                        // 打开面板时直接落到正在播的章（没有就停在开头）。
+                        let current = Chapters.currentIndex(chapters: session.chapters,
+                                                            position: session.position) ?? 0
+                        proxy.scrollTo(current, anchor: .center)
+                    }
+                }
+            }
+        }
+        .frame(width: panelWidth)
+        .frame(maxHeight: panelMaxHeight)
+        .background(Theme.onImagePanelBg,
+                    in: RoundedRectangle(cornerRadius: Theme.radiusCard))
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusCard)
+                .stroke(Color.white.opacity(0.15), lineWidth: 1)
+        }
+    }
+
+    private func chapterRow(_ chapter: ChapterMark) -> some View {
+        let active = Chapters.currentIndex(chapters: session.chapters,
+                                           position: session.position) == chapter.index
+        return Button {
+            session.pickChapter(chapter.index)
+        } label: {
+            HStack(spacing: 12) {
+                Text(timeText(chapter.startSeconds))
+                    .font(.system(size: 12.5))
+                    .monospacedDigit()
+                    .foregroundStyle(active ? Theme.accent : Theme.faint)
+                    .frame(width: 52, alignment: .leading)
+
+                Text(Chapters.displayTitle(chapter))
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            // 正在播的章：主色淡底衬 + 主色时间，不画描边框（纯文字行上边框太硬）。
+            .background(active ? Theme.accent.opacity(0.14) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+            .contentShape(RoundedRectangle(cornerRadius: Theme.radiusControl))
+        }
+        .buttonStyle(.plain)
+    }
+
     private var infoPanel: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -1774,6 +1794,40 @@ private struct PlayerCircleButton: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(tip)
+    }
+}
+
+/// 章节按钮：和截图 / 选集按钮同一套圆形底，图标用带编号的列表；
+/// 章数用右上角主色小角标（按钮只在有章节时出现）。
+private struct PlayerChapterButton: View {
+    let count: Int
+    var active: Bool = false
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "list.number")
+                .font(.system(size: 14))
+                .foregroundStyle(Color.white.opacity(0.9))
+                .frame(width: 36, height: 36)
+                .background(hovering || active ? Color.white.opacity(0.16) : Color.black.opacity(0.3),
+                            in: Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("章节（\(count)）")
+        .overlay(alignment: .topTrailing) {
+            Text("\(count)")
+                .font(.system(size: 9, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1.5)
+                .background(Theme.accent, in: Capsule())
+                .offset(x: 3, y: -3)
+        }
     }
 }
 

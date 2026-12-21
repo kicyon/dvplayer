@@ -93,8 +93,8 @@ fun PlayerScreen(
     onRetry: () -> Unit = {},
     onSeek: (Long) -> Unit = {},
     /**
-     * 当前文件的章节快照（引擎 `chapters()`）。空 = 无章节：进度条不画
-     * 刻度，交互与现状完全一致。点按刻度跳章在这里换算成章起点 seek。
+     * 当前文件的章节快照（引擎 `chapters()`）。空 = 无章节：按钮行不出
+     * 章节按钮。章节面板里点一行跳章在这里换算成章起点 seek。
      */
     chapters: List<PlayerChapter> = emptyList(),
     onTogglePause: () -> Unit = {},
@@ -752,13 +752,6 @@ fun PlayerScreen(
                 // 竖屏只留进度 + 按钮：片名在顶栏，规格收在媒体信息里。
                 compact = !landscape,
                 chapters = chapters,
-                onJumpChapter = { index ->
-                    // 点按刻度：跳到该章起点。点按路径不经过 onSeekStart，
-                    // scrubbing 兜底收掉；跳转走章起点，不提交预览位置。
-                    val startMs = chapters.getOrNull(index)?.startMs
-                    scrubbing = false
-                    if (startMs != null) commitSeek(startMs)
-                },
                 onSeeking = { ratio -> seekPreviewMs = (ratio * durationMs).toLong() },
                 onSeekStart = {
                     seekPreviewMs = shownPosition
@@ -775,6 +768,7 @@ fun PlayerScreen(
                 },
                 onForward = { commitSeek(shownPosition + 10_000) },
                 onEpisodes = { panel = PlayerPanel.Episodes },
+                onChapters = { panel = PlayerPanel.Chapters },
                 onSpeed = {
                     val current = playback?.speed ?: model.speed
                     val next = when (current) {
@@ -1056,6 +1050,15 @@ fun PlayerScreen(
                 backdrop = panelBackdrop,
                 wide = landscape,
                 onDismiss = { panel = PlayerPanel.None },
+                chapters = chapters,
+                positionMs = shownPosition,
+                onPickChapter = { index ->
+                    // 章节列表行点按：跳到该章起点并收起面板（和选集点一集同一交互）。
+                    panel = PlayerPanel.None
+                    val startMs = chapters.getOrNull(index)?.startMs
+                    scrubbing = false
+                    if (startMs != null) commitSeek(startMs)
+                },
                 onPickAudio = {
                     val track = shownAudios.getOrNull(it)
                     if (track != null) {

@@ -3,8 +3,7 @@ package com.dvplayer.ui.phone.player
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -38,7 +37,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -228,16 +226,19 @@ private fun DanmakuAction(onClick: () -> Unit) {
     }
 }
 
-/** 底栏：快退 / 播放暂停 / 快进 + 下一集 / 倍速 / 音轨 / 字幕。 */
+/** 底栏：快退 / 播放暂停 / 快进 + 下一集 / 选集 / 章节 / 倍速 / 音轨 / 字幕。 */
 @Composable
 fun PlayerBottomBar(
     paused: Boolean,
     speed: Float,
     hasEpisodes: Boolean,
+    hasChapters: Boolean,
+    chaptersCount: Int,
     onRewind: () -> Unit,
     onToggle: () -> Unit,
     onForward: () -> Unit,
     onEpisodes: () -> Unit,
+    onChapters: () -> Unit,
     onSpeed: () -> Unit,
     onAudio: () -> Unit,
     onSubtitle: () -> Unit,
@@ -263,20 +264,27 @@ fun PlayerBottomBar(
 
         Spacer(Modifier.weight(1f))
 
-        PlayerToolActions(speed, hasEpisodes, onEpisodes, onSpeed, onAudio, onSubtitle)
+        PlayerToolActions(
+            speed, hasEpisodes, hasChapters, chaptersCount,
+            onEpisodes, onChapters, onSpeed, onAudio, onSubtitle,
+        )
     }
 }
 
 /**
- * 选集 / 倍速 / 音轨 / 字幕，接在播放键右边。
+ * 选集 / 章节 / 倍速 / 音轨 / 字幕，接在播放键右边。
  *
  * 选集只在有分集时出现：电影没有集，摆一个点了是空面板的按钮没意义。
+ * 章节同理：无章节的文件不出现章节按钮。
  */
 @Composable
 private fun PlayerToolActions(
     speed: Float,
     hasEpisodes: Boolean,
+    hasChapters: Boolean,
+    chaptersCount: Int,
     onEpisodes: () -> Unit,
+    onChapters: () -> Unit,
     onSpeed: () -> Unit,
     onAudio: () -> Unit,
     onSubtitle: () -> Unit,
@@ -284,9 +292,39 @@ private fun PlayerToolActions(
     if (hasEpisodes) {
         IconAction(DvIcon.Episodes, 22, onEpisodes, contentDescription = "选集")
     }
+    if (hasChapters) {
+        ChaptersAction(chaptersCount, onChapters)
+    }
     SpeedAction(speed, onSpeed)
     IconAction(DvIcon.Audio, 22, onAudio, contentDescription = "音轨")
     IconAction(DvIcon.Subtitle, 24, onSubtitle, contentDescription = "字幕")
+}
+
+/** 章节用「章节 N」文字按钮（和倍速按钮同款式）：章数一眼可见，点开章节列表面板。 */
+@Composable
+private fun ChaptersAction(count: Int, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = "章节",
+                onClick = onClick,
+            )
+            // A6：同 [IconAction]——视觉 40dp、命中 ≥48。
+            .minimumInteractiveComponentSize()
+            .height(40.dp)
+            .padding(horizontal = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "章节 $count",
+            color = Color.White,
+            fontSize = DvType.Micro.fontSize,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
 }
 
 /** 倍速用「1.0×」而不是时钟图标：一眼能看出当前是不是非 1 倍。 */
@@ -350,13 +388,9 @@ fun SpecChip(text: String, accent: Boolean = false) {
 /**
  * 三层进度条：已看（主色）/ 已缓冲（亮白）/ 未看（暗白）。
  *
- * 18dp 的命中区，线只有 2dp；点轨道任意位置就跳，拖动时只回调比例，
- * 由调用方决定是否立刻 seek（网络流应该松手才 seek）。
- *
- * [chapters] 非空时按章起点画刻度（规则见 [ChapterRules]）：点按（总移动
- * 小于阈值）落在刻度附近就回调 [onJumpChapter] 跳章；位移达到阈值算拖动，
- * 预览跟手、松手提交（原行为）；点按没命中刻度维持现状（不响应）。
- * 无章节视频不画刻度、交互与现状完全一致。
+ * 18dp 的命中区，线只有 2dp；按住拖动预览、松手提交。
+ * 章节导航不在这条上：走按钮行里的「章节 N」按钮打开列表面板
+ * （见 [PlayerToolActions]）。
  */
 @Composable
 fun PlayerProgress(
@@ -366,10 +400,6 @@ fun PlayerProgress(
     onSeeking: (Float) -> Unit,
     onSeekStart: () -> Unit = {},
     onSeekEnd: () -> Unit = {},
-    /** 章节快照；空 = 无章节，不画刻度、交互不变。 */
-    chapters: List<PlayerChapter> = emptyList(),
-    /** 点按命中刻度：跳到该章起点（0 基章号）。 */
-    onJumpChapter: (Int) -> Unit = {},
     modifier: Modifier = Modifier,
     height: Int = 20,
 ) {
@@ -378,58 +408,23 @@ fun PlayerProgress(
     val buffered = (bufferedMs.toFloat() / total).coerceIn(played, 1f)
     // 强调色跟设置走：进度条已看部分、选中态都用它。
     val accent = DvTheme.palette.accent
-    // 手势闭包只在 key（total）变化时重启，命中判定要读「此刻」的章节快照。
-    val liveChapters by rememberUpdatedState(chapters)
-    val liveJumpChapter by rememberUpdatedState(onJumpChapter)
 
     Canvas(
         modifier = modifier
             .fillMaxWidth()
             .height(height.dp)
             .pointerInput(total) {
-                // 不用 detectDragGestures：它要等位移超过系统 touch slop 才启动，
-                // 纯点按（手指没怎么动）一次回调都没有，点按刻度跳不了章。
-                // 这里自己走一遍手势：位移小于点按阈值、松手时命中刻度 → 跳章；
-                // 达到阈值算拖动（预览跟手、松手提交）；点按没命中 → 维持现状
-                // 不响应。阈值同一个（和桌面两端的点按口径一致）。
-                val tapThreshold = ChapterRules.TAP_MOVEMENT_THRESHOLD_DP.dp.toPx()
-                val hitRadius = ChapterRules.TICK_HIT_RADIUS_DP.dp.toPx()
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    // 和原来一样：进度条上的手势不穿透给底下全屏手势层。
-                    down.consume()
-                    var dragging = false
-                    while (true) {
-                        val change = awaitPointerEvent().changes
-                            .firstOrNull { it.id == down.id } ?: continue
-                        if (!change.pressed) {
-                            change.consume()
-                            if (dragging) {
-                                onSeekEnd()
-                            } else {
-                                val hit = ChapterRules.hitChapterIndex(
-                                    liveChapters, total,
-                                    change.position.x, size.width.toFloat(), hitRadius,
-                                )
-                                if (hit != null) liveJumpChapter.invoke(hit)
-                            }
-                            break
-                        }
-                        change.consume()
-                        if (!dragging && !ChapterRules.isTapMovement(
-                                down.position.x, down.position.y,
-                                change.position.x, change.position.y,
-                                tapThreshold,
-                            )
-                        ) {
-                            dragging = true
-                            onSeekStart()
-                        }
-                        if (dragging) {
-                            onSeeking((change.position.x / size.width).coerceIn(0f, 1f))
-                        }
-                    }
-                }
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        onSeekStart()
+                        onSeeking((offset.x / size.width).coerceIn(0f, 1f))
+                    },
+                    onDrag = { change, _ ->
+                        onSeeking((change.position.x / size.width).coerceIn(0f, 1f))
+                    },
+                    onDragEnd = { onSeekEnd() },
+                    onDragCancel = { onSeekEnd() },
+                )
             },
     ) {
         // 命中区留高，线画在靠下：视觉上贴近按钮，手指也好点。
@@ -459,26 +454,6 @@ fun PlayerProgress(
             size = Size(size.width * played, line),
             cornerRadius = radius,
         )
-        // 章节刻度：章起点的细竖线，比轨道略高、比轨道亮（和桌面两端同一口径）。
-        // 画在把手下面，把手永远不挡；无章节就没有这一段。
-        if (chapters.isNotEmpty() && durationMs > 0) {
-            val tickWidth = 2.dp.toPx()
-            val tickHeight = 10.dp.toPx()
-            val tickColor = Color.White.copy(alpha = 0.85f)
-            for (chapter in ChapterRules.drawableChapters(
-                chapters, durationMs, size.width,
-                ChapterRules.MIN_TICK_SPACING_DP.dp.toPx(),
-            )) {
-                val x = ChapterRules.tickX(chapter.startMs, durationMs, size.width)
-                    .coerceIn(tickWidth / 2f, size.width - tickWidth / 2f)
-                drawRoundRect(
-                    color = tickColor,
-                    topLeft = Offset(x - tickWidth / 2f, cy - tickHeight / 2f),
-                    size = Size(tickWidth, tickHeight),
-                    cornerRadius = CornerRadius(1.dp.toPx()),
-                )
-            }
-        }
         val knobX = (size.width * played).coerceIn(5.dp.toPx(), size.width - 5.dp.toPx())
         drawCircle(color = Color.White, radius = 4.5.dp.toPx(), center = Offset(knobX, cy))
     }
@@ -499,10 +474,8 @@ fun PlayerBottomChrome(
     overlay: Boolean,
     /** 竖屏悬浮时只留进度 + 按钮，片名在顶栏、规格在视频下方。 */
     compact: Boolean = false,
-    /** 章节快照；空 = 无章节，进度条不画刻度。 */
+    /** 章节快照；空 = 无章节，按钮行不出章节按钮。 */
     chapters: List<PlayerChapter> = emptyList(),
-    /** 点按命中刻度：跳到该章起点（0 基章号）。 */
-    onJumpChapter: (Int) -> Unit = {},
     onSeeking: (Float) -> Unit,
     onSeekStart: () -> Unit,
     onSeekEnd: () -> Unit,
@@ -510,6 +483,7 @@ fun PlayerBottomChrome(
     onToggle: () -> Unit,
     onForward: () -> Unit,
     onEpisodes: () -> Unit,
+    onChapters: () -> Unit,
     onSpeed: () -> Unit,
     onAudio: () -> Unit,
     onSubtitle: () -> Unit,
@@ -560,8 +534,6 @@ fun PlayerBottomChrome(
                 onSeeking = onSeeking,
                 onSeekStart = onSeekStart,
                 onSeekEnd = onSeekEnd,
-                chapters = chapters,
-                onJumpChapter = onJumpChapter,
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
             )
             Text(
@@ -593,7 +565,10 @@ fun PlayerBottomChrome(
                 PlayerToolActions(
                     speed = model.speed,
                     hasEpisodes = model.episodes.isNotEmpty(),
+                    hasChapters = chapters.isNotEmpty(),
+                    chaptersCount = chapters.size,
                     onEpisodes = onEpisodes,
+                    onChapters = onChapters,
                     onSpeed = onSpeed,
                     onAudio = onAudio,
                     onSubtitle = onSubtitle,
@@ -604,10 +579,13 @@ fun PlayerBottomChrome(
                 paused = paused,
                 speed = model.speed,
                 hasEpisodes = model.episodes.isNotEmpty(),
+                hasChapters = chapters.isNotEmpty(),
+                chaptersCount = chapters.size,
                 onRewind = onRewind,
                 onToggle = onToggle,
                 onForward = onForward,
                 onEpisodes = onEpisodes,
+                onChapters = onChapters,
                 onSpeed = onSpeed,
                 onAudio = onAudio,
                 onSubtitle = onSubtitle,
@@ -825,9 +803,6 @@ fun EpisodeRecordList(
         }
     }
 }
-
-/** 集数不超过它就直接组合所有行（面板随内容收），多了才走 LazyColumn。 */
-private const val EAGER_ROW_LIMIT = 10
 
 /** 选集列表的一行：96×54 剧照 + 集号 + 分集名 / 进度；点整行换集。 */
 @Composable

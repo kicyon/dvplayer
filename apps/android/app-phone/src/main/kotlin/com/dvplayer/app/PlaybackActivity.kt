@@ -216,7 +216,8 @@ class PlaybackActivity : ComponentActivity() {
             "subtitle" -> PlayerPanel.Subtitle
             "substyle" -> PlayerPanel.SubtitleStyle
             "episodes" -> PlayerPanel.Episodes
-            // 验收截图用：直接打开弹幕 / 片头片尾面板。
+            // 验收截图用：直接打开章节 / 弹幕 / 片头片尾面板。
+            "chapters" -> PlayerPanel.Chapters
             "danmaku" -> PlayerPanel.Danmaku
             "markers" -> PlayerPanel.Markers
             else -> PlayerPanel.None

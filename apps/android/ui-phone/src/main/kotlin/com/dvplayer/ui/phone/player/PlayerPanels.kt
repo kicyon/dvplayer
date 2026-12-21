@@ -23,6 +23,9 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -56,7 +59,7 @@ import com.dvplayer.design.dvSafeTopPadding
 import com.dvplayer.ui.phone.danmaku.DanmakuAss
 import com.kyant.backdrop.Backdrop
 
-enum class PlayerPanel { None, Audio, Subtitle, Episodes, Ratio, Info, Markers, Danmaku, SubtitleStyle }
+enum class PlayerPanel { None, Audio, Subtitle, Episodes, Chapters, Ratio, Info, Markers, Danmaku, SubtitleStyle }
 
 private val card = Color(0xFF1F1F27)
 private val divider = Color(0xFF3B3B49)
@@ -129,6 +132,11 @@ fun PlayerBottomSheet(
     onPickAudio: (Int) -> Unit,
     onPickSubtitle: (Int) -> Unit,
     onPickEpisode: (Int) -> Unit,
+    /** 章节快照：章节面板的内容（行高亮按 [positionMs] 算）。 */
+    chapters: List<PlayerChapter> = emptyList(),
+    /** 当前播放位置（毫秒）。 */
+    positionMs: Long = 0,
+    onPickChapter: (Int) -> Unit = {},
     /** 字幕外观：字幕面板右上角「样式」进入，改完立即生效。 */
     subtitleStyle: SubtitleStyle = SubtitleStyle(),
     onSubtitleStyleChange: ((SubtitleStyle) -> Unit)? = null,
@@ -199,6 +207,7 @@ fun PlayerBottomSheet(
                                 PlayerPanel.Audio -> "音轨"
                                 PlayerPanel.Subtitle -> "字幕"
                                 PlayerPanel.SubtitleStyle -> "字幕样式"
+                                PlayerPanel.Chapters -> "章节"
                                 else -> "选集"
                             },
                             color = text,
@@ -209,6 +218,14 @@ fun PlayerBottomSheet(
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = "共 ${model.episodes.size} 集",
+                                color = muted,
+                                fontSize = DvType.Micro.fontSize,
+                            )
+                        }
+                        if (panel == PlayerPanel.Chapters) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "共 ${chapters.size} 章",
                                 color = muted,
                                 fontSize = DvType.Micro.fontSize,
                             )
@@ -267,12 +284,119 @@ fun PlayerBottomSheet(
                                 maxHeight = listMax,
                             )
                         }
+                        PlayerPanel.Chapters -> if (chapters.isEmpty()) {
+                            Text(
+                                text = "这部片没有章节",
+                                color = muted,
+                                fontSize = DvType.Caption.fontSize,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        } else {
+                            // 竖排列表：一行一章（起点时间 + 标题），正在播的高亮。
+                            ChapterRecordList(
+                                chapters = chapters,
+                                positionMs = positionMs,
+                                onPickChapter = onPickChapter,
+                                maxHeight = listMax,
+                            )
+                        }
                         else -> Unit
                     }
                     Spacer(Modifier.height(12.dp))
                 }
             }
         }
+    }
+}
+
+/**
+ * 章节面板的竖排列表：一行一章（起点时间 + 标题），正在播的章强调色框高亮。
+ *
+ * 和选集列表（[EpisodeRecordList]）同一套版式约定：章数少时面板跟着内容收，
+ * 章数多才走 LazyColumn；打开时滚到正在播的章（前面留一章）。
+ */
+@Composable
+fun ChapterRecordList(
+    chapters: List<PlayerChapter>,
+    positionMs: Long,
+    onPickChapter: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    maxHeight: Dp,
+) {
+    val currentIndex = ChapterRules.currentIndex(chapters, positionMs)
+    // 当前章上面留一行：打开面板就能看到前一章和它。
+    val firstVisible = ((currentIndex ?: 0) - 1).coerceAtLeast(0)
+    val listModifier = modifier
+        .fillMaxWidth()
+        .heightIn(max = maxHeight)
+    if (chapters.size <= EAGER_ROW_LIMIT) {
+        Column(
+            modifier = listModifier.verticalScroll(rememberScrollState()),
+        ) {
+            chapters.forEachIndexed { index, chapter ->
+                ChapterRecordRow(
+                    chapter = chapter,
+                    current = index == currentIndex,
+                    onClick = { onPickChapter(index) },
+                )
+            }
+        }
+    } else {
+        val state = rememberLazyListState(initialFirstVisibleItemIndex = firstVisible)
+        LazyColumn(
+            state = state,
+            modifier = listModifier,
+        ) {
+            itemsIndexed(chapters) { index, chapter ->
+                ChapterRecordRow(
+                    chapter = chapter,
+                    current = index == currentIndex,
+                    onClick = { onPickChapter(index) },
+                )
+            }
+        }
+    }
+}
+
+/** 章节列表的一行：起点时间（定宽）+ 章节标题；正在播的章强调色框高亮。 */
+@Composable
+private fun ChapterRecordRow(
+    chapter: PlayerChapter,
+    current: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(DvRadius.Control))
+            // 正在播的章：主色淡底衬 + 主色时间，不画描边框（纯文字行上边框太硬）。
+            .background(
+                if (current) DvTheme.palette.accent.copy(alpha = 0.14f) else Color.Transparent,
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = formatTime(chapter.startMs),
+            color = if (current) DvTheme.palette.accentInk else muted,
+            fontSize = DvType.Micro.fontSize,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.width(46.dp),
+        )
+        Text(
+            text = ChapterRules.displayTitle(chapter),
+            color = if (current) Color.White else text,
+            fontSize = DvType.Caption.fontSize,
+            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
