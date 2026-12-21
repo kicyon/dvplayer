@@ -146,6 +146,7 @@ for abi in $ABIS; do
     (
         cd "$BUILD"
         "$SRC/configure" \
+            --prefix="$BUILD/prefix" \
             --target-os=android \
             --arch="$ARCH" \
             --cpu="$CPU" \
