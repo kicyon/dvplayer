@@ -14,16 +14,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,171 +44,521 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.material3.Text
+import com.dvplayer.core.MediaItem
+import com.dvplayer.data.SearchAggregate
 import com.dvplayer.data.SearchPrefs
+import com.dvplayer.data.SearchScopeKinds
+import com.dvplayer.data.SearchScopeMember
+import com.dvplayer.data.SearchScopeSelection
+import com.dvplayer.data.SearchScopes
+import com.dvplayer.data.ScopeLibraryItem
+import com.dvplayer.data.buildScopeLibraries
+import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
-import com.dvplayer.data.runCatchingNoCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
- * TV 搜索页：搜索框 + 屏幕键盘（[TvKeyboard]）+ 结果网格，DPAD 全程可操作，
- * 不依赖 IME。搜索管线与手机侧 SearchScreen 同一条：300ms 防抖 →
- * [com.dvplayer.data.DvRepository.search] 全源搜索 → 历史词落 [SearchPrefs]。
+ * TV 搜索页：搜索框 + 屏幕键盘（[TvKeyboard]）+ 范围胶囊 + 结果网格。
  *
- * 两种模式：
- * - 输入模式（默认）：搜索框 + 键盘，OK 落键、「搜索」键收键盘看结果；
- * - 结果模式：搜索框 + 历史词（空词时）或结果网格，OK 落详情（路由约定）。
- *
- * 搜索框不是文本框——输入只走屏幕键盘（BasicTextField 在 TV 上 OK 会拉
- * IME，违背「不依赖 IME」的口径）；硬件键盘输入不在本轮范围。
+ * 搜索管线与手机侧同一条：300ms 防抖 → [com.dvplayer.data.DvRepository.discover]，
+ * 范围取值（全部 / 单个源 / 单个库 / 自定义聚合）与关闭跨源开关复用
+ * [com.dvplayer.data.SearchScopePrefs] 落盘；部分源失败通过 [DiscoveryResult.errors]
+ * 明示，空词只在范围不是「全部」时浏览该范围（避免空词全库扫）。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
     val repo = LocalDvRepo.current
     val palette = DvTheme.palette
+    val scopePrefs = repo.searchScopePrefs
+    val coroutineScope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<com.dvplayer.core.MediaItem>>(emptyList()) }
+    var results by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var inputOpen by remember { mutableStateOf(true) }
+    var scopeOpen by remember { mutableStateOf(false) }
+    var editingAggregate by remember { mutableStateOf<SearchAggregate?>(null) }
+    var creatingAggregate by remember { mutableStateOf(false) }
+    var scopeLibraries by remember { mutableStateOf<List<ScopeLibraryItem>>(emptyList()) }
 
-    // 输入模式里 BACK 先收键盘，根级的「非首页回首页」由 TvRoot 兜底。
+    // 输入模式里 BACK 先收键盘 / 范围弹层。
     BackHandler(enabled = inputOpen) { inputOpen = false }
 
-    // 300ms 防抖：每敲一个字都打一次全源搜索，Emby 上会很慢（同手机侧）。
-    androidx.compose.runtime.LaunchedEffect(query) {
+    val sourceIds = remember(repo.configs.toList()) { repo.configs.map { it.id }.toSet() }
+    val sourceNames = remember(repo.configs.toList()) {
+        repo.configs.associate { it.id to it.name }
+    }
+    val plan = remember(scopePrefs.selection, scopePrefs.aggregates, scopePrefs.disableCrossSource, sourceIds) {
+        scopePrefs.resolve(sourceIds, sourceNames, repo.configs.firstOrNull()?.id)
+    }
+    val browsingScope = plan.sources.isNotEmpty() || plan.libraries.isNotEmpty() || !plan.crossSource
+
+    LaunchedEffect(scopeOpen, scopePrefs.selection, scopePrefs.aggregates, sourceIds) {
+        if (!scopeOpen && scopeLibraries.isNotEmpty()) return@LaunchedEffect
+        runCatchingNoCancellation {
+            val cloudHome = repo.catalog.home()
+            buildScopeLibraries(repo, cloudHome, sourceIds, sourceNames)
+        }.onSuccess { scopeLibraries = it }
+    }
+
+    // 300ms 防抖：每敲一个字都打一次，Emby 上会很慢（同手机侧）。
+    LaunchedEffect(query, plan, scopePrefs.selection) {
         val q = query.trim()
-        if (q.isEmpty()) {
+        if (q.isEmpty() && !browsingScope) {
             results = emptyList()
             searching = false
             searched = false
             error = null
             return@LaunchedEffect
         }
-        // 防抖起点就置「搜索中」并清掉上一轮结果：结果区在防抖等待与
-        // 搜索期间显示加载文案，不拿旧网格冒充本轮（源慢时像卡死）。
+        if (plan.empty) {
+            results = emptyList()
+            searching = false
+            searched = true
+            error = "这个范围里还没有可用的媒体库"
+            return@LaunchedEffect
+        }
         results = emptyList()
         searched = false
         searching = true
         delay(300)
-        // 防抖结束才算一次真正的搜索：只记最终词，不记每个中间输入。
-        search.remember(q)
-        runCatchingNoCancellation { repo.search(q) }
-            .onSuccess {
-                results = it.items
-                error = if (it.failed.isNotEmpty()) {
-                    "有 ${it.failed.size} 个源没响应"
-                } else {
-                    null
-                }
+        runCatchingNoCancellation {
+            repo.discover(q, plan.sources, plan.libraries, 0, 60)
+        }.onSuccess { result ->
+            results = result.items
+            error = if (result.errors.isNotEmpty()) {
+                if (result.errors.size == 1) "有 1 个源没响应" else "有 ${result.errors.size} 个源没响应"
+            } else {
+                null
             }
-            .onFailure { error = it.message }
+        }.onFailure { error = it.message }
         searching = false
         searched = true
+        if (q.isNotEmpty()) search.remember(q)
     }
 
     // 收键盘后的落焦：有结果落第一张卡，没结果落「输入/收起」胶囊。
     val landingFocus = remember { FocusRequester() }
-    androidx.compose.runtime.LaunchedEffect(inputOpen, results.isEmpty()) {
+    LaunchedEffect(inputOpen, results.isEmpty()) {
         if (!inputOpen) runCatching { landingFocus.requestFocus() }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        // ------------------------------------------------------------ 搜索框
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(46.dp)
-                .background(palette.surface, RoundedCornerShape(12.dp))
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            DvGlyph(DvGlyph.Search, tint = palette.faint, sizeDp = 15)
-            Spacer(Modifier.width(9.dp))
-            if (query.isEmpty()) {
-                Text("搜索剧集、电影、演员", color = palette.faint, fontSize = 15.sp)
-            } else {
-                Text(
-                    query,
-                    color = palette.text,
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+            // ------------------------------------------------------------ 搜索框
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .background(palette.surface, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DvGlyph(DvGlyph.Search, tint = palette.faint, sizeDp = 15)
+                Spacer(Modifier.width(9.dp))
+                if (query.isEmpty()) {
+                    Text("搜索剧集、电影、演员", color = palette.faint, fontSize = 15.sp)
+                } else {
+                    Text(
+                        query,
+                        color = palette.text,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    TvBarAction(text = "清除") { query = "" }
+                }
+                Spacer(Modifier.weight(1f))
+                TvBarAction(
+                    text = if (inputOpen) "收起" else "输入",
+                    focusRequester = if (!inputOpen && results.isEmpty()) landingFocus else null,
+                    onClick = { inputOpen = !inputOpen },
                 )
             }
-            if (query.isNotEmpty()) {
-                Spacer(Modifier.width(8.dp))
-                TvBarAction(text = "清除") { query = "" }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TvBarAction(text = "范围：${plan.title}") { scopeOpen = true }
+                if (scopePrefs.disableCrossSource) {
+                    Spacer(Modifier.width(10.dp))
+                    Text("跨源聚合已关闭", color = palette.faint, fontSize = 12.sp)
+                }
             }
-            Spacer(Modifier.weight(1f))
-            TvBarAction(
-                text = if (inputOpen) "收起" else "输入",
-                focusRequester = if (!inputOpen && results.isEmpty()) landingFocus else null,
-                onClick = { inputOpen = !inputOpen },
-            )
-        }
-        Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
 
-        if (inputOpen) {
-            // ------------------------------------------------------------ 键盘
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                TvKeyboard(
-                    onType = { query += it },
-                    onBackspace = { query = query.dropLast(1) },
-                    onClear = { query = "" },
-                    onSearch = { inputOpen = false },
-                    chinese = true,
-                )
-            }
-        } else {
-            // ------------------------------------------------------------ 结果区
-            val showHistory = query.isBlank() && !searched && search.history.isNotEmpty()
-            when {
-                showHistory -> HistoryBlock(
-                    history = search.history,
-                    onPick = { query = it },
-                    onClearHistory = { search.clear() },
-                )
-                searching && results.isEmpty() -> CenterText("搜索中…")
-                searched && results.isEmpty() -> CenterText(
-                    error ?: "没有找到「$query」",
-                    color = if (error != null) palette.danger else palette.faint,
-                )
-                else -> Column(Modifier.fillMaxSize()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "${results.size} 个结果",
-                            color = palette.muted,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        if (error != null) {
-                            Spacer(Modifier.width(8.dp))
-                            Text(error!!, color = palette.warning, fontSize = 13.sp)
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 124.dp),
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        items(results, key = { it.id }) { item ->
-                            TvPosterCard(
-                                item = item,
-                                onClick = { onOpenDetail(item.id) },
-                                modifier = Modifier.fillMaxWidth(),
-                                focusRequester =
-                                    if (results.firstOrNull()?.id == item.id) landingFocus else null,
+            if (inputOpen) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    TvKeyboard(
+                        onType = { query += it },
+                        onBackspace = { query = query.dropLast(1) },
+                        onClear = { query = "" },
+                        onSearch = { inputOpen = false },
+                        chinese = true,
+                    )
+                }
+            } else {
+                val showHistory = query.isBlank() && !searched && !browsingScope && search.history.isNotEmpty()
+                when {
+                    showHistory -> HistoryBlock(
+                        history = search.history,
+                        onPick = { query = it },
+                        onClearHistory = { search.clear() },
+                    )
+                    searching && results.isEmpty() -> CenterText("搜索中…")
+                    searched && results.isEmpty() -> CenterText(
+                        error ?: if (query.isBlank()) "该范围暂无内容" else "没有找到「$query」",
+                        color = if (error != null) palette.danger else palette.faint,
+                    )
+                    else -> Column(Modifier.fillMaxSize()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "${results.size} 个结果",
+                                color = palette.muted,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
                             )
+                            if (error != null) {
+                                Spacer(Modifier.width(8.dp))
+                                Text(error!!, color = palette.warning, fontSize = 13.sp)
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(minSize = 124.dp),
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            items(results, key = { it.id }) { item ->
+                                TvPosterCard(
+                                    item = item,
+                                    onClick = { onOpenDetail(item.id) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    focusRequester =
+                                        if (results.firstOrNull()?.id == item.id) landingFocus else null,
+                                )
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        if (scopeOpen) {
+            TvScopeDialog(
+                planTitle = plan.title,
+                libraries = scopeLibraries,
+                selection = scopePrefs.selection,
+                aggregates = scopePrefs.aggregates,
+                disableCrossSource = scopePrefs.disableCrossSource,
+                sources = repo.configs.map { it.id to it.name },
+                onSelect = {
+                    scopePrefs.select(it)
+                    scopeOpen = false
+                },
+                onToggleCross = { enabled ->
+                    scopePrefs.chooseDisableCrossSource(!enabled)
+                },
+                onCreateAggregate = {
+                    scopeOpen = false
+                    creatingAggregate = true
+                },
+                onEditAggregate = { aggregate ->
+                    scopeOpen = false
+                    editingAggregate = aggregate
+                },
+                onMoveAggregate = { id, delta -> scopePrefs.moveAggregate(id, delta) },
+                onDeleteAggregate = { id -> scopePrefs.removeAggregate(id) },
+                onDismiss = { scopeOpen = false },
+            )
+        }
+    }
+
+    if (creatingAggregate || editingAggregate != null) {
+        TvAggregateEditor(
+            repo = repo,
+            cloudHome = null,
+            libraries = scopeLibraries,
+            initial = editingAggregate,
+            creating = creatingAggregate,
+            onSave = { aggregate ->
+                scopePrefs.upsertAggregate(aggregate)
+                scopePrefs.select(
+                    SearchScopeSelection(
+                        kind = SearchScopeKinds.Aggregate,
+                        aggregateId = aggregate.id,
+                        title = aggregate.name,
+                    ),
+                )
+                creatingAggregate = false
+                editingAggregate = null
+            },
+            onDismiss = {
+                creatingAggregate = false
+                editingAggregate = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun TvScopeDialog(
+    planTitle: String,
+    libraries: List<ScopeLibraryItem>,
+    selection: SearchScopeSelection,
+    aggregates: List<SearchAggregate>,
+    disableCrossSource: Boolean,
+    sources: List<Pair<String, String>>,
+    onSelect: (SearchScopeSelection) -> Unit,
+    onToggleCross: (Boolean) -> Unit,
+    onCreateAggregate: () -> Unit,
+    onEditAggregate: (SearchAggregate) -> Unit,
+    onMoveAggregate: (String, Int) -> Unit,
+    onDeleteAggregate: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = DvTheme.palette
+    BackHandler(enabled = true) { onDismiss() }
+    DialogShell {
+        Column(
+            Modifier
+                .widthIn(max = 520.dp)
+                .heightIn(max = 560.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text("搜索范围", color = palette.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(4.dp))
+            Text("当前：$planTitle", color = palette.faint, fontSize = 12.sp)
+            Spacer(Modifier.height(12.dp))
+            TvScopeOption(
+                text = "所有媒体库",
+                selected = selection.kind == SearchScopeKinds.All,
+                onClick = { onSelect(SearchScopeSelection()) },
+            )
+            sources.forEach { (id, name) ->
+                TvScopeOption(
+                    text = "整个源 · $name",
+                    selected = selection.kind == SearchScopeKinds.Source && selection.sourceId == id,
+                    onClick = {
+                        onSelect(
+                            SearchScopeSelection(
+                                kind = SearchScopeKinds.Source,
+                                sourceId = id,
+                                title = name,
+                            ),
+                        )
+                    },
+                )
+            }
+            libraries.forEach { lib ->
+                TvScopeOption(
+                    text = "库 · ${lib.sourceName} / ${lib.title}${if (lib.cloud) "（网盘）" else ""}",
+                    selected = selection.kind == SearchScopeKinds.Library &&
+                        selection.libraryId == lib.libraryId && selection.sourceId == lib.sourceId,
+                    onClick = {
+                        onSelect(
+                            SearchScopeSelection(
+                                kind = SearchScopeKinds.Library,
+                                sourceId = lib.sourceId,
+                                libraryId = lib.libraryId,
+                                title = "${lib.sourceName} / ${lib.title}",
+                            ),
+                        )
+                    },
+                )
+            }
+            if (aggregates.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text("自定义聚合", color = palette.faint, fontSize = 12.sp)
+                aggregates.forEach { agg ->
+                    TvScopeOption(
+                        text = "聚合 · ${agg.name}",
+                        selected = selection.kind == SearchScopeKinds.Aggregate &&
+                            selection.aggregateId == agg.id,
+                        onClick = {
+                            onSelect(
+                                SearchScopeSelection(
+                                    kind = SearchScopeKinds.Aggregate,
+                                    aggregateId = agg.id,
+                                    title = agg.name,
+                                ),
+                            )
+                        },
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(start = 12.dp, bottom = 6.dp)) {
+                        TvDialogButton("上移", onClick = { onMoveAggregate(agg.id, -1) })
+                        TvDialogButton("下移", onClick = { onMoveAggregate(agg.id, 1) })
+                        TvDialogButton("编辑", onClick = { onEditAggregate(agg) })
+                        TvDialogButton("删除", color = palette.danger, onClick = { onDeleteAggregate(agg.id) })
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TvDialogButton("新建聚合", onClick = onCreateAggregate)
+                TvDialogButton(
+                    text = if (disableCrossSource) "开启跨源聚合" else "关闭跨源聚合",
+                    onClick = { onToggleCross(disableCrossSource) },
+                )
+                TvDialogButton("关闭", onClick = onDismiss)
+            }
+            if (disableCrossSource) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "跨源聚合已关闭：搜索只查当前源，聚合范围暂不可用。",
+                    color = palette.faint,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvScopeOption(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = DvTheme.palette
+    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(9.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .background(if (focused) palette.glass else Color.Transparent, shape)
+            .tvFocusRing(focused, shape)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text,
+            color = if (selected) palette.accentInk else palette.text,
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) DvGlyph(DvGlyph.Check, tint = palette.accentInk, sizeDp = 13)
+    }
+}
+
+@Composable
+private fun TvAggregateEditor(
+    repo: com.dvplayer.data.DvRepository,
+    cloudHome: com.dvplayer.core.CatalogHome?,
+    libraries: List<ScopeLibraryItem>,
+    initial: SearchAggregate?,
+    creating: Boolean,
+    onSave: (SearchAggregate) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = DvTheme.palette
+    val sourceIds = remember(repo.configs.toList()) { repo.configs.map { it.id }.toSet() }
+    val sourceNames = remember(repo.configs.toList()) {
+        repo.configs.associate { it.id to it.name }
+    }
+    var name by remember(initial) { mutableStateOf(initial?.name ?: "我的聚合") }
+    val members = remember(initial) {
+        mutableStateListOf<SearchScopeMember>().apply {
+            initial?.members?.forEach { add(it) }
+        }
+    }
+    var editingName by remember { mutableStateOf(false) }
+    val aggregateId = remember(initial) {
+        initial?.id ?: SearchScopes.newAggregateId(repo.searchScopePrefs.aggregates)
+    }
+
+    fun toggle(member: SearchScopeMember) {
+        val index = members.indexOfFirst {
+            it.sourceId == member.sourceId && it.libraryId == member.libraryId
+        }
+        if (index >= 0) members.removeAt(index) else members.add(member)
+    }
+
+    fun selected(member: SearchScopeMember): Boolean = members.any {
+        it.sourceId == member.sourceId && it.libraryId == member.libraryId
+    }
+
+    BackHandler(enabled = true) {
+        if (editingName) editingName = false else onDismiss()
+    }
+
+    if (editingName) {
+        TvInputDialog(
+            title = "聚合名称",
+            initial = name,
+            onConfirm = {
+                name = it.trim().ifEmpty { "未命名聚合" }
+                editingName = false
+            },
+            onDismiss = { editingName = false },
+            chinese = true,
+        )
+        return
+    }
+
+    DialogShell {
+        Column(
+            Modifier
+                .widthIn(max = 600.dp)
+                .heightIn(max = 600.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                if (creating) "新建搜索聚合" else "编辑搜索聚合",
+                color = palette.text,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(10.dp))
+            TvDialogButton(text = "名称：$name", onClick = { editingName = true })
+            Spacer(Modifier.height(10.dp))
+            Text("勾选参与聚合的源或媒体库", color = palette.faint, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            repo.configs.forEach { cfg ->
+                val member = SearchScopeMember(cfg.id, null, cfg.name)
+                TvScopeOption(
+                    text = "整个源 · ${cfg.name}",
+                    selected = selected(member),
+                    onClick = { toggle(member) },
+                )
+            }
+            libraries.forEach { lib ->
+                val member = SearchScopeMember(lib.sourceId, lib.libraryId, lib.title)
+                TvScopeOption(
+                    text = "库 · ${lib.sourceName} / ${lib.title}${if (lib.cloud) "（网盘）" else ""}",
+                    selected = selected(member),
+                    onClick = { toggle(member) },
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvDialogButton(
+                    "保存",
+                    color = palette.accentInk,
+                    onClick = {
+                        onSave(
+                            SearchAggregate(
+                                id = aggregateId,
+                                name = name.trim().ifEmpty { "未命名聚合" },
+                                members = members.toList(),
+                            ),
+                        )
+                    },
+                )
+                TvDialogButton("取消", onClick = onDismiss)
             }
         }
     }

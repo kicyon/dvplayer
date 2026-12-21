@@ -53,7 +53,8 @@ data class LibraryCoverKey(
     val backdrops: List<String>,
     val revision: Int,
     val refreshGeneration: Int,
-    val templateVersion: Int = 3,
+    val allowOffline: Boolean = false,
+    val templateVersion: Int = 4,
 )
 
 internal fun collageArtPaths(paths: List<String>, limit: Int): List<String> =

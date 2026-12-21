@@ -1,5 +1,8 @@
 package com.dvplayer.core
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -276,5 +279,88 @@ class DanmakuSettingsTest {
         assertNull(s.searchHistory.first().episode)
         assertNull(s.searchHistory.first().year)
         assertEquals(listOf("https://ok.example.com"), s.customSources.map { it.url })
+    }
+
+    @Test
+    fun `sync codec uses desktop camelCase object and json arrays`() {
+        val settings = DanmakuSettings(
+            enabled = true,
+            areaPercent = 75,
+            fontPercent = 125,
+            speedPercent = 90,
+            opacityPercent = 80,
+            strokeWidth = 3,
+            lineSpacingPercent = 110,
+            delaySeconds = -3,
+            lanes = 4,
+            font = DanmakuFont.SERIF,
+            showFloating = false,
+            showBottom = false,
+            convert = DanmakuConvert.TRADITIONAL,
+            fixedToScroll = true,
+            skipShortVideos = false,
+            matchYear = false,
+            saveHistory = false,
+            searchHistory = listOf(DanmakuHistoryEntry("某剧", 2, 2024, 99)),
+            customSources = listOf(DanmakuSource("镜像", "https://dm.example.com")),
+            sourceUrl = "https://dm.example.com",
+            pipDanmaku = false,
+            blockKeywords = listOf("剧透"),
+        )
+        val json = DanmakuSettingsCodec.encodeSync(settings)
+        assertEquals("75", (json["areaPercent"] as JsonPrimitive).content)
+        assertTrue(json["searchHistory"] is JsonArray)
+        assertTrue(json["customSources"] is JsonArray)
+        assertTrue(json["blockKeywords"] is JsonArray)
+        assertFalse(json.containsKey("settings"))
+        assertEquals(settings.normalized(), DanmakuSettingsCodec.decodeSync(json))
+    }
+
+    @Test
+    fun `sync codec reads desktop payload and preserves missing android-only field`() {
+        val desktop = Json.parseToJsonElement(
+            """{
+                "enabled":true,"areaPercent":75,"fontPercent":125,"speedPercent":90,
+                "opacityPercent":80,"strokeWidth":3,"lineSpacingPercent":110,
+                "delaySeconds":-3,"lanes":4,"font":"serif","showFloating":false,
+                "showTop":true,"showBottom":false,"convert":"traditional",
+                "fixedToScroll":true,"skipShortVideos":false,"matchYear":false,
+                "saveHistory":false,
+                "searchHistory":[{"title":"某剧","episode":2,"year":2024,"episodeId":99}],
+                "customSources":[{"name":"镜像","url":"https://dm.example.com","enabled":true}],
+                "sourceUrl":"https://dm.example.com","blockKeywords":["剧透"]
+            }""",
+        )
+        val current = DanmakuSettings(pipDanmaku = false)
+        val s = DanmakuSettingsCodec.decodeSync(desktop, current)
+        assertTrue(s.enabled)
+        assertEquals(75, s.areaPercent)
+        assertEquals(DanmakuFont.SERIF, s.font)
+        assertEquals(DanmakuConvert.TRADITIONAL, s.convert)
+        assertEquals(listOf(DanmakuHistoryEntry("某剧", 2, 2024, 99)), s.searchHistory)
+        assertEquals(listOf("剧透"), s.blockKeywords)
+        assertFalse(s.pipDanmaku)
+    }
+
+    @Test
+    fun `sync codec still reads legacy nested android payload`() {
+        val legacy = Json.parseToJsonElement(
+            """{"settings":{
+                "enabled":true,"area_percent":60,"font_percent":115,"font":"serif",
+                "show_floating":false,"search_history":"[{\"title\":\"旧剧\"}]",
+                "custom_sources":"[{\"name\":\"旧源\",\"url\":\"https://old.example.com\"}]",
+                "block_keywords":"[\"剧透\"]","pip_danmaku":false
+            }}""",
+        )
+        val s = DanmakuSettingsCodec.decodeSync(legacy)
+        assertTrue(s.enabled)
+        assertEquals(60, s.areaPercent)
+        assertEquals(115, s.fontPercent)
+        assertEquals(DanmakuFont.SERIF, s.font)
+        assertFalse(s.showFloating)
+        assertEquals(listOf("旧剧"), s.searchHistory.map { it.title })
+        assertEquals(listOf("https://old.example.com"), s.customSources.map { it.url })
+        assertEquals(listOf("剧透"), s.blockKeywords)
+        assertFalse(s.pipDanmaku)
     }
 }

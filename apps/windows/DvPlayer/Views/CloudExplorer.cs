@@ -36,7 +36,8 @@ internal sealed class CloudExplorer : DockPanel
     private readonly Action _back;
     private readonly Action<long> _open;
     private bool _grid = true;
-    private readonly CatalogSearch _search = new("筛选本页", 210);
+    private readonly CatalogSearch _search = new("筛选当前文件夹", 240);
+    private readonly Grid _searchRow = new() { Margin = new Thickness(0, 0, 0, 12) };
     private readonly Button _options;
     private readonly HashSet<string> _hidden = [];
     private readonly HashSet<string> _pinned = [], _bound = [];
@@ -53,7 +54,7 @@ internal sealed class CloudExplorer : DockPanel
         _path.Add(new Level(node));
 
         // ── 顶部：返回 + 路径 + 工具 ────────────────────────────────
-        var header = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        var header = new Grid { Margin = new Thickness(0, 0, 0, 8) };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var backButton = IconButton("\uE72B", "返回", () => Go(_path.Count - 2));
@@ -66,10 +67,6 @@ internal sealed class CloudExplorer : DockPanel
         header.Children.Add(left);
 
         var tools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        _search.Root.Margin = new Thickness(0, 0, 8, 0);
-        _search.Root.Visibility = Visibility.Visible;
-        _search.Input.TextChanged += (_, _) => Render();
-        tools.Children.Add(_search.Root);
         _createSelection = ActionButton("创建媒体库", () =>
         {
             var roots = _selection.Values.ToArray();
@@ -94,6 +91,13 @@ internal sealed class CloudExplorer : DockPanel
         header.Children.Add(tools);
         SetDock(header, Dock.Top);
         Children.Add(header);
+
+        // 本地筛选独立成行，避免和顶栏全局搜索挤在一起。
+        _search.Root.Visibility = Visibility.Visible;
+        _search.Input.TextChanged += (_, _) => Render();
+        _searchRow.Children.Add(_search.Root);
+        SetDock(_searchRow, Dock.Top);
+        Children.Add(_searchRow);
 
         _status.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
         _scroll.ScrollChanged += (_, e) =>
@@ -184,10 +188,12 @@ internal sealed class CloudExplorer : DockPanel
         Divide(menu);
         MenuCommand(menu, "显示搜索栏", () =>
         {
-            _search.Root.Visibility = _search.Root.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            var visible = _searchRow.Visibility != Visibility.Visible;
+            _searchRow.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            _search.Root.Visibility = _searchRow.Visibility;
             _search.Clear();
             return Task.CompletedTask;
-        }, _search.Root.Visibility == Visibility.Visible ? CheckGlyph : null);
+        }, _searchRow.Visibility == Visibility.Visible ? CheckGlyph : null);
         MenuCommand(menu, "文件夹置顶", () =>
         {
             _foldersFirst = !_foldersFirst;

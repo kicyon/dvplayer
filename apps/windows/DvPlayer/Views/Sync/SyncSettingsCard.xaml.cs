@@ -22,20 +22,14 @@ public partial class SyncSettingsCard : UserControl
 
     private static readonly Category[] Categories =
     {
-        new("servers", "服务器配置", "Emby / 飞牛 / Plex 等地址、用户名与线路",
-            false, new[] { "sources" }, true),
-        new("libraries", "媒体库与显示偏好", "首页库顺序、别名、封面风格、每页条数",
-            false, new[] { "libraries", "preferences" }, true),
-        new("player", "播放、字幕与弹幕", "续播、预加载、字幕样式、弹幕设置",
-            false, new[] { "playback", "subtitles", "danmaku" }, true),
-        new("history", "观看记录 / 进度", "本机本地、STRM、网盘源的进度文件",
-            false, new[] { "history" }, true),
-        new("scrapes", "刮削数据（NFO / 海报）", "手动刮削的元数据与本地缓存，可能较大",
+        new("servers", "账号与媒体源", "媒体服务器、网盘登录态、外部服务凭据、STRM 定义",
+            false, new[] { "sources", "strmLibraries", "cloudAuth", "services", "desktopServices" }, true),
+        new("scrapes", "网盘媒体库与刮削", "媒体库、刮削元数据、手工匹配与 NFO",
             false, new[] { "scrapes" }, true),
-        new("strm", "STRM 库定义", "STRM 文件夹路径与联网刮削开关",
-            false, new[] { "strmLibraries" }, true),
-        new("cloudAuth", "网盘登录态", "115 / 夸克 Cookie，默认不同步，风险最高",
-            true, new[] { "cloudAuth" }, false),
+        new("player", "播放体验", "播放、续播、字幕、弹幕、首页库与显示偏好",
+            false, new[] { "libraries", "preferences", "playback", "subtitles", "danmaku" }, true),
+        new("history", "观看记录与进度", "本地、STRM、网盘源的观看进度与继续观看",
+            false, new[] { "history" }, true),
     };
 
     private readonly Dictionary<string, CheckBox> _checks = new();
@@ -53,12 +47,26 @@ public partial class SyncSettingsCard : UserControl
         UserBox.Text = settings.SyncUsername ?? "";
         SyncPasswordBox.Value = settings.SyncPassword ?? "";
         SyncPassphraseBox.Value = settings.SyncPassphrase ?? "";
-        CredentialsCheck.IsChecked = settings.SyncIncludeCredentials ?? true;
+        NewPassphraseBox.Value = "";
+        RefreshBox.SelectedIndex = (settings.SyncRefreshMinutes ?? 5) switch { 0 => 0, 2 => 2, 1 => 3, _ => 1 };
+        AllowHttpBox.IsChecked = settings.SyncAllowHttp ?? RemoteUrlBox.Text.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase);
 
         _checks.Clear();
         CategoryPanel.Children.Clear();
         var selected = settings.SyncCategories?.ToHashSet(StringComparer.Ordinal)
                        ?? Categories.Where(c => c.DefaultOn).Select(c => c.Id).ToHashSet();
+        if (selected.Any(id => Categories.All(category => category.Id != id)))
+        {
+            var known = selected;
+            selected = new HashSet<string>(StringComparer.Ordinal);
+            if (known.Contains("servers") || known.Contains("strm") || known.Contains("cloudAuth"))
+                selected.Add("servers");
+            if (known.Contains("scrapes")) selected.Add("scrapes");
+            if (known.Contains("player") || known.Contains("libraries")) selected.Add("player");
+            if (known.Contains("history")) selected.Add("history");
+            if (selected.Count == 0)
+                selected = Categories.Where(c => c.DefaultOn).Select(c => c.Id).ToHashSet();
+        }
         foreach (var category in Categories)
         {
             var check = new CheckBox
@@ -73,27 +81,24 @@ public partial class SyncSettingsCard : UserControl
             {
                 check.Foreground = (System.Windows.Media.Brush)FindResource("FaintBrush");
             }
-            check.Checked += (_, _) => { CredentialsCheck.Visibility = VisibleForServers(); };
-            check.Unchecked += (_, _) => { CredentialsCheck.Visibility = VisibleForServers(); };
             _checks[category.Id] = check;
             CategoryPanel.Children.Add(check);
         }
-        CredentialsCheck.Visibility = VisibleForServers();
         RefreshScrapeStats();
     }
 
-    private Visibility VisibleForServers() =>
-        IsChecked("servers") ? Visibility.Visible : Visibility.Collapsed;
-
     private bool IsChecked(string id) => _checks.TryGetValue(id, out var check) &&
                                          check.IsChecked == true;
+
+    internal static bool IncludesCloudAuth(HashSet<string> selected) =>
+        Categories.Any(category => selected.Contains(category.Id) && category.Sections.Contains("cloudAuth"));
 
     private HashSet<string> Selected() => _checks
         .Where(pair => pair.Value.IsChecked == true)
         .Select(pair => pair.Key)
         .ToHashSet(StringComparer.Ordinal);
 
-    private void SaveFields()
+    private bool SaveFields()
     {
         var settings = AppServices.Instance.Settings;
         settings.SyncRemoteUrl = RemoteUrlBox.Text.Trim();
@@ -101,8 +106,17 @@ public partial class SyncSettingsCard : UserControl
         settings.SyncPassword = SyncPasswordBox.Value;
         settings.SyncPassphrase = SyncPassphraseBox.Value;
         settings.SyncCategories = Categories.Select(c => c.Id).Where(IsChecked).ToList();
-        settings.SyncIncludeCredentials = CredentialsCheck.IsChecked == true;
-        settings.Save();
+        settings.SyncAllowHttp = AllowHttpBox.IsChecked == true;
+        settings.SyncRefreshMinutes = RefreshBox.SelectedIndex switch { 0 => 0, 2 => 2, 3 => 1, _ => 5 };
+        if (!settings.Save())
+        {
+            StatusText.Text = "保存失败：" +
+                              (string.IsNullOrEmpty(settings.LastSaveError)
+                                  ? "无法写入本机设置"
+                                  : settings.LastSaveError);
+            return false;
+        }
+        return true;
     }
 
     private void RefreshScrapeStats()
@@ -126,6 +140,9 @@ public partial class SyncSettingsCard : UserControl
         }
     }
 
+    private static bool AllowHttp(AppSettings settings) =>
+        settings.SyncAllowHttp ?? (settings.SyncRemoteUrl ?? "").StartsWith("http://", StringComparison.OrdinalIgnoreCase);
+
     private static string FormatBytes(long bytes) => bytes switch
     {
         >= 1024 * 1024 => $"{bytes / 1024.0 / 1024.0:0.0} MB",
@@ -135,16 +152,66 @@ public partial class SyncSettingsCard : UserControl
 
     private async void OnTestClick(object sender, RoutedEventArgs e)
     {
-        SaveFields();
+        if (!SaveFields()) return;
         var payload = RemotePayload();
         StatusText.Text = "正在测试…";
         var result = await Task.Run(() => MediaCore.SyncCall("test", payload));
         ShowEnvelope(result, "连接正常");
     }
 
+    private async void OnPassphraseClick(object sender, RoutedEventArgs e)
+    {
+        if (!SaveFields()) return;
+        var settings = AppServices.Instance.Settings;
+        var oldPass = SyncPassphraseBox.Value;
+        var newPass = NewPassphraseBox.Value;
+        if (oldPass.Length < 8 || newPass.Length < 8)
+        {
+            StatusText.Text = "当前口令和新口令都至少需要 8 位";
+            return;
+        }
+        var payload = JsonSerializer.Serialize(new
+        {
+            dataDir = Path.GetDirectoryName(AppSettings.FilePath) ?? "",
+            remote = new
+            {
+                baseUrl = settings.SyncRemoteUrl ?? "",
+                username = settings.SyncUsername ?? "",
+                password = settings.SyncPassword ?? "",
+                allowHttp = AllowHttp(settings),
+                allowSelfSigned = false,
+            },
+            passphrase = oldPass,
+            newPassphrase = newPass,
+        });
+        StatusText.Text = "正在更新口令…";
+        var raw = await Task.Run(() => MediaCore.SyncCall("v2.passphrase.change", payload));
+        try
+        {
+            var root = JsonNode.Parse(raw);
+            if (root?["ok"]?.GetValue<bool>() != true)
+            {
+                StatusText.Text = "更新口令失败：" + (root?["error"]?.GetValue<string>() ?? "未知错误");
+                return;
+            }
+            SyncPassphraseBox.Value = newPass;
+            NewPassphraseBox.Value = "";
+            if (!SaveFields())
+            {
+                StatusText.Text = "同步口令已更新，但本机保存失败；请重新填写";
+                return;
+            }
+            StatusText.Text = "同步口令已更新；其它设备请填写新口令";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "更新口令失败：" + ex.Message;
+        }
+    }
+
     private async void OnSyncClick(object sender, RoutedEventArgs e)
     {
-        SaveFields();
+        if (!SaveFields()) return;
         var settings = AppServices.Instance.Settings;
         if (string.IsNullOrWhiteSpace(settings.SyncRemoteUrl) ||
             (settings.SyncPassphrase ?? "").Length < 8)
@@ -163,8 +230,10 @@ public partial class SyncSettingsCard : UserControl
         StatusText.Text = "正在同步…";
         try
         {
-            var payload = BuildPayload(settings, selected);
-            var raw = await Task.Run(() => MediaCore.SyncCall("sync", payload));
+            var payload = JsonNode.Parse(BuildPayload(settings, selected))!.AsObject();
+            payload["manual"] = true;
+            payload["mode"] = "manual";
+            var raw = await Task.Run(() => MediaCore.SyncCall("v2.sync", payload.ToJsonString()));
             var root = JsonNode.Parse(raw);
             if (root?["ok"]?.GetValue<bool>() != true)
             {
@@ -172,13 +241,14 @@ public partial class SyncSettingsCard : UserControl
                 return;
             }
             var data = root["data"];
-            ApplyPackage(data?["package"], settings, selected);
+            var applied = ApplyPackage(data?["package"], settings, selected);
             settings.Save();
+            if (applied.TmdbChanged) _ = DailyService.RefreshAsync(force: true);
             var packageId = data?["packageId"]?.GetValue<string>();
             if (data?["pending"]?.GetValue<bool>() == true && !string.IsNullOrEmpty(packageId))
             {
                 var dataDir = Path.GetDirectoryName(AppSettings.FilePath) ?? "";
-                var commitRaw = await Task.Run(() => MediaCore.SyncCall("commit",
+                var commitRaw = await Task.Run(() => MediaCore.SyncCall("v2.commit",
                     JsonSerializer.Serialize(new { dataDir, packageId })));
                 var commit = JsonNode.Parse(commitRaw);
                 if (commit?["ok"]?.GetValue<bool>() != true)
@@ -188,14 +258,36 @@ public partial class SyncSettingsCard : UserControl
                     return;
                 }
             }
-            if (selected.Contains("servers") || selected.Contains("strm"))
+            if (IncludesCloudAuth(selected) && settings.SyncCloudAuthBaselineReset != true)
+            {
+                settings.SyncCloudAuthBaselineReset = true;
+                settings.Save();
+            }
+            if (selected.Contains("scrapes"))
+            {
+                var flushed = await SyncObjectCache.FlushAsync();
+                if (flushed.Uploaded > 0 || flushed.Dropped > 0)
+                {
+                    StatusText.Text = flushed.Uploaded > 0
+                        ? "图片对象已上传，稍后同步元数据…"
+                        : "部分本地图片已失效，稍后清理远端引用…";
+                    SyncAutoRunner.ScheduleLocalChange(35_000);
+                }
+            }
+            await SyncAutoRunner.MaintainIfDueAsync(settings, selected);
+            if (data?["catalogChanged"]?.GetValue<bool>() == true)
+                AppServices.Instance.NotifyCatalogChanged();
+            if (applied.SourcesChanged)
             {
                 await AppServices.Instance.ConnectAllAsync();
             }
+            if (selected.Contains("player"))
+            {
+                AppServices.Instance.NotifyLibraryCoversChanged();
+                AppServices.Instance.NotifyHomeLibrariesChanged();
+            }
             RefreshScrapeStats();
-            var status = data?["status"]?.GetValue<string>() ?? "done";
-            var conflicts = data?["conflicts"] is JsonArray array ? array.Count : 0;
-            StatusText.Text = conflicts > 0 ? $"{status} · {conflicts} 个冲突" : status;
+            StatusText.Text = "同步成功";
         }
         catch (Exception ex)
         {
@@ -234,30 +326,37 @@ public partial class SyncSettingsCard : UserControl
                 baseUrl = settings.SyncRemoteUrl ?? "",
                 username = settings.SyncUsername ?? "",
                 password = settings.SyncPassword ?? "",
-                allowHttp = true,
+                allowHttp = AllowHttp(settings),
                 allowSelfSigned = false,
             },
             passphrase = settings.SyncPassphrase ?? "",
         });
     }
 
-    private string BuildPayload(AppSettings settings, HashSet<string> selected)
+    internal static string BuildPayload(AppSettings settings, HashSet<string> selected)
     {
         var sections = new JsonObject();
         var dir = Path.GetDirectoryName(AppSettings.FilePath) ?? "";
-        var includeCredentials = CredentialsCheck.IsChecked == true;
+        var groups = selected;
+        var enabledSections = Categories
+            .Where(category => groups.Contains(category.Id))
+            .SelectMany(category => category.Sections)
+            .Distinct()
+            .OrderBy(name => name)
+            .ToArray();
+        selected = enabledSections.ToHashSet(StringComparer.Ordinal);
 
-        if (selected.Contains("servers"))
+        if (selected.Contains("sources"))
         {
             sections["sources"] = ListSection(settings.Sources
                 .Where(source => source.Kind is not ("local" or "strm" or "p115" or "quark"))
-                .Select(source => (source.Id, SourceNode(source, includeCredentials))));
+                .Select(source => (source.Id, SourceNode(source))));
         }
-        if (selected.Contains("strm"))
+        if (selected.Contains("strmLibraries"))
         {
             sections["strmLibraries"] = ListSection(settings.Sources
                 .Where(source => source.Kind == "strm")
-                .Select(source => (source.Id, SourceNode(source, includeCredentials))));
+                .Select(source => (source.Id, SourceNode(source))));
         }
         if (selected.Contains("libraries"))
         {
@@ -287,9 +386,10 @@ public partial class SyncSettingsCard : UserControl
             {
                 ["pageSize"] = settings.PageSize,
                 ["showResolution"] = settings.ShowResolution,
+                ["scrapePreferences"] = JsonSerializer.SerializeToNode(settings.ScrapePreferences, Json),
             });
         }
-        if (selected.Contains("player"))
+        if (selected.Contains("playback"))
         {
             sections["playback"] = ValueSection(new JsonObject
             {
@@ -308,24 +408,53 @@ public partial class SyncSettingsCard : UserControl
         if (selected.Contains("history"))
         {
             var raw = MediaCore.ProgressSync(JsonSerializer.Serialize(new { op = "export", dataDir = dir }));
-            if (JsonNode.Parse(raw)?["data"] is JsonObject section) sections["history"] = section;
+            // JsonNode 已挂在解析结果根节点下，不能直接挂到 sections；先断开父节点。
+            if (JsonNode.Parse(raw)?["data"] is JsonObject section) sections["history"] = section.DeepClone();
         }
         if (selected.Contains("scrapes"))
         {
             var raw = MediaCore.ScrapeSync(JsonSerializer.Serialize(new { op = "export", dataDir = dir }));
-            if (JsonNode.Parse(raw)?["data"] is JsonObject section) sections["scrapes"] = section;
+            if (JsonNode.Parse(raw)?["data"] is JsonObject section) sections["scrapes"] = section.DeepClone();
         }
         if (selected.Contains("cloudAuth"))
         {
-            sections["cloudAuth"] = new JsonObject { ["kind"] = "map", ["items"] = new JsonArray() };
+            var items = new JsonArray();
+            foreach (var source in settings.Sources.Where(source => source.Kind is "p115" or "quark"))
+            {
+                var node = SourceNode(source);
+                if (string.IsNullOrEmpty(source.Credential)) node.Remove("credential");
+                items.Add(new JsonObject { ["id"] = source.Id, ["data"] = node });
+            }
+            sections["cloudAuth"] = new JsonObject { ["kind"] = "map", ["items"] = items };
         }
-
-        var enabledSections = Categories
-            .Where(category => selected.Contains(category.Id))
-            .SelectMany(category => category.Sections)
-            .Distinct()
-            .OrderBy(name => name)
-            .ToArray();
+        if (selected.Contains("services"))
+        {
+            sections["services"] = ValueSection(new JsonObject
+            {
+                ["tmdbApiKey"] = TextNode(settings.TmdbApiKey),
+                ["tmdbProxy"] = TextNode(settings.TmdbProxy),
+                ["moviePilotUrl"] = TextNode(settings.MoviePilotUrl),
+                ["moviePilotToken"] = TextNode(settings.MoviePilotToken),
+            });
+        }
+        if (selected.Contains("desktopServices"))
+        {
+            sections["desktopServices"] = ValueSection(new JsonObject
+            {
+                ["openSubtitlesApiKey"] = TextNode(settings.OpenSubtitlesApiKey),
+                ["openSubtitlesUsername"] = TextNode(settings.OpenSubtitlesUsername),
+                ["openSubtitlesPassword"] = TextNode(settings.OpenSubtitlesPassword),
+                ["traktEnabled"] = settings.TraktEnabled is bool enabled ? JsonValue.Create(enabled) : null,
+                ["traktClientId"] = TextNode(settings.TraktClientId),
+                ["traktClientSecret"] = TextNode(settings.TraktClientSecret),
+                ["traktAccessToken"] = TextNode(settings.TraktAccessToken),
+                ["traktRefreshToken"] = TextNode(settings.TraktRefreshToken),
+                ["traktExpiresAt"] = settings.TraktExpiresAt is long expires ? JsonValue.Create(expires) : null,
+                ["traktUsername"] = TextNode(settings.TraktUsername),
+                ["githubProxy"] = settings.GithubProxy is null ? null : JsonValue.Create(settings.GithubProxy),
+                ["subtitleLanguages"] = TextNode(settings.SubtitleLanguages),
+            });
+        }
 
         var payload = new JsonObject
         {
@@ -335,7 +464,7 @@ public partial class SyncSettingsCard : UserControl
                 ["baseUrl"] = settings.SyncRemoteUrl ?? "",
                 ["username"] = settings.SyncUsername ?? "",
                 ["password"] = settings.SyncPassword ?? "",
-                ["allowHttp"] = true,
+                ["allowHttp"] = AllowHttp(settings),
                 ["allowSelfSigned"] = false,
             },
             ["passphrase"] = settings.SyncPassphrase ?? "",
@@ -347,13 +476,19 @@ public partial class SyncSettingsCard : UserControl
                 ["sources"] = new JsonArray("name", "kind", "base", "username", "password", "lines", "lineNames"),
                 ["strmLibraries"] = new JsonArray("name", "kind", "base", "paths", "onlineScrape"),
                 ["libraries"] = new JsonArray("home", "collage"),
-                ["preferences"] = new JsonArray("pageSize", "showResolution"),
+                ["preferences"] = new JsonArray("pageSize", "showResolution", "scrapePreferences"),
                 ["playback"] = new JsonArray("resumePlayback", "prefetchNextEpisode", "libraryShuffle", "videoAspect"),
                 ["subtitles"] = new JsonArray("style"),
                 ["danmaku"] = new JsonArray(),
                 ["history"] = new JsonArray(),
                 ["scrapes"] = new JsonArray(),
                 ["cloudAuth"] = new JsonArray(),
+                ["services"] = new JsonArray("tmdbApiKey", "tmdbProxy", "moviePilotUrl", "moviePilotToken"),
+                ["desktopServices"] = new JsonArray(
+                    "openSubtitlesApiKey", "openSubtitlesUsername", "openSubtitlesPassword",
+                    "traktEnabled", "traktClientId", "traktClientSecret",
+                    "traktAccessToken", "traktRefreshToken", "traktExpiresAt", "traktUsername",
+                    "githubProxy", "subtitleLanguages"),
             },
             ["clocks"] = new JsonObject(),
             ["degraded"] = new JsonArray(),
@@ -366,17 +501,23 @@ public partial class SyncSettingsCard : UserControl
                 ["appVersion"] = AppServices.AppVersion,
             },
         };
+        if (selected.Contains("cloudAuth") && settings.SyncCloudAuthBaselineReset != true)
+        {
+            payload["resetSections"] = new JsonArray("cloudAuth");
+        }
         return payload.ToJsonString();
     }
 
-    private static JsonObject SourceNode(SourceConfig source, bool includeCredentials)
+    private static JsonObject SourceNode(SourceConfig source)
     {
         var node = JsonSerializer.SerializeToNode(source, Json)?.AsObject() ?? new JsonObject();
         node.Remove("dataDir");
         node.Remove("proxy");
-        if (!includeCredentials) node.Remove("password");
         return node;
     }
+
+    private static JsonNode? TextNode(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : JsonValue.Create(value.Trim());
 
     private static JsonObject ListSection(IEnumerable<(string Id, JsonObject Data)> items)
     {
@@ -391,45 +532,141 @@ public partial class SyncSettingsCard : UserControl
     private static JsonObject ValueSection(JsonNode data) =>
         new() { ["kind"] = "value", ["data"] = data };
 
-    private void ApplyPackage(JsonNode? package, AppSettings settings, HashSet<string> selected)
-    {
-        var sections = package?["sections"] as JsonObject;
-        if (sections is null) return;
-        var dir = Path.GetDirectoryName(AppSettings.FilePath) ?? "";
+    internal readonly record struct ApplyResult(bool TmdbChanged, bool SourcesChanged);
 
-        if (selected.Contains("servers") && sections["sources"] is JsonObject section)
+    internal static ApplyResult ApplyPackage(JsonNode? package, AppSettings settings, HashSet<string> selected)
+    {
+        var tmdbChanged = false;
+        var sourcesChanged = false;
+        var sections = package?["sections"] as JsonObject;
+        if (sections is null) return new ApplyResult(false, false);
+        var dir = Path.GetDirectoryName(AppSettings.FilePath) ?? "";
+        selected = Categories.Where(category => selected.Contains(category.Id))
+            .SelectMany(category => category.Sections)
+            .ToHashSet(StringComparer.Ordinal);
+        static string? CleanText(JsonNode? node, bool trim = true)
         {
-            var kept = settings.Sources.Where(source =>
-                source.Kind is "local" or "strm" or "p115" or "quark").ToList();
-            foreach (var source in DecodeSources(section, settings.Sources))
-            {
-                var old = settings.Sources.FirstOrDefault(item => item.Id == source.Id);
-                var next = old is null ? source : source with
-                {
-                    DataDir = old.DataDir,
-                    Proxy = old.Proxy,
-                };
-                kept.RemoveAll(item => item.Id == next.Id);
-                kept.Add(next);
-            }
-            settings.Sources = kept;
+            if (node is not JsonValue value || !value.TryGetValue<string>(out var text)) return null;
+            var cleaned = trim ? text.Trim() : text;
+            return cleaned.Length == 0 ? null : cleaned;
         }
-        if (selected.Contains("strm") && sections["strmLibraries"] is JsonObject strmSection)
+
+        if (selected.Contains("sources") && sections["sources"] is JsonObject section)
         {
-            var kept = settings.Sources.Where(source => source.Kind != "strm").ToList();
-            foreach (var source in DecodeSources(strmSection, settings.Sources))
+            var remote = DecodeSources(section, settings.Sources)
+                .Where(source => source.Kind is not ("local" or "strm" or "p115" or "quark"))
+                .GroupBy(source => source.Id, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Last(), StringComparer.Ordinal);
+            var existingIds = settings.Sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
+            var next = new List<SourceConfig>();
+            foreach (var local in settings.Sources)
             {
-                var old = settings.Sources.FirstOrDefault(item => item.Id == source.Id);
+                if (local.Kind is "local" or "strm" or "p115" or "quark")
+                {
+                    next.Add(local);
+                }
+                else if (remote.TryGetValue(local.Id, out var source))
+                {
+                    next.Add(source with { DataDir = local.DataDir, Proxy = local.Proxy });
+                }
+            }
+            foreach (var source in remote.Values.Where(source => !existingIds.Contains(source.Id)))
+            {
+                next.Add(source with { DataDir = dir });
+            }
+            if (!next.SequenceEqual(settings.Sources))
+            {
+                settings.Sources = next;
+                sourcesChanged = true;
+            }
+        }
+        if (selected.Contains("cloudAuth") && sections["cloudAuth"] is JsonObject cloudSection &&
+            cloudSection["items"] is JsonArray cloudItems)
+        {
+            var byId = new Dictionary<string, SourceConfig>(StringComparer.Ordinal);
+            var order = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in cloudItems.OfType<JsonObject>())
+            {
+                var id = item["id"]?.GetValue<string>();
+                if (string.IsNullOrEmpty(id)) continue;
+                if (item["deleted"]?.GetValue<bool>() == true) continue;
+                if (seen.Add(id)) order.Add(id);
+                if (item["data"] is not JsonObject raw) continue;
+                var credential = raw["credential"]?.GetValue<string>();
+                var node = raw.DeepClone().AsObject();
+                node.Remove("credential");
+                var source = node.Deserialize<SourceConfig>(Json);
+                if (source is null || source.Kind is not ("p115" or "quark")) continue;
+                var old = settings.Sources.FirstOrDefault(existing => existing.Id == source.Id);
                 var next = source with
                 {
-                    Kind = "strm",
-                    DataDir = old?.DataDir ?? source.DataDir,
+                    DataDir = old?.DataDir ?? dir,
                     Proxy = old?.Proxy ?? source.Proxy,
+                    Credential = !string.IsNullOrEmpty(credential) ? credential : old?.Credential,
                 };
-                kept.RemoveAll(item => item.Id == next.Id);
-                kept.Add(next);
+                byId[id] = next;
             }
-            settings.Sources = kept;
+            var existingIds = settings.Sources
+                .Where(source => source.Kind is "p115" or "quark")
+                .Select(source => source.Id)
+                .ToHashSet(StringComparer.Ordinal);
+            var nextSources = new List<SourceConfig>();
+            foreach (var local in settings.Sources)
+            {
+                if (local.Kind is "p115" or "quark")
+                {
+                    if (byId.TryGetValue(local.Id, out var updated)) nextSources.Add(updated);
+                    else if (seen.Contains(local.Id)) nextSources.Add(local);
+                }
+                else nextSources.Add(local);
+            }
+            foreach (var id in order.Where(id => !existingIds.Contains(id)))
+            {
+                if (byId.TryGetValue(id, out var added)) nextSources.Add(added);
+            }
+            if (!nextSources.SequenceEqual(settings.Sources))
+            {
+                settings.Sources = nextSources;
+                sourcesChanged = true;
+            }
+        }
+        if (selected.Contains("strmLibraries") && sections["strmLibraries"] is JsonObject strmSection)
+        {
+            var remote = DecodeSources(strmSection, settings.Sources)
+                .Where(source => source.Kind == "strm")
+                .GroupBy(source => source.Id, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Last(), StringComparer.Ordinal);
+            var existingIds = settings.Sources
+                .Where(source => source.Kind == "strm")
+                .Select(source => source.Id)
+                .ToHashSet(StringComparer.Ordinal);
+            var next = new List<SourceConfig>();
+            foreach (var local in settings.Sources)
+            {
+                if (local.Kind == "strm")
+                {
+                    if (remote.TryGetValue(local.Id, out var source))
+                    {
+                        next.Add(source with
+                        {
+                            Kind = "strm",
+                            DataDir = local.DataDir,
+                            Proxy = local.Proxy,
+                        });
+                    }
+                }
+                else next.Add(local);
+            }
+            foreach (var source in remote.Values.Where(source => !existingIds.Contains(source.Id)))
+            {
+                next.Add(source with { Kind = "strm", DataDir = dir });
+            }
+            if (!next.SequenceEqual(settings.Sources))
+            {
+                settings.Sources = next;
+                sourcesChanged = true;
+            }
         }
         if (selected.Contains("libraries"))
         {
@@ -461,9 +698,11 @@ public partial class SyncSettingsCard : UserControl
                     settings.PageSize = pageSize.GetValue<int>();
                 if (prefs["showResolution"] is JsonNode show)
                     settings.ShowResolution = show.GetValue<bool>();
+                if (prefs["scrapePreferences"] is JsonObject scrape)
+                    settings.ScrapePreferences = scrape.Deserialize<Dictionary<string, JsonElement>>(Json) ?? new();
             }
         }
-        if (selected.Contains("player"))
+        if (selected.Contains("playback"))
         {
             if (sections["playback"]?["data"] is JsonObject playback)
             {
@@ -494,6 +733,78 @@ public partial class SyncSettingsCard : UserControl
         {
             MediaCore.ScrapeSync(JsonSerializer.Serialize(new { op = "apply", dataDir = dir, section = scrapes }));
         }
+        if (selected.Contains("services") && sections["services"]?["data"] is JsonObject serviceData)
+        {
+            if (serviceData.ContainsKey("tmdbApiKey"))
+            {
+                var next = CleanText(serviceData["tmdbApiKey"]);
+                if (!string.Equals(settings.TmdbApiKey, next, StringComparison.Ordinal))
+                {
+                    settings.TmdbApiKey = next;
+                    tmdbChanged = true;
+                }
+            }
+            if (serviceData.ContainsKey("tmdbProxy"))
+            {
+                var next = CleanText(serviceData["tmdbProxy"]);
+                if (!string.Equals(settings.TmdbProxy, next, StringComparison.Ordinal))
+                {
+                    settings.TmdbProxy = next;
+                    tmdbChanged = true;
+                }
+            }
+            if (serviceData.ContainsKey("moviePilotUrl"))
+                settings.MoviePilotUrl = CleanText(serviceData["moviePilotUrl"]);
+            if (serviceData.ContainsKey("moviePilotToken"))
+                settings.MoviePilotToken = CleanText(serviceData["moviePilotToken"]);
+        }
+        if (selected.Contains("desktopServices") && sections["desktopServices"]?["data"] is JsonObject desktopData)
+        {
+            if (desktopData.ContainsKey("openSubtitlesApiKey"))
+                settings.OpenSubtitlesApiKey = CleanText(desktopData["openSubtitlesApiKey"]);
+            if (desktopData.ContainsKey("openSubtitlesUsername"))
+                settings.OpenSubtitlesUsername = CleanText(desktopData["openSubtitlesUsername"]);
+            if (desktopData.ContainsKey("openSubtitlesPassword"))
+                settings.OpenSubtitlesPassword = CleanText(desktopData["openSubtitlesPassword"]);
+            if (desktopData.ContainsKey("traktClientId"))
+                settings.TraktClientId = CleanText(desktopData["traktClientId"]);
+            if (desktopData.ContainsKey("traktClientSecret"))
+                settings.TraktClientSecret = CleanText(desktopData["traktClientSecret"]);
+            if (desktopData.ContainsKey("traktEnabled"))
+            {
+                settings.TraktEnabled = desktopData["traktEnabled"] is JsonValue enabledValue &&
+                    enabledValue.TryGetValue<bool>(out var enabled) ? enabled : null;
+            }
+            if (desktopData.ContainsKey("githubProxy"))
+            {
+                settings.GithubProxy = desktopData["githubProxy"] is JsonValue proxyValue &&
+                    proxyValue.TryGetValue<string>(out var proxy) ? proxy : null;
+            }
+            if (desktopData.ContainsKey("subtitleLanguages"))
+                settings.SubtitleLanguages = CleanText(desktopData["subtitleLanguages"]);
+            if (desktopData.ContainsKey("traktAccessToken") || desktopData.ContainsKey("traktRefreshToken"))
+            {
+                var access = CleanText(desktopData["traktAccessToken"]);
+                var refresh = CleanText(desktopData["traktRefreshToken"]);
+                if (access is null || refresh is null)
+                {
+                    settings.TraktAccessToken = null;
+                    settings.TraktRefreshToken = null;
+                    settings.TraktExpiresAt = null;
+                    settings.TraktUsername = null;
+                }
+                else if (desktopData["traktExpiresAt"] is JsonValue expiresValue &&
+                         expiresValue.TryGetValue<long>(out var expires))
+                {
+                    settings.TraktAccessToken = access;
+                    settings.TraktRefreshToken = refresh;
+                    settings.TraktExpiresAt = expires;
+                    settings.TraktUsername = CleanText(desktopData["traktUsername"]);
+                }
+                // 凭据缺少过期时间时保持本机旧 token 不动，与 macOS 对齐，避免写入半份状态。
+            }
+        }
+        return new ApplyResult(tmdbChanged, sourcesChanged);
     }
 
     private static IEnumerable<SourceConfig> DecodeSources(
@@ -504,8 +815,7 @@ public partial class SyncSettingsCard : UserControl
         {
             if (item["deleted"]?.GetValue<bool>() == true) continue;
             if (item["data"] is not JsonObject data) continue;
-            // 关闭「包含服务器登录凭据」时上传的条目没有 password 字段；
-            // 应用时保留本机同 id 源的密码，避免反序列化失败或把源清空。
+            // 远端缺 password 字段时保留本机同 id 源的密码，避免反序列化失败或把源清空。
             if (data["password"] is null)
             {
                 var id = data["id"]?.GetValue<string>();

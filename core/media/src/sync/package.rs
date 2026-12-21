@@ -163,8 +163,12 @@ impl PlainPackage {
     /// 明文包的字节。包内键顺序由 `serde_json::Map`（默认 BTreeMap）决定，
     /// 同一内容在任何设备上序列化结果一致，方便哈希与对拍。
     pub fn to_json(&self) -> Result<Vec<u8>, SyncError> {
+        self.to_json_with_limit(MAX_PACKAGE_BYTES)
+    }
+
+    pub fn to_json_with_limit(&self, limit: usize) -> Result<Vec<u8>, SyncError> {
         let bytes = serde_json::to_vec(self).map_err(|_| SyncError::internal("package json"))?;
-        if bytes.len() > MAX_PACKAGE_BYTES {
+        if bytes.len() > limit {
             return Err(SyncError::too_large("同步包超过上限"));
         }
         Ok(bytes)
@@ -180,8 +184,12 @@ impl PlainPackage {
     /// `packageId` 是包内容的指纹（加密前的 JSON，`packageId` 置空后计算）。
     /// 不能让 packageId 等于密文哈希：那会形成「内容包含自身哈希」的循环。
     pub fn seal(&mut self) -> Result<(), SyncError> {
+        self.seal_with_limit(MAX_PACKAGE_BYTES)
+    }
+
+    pub fn seal_with_limit(&mut self, limit: usize) -> Result<(), SyncError> {
         self.package_id.clear();
-        let bytes = self.to_json()?;
+        let bytes = self.to_json_with_limit(limit)?;
         self.package_id = sha256_hex(&bytes);
         Ok(())
     }

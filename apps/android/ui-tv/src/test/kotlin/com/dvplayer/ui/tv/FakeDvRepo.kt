@@ -3,6 +3,7 @@ package com.dvplayer.ui.tv
 import android.content.Context
 import android.graphics.Bitmap
 import com.dvplayer.core.CoreException
+import com.dvplayer.core.DiscoveryResult
 import com.dvplayer.core.ItemSource
 import com.dvplayer.core.ListQuery
 import com.dvplayer.core.MediaDetail
@@ -64,6 +65,25 @@ class FakeDvRepo(context: Context) : DvRepository(context) {
         gate?.await()
         searchError?.let { throw it }
         return searchResult
+    }
+
+    override suspend fun discover(
+        query: String,
+        sources: List<String>,
+        libraries: List<String>,
+        offset: Int,
+        limit: Int,
+    ): DiscoveryResult {
+        searchQueries += query
+        gate?.await()
+        searchError?.let { throw it }
+        val result = searchResult
+        return DiscoveryResult(
+            items = result.items,
+            total = result.items.size,
+            errors = result.failed.map { it.sourceName.ifBlank { "媒体源" } },
+            more = false,
+        )
     }
 
     override suspend fun records(): List<PlayRecord> {

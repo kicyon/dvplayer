@@ -36,6 +36,52 @@ pub struct MediaHub {
     infos: Mutex<HashMap<String, (Instant, MediaInfo)>>,
     /// 搜索结果短缓存：详情页「资源」每次都要按标题搜一遍（飞牛约 1 秒）。
     searches: Mutex<HashMap<(String, String), (Instant, Vec<MediaItem>)>>,
+    /// 内容身份缓存：播放进度上报很频繁，不能每次都查详情/刮削。
+    identities: Mutex<HashMap<String, (Instant, ContentIdentity)>>,
+}
+
+/// 用于跨源继续观看的可靠内容身份（电影 TMDB / 剧集 TMDB + 季集）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentIdentity {
+    pub content_key: String,
+    pub title: String,
+    pub series_title: String,
+    pub season: u32,
+    pub episode: u32,
+}
+
+/// 只有本地/STRM/网盘这类「本机文件」的进度由客户端负责；
+/// Emby/Jellyfin/Plex/飞牛的服务端进度始终以服务器为准，不用统一记录覆盖起点。
+pub fn local_progress_kind(kind: &str) -> bool {
+    matches!(kind, "local" | "strm" | "p115" | "quark")
+}
+
+const IDENTITY_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// 同步对象海报不依赖源路由：`syncobj:<id>` 由客户端按需走 v2.object.cache
+/// 解密到本机缓存再读出；核心只需把对象 ID 交还，不冒充本地文件/HTTP。
+fn sync_object_image(object_id: &str) -> Result<ImageSource> {
+    if !crate::sync::object_store::is_valid_object_id(object_id) {
+        return Err(MediaError::Other("同步图片对象 ID 无效".into()));
+    }
+    Ok(ImageSource {
+        url: String::new(),
+        headers: Vec::new(),
+        proxy: String::new(),
+        object_id: Some(object_id.to_owned()),
+    })
+}
+
+/// 同步图片路径有两形：裸 `syncobj:<id>`（目录管理与刮削管理直接返回）
+/// 和带源前缀 `<source>:syncobj:<id>`（媒体条目经 qualify 后的形态）。
+/// 对象不依赖源路由，二者都直接交给对象缓存。
+fn sync_object_id(path: &str) -> Option<&str> {
+    if let Some(id) = path.strip_prefix("syncobj:") {
+        return (!id.is_empty()).then_some(id);
+    }
+    path.find(":syncobj:")
+        .map(|index| &path[index + ":syncobj:".len()..])
+        .filter(|id| !id.is_empty())
 }
 
 const DETAIL_TTL: Duration = Duration::from_secs(60);
@@ -127,7 +173,7 @@ fn login_one(config: SourceConfig) -> LoginOutcome {
                     break;
                 }
                 Err(err) => {
-                    offline_index = cfg!(windows) && matches!(config.kind.as_str(), "p115" | "quark")
+                    offline_index = matches!(config.kind.as_str(), "p115" | "quark")
                         && matches!(&err, MediaError::Other(s) if s.starts_with("NETWORK_UNAVAILABLE:") || s.starts_with("TIMEOUT:"))
                         && crate::catalog::offline_index(&config);
                     last_error = Some(err.to_string());
@@ -301,6 +347,7 @@ impl MediaHub {
             details: Mutex::new(HashMap::new()),
             infos: Mutex::new(HashMap::new()),
             searches: Mutex::new(HashMap::new()),
+            identities: Mutex::new(HashMap::new()),
         }
     }
 
@@ -411,6 +458,7 @@ impl MediaHub {
         self.invalidate_all_details();
         self.invalidate_searches();
         if let Ok(mut infos) = self.infos.lock() { infos.clear(); }
+        if let Ok(mut identities) = self.identities.lock() { identities.clear(); }
         if let Some(slot) = self.entries.iter_mut().find(|e| e.id == id) {
             slot.source = source;
             slot.offline = false;
@@ -935,14 +983,91 @@ impl MediaHub {
     }
 
     pub fn image_source(&self, path: &str) -> Result<ImageSource> {
+        if let Some(object_id) = sync_object_id(path) {
+            return sync_object_image(object_id);
+        }
         let (entry, raw) = self.route(path)?;
         entry.source.image_source(raw)
     }
 
     /// 带显示宽度的图片地址：飞牛走 `?w=`，Emby / Jellyfin 走 `maxWidth`。
     pub fn image_source_sized(&self, path: &str, width: u32) -> Result<ImageSource> {
+        if let Some(object_id) = sync_object_id(path) {
+            return sync_object_image(object_id);
+        }
         let (entry, raw) = self.route(path)?;
         entry.source.image_source_sized(raw, width)
+    }
+
+    /// 源类型（local / strm / emby …）；用于判断某源进度是否由本机统一记录负责。
+    pub fn source_kind(&self, source_id: &str) -> Option<&'static str> {
+        self.entries.iter().find(|entry| entry.id == source_id).map(|entry| entry.source.kind())
+    }
+
+    /// 内容身份：优先被详情缓存过的 TMDB/季集；本地/STRM/网盘可即时取一次详情。
+    /// 服务端源不在进度上报热路径上联网，拿不到详情时退回来源条目身份。
+    pub fn content_identity(&self, item_id: &str) -> ContentIdentity {
+        if let Ok(map) = self.identities.lock() {
+            if let Some((at, identity)) = map.get(item_id) {
+                if at.elapsed() < IDENTITY_TTL {
+                    return identity.clone();
+                }
+            }
+        }
+        let Ok((entry, raw)) = self.route(item_id) else {
+            return ContentIdentity {
+                content_key: format!("src:{item_id}"),
+                ..ContentIdentity::default()
+            };
+        };
+        let detail = match self.cached_detail(item_id) {
+            Some(detail) => Some(detail),
+            None if local_progress_kind(entry.source.kind()) => {
+                entry.source.detail(raw).ok().map(|mut detail| {
+                    detail.id = qualify(&entry.id, &detail.id);
+                    detail.poster_path = qualify_opt(&entry.id, detail.poster_path);
+                    detail.backdrop_path = qualify_opt(&entry.id, detail.backdrop_path);
+                    detail.logo_path = qualify_opt(&entry.id, detail.logo_path);
+                    detail.play_item_id = qualify_opt(&entry.id, detail.play_item_id);
+                    detail.parent_id = qualify_opt(&entry.id, detail.parent_id);
+                    detail.single_child_id = qualify_opt(&entry.id, detail.single_child_id);
+                    detail
+                })
+            }
+            None => None,
+        };
+        let identity = match detail {
+            Some(detail) => {
+                let tmdb = detail.tmdb_id.as_deref().map(str::trim).filter(|value| !value.is_empty());
+                let season = detail.season_number.unwrap_or(0).max(0) as u32;
+                let episode = detail.episode_number.unwrap_or(0).max(0) as u32;
+                let content_key = match detail.kind {
+                    MediaKind::Movie if tmdb.is_some() => format!("tmdb:movie:{}", tmdb.unwrap_or("")),
+                    MediaKind::Episode if tmdb.is_some() && season > 0 && episode > 0 => {
+                        format!("tmdb:tv:{}:s{season}:e{episode}", tmdb.unwrap_or(""))
+                    }
+                    _ => format!("src:{item_id}"),
+                };
+                ContentIdentity {
+                    content_key,
+                    title: detail.title.clone(),
+                    series_title: String::new(),
+                    season,
+                    episode,
+                }
+            }
+            None => ContentIdentity {
+                content_key: format!("src:{item_id}"),
+                ..ContentIdentity::default()
+            },
+        };
+        if let Ok(mut map) = self.identities.lock() {
+            if map.len() >= CACHE_LIMIT {
+                map.clear();
+            }
+            map.insert(item_id.to_owned(), (Instant::now(), identity.clone()));
+        }
+        identity
     }
 
     // —— 内部 ——
@@ -1855,6 +1980,75 @@ mod tests {
     }
 
     #[test]
+    fn content_identity_prefers_tmdb_and_falls_back_to_source_item() {
+        struct IdentityStub;
+        impl MediaSource for IdentityStub {
+            fn kind(&self) -> &'static str { "local" }
+            fn name(&self) -> &str { "stub" }
+            fn login(&mut self) -> Result<()> { Ok(()) }
+            fn libraries(&self) -> Result<Vec<MediaLibrary>> { Ok(Vec::new()) }
+            fn items(&self, _library_id: &str, page: i32, page_size: i32, _query: &ListQuery) -> Result<Paged<MediaItem>> {
+                Ok(Paged::empty(page, page_size))
+            }
+            fn children(&self, _parent_id: &str, page: i32, page_size: i32, _query: &ListQuery) -> Result<Paged<MediaItem>> {
+                Ok(Paged::empty(page, page_size))
+            }
+            fn search(&self, _query: &str) -> Result<Vec<MediaItem>> { Ok(Vec::new()) }
+            fn detail(&self, item_id: &str) -> Result<MediaDetail> {
+                if item_id == "ep" {
+                    return Ok(MediaDetail {
+                        id: item_id.to_owned(),
+                        title: "第 1 集".to_owned(),
+                        kind: MediaKind::Episode,
+                        season_number: Some(1),
+                        episode_number: Some(2),
+                        original_title: None,
+                        overview: None,
+                        poster_path: None,
+                        backdrop_path: None,
+                        logo_path: None,
+                        rating: None,
+                        release_date: None,
+                        runtime_seconds: None,
+                        season_count: None,
+                        local_season_count: None,
+                        episode_count: None,
+                        local_episode_count: None,
+                        status: None,
+                        resolution: None,
+                        audio_type: None,
+                        color_range: None,
+                        play_item_id: Some(item_id.to_owned()),
+                        single_child_id: None,
+                        parent_id: None,
+                        is_favorite: None,
+                        is_watched: None,
+                        tmdb_id: Some("1396".to_owned()),
+                        imdb_id: None,
+                        genres: Vec::new(),
+                    });
+                }
+                Err(MediaError::Other("stub".into()))
+            }
+            fn records(&self) -> Result<Vec<PlayRecord>> { Ok(Vec::new()) }
+            fn report_progress(&self, _item_id: &str, _position: i64, _duration: i64) -> Result<()> { Ok(()) }
+            fn play_source(&self, _item_id: &str) -> Result<PlaySource> { Err(MediaError::Other("stub".into())) }
+            fn image_source(&self, _path: &str) -> Result<ImageSource> { Err(MediaError::Other("stub".into())) }
+        }
+        let mut hub = MediaHub::new();
+        hub.push_source("local-1", Box::new(IdentityStub));
+        let episode = hub.content_identity("local-1:ep");
+        assert_eq!(episode.content_key, "tmdb:tv:1396:s1:e2");
+        assert_eq!(episode.season, 1);
+        assert_eq!(episode.episode, 2);
+        let fallback = hub.content_identity("local-1:missing");
+        assert_eq!(fallback.content_key, "src:local-1:missing");
+        assert_eq!(hub.source_kind("local-1"), Some("local"));
+        assert!(local_progress_kind("local"));
+        assert!(!local_progress_kind("emby"));
+    }
+
+    #[test]
     fn qualify_and_split_roundtrip() {
         assert_eq!(qualify("fnos-1", "abc"), "fnos-1:abc");
         assert_eq!(split("fnos-1:abc").unwrap(), ("fnos-1", "abc"));
@@ -2050,6 +2244,8 @@ mod tests {
                 kind: hit
                     .map(|hit| hit.kind)
                     .unwrap_or(crate::models::MediaKind::Series),
+                season_number: None,
+                episode_number: None,
                 episode_count: hit.and_then(|hit| hit.episode_count),
                 local_episode_count: hit.and_then(|hit| hit.local_episode_count),
                 resolution: hit.and_then(|hit| hit.resolution.clone()),
@@ -2155,6 +2351,7 @@ mod tests {
                 url: format!("http://{}{path}", self.tag),
                 headers: Vec::new(),
                 proxy: String::new(),
+                object_id: None,
             })
         }
     }
@@ -3641,6 +3838,16 @@ mod tests {
     fn image_source_keeps_the_raw_path() {
         let image = two_sources().image_source("b:/p.webp").unwrap();
         assert_eq!(image.url, "http://b/p.webp");
+    }
+
+    #[test]
+    fn image_source_resolves_bare_and_prefixed_sync_objects() {
+        let hub = MediaHub::new();
+        let id = "c".repeat(64);
+        for path in [format!("syncobj:{id}"), format!("p115:syncobj:{id}")] {
+            let image = hub.image_source(&path).unwrap();
+            assert_eq!(image.object_id.as_deref(), Some(id.as_str()), "{path}");
+        }
     }
 
     #[test]

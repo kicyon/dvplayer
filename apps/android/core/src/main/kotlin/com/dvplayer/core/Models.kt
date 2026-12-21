@@ -178,6 +178,8 @@ data class SourceConnection(
     val name: String,
     val kind: String,
     val ok: Boolean,
+    /** 网盘离线但本机已绑定索引：可浏览索引，不能刷新 / 播放。 */
+    val offlineIndex: Boolean = false,
     val error: String? = null,
     /** 建连（含登录）耗时。 */
     val ms: Long = 0,
@@ -208,6 +210,8 @@ data class MediaItem(
     val title: String,
     val kind: String,
     val sourceId: String,
+    val tmdbId: String? = null,
+    val imdbId: String? = null,
     val posterPath: String? = null,
     val parentId: String? = null,
     val parentTitle: String? = null,
@@ -249,6 +253,19 @@ data class ItemSource(
     val sourceName: String,
     val resolution: String? = null,
     val progress: Double = 0.0,
+    /** 版本标签（网盘文件名等），缺省看 [resolution]。 */
+    val label: String? = null,
+    /** 该来源当前是否可用（离线源 / 凭据失效时为 false）。 */
+    val available: Boolean = true,
+)
+
+/** `hub_discover` 的范围搜索结果；`errors` 是部分源失败的提示，不阻断其它源。 */
+@Serializable
+data class DiscoveryResult(
+    val items: List<MediaItem> = emptyList(),
+    val total: Int = 0,
+    val errors: List<String> = emptyList(),
+    val more: Boolean = false,
 )
 
 /** 聚合搜索：去重后的条目 + 没响应的源。 */
@@ -375,6 +392,7 @@ data class ImageSource(
     val url: String,
     val headers: List<HttpHeader> = emptyList(),
     val proxy: String = "",
+    val objectId: String? = null,
 )
 
 @Serializable
@@ -391,6 +409,8 @@ data class MediaDetail(
     val releaseDate: String? = null,
     val runtimeSeconds: Long? = null,
     val seasonCount: Int? = null,
+    val seasonNumber: Int? = null,
+    val episodeNumber: Int? = null,
     val localSeasonCount: Int? = null,
     val episodeCount: Int? = null,
     val localEpisodeCount: Int? = null,

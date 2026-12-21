@@ -2,6 +2,13 @@ import Foundation
 import SwiftUI
 import DvCore
 
+/// 一次从外部打开网盘媒体库的请求（唯一编号让重复请求也能触发页面）。
+struct CatalogLibraryRequest: Identifiable, Equatable {
+    let id = UUID()
+    let libraryId: Int64
+    let title: String?
+}
+
 /// 一次「添加」：弹框选完类型后，由对应页面消费并展开表单。
 struct AddSourceRequest: Identifiable {
     let id = UUID()
@@ -62,6 +69,12 @@ final class AppState: ObservableObject {
     /// 首页刷新按钮的计数：+1 让首页重排行（换随机盐）并重拉。
     @Published var homeRefreshSerial = 0
 
+    /// 网盘媒体库（catalog）数据变化计数：云盘首页 / 工作台据此重拉。
+    @Published var catalogRevision = 0
+
+    /// 从服务器页 / 同步回调请求打开某个网盘媒体库（LibrariesPage 消费）。
+    @Published var pendingCatalogLibrary: CatalogLibraryRequest?
+
     /// 正文左内边距：展开时躲 224 面板，收起时只剩页边距（正文全幅）。
     var contentLeading: CGFloat {
         (railOpen ? Theme.railExpandedWidth : 0) + Theme.pageMargin
@@ -100,15 +113,21 @@ final class AppState: ObservableObject {
                ?? connections.first { $0.id == scope }?.name ?? "媒体库")
     }
 
-    /// scope 对应的连接状态：全部源 = 有一个连上就算绿。
+    /// scope 对应的连接状态：全部源 = 有一个连上（含只读离线索引）就算绿。
     var scopeConnected: Bool? {
         if isAllScope {
             guard !connections.isEmpty else { return nil }
-            return connections.contains(where: \.ok)
+            return connections.contains(where: \.usable)
         }
         guard let connection = connections.first(where: { $0.id == scope }) else { return nil }
         if pendingConnections.contains(scope) { return nil }
-        return connection.ok
+        return connection.usable
+    }
+
+    /// 当前 scope 是否只能浏览本机索引（网盘离线）。
+    var scopeOfflineIndex: Bool {
+        guard !isAllScope else { return false }
+        return connections.first { $0.id == scope }?.offlineIndex == true
     }
 
     @Published var page: Page = AppState.initialPage() {
@@ -303,6 +322,20 @@ final class AppState: ObservableObject {
     func openSource(_ id: String) {
         scope = id
         page = .home
+    }
+
+    /// 让首页直接打开某个网盘媒体库（服务器页 / 快捷入口 / 同步回调用）。
+    func openCatalogLibrary(id: Int64, title: String? = nil, sourceId: String? = nil) {
+        pendingCatalogLibrary = CatalogLibraryRequest(libraryId: id, title: title)
+        if let sourceId, settings.sources.contains(where: { $0.id == sourceId }) {
+            scope = sourceId
+        }
+        page = .home
+    }
+
+    /// 同步包报告 catalog 变化时由 SyncAutoRunner 调用。
+    func notifyCatalogChanged() {
+        catalogRevision &+= 1
     }
 
     /// 启动时的「打开时显示」：设置页选的页面；「上次打开的媒体库」就是
@@ -551,6 +584,7 @@ final class AppState: ObservableObject {
         // 不用等最慢的那个（以前是全部完成才一次性写结果）。
         // 网盘凭据从 Keychain 注入；settings.json 里只有非机密配置。
         let configs = settings.sources.map(cloudConfigWithCredential)
+        VersionCache.shared.bind(settings.sources)
         pendingConnections = Set(configs.map(\.id))
         connections = configs.map {
             SourceConnection(id: $0.id, name: $0.name, kind: $0.kind,
@@ -644,7 +678,14 @@ final class AppState: ObservableObject {
         // 连接期间用户可能删了源：只保留还配置着的。
         // 旧一轮回来时这里也能挡住「已删源又被写回」。
         let live = Set(settings.sources.map(\.id))
-        let current = result.filter { live.contains($0.id) }
+        let current = result.filter { live.contains($0.id) }.map { connection -> SourceConnection in
+            guard connection.offlineIndex else { return connection }
+            return SourceConnection(id: connection.id, name: connection.name,
+                                    kind: connection.kind, ok: connection.ok,
+                                    error: "网盘离线，仅可浏览本机索引",
+                                    latencyMs: connection.latencyMs, base: connection.base,
+                                    offlineIndex: true)
+        }
 
         // 已删掉的源留下的挂载点顺手卸掉（后台执行，别卡住连接流程）。
         await cleanupStaleMounts(keep: live)
@@ -659,7 +700,7 @@ final class AppState: ObservableObject {
             return
         }
 
-        guard current.contains(where: \.ok) else {
+        guard current.contains(where: \.usable) else {
             core = nil
             coreError = current.map { "\($0.name)：\($0.error ?? "连接失败")" }
                 .joined(separator: "；")
@@ -783,16 +824,23 @@ final class AppState: ObservableObject {
 
     /// 单个源的连接结果到了：按 id 替换，清掉它的「连接中」标记。
     private func applyConnection(_ connection: SourceConnection) {
-        if let index = connections.firstIndex(where: { $0.id == connection.id }) {
-            connections[index] = connection
+        let normalized = connection.offlineIndex && connection.error != "网盘离线，仅可浏览本机索引"
+            ? SourceConnection(id: connection.id, name: connection.name,
+                               kind: connection.kind, ok: connection.ok,
+                               error: "网盘离线，仅可浏览本机索引",
+                               latencyMs: connection.latencyMs, base: connection.base,
+                               offlineIndex: true)
+            : connection
+        if let index = connections.firstIndex(where: { $0.id == normalized.id }) {
+            connections[index] = normalized
         } else {
-            connections.append(connection)
+            connections.append(normalized)
         }
-        pendingConnections.remove(connection.id)
+        pendingConnections.remove(normalized.id)
 
         // 先连上的源先出内容：立刻刷一次库 / 记录 / 收藏，
-        // 不等最慢的那个源把整轮连接拖完。
-        if connection.ok {
+        // 不等最慢的那个源把整轮连接拖完。只读离线索引也算可用。
+        if normalized.usable {
             scheduleEarlyRefresh()
         }
     }
@@ -941,7 +989,7 @@ final class AppState: ObservableObject {
         // 网盘凭据进 Keychain，普通配置里只留账号名。
         if cloud, let credential = config.credential, !credential.isEmpty {
             guard CloudCredentialStore.save(sourceId: config.id, credential: credential) else {
-                showToast("凭据写入 Keychain 失败，请检查系统权限后重试")
+                showToast("凭据写入本机存储失败，请检查权限后重试")
                 return false
             }
         }
@@ -966,6 +1014,7 @@ final class AppState: ObservableObject {
         if let collage { settings.libraryCollages[config.id] = collage }
         settings.save()
         await LibraryCoverStore.shared.invalidate(sourceID: config.id)
+        SyncAutoRunner.scheduleLocalChange(state: self)
 
         // 重连放后台：某个源登录特别慢（或干脆不返回）时，不能让
         // 「保存」按钮一直卡在「保存中…」，也不能把表单关不上。
@@ -984,6 +1033,7 @@ final class AppState: ObservableObject {
             settings.lastSourceId = settings.sources.first?.id
         }
         settings.save()
+        SyncAutoRunner.scheduleLocalChange(state: self)
         await connectAll()
     }
 

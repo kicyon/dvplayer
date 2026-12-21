@@ -129,6 +129,52 @@ fn catalog_first_page_timings() {
 }
 
 #[test]
+fn synced_poster_objects_are_visible_in_home_list_and_no_poster_filter() {
+    let mut db = db();
+    let id = create(&mut db, &[root()]);
+    scan(&mut db, id, |_, _| page(vec![movie()])).unwrap();
+    let asset: i64 = db
+        .query_row("SELECT id FROM asset LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let poster_id = "a".repeat(64);
+    let backdrop_id = "b".repeat(64);
+    db.execute(
+        "INSERT INTO catalog_meta(lib,asset,details,poster,poster_locked,state) VALUES(?,?,?,'',0,'ok')",
+        params![
+            id,
+            asset,
+            json!({
+                "title": "矩阵",
+                "posterObject": {"objectId": poster_id, "mime": "image/jpeg", "size": 1},
+                "backdropObject": {"objectId": backdrop_id, "mime": "image/jpeg", "size": 1}
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    let home = store::command(&mut db, &json!({"op": "home"})).unwrap();
+    let library = &home["libraries"][0];
+    assert!(
+        library["posters"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v.as_str().is_some_and(|s| s.contains(":catalog/")))),
+        "{home}"
+    );
+    assert!(library["artworks"][0]["poster"].is_string());
+    assert!(library["artworks"][0]["backdrop"].is_string());
+
+    let page = store::command(&mut db, &json!({"op": "list", "id": id})).unwrap();
+    assert_eq!(page["items"][0]["poster"], format!("syncobj:{poster_id}"));
+    assert_eq!(page["counts"]["noPoster"], 0);
+    let no_poster = store::command(
+        &mut db,
+        &json!({"op": "list", "id": id, "status": "noPoster"}),
+    )
+    .unwrap();
+    assert!(no_poster["items"].as_array().is_some_and(Vec::is_empty));
+}
+
+#[test]
 fn preprocess_mixed_folders_and_release_names() {
     let classify = |dir: &str, file: &str, show: Option<&str>| {
         metadata::classify(

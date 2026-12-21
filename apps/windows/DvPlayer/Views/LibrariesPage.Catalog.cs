@@ -102,6 +102,14 @@ internal static class CloudCatalog
             using var doc = JsonDocument.Parse(MediaCore.CatalogCall(JsonSerializer.Serialize(payload, Options)));
             var root = doc.RootElement;
             if (!root.GetProperty("ok").GetBoolean()) throw new InvalidOperationException(root.Text("error"));
+            var queryJson = JsonSerializer.SerializeToElement(query, Options);
+            var op = queryJson.TryGetProperty("op", out var opElement) ? opElement.GetString() : null;
+            if (op is "create" or "remove" or "bind" or "unbind" or "match" or "unlock"
+                or "pin" or "shortcut" or "savePreferences" or "applyMatch" or "applyPoster"
+                or "scan" or "scrape")
+            {
+                SyncAutoRunner.ScheduleLocalChange();
+            }
             return root.GetProperty("data").Clone();
         });
     }

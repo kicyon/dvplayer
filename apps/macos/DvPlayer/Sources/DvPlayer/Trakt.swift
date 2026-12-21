@@ -185,6 +185,21 @@ actor TraktClient {
             current.username = name
             token = current
             TraktTokenStore.save(current)
+            scheduleTokenSync()
+        }
+    }
+
+    /// 其他设备同步过来的 token 落盘后，清掉内存里的旧 token。
+    func reloadTokenFromStore() {
+        refreshing = nil
+        tokenLoaded = false
+        token = nil
+        loadTokenIfNeeded()
+    }
+
+    private func scheduleTokenSync() {
+        Task { @MainActor in
+            SyncAutoRunner.scheduleLocalChange(state: AppState.shared)
         }
     }
 
@@ -226,6 +241,7 @@ actor TraktClient {
             token = fresh
             tokenLoaded = true
             TraktTokenStore.save(fresh)
+            scheduleTokenSync()
             return fresh
         } catch TraktError.http(let code, _) where code == 400 {
             throw TraktError.devicePending
@@ -248,6 +264,7 @@ actor TraktClient {
         token = nil
         tokenLoaded = true
         TraktTokenStore.clear()
+        scheduleTokenSync()
         ratings = [:]
         watchlist = []
         collection = []
@@ -584,6 +601,7 @@ actor TraktClient {
             token = fresh
             refreshing = nil
             TraktTokenStore.save(fresh)
+            scheduleTokenSync()
             return fresh
         } catch {
             refreshing = nil

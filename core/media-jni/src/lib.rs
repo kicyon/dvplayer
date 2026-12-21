@@ -560,6 +560,49 @@ pub extern "system" fn Java_com_dvplayer_core_Native_hubItemSources<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_hubDiscover<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    payload: JString<'l>,
+) -> jstring {
+    let payload = read(&mut env, &payload);
+    unsafe {
+        take(
+            &mut env,
+            core::dv_hub_discover(handle as *const core::HubHandle, cstr(&payload)),
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_hubCurrentVersions<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    item_id: JString<'l>,
+) -> jstring {
+    let id = read(&mut env, &item_id);
+    unsafe {
+        take(
+            &mut env,
+            core::dv_hub_current_versions(handle as *const core::HubHandle, cstr(&id)),
+        )
+    }
+}
+
+/// `com.dvplayer.core.Native.catalogCall(payload)`：自建网盘媒体库统一入口。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_catalogCall<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    payload: JString<'l>,
+) -> jstring {
+    let payload = read(&mut env, &payload);
+    unsafe { take(&mut env, core::dv_catalog_call(cstr(&payload))) }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_dvplayer_core_Native_hubChildren<'l>(
     mut env: JNIEnv<'l>,
     _this: JObject<'l>,

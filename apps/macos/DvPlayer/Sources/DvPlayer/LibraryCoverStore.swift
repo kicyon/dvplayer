@@ -5,6 +5,15 @@ import DvCore
 actor LibraryCoverStore {
     static let shared = LibraryCoverStore()
 
+    /// 网盘媒体库的素材由 catalog 直接提供，不能走 MediaCore 的库列表接口
+    /// （`catalog:<id>` 不是 MediaCore 的媒体库 id，查回来永远是空列表）。
+    struct ArtworkPaths: Hashable, Sendable {
+        let posters: [String]
+        let backdrops: [String]
+
+        var isEmpty: Bool { posters.isEmpty && backdrops.isEmpty }
+    }
+
     struct Key: Hashable {
         let sourceID: String
         let libraryID: String
@@ -12,18 +21,23 @@ actor LibraryCoverStore {
         let style: LibraryCollageStyle
         let connection: Int
         let refresh: Int
+        let artwork: ArtworkPaths?
+        /// 核心 / 来源就绪状态：从 connecting 变成 connected 时重试取图。
+        let availability: Int
         /// 封面模板版本：改渲染参数时递增，旧缓存自然失效。
         let version: Int
 
         init(sourceID: String, libraryID: String, title: String,
              style: LibraryCollageStyle, connection: Int, refresh: Int,
-             version: Int = 3) {
+             artwork: ArtworkPaths? = nil, availability: Int = 0, version: Int = 4) {
             self.sourceID = sourceID
             self.libraryID = libraryID
             self.title = title
             self.style = style
             self.connection = connection
             self.refresh = refresh
+            self.artwork = artwork
+            self.availability = availability
             self.version = version
         }
     }
@@ -89,10 +103,33 @@ actor LibraryCoverStore {
         defer { activeLoads -= 1 }
 
         let needs = key.style.artworkNeeds
-        let paths = await LibraryCollageClient(core: core).recentArtwork(
-            libraryID: key.libraryID,
-            posters: max(1, needs.posters),
-            backdrops: max(1, needs.backdrops))
+        let posterLimit = max(1, needs.posters)
+        let backdropLimit = max(1, needs.backdrops)
+        let paths: LibraryCollageClient.ArtworkPaths
+        if let supplied = key.artwork, !supplied.isEmpty {
+            var posters: [String] = []
+            var seenPosters = Set<String>()
+            for path in supplied.posters where !path.isEmpty {
+                if seenPosters.insert(path).inserted {
+                    posters.append(path)
+                    if posters.count == posterLimit { break }
+                }
+            }
+            var backdrops: [String] = []
+            var seenBackdrops = Set<String>()
+            for path in supplied.backdrops where !path.isEmpty {
+                if seenBackdrops.insert(path).inserted {
+                    backdrops.append(path)
+                    if backdrops.count == backdropLimit { break }
+                }
+            }
+            paths = LibraryCollageClient.ArtworkPaths(posters: posters, backdrops: backdrops)
+        } else {
+            paths = await LibraryCollageClient(core: core).recentArtwork(
+                libraryID: key.libraryID,
+                posters: posterLimit,
+                backdrops: backdropLimit)
+        }
         guard !Task.isCancelled else { return nil }
         var posters: [NSImage] = []
         var backdrops: [NSImage] = []

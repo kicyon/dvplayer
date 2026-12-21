@@ -473,6 +473,8 @@ impl Catalog {
                 row.title.clone()
             },
             kind: kind(row),
+            season_number: row.season,
+            episode_number: row.episode,
             original_title: meta.original_title.clone(),
             overview: meta.overview.clone(),
             poster_path: self.poster_path(row, false),
@@ -644,66 +646,95 @@ impl Catalog {
 
     /// 海报原文(缓存相对路径或 http 地址)。backdrop 为真时取横版。
     pub(crate) fn art(&self, asset: i64, backdrop: bool) -> Option<String> {
-        let (poster, back): (String, Option<String>) = self
+        let (poster, poster_obj, back, back_obj): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = self
             .db
             .query_row(
                 "SELECT coalesce(nullif(c.poster,''),m.poster),
-                        nullif(json_extract(c.details,'$.backdrop'),'')
+                        nullif(json_extract(c.details,'$.posterObject.objectId'),''),
+                        nullif(json_extract(c.details,'$.backdrop'),''),
+                        nullif(json_extract(c.details,'$.backdropObject.objectId'),'')
                  FROM member m JOIN root r ON m.root=r.id
                  LEFT JOIN catalog_meta c ON c.asset=m.asset AND c.lib=r.lib
                  WHERE r.source=?1 AND m.asset=?2
                  ORDER BY m.missing,m.root LIMIT 1",
                 params![self.source, asset],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()
             .flatten()?;
         if backdrop {
-            back
+            back.or_else(|| back_obj.map(|id| format!("syncobj:{id}")))
+        } else if !poster.is_empty() {
+            Some(poster)
         } else {
-            (!poster.is_empty()).then_some(poster)
+            poster_obj.map(|id| format!("syncobj:{id}"))
         }
     }
 
     /// 单集剧照原文（没有时回退剧集海报）。
     pub(crate) fn art_still(&self, asset: i64) -> Option<String> {
-        let (still, poster): (Option<String>, String) = self
+        let (still, still_obj, poster, poster_obj): (
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+        ) = self
             .db
             .query_row(
                 "SELECT nullif(json_extract(c.details,'$.still'),''),
-                        coalesce(nullif(c.poster,''),m.poster)
+                        nullif(json_extract(c.details,'$.stillObject.objectId'),''),
+                        coalesce(nullif(c.poster,''),m.poster),
+                        nullif(json_extract(c.details,'$.posterObject.objectId'),'')
                  FROM member m JOIN root r ON m.root=r.id
                  LEFT JOIN catalog_meta c ON c.asset=m.asset AND c.lib=r.lib
                  WHERE r.source=?1 AND m.asset=?2
                  ORDER BY m.missing,m.root LIMIT 1",
                 params![self.source, asset],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()
             .flatten()?;
-        still.or_else(|| (!poster.is_empty()).then_some(poster))
+        still
+            .or_else(|| still_obj.map(|id| format!("syncobj:{id}")))
+            .or_else(|| (!poster.is_empty()).then_some(poster))
+            .or_else(|| poster_obj.map(|id| format!("syncobj:{id}")))
     }
 
     fn poster_path(&self, row: &Row, prefer_still: bool) -> Option<String> {
-        let still = if prefer_still && is_episode(row) {
-            meta(&row.details).still
-        } else {
-            None
-        };
-        if let Some(still) = still.as_deref().map(str::trim).filter(|still| !still.is_empty()) {
-            return Some(format!("catalog-still/{}", row.asset));
+        let meta = meta(&row.details);
+        if prefer_still && is_episode(row) {
+            let still = meta
+                .still
+                .as_deref()
+                .map(str::trim)
+                .filter(|still| !still.is_empty())
+                .or_else(|| meta.still_object.as_deref());
+            if still.is_some() {
+                return Some(format!("catalog-still/{}", row.asset));
+            }
         }
         let raw = row.poster.as_str().trim();
-        (!raw.is_empty()).then(|| art_key(row.asset, raw, false))
+        if !raw.is_empty() {
+            return Some(art_key(row.asset, raw, false));
+        }
+        meta.poster_object
+            .as_deref()
+            .map(|id| art_key(row.asset, id, false))
     }
 
     fn backdrop_path(&self, row: &Row) -> Option<String> {
-        meta(&row.details)
-            .backdrop
+        let meta = meta(&row.details);
+        meta.backdrop
             .as_deref()
             .filter(|value| !value.trim().is_empty())
+            .or(meta.backdrop_object.as_deref())
             .map(|value| art_key(row.asset, value, true))
     }
 }
@@ -757,7 +788,10 @@ struct Meta {
     rating: Option<f64>,
     runtime: Option<u64>,
     backdrop: Option<String>,
+    backdrop_object: Option<String>,
     still: Option<String>,
+    still_object: Option<String>,
+    poster_object: Option<String>,
     episode_title: Option<String>,
     year: Option<i32>,
     genres: Vec<String>,
@@ -775,7 +809,10 @@ fn meta(text: &str) -> Meta {
         rating: value["rating"].as_f64().filter(|rating| *rating > 0.0),
         runtime: value["runtime"].as_u64().filter(|seconds| *seconds > 0),
         backdrop: value["backdrop"].as_str().map(str::to_owned),
+        backdrop_object: value["backdropObject"]["objectId"].as_str().map(str::to_owned),
         still: value["still"].as_str().map(str::to_owned),
+        still_object: value["stillObject"]["objectId"].as_str().map(str::to_owned),
+        poster_object: value["posterObject"]["objectId"].as_str().map(str::to_owned),
         episode_title: value["episodeTitle"]
             .as_str()
             .map(str::trim)

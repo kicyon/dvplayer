@@ -149,6 +149,7 @@ internal sealed class TraktClient
             var value = name.GetString();
             Settings.TraktUsername = value;
             Settings.Save();
+            SyncAutoRunner.ScheduleLocalChange();
             return value;
         }
 
@@ -181,6 +182,7 @@ internal sealed class TraktClient
         Settings.TraktExpiresAt = null;
         Settings.TraktUsername = null;
         Settings.Save();
+        SyncAutoRunner.ScheduleLocalChange();
 
         lock (_cacheLock)
         {
@@ -680,6 +682,7 @@ internal sealed class TraktClient
         settings.TraktExpiresAt = token.ExpiresAt;
         if (!string.IsNullOrWhiteSpace(token.Username)) settings.TraktUsername = token.Username;
         settings.Save();
+        SyncAutoRunner.ScheduleLocalChange();
     }
 
     // MARK: - 全量缓存

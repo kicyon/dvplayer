@@ -25,6 +25,10 @@ struct SourcesPage: View {
     /// 网盘登录拿到的凭据：保存时进 Keychain，不写 settings.json。
     @State private var cloudCredential = ""
     @State private var cloudAccount = ""
+    /// 115 / 夸克账号资料（头像 / VIP / 容量 / 刷新 / 离线兜底）；不存 Cookie。
+    @State private var profiles: [String: CatalogProfile] = [:]
+    @State private var refreshingProfileId: String?
+    @State private var cloudBrowser: CloudBrowserRequest?
     /// HTTP 服务器源的备用线路：当前地址连不上时按顺序自动试。
     @State private var spareLines: [LineDraft] = []
     /// 主线路的别名（空 = 用核心默认名「主线路」）。
@@ -393,6 +397,22 @@ struct SourcesPage: View {
             state.addRequest = nil
             beginAdd(kind: request.kind)
         }
+        .sheet(item: $cloudBrowser) { request in
+            CloudFolderBrowser(
+                node: request.node, title: request.node.name,
+                onBack: { cloudBrowser = nil },
+                onOpenLibrary: { id, title in
+                    state.openCatalogLibrary(id: id, title: title, sourceId: request.node.source)
+                    cloudBrowser = nil
+                },
+                onOpenDetail: { id in
+                    cloudBrowser = nil
+                    state.openDetail(id)
+                }
+            )
+            .environmentObject(state)
+            .frame(minWidth: 960, minHeight: 640)
+        }
     }
 
     /// 卡片副标题（当前线路别名）和库统计：先读缓存立即显示，再在后台刷新。
@@ -407,6 +427,7 @@ struct SourcesPage: View {
         let live = Set(configs.map(\.id))
         lineNames = lineNames.filter { live.contains($0.key) }
         sourceCounts = sourceCounts.filter { live.contains($0.key) }
+        profiles = profiles.filter { live.contains($0.key) }
 
         for config in configs {
             if Self.httpKinds.contains(config.kind) {
@@ -420,6 +441,23 @@ struct SourcesPage: View {
             if Task.isCancelled { return }
             if let cached {
                 sourceCounts[config.id] = cached
+            }
+        }
+
+        // 账号资料：只对已登录（Keychain 有凭据）的 115 / 夸克发；失败给兜底
+        // 文案，卡片照常可用，不把网络错误当致命错误。
+        for config in configs where config.kind == "p115" || config.kind == "quark" {
+            if Task.isCancelled { return }
+            guard let credential = CloudCredentialStore.load(sourceId: config.id),
+                  !credential.isEmpty else { continue }
+            do {
+                let loaded = try await MacCatalogClient.profile(
+                    state: state, sourceId: config.id, kind: config.kind, refresh: false)
+                if Task.isCancelled { return }
+                profiles[config.id] = loaded
+            } catch {
+                if Task.isCancelled { return }
+                profiles[config.id] = Self.fallbackProfile(config)
             }
         }
 
@@ -491,7 +529,7 @@ struct SourcesPage: View {
             Text("还没有服务器")
                 .font(.system(size: 14))
                 .foregroundStyle(Theme.muted)
-            Text("支持飞牛影视、Emby、Jellyfin、Plex 与 SMB / NFS / WebDAV")
+            Text("支持飞牛影视、Emby、Jellyfin、Plex、115 / 夸克网盘与 SMB / NFS / WebDAV")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Theme.faint)
             Button("添加") { state.openAddPicker([.storage, .media]) }
@@ -508,18 +546,25 @@ struct SourcesPage: View {
         let connection = state.connections.first { $0.id == config.id }
         let connected = connection?.ok == true
         let counts = sourceCounts[config.id]
+        let cloud = config.kind == "p115" || config.kind == "quark"
+        let profile = cloud ? profiles[config.id] : nil
 
         return VStack(alignment: .leading, spacing: 0) {
-            // 左上类型图标、右上在线点：绿 = 已连接，灰 = 未连接 / 未知。
-            // 失败的具体原因放在卡片底部，点不再是红色警示。
+            // 左上类型图标（网盘有头像时显示账号头像）、右上在线点。
             HStack(alignment: .top) {
-                SourceIcon(kind: config.kind, size: 42)
+                if cloud {
+                    CatalogProfileAvatar(profile: profile, kind: config.kind, size: 42)
+                } else {
+                    SourceIcon(kind: config.kind, size: 42)
+                }
                 Spacer(minLength: 8)
                 Circle()
-                    .fill(connected ? Theme.success : Theme.faint)
+                    .fill(connected ? Theme.success
+                          : (connection?.offlineIndex == true ? Theme.accent : Theme.faint))
                     .frame(width: 6, height: 6)
                     .padding(.top, 6)
-                    .help(connected ? "在线" : "未连接")
+                    .help(connected ? "在线"
+                          : (connection?.offlineIndex == true ? "网盘离线，仅可浏览本机索引" : "未连接"))
             }
 
             Text(config.name)
@@ -532,6 +577,11 @@ struct SourcesPage: View {
             cardSubtitle(config)
                 .frame(minHeight: 26, alignment: .leading)
                 .padding(.top, 5)
+
+            if cloud {
+                profileDetails(config, profile: profile)
+                    .padding(.top, 4)
+            }
 
             if let text = counts?.displayText {
                 // 统计不占位：拿到后才出现；缓存在下一次打开时先顶上。
@@ -556,6 +606,20 @@ struct SourcesPage: View {
 
             HStack(spacing: 2) {
                 Spacer(minLength: 0)
+                if cloud {
+                    Button {
+                        cloudBrowser = CloudBrowserRequest(node: CatalogNode.root(for: config))
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 26, height: 26)
+                            .background(Theme.surfaceHover,
+                                        in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+                    }
+                    .buttonStyle(.plain)
+                    .help("浏览网盘文件 / 管理媒体库")
+                }
                 if config.kind == "strm" {
                     Button {
                         scrape(config)
@@ -631,6 +695,86 @@ struct SourcesPage: View {
         .help("打开「\(config.name)」")
     }
 
+    /// 网盘资料区：会员 / 容量 / 告警与刷新；任何一项失败都不影响卡片本身。
+    @ViewBuilder
+    private func profileDetails(_ config: SourceConfig, profile: CatalogProfile?) -> some View {
+        let refreshing = refreshingProfileId == config.id
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if let membership = profile?.membershipText, !membership.isEmpty {
+                    Text(membership)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Theme.accentInk)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Theme.accentSoft,
+                                    in: RoundedRectangle(cornerRadius: Theme.radiusBadge))
+                        .lineLimit(1)
+                } else if profile == nil {
+                    Text("账号资料待读取")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.faint)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    Task { await refreshProfile(config) }
+                } label: {
+                    if refreshing {
+                        ProgressView().controlSize(.mini)
+                            .frame(width: 22, height: 22)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(refreshing)
+                .help("刷新账号资料（头像 / 会员 / 容量）")
+            }
+            if let capacity = profile?.capacityText {
+                HStack(spacing: 8) {
+                    Text(capacity)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text("\(Int((profile?.capacityFraction ?? 0) * 100))%")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.faint)
+                }
+                ProgressBar(value: profile?.capacityFraction ?? 0, height: 4,
+                            tint: Theme.accent, track: Theme.line)
+            }
+            if let warning = profile?.warningText {
+                Text(warning)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.faint)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    private static func fallbackProfile(_ config: SourceConfig) -> CatalogProfile {
+        CatalogProfile(name: config.account, warning: "账号资料暂时无法刷新")
+    }
+
+    @MainActor
+    private func refreshProfile(_ config: SourceConfig) async {
+        guard refreshingProfileId != config.id else { return }
+        refreshingProfileId = config.id
+        defer { refreshingProfileId = nil }
+        do {
+            let loaded = try await MacCatalogClient.profile(
+                state: state, sourceId: config.id, kind: config.kind, refresh: true)
+            profiles[config.id] = loaded
+        } catch {
+            profiles[config.id] = Self.fallbackProfile(config)
+        }
+    }
+
     /// 只有走 HTTP 的服务器有线路；挂载类源的 `base` 是路径，不能切。
     private static let httpKinds: Set<String> = ["fnos", "feiniu", "emby", "jellyfin", "plex"]
 
@@ -638,7 +782,14 @@ struct SourcesPage: View {
     @ViewBuilder
     private func cardSubtitle(_ config: SourceConfig) -> some View {
         let lineName = lineNames[config.id] ?? shortAddress(config.base)
-        if Self.httpKinds.contains(config.kind) {
+        if config.kind == "p115" || config.kind == "quark" {
+            let account = profiles[config.id]?.accountText ?? ""
+            Text(account.isEmpty ? addressSummary(config) : account)
+                .font(.system(size: 12.5))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .help(account)
+        } else if Self.httpKinds.contains(config.kind) {
             if config.allLines.count > 1 {
                 lineChip(config, name: lineName)
             } else {
@@ -1480,6 +1631,11 @@ extension SourcesPage {
 
 /// 拖动经过某个源时就让它让位，带动画；松手后高亮消失。
 /// 源卡片按类型分组：媒体服务器在前，本地与网络存储在後。
+private struct CloudBrowserRequest: Identifiable {
+    let id = UUID()
+    let node: CatalogNode
+}
+
 private struct SourceGroup: Identifiable {
     let title: String
     let sources: [SourceConfig]

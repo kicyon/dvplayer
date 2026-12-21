@@ -125,7 +125,7 @@
       <Border Style="{StaticResource SearchBoxBorder}" Width="260" HorizontalAlignment="Right">
         <Grid>
           <TextBlock Text="&#xE721;" Style="{StaticResource SearchBoxIcon}" />
-          <TextBlock Text="搜索全部媒体库">
+          <TextBlock Text="搜索全部媒体">
             <TextBlock.Style>
               <Style TargetType="TextBlock" BasedOn="{StaticResource SearchBoxPlaceholder}">
                 <Setter Property="Visibility" Value="Collapsed" />

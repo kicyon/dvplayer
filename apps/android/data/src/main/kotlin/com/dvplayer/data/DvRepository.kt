@@ -9,12 +9,14 @@ import com.dvplayer.core.CoreException
 import com.dvplayer.core.Genre
 import com.dvplayer.core.ImageSource
 import com.dvplayer.core.ItemSource
+import com.dvplayer.core.DiscoveryResult
 import com.dvplayer.core.ListQuery
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaHub
 import com.dvplayer.core.MediaInfo
 import com.dvplayer.core.MediaItem
 import com.dvplayer.core.MediaLibrary
+import com.dvplayer.core.Native
 import com.dvplayer.core.Page
 import com.dvplayer.core.Person
 import com.dvplayer.core.PlayRecord
@@ -39,6 +41,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -74,6 +77,51 @@ open class DvRepository(context: Context) {
     private val store = SourceStore(appContext)
     internal val androidContext: Context get() = appContext
     val libraryCollagePrefs = LibraryCollagePrefs(appContext)
+    val scrapePrefs = ScrapePrefs(appContext)
+    val searchScopePrefs = SearchScopePrefs(appContext)
+
+    /** 多版本默认选择偏好（设备本地，不同步）。 */
+    val versionPrefs = VersionPrefsStore(File(appContext.filesDir, "version-prefs.json"))
+    private val versionCache = VersionCache()
+
+    /** 媒体库本地或远端同步变更的刷新信号；网盘首页 / 目录 / 库墙据此重拉。 */
+    var catalogRevision by mutableStateOf(0)
+        private set
+
+    fun notifyCatalogChanged() {
+        catalogRevision++
+    }
+
+    /** 远端的观看记录 / 进度应用后通知首页与继续观看重拉。 */
+    fun notifyWatchChanged() {
+        watchedRevision++
+    }
+
+    /**
+     * 网盘自建媒体库数据层。写操作完成后触发本机已配置的 WebDAV 自动同步
+     * （写入同一份 `dv_sync` follow-up 标记 + UI 注入的即时回调），不另建同步。
+     */
+    val catalog: CloudCatalogRepository by lazy {
+        CloudCatalogRepository(
+            context = appContext,
+            configs = { configs },
+            scrapePrefs = scrapePrefs,
+            onLocalChange = { notifyLocalCatalogChange() },
+        )
+    }
+
+    /** UI 层（PhoneApp）注入：目录发生本地变更后唤醒现有自动同步。 */
+    var onCatalogLocalChange: (() -> Unit)? = null
+
+    /** 网盘媒体库 / 刮削偏好发生本地变更：刷新界面并安排一次自动同步。 */
+    fun notifyLocalCatalogChange() {
+        notifyCatalogChanged()
+        appContext.getSharedPreferences("dv_sync", Context.MODE_PRIVATE)
+            .edit()
+            .putLong("follow_up_at_ms", System.currentTimeMillis())
+            .apply()
+        onCatalogLocalChange?.invoke()
+    }
 
     /** 源首页首屏磁盘快照（cache-first 先显 + 后台刷新）；见 [SourceHomeStore]。 */
     val homeStore: SourceHomeStore by lazy { SourceHomeStore.forContext(appContext) }
@@ -98,6 +146,26 @@ open class DvRepository(context: Context) {
 
     /** 每个源的连接结果；key 是 sourceId。 */
     val connections = mutableStateMapOf<String, SourceConnection>()
+
+    /**
+     * 图片路径依赖的核心源是否已挂载。首页可能先于登录完成渲染，图片任务若
+     * 在核心返回「没有这个媒体源」后不再重试，整页海报会一直停在占位图；
+     * composables 读取本方法（进而读取 [connections]）把连接状态纳入任务键。
+     */
+    fun imagePathReady(path: String): Boolean {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("/") || trimmed.startsWith("file://") ||
+            trimmed.startsWith("http://") || trimmed.startsWith("https://") ||
+            trimmed.startsWith("content://") || trimmed.startsWith("data:") ||
+            trimmed.startsWith("syncobj:") || trimmed.contains(":syncobj:")) {
+            return true
+        }
+        val colon = trimmed.indexOf(':')
+        if (colon <= 0) return true
+        val sourceId = trimmed.substring(0, colon)
+        val connection = connections[sourceId] ?: return false
+        return connection.ok || connection.offlineIndex
+    }
 
     /** 连上的源返回的库（按 sourceId 分组前）。 */
     var libraries by mutableStateOf<List<MediaLibrary>>(emptyList())
@@ -198,6 +266,11 @@ open class DvRepository(context: Context) {
         covers.snapshot().keys.filter { it.sourceId == sourceId }.forEach(covers::remove)
     }
 
+    fun saveLibraryCollage(sourceId: String, options: LibraryCollageOptions) {
+        libraryCollagePrefs.save(sourceId, options)
+        invalidateLibraryCovers(sourceId)
+    }
+
     fun libraryCoverKey(
         library: MediaLibrary,
         posters: List<String>,
@@ -205,10 +278,13 @@ open class DvRepository(context: Context) {
         refreshGeneration: Int,
         /** 本机显示名（别名）；非空时烙进封面图，替代服务器原名。 */
         displayTitle: String? = null,
+        /** 网盘媒体库素材由 catalog 提供，不依赖 MediaCore 的源连接状态。 */
+        allowOffline: Boolean = false,
     ): LibraryCoverKey? {
         val options = libraryCollagePrefs[library.sourceId]
-        if (!options.enabled || connecting || library.sourceId in reconnecting) return null
-        if (connections[library.sourceId]?.ok != true) return null
+        if (!options.enabled) return null
+        if (library.sourceId in reconnecting) return null
+        if (!allowOffline && (connecting || connections[library.sourceId]?.ok != true)) return null
         if (configs.none { it.id == library.sourceId }) return null
         val style = options.style
         return LibraryCoverKey(
@@ -221,12 +297,13 @@ open class DvRepository(context: Context) {
             backdrops = collageArtPaths(backdrops, maxOf(1, style.backdropCount)),
             revision = sourceContentRevision(library.sourceId),
             refreshGeneration = refreshGeneration,
+            allowOffline = allowOffline,
         )
     }
 
     suspend fun libraryCover(key: LibraryCoverKey): Bitmap? = coverLock.withLock {
         fun current(): Boolean = sourceContentRevision(key.sourceId) == key.revision &&
-            !connecting && key.sourceId !in reconnecting &&
+            (key.allowOffline || !connecting) && key.sourceId !in reconnecting &&
             libraryCollagePrefs[key.sourceId] == LibraryCollageOptions(true, key.style) &&
             configs.any { it.id == key.sourceId }
 
@@ -527,10 +604,10 @@ open class DvRepository(context: Context) {
 
     // ---------------------------------------------------------------- 配置
 
-    /** 同步应用后整表替换（保留排序习惯）。 */
+    /** 同步应用后整表替换；顺序按调用方给出的列表保留，不能按名称重排。 */
     fun replaceSources(next: List<SourceConfig>) {
         store.save(next)
-        configs = store.load().sortedBy { it.name }
+        configs = store.load()
     }
 
     fun addSource(config: SourceConfig, coverOptions: LibraryCollageOptions? = null) {
@@ -576,6 +653,23 @@ open class DvRepository(context: Context) {
         // 排序只动顺序：凭据没变，别重写 Keystore（save 失败会连累排序）。
         store.saveInPlace(list)
         configs = list
+    }
+
+    /** 拖动结束后一次落盘整份顺序；拖动期间只改界面预览，不逐次写存储。 */
+    fun reorderSources(ids: List<String>) {
+        if (ids.size != configs.size) return
+        val byId = configs.associateBy { it.id }
+        val ordered = ids.mapNotNull { byId[it] }
+        if (ordered.size != configs.size || ordered.map { it.id } == configs.map { it.id }) return
+        store.saveInPlace(ordered)
+        configs = ordered
+    }
+
+    /** 读网盘安全存储里的凭据（同步云盘源保留本机凭据 / 清理已删源用）。 */
+    fun cloudCredential(id: String): String? = store.cloudCredential(id)
+
+    fun removeCloudCredential(id: String) {
+        store.removeCloudCredential(id)
     }
 
     fun removeSource(id: String) {
@@ -667,6 +761,51 @@ open class DvRepository(context: Context) {
         val h = ensureHub() ?: throw CoreException("核心未加载")
         h.search(query)
     }
+
+    /** 范围搜索 / 浏览：替代旧的跨源 search；部分源失败进 errors。 */
+    open suspend fun discover(
+        query: String,
+        sources: List<String> = emptyList(),
+        libraries: List<String> = emptyList(),
+        offset: Int = 0,
+        limit: Int = 60,
+    ): DiscoveryResult = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.discover(query, sources, libraries, offset, limit)
+    }
+
+    /** 当前条目的精确可播放版本（含 label / available）。 */
+    open suspend fun currentVersions(itemId: String): List<ItemSource> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: return@withContext emptyList()
+        runCatching { h.currentVersions(itemId) }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 详情页版本列表：`currentOnly` 走 current_versions，否则走 item_sources
+     * 并补上离线 / 未连接源的已知不可用行（不预取任何播放直链）。
+     */
+    open suspend fun detailVersions(itemId: String, currentOnly: Boolean): List<ItemSource> =
+        withContext(Dispatchers.IO) {
+            val h = ensureHub() ?: return@withContext emptyList()
+            if (currentOnly) {
+                return@withContext runCatching { h.currentVersions(itemId) }
+                    .getOrDefault(emptyList())
+            }
+            val rows = runCatching { h.itemSources(itemId) }.getOrDefault(emptyList()).toMutableList()
+            if (rows.isNotEmpty()) {
+                val detail = runCatching { h.detail(itemId) }.getOrNull()
+                val year = detail?.releaseDate?.take(4)?.takeIf { it.length == 4 }
+                versionCache.includeOffline(
+                    rows = rows,
+                    tmdbId = detail?.tmdbId,
+                    imdbId = detail?.imdbId,
+                    year = year,
+                    connections = connections.toMap(),
+                    configs = configs,
+                )
+            }
+            rows
+        }
 
     /**
      * 详情页「资源」分栏：跨源找回同一部片的条目（core `hub_item_sources`，
@@ -834,7 +973,9 @@ open class DvRepository(context: Context) {
                         ?.let { return@withContext it }
                 }
                 runCatching {
-                    val src = resolveImage(trimmed) ?: return@runCatching null
+                    val src = resolveSyncObject(trimmed)
+                        ?: resolveImage(trimmed)
+                        ?: return@runCatching null
                     val bytes = fetch(src) ?: return@runCatching null
                     // 先落盘再解码：解码失败（坏图）缓存也留着，与桌面端同口径。
                     posterDiskWrite(key, bytes)
@@ -905,7 +1046,25 @@ open class DvRepository(context: Context) {
         return runCatching { h.imageSource(path) }.getOrNull()
     }
 
+    /**
+     * `syncobj:<id>` 或 `<source>:syncobj:<id>` 直接走对象缓存路径
+     * （与 hub imageSource 返回 objectId 时同一实现）。
+     */
+    private fun resolveSyncObject(path: String): ImageSource? {
+        val id = when {
+            path.startsWith("syncobj:") -> path.removePrefix("syncobj:")
+            else -> path.indexOf(":syncobj:").takeIf { it >= 0 }
+                ?.let { path.substring(it + ":syncobj:".length) }
+                .orEmpty()
+        }
+        return id.takeIf { it.isNotEmpty() }?.let { ImageSource(url = "", objectId = it) }
+    }
+
     private fun fetch(src: ImageSource): ByteArray? {
+        val objectId = src.objectId
+        if (!objectId.isNullOrEmpty()) {
+            return fetchSyncObject(objectId)
+        }
         // 本地源给的是 file://，Emby / FnOS 给的是带鉴权头的 http(s)。
         if (src.url.startsWith("file:")) {
             return runCatching { File(URI(src.url)).readBytes() }.getOrNull()
@@ -928,6 +1087,40 @@ open class DvRepository(context: Context) {
             null
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    /** P3 图片对象按需拉取：核心解密并写入本地 LRU 缓存，返回本地路径。 */
+    private fun fetchSyncObject(objectId: String): ByteArray? {
+        val sp = appContext.getSharedPreferences("dv_sync", Context.MODE_PRIVATE)
+        val secrets = com.dvplayer.core.credential.CredentialStore(appContext)
+        val url = sp.getString("remote_url", "").orEmpty().trim()
+        val passphrase = secrets.loadSecret("webdav-sync-passphrase").orEmpty()
+        val password = secrets.loadSecret("webdav-sync-password").orEmpty()
+        if (url.isEmpty() || passphrase.length < 8) return null
+        val allowHttp = if (sp.contains("allow_http")) sp.getBoolean("allow_http", false)
+        else url.startsWith("http://", ignoreCase = true)
+        return try {
+            val remote = JSONObject()
+                .put("baseUrl", url)
+                .put("username", sp.getString("username", "").orEmpty())
+                .put("password", password)
+                .put("allowHttp", allowHttp)
+                .put("allowSelfSigned", false)
+            val payload = JSONObject()
+                .put("dataDir", appContext.filesDir.absolutePath)
+                .put("remote", remote)
+                .put("passphrase", passphrase)
+                .put("objectId", objectId)
+            val raw = Native.syncCall("v2.object.cache", payload.toString())
+            val root = JSONObject(raw)
+            if (!root.optBoolean("ok")) return null
+            val path = root.optJSONObject("data")?.optString("path").orEmpty()
+            if (path.isEmpty()) return null
+            val file = File(path)
+            if (file.isFile) file.readBytes() else null
+        } catch (_: Exception) {
+            null
         }
     }
 
