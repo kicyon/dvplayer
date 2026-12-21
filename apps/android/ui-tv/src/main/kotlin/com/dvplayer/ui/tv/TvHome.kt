@@ -74,6 +74,8 @@ import kotlinx.coroutines.launch
  * 左上（盖在 Hero 图上、与 Hero 信息区同层），随内容一起滚动；它与 Hero
  * 动作钮同属滚动内容子树，焦点 traversal 自然上下往返，↑ 回到胶囊 / Hero
  * 动作钮时页面复位回顶，回顶即 Hero 完整可见。胶囊 OK 跳设置页媒体源区块。
+ * 胶囊左侧一枚设置按钮（齿轮），OK 打开与菜单键同一套侧边抽屉；无源 / 有源
+ * 态都可见（入口常量存在）。
  * 信息区构成
  * 对齐手机首页 Hero（SourceHomeScreen）：大号标题（≤2 行）→ 英文原名（大写
  * 小字）→ meta 一行 → 简介（≤2 行）→ 评分徽章 ★ + 类型 chips（≤3 个玻璃
@@ -97,6 +99,8 @@ fun HomeScreen(
     heroPlayFocus: FocusRequester,
     /** 悬浮源胶囊标签（当前源名或「全部源」）；胶囊 OK 同 onAddSource 跳设置页。 */
     sourceLabel: String = "全部源",
+    /** 源胶囊左侧设置按钮入口：打开侧边抽屉（与遥控器菜单键同一套抽屉）。 */
+    onOpenDrawer: () -> Unit = {},
 ) {
     val palette = DvTheme.palette
     val repo = LocalDvRepo.current
@@ -232,12 +236,13 @@ fun HomeScreen(
                         playFocus = heroPlayFocus,
                         modifier = Modifier.fillMaxSize(),
                     )
-                    TvHomeSourceChip(
+                    TvHomeSourceChipRow(
                         modifier = Modifier.align(Alignment.TopStart),
                         label = sourceLabel,
                         onClick = onAddSource,
+                        onOpenDrawer = onOpenDrawer,
                         onFocusChange = { hasFocus ->
-                            // 焦点落胶囊 = 回顶路径终点：页面复位回顶，Hero 完整可见。
+                            // 焦点落胶囊 / 设置按钮 = 回顶路径终点：页面复位回顶，Hero 完整可见。
                             if (hasFocus) focusScope.launch { scrollState.scrollTo(0) }
                         },
                     )
@@ -253,20 +258,22 @@ fun HomeScreen(
                         .height(viewportHeight),
                 ) {
                     TvHomeNoSourceGuide(height = viewportHeight, onAddSource = onAddSource)
-                    TvHomeSourceChip(
+                    TvHomeSourceChipRow(
                         modifier = Modifier.align(Alignment.TopStart),
                         label = sourceLabel,
                         onClick = onAddSource,
+                        onOpenDrawer = onOpenDrawer,
                     )
                 }
             }
             if (slides.isEmpty() && !(repo.ready && repo.configs.isEmpty())) {
                 // 有源但无 Hero（空库 / 连接中）：没有 Hero 图可悬浮，胶囊
                 // 单独占顶部一条（仍随内容滚动）。
-                TvHomeSourceChip(
+                TvHomeSourceChipRow(
                     modifier = Modifier,
                     label = sourceLabel,
                     onClick = onAddSource,
+                    onOpenDrawer = onOpenDrawer,
                 )
             }
             // 卡片行区域：背景由视口锚定的氛围 wash 层接管（见 washBrush，垫在
@@ -417,6 +424,71 @@ private fun TvHomeAddSourceButton(
 }
 
 /**
+ * 源胶囊 + 左侧设置按钮的组合行：设置按钮在胶囊左边，OK 打开侧边抽屉
+ * （与遥控器菜单键同一套抽屉、行为一致）。悬浮盖在 Hero 图左上 / 无源引导
+ * 顶部、随内容一起滚动（见 [HomeScreen]）；左上安全边距由本行承担。
+ * 胶囊与设置按钮同属滚动内容子树，焦点 traversal 自然上下往返，无需显式
+ * 键路由；无源 / 有源态都渲染（入口常量存在）。
+ */
+@Composable
+private fun TvHomeSourceChipRow(
+    modifier: Modifier = Modifier,
+    label: String,
+    onClick: () -> Unit,
+    onOpenDrawer: () -> Unit,
+    onFocusChange: (Boolean) -> Unit = {},
+) {
+    Row(
+        modifier.padding(start = TvSafeEdge, top = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TvHomeSettingsButton(onOpenDrawer = onOpenDrawer, onFocusChange = onFocusChange)
+        Spacer(Modifier.width(10.dp))
+        TvHomeSourceChip(
+            modifier = Modifier,
+            label = label,
+            onClick = onClick,
+            onFocusChange = onFocusChange,
+        )
+    }
+}
+
+/**
+ * 源胶囊左侧的设置按钮：齿轮图标 + 玻璃底 + 发丝边 + 焦点环 2dp 主色
+ * （同 TV 现有按钮惯例，焦点态清晰）；OK 打开侧边抽屉（同菜单键唤起的
+ * [TvNavDrawer]，开合与焦点管理一致——抽屉弹出时焦点落第一项）。
+ */
+@Composable
+private fun TvHomeSettingsButton(
+    onOpenDrawer: () -> Unit,
+    onFocusChange: (Boolean) -> Unit = {},
+) {
+    val palette = DvTheme.palette
+    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        Modifier
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocusChange(it.isFocused)
+            }
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onOpenDrawer)
+            .background(palette.glass, shape)
+            .border(1.dp, Color.White.copy(alpha = 0.06f), shape)
+            .tvFocusRing(focused, shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        DvGlyph(
+            DvGlyph.Settings,
+            tint = if (focused) palette.text else palette.subtle,
+            sizeDp = 16,
+        )
+    }
+}
+
+/**
  * 首页源胶囊：玻璃底 + 发丝边 + 焦点环；OK 跳设置页媒体源区块。
  *
  * 悬浮盖在 Hero 图左上（与 Hero 信息区同层、位在最顶上）、随内容一起滚动
@@ -436,7 +508,6 @@ private fun TvHomeSourceChip(
     val shape = RoundedCornerShape(999.dp)
     Row(
         modifier
-            .padding(start = TvSafeEdge, top = 20.dp)
             .onFocusChanged {
                 focused = it.isFocused
                 onFocusChange(it.isFocused)

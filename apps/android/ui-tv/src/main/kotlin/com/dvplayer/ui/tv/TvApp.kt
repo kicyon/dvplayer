@@ -76,7 +76,9 @@ internal val TvSafeEdge = 32.dp
  * 顶栏（含 logo / 页签 / 源入口）撤掉：导航改为按遥控器的菜单键从侧边弹出
  * 抽屉；遥控器设置键进应用内设置页（路由口径见 [tvNavKeyFor]）。首页「当前源」
  * 胶囊悬浮盖在 Hero 左上、随内容滚动，OK 直接跳设置页的
- * 媒体源区块（源管理不再做弹出层）；没有源时首页显示添加源引导，不留空白首页。
+ * 媒体源区块（源管理不再做弹出层）；胶囊左侧另有一枚设置按钮，OK 打开与
+ * 菜单键同一套侧边抽屉（无源 / 有源态都可见）；没有源时首页显示添加源引导，
+ * 不留空白首页。
  * 仅深色：TV 暗环境观看，不跟手机双档外观（见概念稿与 UI-DESIGN §5）。焦点环
  * 2dp 主色、永不隐藏。
  *
@@ -246,6 +248,8 @@ internal fun TvRoot(
                     onAddSource = openSettingsPage,
                     heroPlayFocus = heroPlayFocus,
                     sourceLabel = repo.configs.firstOrNull { it.id == activeId }?.name ?: "全部源",
+                    // 源胶囊左侧设置按钮：开侧边抽屉（与菜单键同一套 TvNavDrawer）。
+                    onOpenDrawer = { drawerOpen = true },
                 )
             } else {
                 Box(
