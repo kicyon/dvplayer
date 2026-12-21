@@ -89,7 +89,14 @@ import kotlinx.coroutines.withTimeoutOrNull
  * 播放源行（手机详情页「资源」分栏同数据源 [com.dvplayer.data.DvRepository.itemSources]）：
  * 列出同一部片在各源的条目，单源也显示一行、单集 / 单季核心回空不渲染；
  * 每个源一枚可聚焦源卡，←→ 在源间移焦换源、OK 用该源条目起播，焦点环即
- * 当前选中指示，打开条目所属源另带「当前」标。
+ * 当前选中指示，打开条目所属源另带「当前」标。源行与 hero / 版本行同属
+ * 滚动内容，随内容一起滚。
+ *
+ * 滚动 / 焦点约定：整页（hero、版本行、播放源行、演职人员行）随焦点整体
+ * 滚动；verticalScroll 对焦点只做最小滚入视图，焦点下移再回到顶部控制行
+ * 时 hero 顶部会保持截半、而顶部之上没有可聚焦锚点，故焦点落到顶部控制行
+ * （播放 / 收藏 / 标记已看）时主动复位回顶（同首页 Hero 动作钮口径），
+ * 回顶即 hero 完整显示、方向键上可回到最顶。
  *
  * 演职人员行（手机详情页同数据源 [com.dvplayer.data.DvRepository.people]）：
  * 头像 + 名字 + 角色横排，OK 取该演职人员的作品列表
@@ -241,6 +248,10 @@ fun TvDetailScreen(
         }
     }
 
+    // 整页滚动状态：焦点回到顶部控制行时复位回顶用（见 DetailInfo 的
+    // onControlsFocusChange）。verticalScroll 自身只对焦点做最小滚入视图，
+    // 复位必须主动做，否则焦点下移再上移回不了顶、hero 截半。
+    val scrollState = rememberScrollState()
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
@@ -286,7 +297,7 @@ fun TvDetailScreen(
                 Column(
                     Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(scrollState)
                         .padding(horizontal = 44.dp, vertical = 30.dp),
                 ) {
                     Box(
@@ -365,6 +376,12 @@ fun TvDetailScreen(
                                             onPlay(pick.row.itemId.ifBlank { defaultId })
                                         }
                                     }
+                                },
+                                onControlsFocusChange = { hasFocus ->
+                                    // 焦点落顶部控制行（播放 / 收藏 / 标记已看）=
+                                    // 回顶路径的终点：页面复位回顶，回顶即 hero
+                                    // 完整显示（同首页 Hero 动作钮 / 源胶囊口径）。
+                                    if (hasFocus) scope.launch { scrollState.scrollTo(0) }
                                 },
                             )
                         }
@@ -490,6 +507,8 @@ private fun DetailInfo(
     watched: Boolean,
     onToggleWatched: () -> Unit,
     onPlay: (String) -> Unit,
+    /** 顶部控制行（播放 / 收藏 / 标记已看）焦点态变化：落到其上时上层复位滚动回顶。 */
+    onControlsFocusChange: (Boolean) -> Unit = {},
 ) {
     val palette = DvTheme.palette
     val playFocus = remember { FocusRequester() }
@@ -568,7 +587,10 @@ private fun DetailInfo(
             Box(
                 Modifier
                     .focusRequester(playFocus)
-                    .onFocusChanged { focused = it.isFocused }
+                    .onFocusChanged {
+                        focused = it.isFocused
+                        onControlsFocusChange(it.isFocused)
+                    }
                     .clickable(interactionSource = interactionSource, indication = null) {
                         android.util.Log.i("DvTvPlayback", "detail onPlay=${d.playItemId ?: d.id}")
                         onPlay(d.playItemId ?: d.id)
@@ -581,10 +603,18 @@ private fun DetailInfo(
             }
             Spacer(Modifier.width(12.dp))
             // 收藏钮：播放钮右侧，DPAD 右移即达，不打乱原有焦点序。
-            TvFavoriteButton(favorite = favorite, onClick = onToggleFavorite)
+            TvFavoriteButton(
+                favorite = favorite,
+                onClick = onToggleFavorite,
+                onFocusChange = onControlsFocusChange,
+            )
             Spacer(Modifier.width(12.dp))
             // 标记已看钮：收藏钮右侧（手机侧动作行同语义：标记 / 清除标记切换）。
-            TvWatchedButton(watched = watched, onClick = onToggleWatched)
+            TvWatchedButton(
+                watched = watched,
+                onClick = onToggleWatched,
+                onFocusChange = onControlsFocusChange,
+            )
         }
     }
 }
@@ -594,14 +624,21 @@ private fun DetailInfo(
  * 已收藏「已收藏」实心提主色）；玻璃胶囊底 + 焦点环 2dp 主色，同播放钮语言。
  */
 @Composable
-private fun TvFavoriteButton(favorite: Boolean, onClick: () -> Unit) {
+private fun TvFavoriteButton(
+    favorite: Boolean,
+    onClick: () -> Unit,
+    onFocusChange: (Boolean) -> Unit = {},
+) {
     val palette = DvTheme.palette
     var focused by remember { mutableStateOf(false) }
     val interactionSource = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(999.dp)
     Row(
         Modifier
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocusChange(it.isFocused)
+            }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .tvGlassOverImage(palette, shape, if (focused) palette.glassPill else palette.glass)
             .tvFocusRing(focused, shape)
@@ -629,14 +666,21 @@ private fun TvFavoriteButton(favorite: Boolean, onClick: () -> Unit) {
  * 两态一眼可分。焦点环 2dp 主色，同播放 / 收藏钮语言。
  */
 @Composable
-private fun TvWatchedButton(watched: Boolean, onClick: () -> Unit) {
+private fun TvWatchedButton(
+    watched: Boolean,
+    onClick: () -> Unit,
+    onFocusChange: (Boolean) -> Unit = {},
+) {
     val palette = DvTheme.palette
     var focused by remember { mutableStateOf(false) }
     val interactionSource = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(999.dp)
     Row(
         Modifier
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged {
+                focused = it.isFocused
+                onFocusChange(it.isFocused)
+            }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .tvGlassOverImage(palette, shape, if (watched) palette.glassPill else palette.glass)
             .tvFocusRing(focused, shape)
