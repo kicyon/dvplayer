@@ -245,12 +245,13 @@ pub extern "C" fn dv_hub_source_counts(
         match parsed {
             Ok(source) => {
                 let dir = read_cstr(cache_dir).unwrap_or_default();
-                // 读锁覆盖整个刷新（含网络请求）：与 hub 其它查询一致；
-                // 复用实例时 counts 只是一次普通请求，不会卡住添加源。
-                let hub = h.read();
-                let instance = hub.source_instance(&source.id);
+                // 读锁只用来查实例、查到就放：refresh_with 要联网（counts 请求），
+                // 旧口径读锁覆盖整个网络——后台一轮慢统计会把建连挂适配器要的
+                // 写锁 convoy 卡住，顶栏刷新后整页状态点全灰、成功的不点亮。
+                // 实例用 Arc 带出读锁，生命周期不受放锁影响。
+                let instance = h.read().source_instance_owned(&source.id);
                 let _gate = h.queries.enter();
-                reply(stats::refresh_with(&source, &dir, max_age_ms, instance))
+                reply(stats::refresh_with(&source, &dir, max_age_ms, instance.as_deref()))
             }
             Err(error) => reply::<stats::SourceCounts>(Err(error)),
         }

@@ -137,12 +137,22 @@ fun relativeTime(at: Long, now: Long = System.currentTimeMillis()): String {
  *
  * 原始错误里有 URL 和状态码，对排查有用，但一行放不下也不会有人读；
  * 设置页里点「重连」失败时会再往 logcat 打一次原文。
+ *
+ * 分类顺序即优先级：认证类排最前——多线路汇总文案（「N 条线路都没连上
+ * （…认证失败…）：api error 401: …」）同时带认证和连接特征，先认认证，
+ * 密码错不会被归并成「连不上」。状态码只认状态码语境（[hasHttpStatus]），
+ * 避免 URL 里的端口 / 路径含 401、403 时误报密码错。
  */
 fun friendlyError(raw: String?): String {
     val text = raw?.trim().orEmpty()
     if (text.isEmpty()) return "连接失败"
     return when {
-        text.contains("401") || text.contains("403") -> "用户名或密码不对"
+        hasHttpStatus(text, 401) || hasHttpStatus(text, 403) -> "用户名或密码不对"
+        // 飞牛信封 Auth Failed：密码错或令牌失效，都属认证类。
+        text.contains("api error -2") -> "用户名或密码不对或登录已失效"
+        // Plex 等适配器的结构化认证码（文本是英文原句）。
+        text.contains("NEEDS_AUTH") || text.contains("requires authentication") ->
+            "服务器拒绝了登录，请重新登录"
         text.contains("网络需要网页认证") -> "网络需要网页认证，先用浏览器登录一次"
         // 准入系统对没登录过的设备不是重定向就是直接 RST，两种都给同一句自救提示。
         text.contains("reset by peer", true) ||
@@ -155,3 +165,38 @@ fun friendlyError(raw: String?): String {
         else -> text
     }
 }
+
+/**
+ * 状态码是否以「状态码语境」出现：`api error 401`、`（HTTP 401）`、
+ * `(401 Unauthorized)`、`status 401` 之一。裸 `contains("401")` 会把
+ * 连到 4010 端口失败的 URL 也误判成密码错。
+ */
+private fun hasHttpStatus(text: String, code: Int): Boolean =
+    text.contains("api error $code") ||
+        text.contains("HTTP $code") ||
+        text.contains("($code ") ||
+        text.contains("status $code")
+
+/**
+ * 卡片 / 行内那一句错误摘要：人话文案的首段（逗号后是补充说明）。
+ *
+ * 网格卡、列表卡、切换面板共用这一份，保证三处口径一致；失败源显示
+ * 分类文案（认证 / 连接），不再一律「连接失败」。
+ */
+fun sourceErrorSummary(conn: SourceConnection?): String =
+    friendlyError(conn?.error).substringBefore('，')
+
+/**
+ * 卡片 / 行内那一句错误摘要，含重连期间：只要连接结果还是失败就给分类
+ * 原因（认证 / 连接），不再只在 [SourceState.Failed] 才显示。
+ *
+ * 旧口径下重连中（busy）的失败源只有一颗灰点、没有原因——顶栏刷新把整页
+ * 点灰之后连「为什么失败」都看不到。离线索引（[SourceConnection.offlineIndex]）
+ * 算已连接，不给错误行。
+ */
+fun sourceErrorLine(conn: SourceConnection?): String? =
+    if (conn != null && conn.ok != true && conn.offlineIndex != true) {
+        sourceErrorSummary(conn)
+    } else {
+        null
+    }

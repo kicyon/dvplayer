@@ -8,6 +8,7 @@
 //! 进出聚合层时统一加/去前缀，界面拿到的 id 始终可以跨源唯一定位。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -120,7 +121,10 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
 struct Entry {
     id: String,
-    source: Box<dyn MediaSource>,
+    /// 适配器用 `Arc` 持有：FFI 里有「读锁内只查实例、放锁再联网」的路径
+    /// （统计刷新复用实例），需要把实例所有权带出读锁，见
+    /// [`MediaHub::source_instance_owned`]。
+    source: Arc<dyn MediaSource>,
     offline: bool,
 }
 
@@ -160,6 +164,8 @@ fn login_one(config: SourceConfig) -> LoginOutcome {
     let started = Instant::now();
     let bases = config.line_candidates();
     let mut last_error: Option<String> = None;
+    let mut auth_count = 0usize;
+    let mut first_auth: Option<String> = None;
     let mut success: Option<(SourceConfig, Box<dyn MediaSource>)> = None;
     let mut offline_index = false;
 
@@ -176,7 +182,12 @@ fn login_one(config: SourceConfig) -> LoginOutcome {
                     offline_index = matches!(config.kind.as_str(), "p115" | "quark")
                         && matches!(&err, MediaError::Other(s) if s.starts_with("NETWORK_UNAVAILABLE:") || s.starts_with("TIMEOUT:"))
                         && crate::catalog::offline_index(&config);
-                    last_error = Some(err.to_string());
+                    let text = err.to_string();
+                    if login_error_is_auth(&err) {
+                        auth_count += 1;
+                        first_auth.get_or_insert_with(|| text.clone());
+                    }
+                    last_error = Some(text);
                     if offline_index { break; }
                 }
             },
@@ -190,10 +201,25 @@ fn login_one(config: SourceConfig) -> LoginOutcome {
     let (effective, result) = match success {
         Some((effective, source)) => (effective, Ok(source)),
         None => {
-            let error = match (bases.len(), last_error) {
-                (n, Some(err)) if n > 1 => format!("{n} 条线路都连不上：{err}"),
-                (_, Some(err)) => err,
-                _ => "没有可用的线路地址".to_string(),
+            let error = if bases.len() > 1 {
+                let total = bases.len();
+                match (first_auth, last_error) {
+                    // 全是认证失败：说「登录失败」，不要说「连不上」。
+                    (Some(auth), Some(_)) if auth_count == total => {
+                        format!("{total} 条线路都登录失败：{auth}")
+                    }
+                    // 混合：两类都报，认证文案排在前面——密码错不被连接失败吞掉。
+                    (Some(auth), Some(_)) => format!(
+                        "{total} 条线路都没连上（{auth_count} 条认证失败、{} 条连接失败）：{auth}",
+                        total - auth_count
+                    ),
+                    (None, Some(other)) => format!("{total} 条线路都连不上：{other}"),
+                    // 有认证失败必有 last_error，逻辑上到不了；防御性兜底。
+                    (Some(auth), None) => format!("{auth_count} 条线路登录失败：{auth}"),
+                    (None, None) => "没有可用的线路地址".to_string(),
+                }
+            } else {
+                last_error.unwrap_or_else(|| "没有可用的线路地址".to_string())
             };
             (config.clone(), Err(error))
         }
@@ -460,13 +486,13 @@ impl MediaHub {
         if let Ok(mut infos) = self.infos.lock() { infos.clear(); }
         if let Ok(mut identities) = self.identities.lock() { identities.clear(); }
         if let Some(slot) = self.entries.iter_mut().find(|e| e.id == id) {
-            slot.source = source;
+            slot.source = Arc::from(source);
             slot.offline = false;
         } else {
             self.entries.push(Entry {
                 id: id.to_string(),
                 offline: false,
-                source,
+                source: Arc::from(source),
             });
         }
     }
@@ -1025,6 +1051,17 @@ impl MediaHub {
             .map(|entry| entry.source.as_ref())
     }
 
+    /// 已连接源实例的**所有权句柄**：给「读锁内只查实例、放锁再联网」的
+    /// FFI 路径（统计刷新）用。读锁覆盖网络会把建连 `push_source` 的写锁
+    /// convoy 卡住——顶栏刷新后整页状态点全灰就是这条链路；实例由 `Arc`
+    /// 持有，放锁后生命周期不受影响。
+    pub fn source_instance_owned(&self, source_id: &str) -> Option<Arc<dyn MediaSource>> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == source_id)
+            .map(|entry| Arc::clone(&entry.source))
+    }
+
     /// 内容身份：优先被详情缓存过的 TMDB/季集；本地/STRM/网盘可即时取一次详情。
     /// 服务端源不在进度上报热路径上联网，拿不到详情时退回来源条目身份。
     pub fn content_identity(&self, item_id: &str) -> ContentIdentity {
@@ -1278,6 +1315,21 @@ fn is_transient(err: &MediaError) -> bool {
                 .any(|marker| lower.contains(*marker))
         }
         MediaError::Json(_) => false,
+    }
+}
+
+/// 登录失败的归类：认证类（密码不对 / 令牌失效 / 无权限）。
+///
+/// [`login_one`] 汇总多线路失败时靠它把认证失败和连接失败分开：全认证失败
+/// 说「都登录失败」，混合时两类都报；不再把密码错一律归并成「连不上」。
+/// 判类靠 code / 结构化字段（与 [`is_transient`] 同一口径），不解析文本。
+fn login_error_is_auth(err: &MediaError) -> bool {
+    match err {
+        // 401 / 403 是标准认证 / 权限码；-2 是飞牛信封的 Auth Failed。
+        MediaError::Api { code, .. } => matches!(code, 401 | 403 | -2),
+        MediaError::Provider { code, .. } => code.contains("AUTH"),
+        MediaError::Custom { code, .. } => code.contains("AUTH"),
+        _ => false,
     }
 }
 
@@ -3986,5 +4038,159 @@ mod tests {
         assert!(!results[0].ok, "全部线路都不通，结果不该是成功");
         let error = results[0].error.clone().unwrap_or_default();
         assert!(error.contains("2 条线路都连不上"), "实际提示：{error}");
+    }
+
+    /// 只会回 401（密码错）的最小服务端：给认证类错误测试当桩。
+    fn spawn_auth_401_server() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_server.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut buf = [0u8; 4096];
+                        let _ = socket.read(&mut buf);
+                        let body = r#"{"Message":"Invalid username or password"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes());
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        (url, stop, server)
+    }
+
+    /// 认证失败 + 连接失败混合：两类都报，认证文案不被「连不上」吞掉。
+    #[test]
+    fn connect_mixed_auth_and_network_error_reports_both() {
+        use std::net::TcpListener;
+
+        let (auth_line, stop, server) = spawn_auth_401_server();
+
+        // 第二条线路：刚释放的端口，连接立刻拒绝。
+        let dead = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+
+        let config = SourceConfig {
+            id: "s1".into(),
+            name: "源".into(),
+            kind: "emby".into(),
+            base: auth_line,
+            username: "u".into(),
+            password: "p".into(),
+            data_dir: String::new(),
+            paths: Vec::new(),
+            proxy: String::new(),
+            online_scrape: false,
+            lines: vec![dead],
+            line_names: Default::default(),
+            ..SourceConfig::default()
+        };
+
+        let results = connect_many(&[config], |_, _, _| {});
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert!(!results[0].ok);
+        let error = results[0].error.clone().unwrap_or_default();
+        assert!(error.contains("1 条认证失败"), "实际提示：{error}");
+        assert!(error.contains("1 条连接失败"), "实际提示：{error}");
+        assert!(
+            error.contains("Invalid username or password") || error.contains("401"),
+            "认证文案必须保留：{error}"
+        );
+        assert!(
+            !error.contains("都连不上"),
+            "混合失败不该一律说连不上：{error}"
+        );
+    }
+
+    /// 全部线路都是认证失败：说「都登录失败」，不说「连不上」。
+    #[test]
+    fn connect_all_auth_errors_says_login_failed() {
+        // 两个独立的 401 桩：同一 URL 会被线路去重，凑不出两条候选。
+        let (auth_line, stop, server) = spawn_auth_401_server();
+        let (auth_line_2, stop_2, server_2) = spawn_auth_401_server();
+
+        let config = SourceConfig {
+            id: "s1".into(),
+            name: "源".into(),
+            kind: "emby".into(),
+            base: auth_line,
+            username: "u".into(),
+            password: "p".into(),
+            data_dir: String::new(),
+            paths: Vec::new(),
+            proxy: String::new(),
+            online_scrape: false,
+            lines: vec![auth_line_2],
+            line_names: Default::default(),
+            ..SourceConfig::default()
+        };
+
+        let results = connect_many(&[config], |_, _, _| {});
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop_2.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        server_2.join().unwrap();
+
+        let error = results[0].error.clone().unwrap_or_default();
+        assert!(error.contains("2 条线路都登录失败"), "实际提示：{error}");
+        assert!(!error.contains("都连不上"), "实际提示：{error}");
+    }
+
+    /// 单线路认证失败：原文原样上报，不加线路数前缀。
+    #[test]
+    fn connect_single_auth_error_has_no_line_prefix() {
+        let (auth_line, stop, server) = spawn_auth_401_server();
+
+        let config = SourceConfig {
+            id: "s1".into(),
+            name: "源".into(),
+            kind: "emby".into(),
+            base: auth_line,
+            username: "u".into(),
+            password: "p".into(),
+            data_dir: String::new(),
+            paths: Vec::new(),
+            proxy: String::new(),
+            online_scrape: false,
+            lines: Vec::new(),
+            line_names: Default::default(),
+            ..SourceConfig::default()
+        };
+
+        let results = connect_many(&[config], |_, _, _| {});
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+
+        let error = results[0].error.clone().unwrap_or_default();
+        assert!(
+            error.contains("Invalid username or password") || error.contains("401"),
+            "认证文案必须保留：{error}"
+        );
+        assert!(!error.contains("条线路"), "单线路不该带线路数前缀：{error}");
     }
 }

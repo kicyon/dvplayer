@@ -63,6 +63,18 @@ data class SourceConfig(
      * （单线路「主线路」，多线路「线路 N」）。
      */
     val lineNames: Map<String, String> = emptyMap(),
+    /**
+     * 当前线路是否用户手动选定的。
+     *
+     * 为 true 时自动换线（数据层 DvRepository 的 adoptActiveLines）
+     * 不再把 [base] 写回成回退线路：这条连不上时建连仍按候选顺序往下试、
+     * 用回退线路连上，但 [base] 留在用户的选择上——重开线路对话框回显的
+     * 仍是已选线路。用户再次切线或编辑源时重置。
+     *
+     * 纯应用侧标记：共享核心不认识这个字段，按 serde 默认规则忽略
+     * （与 [credential] 同一做法）。
+     */
+    val linePinned: Boolean = false,
     /** STRM / 网盘库是否允许联网刮削（TMDB）。默认关。 */
     val onlineScrape: Boolean = false,
     /**
