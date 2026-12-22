@@ -6,9 +6,14 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.dvplayer.design.DvTheme
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -20,11 +25,14 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * 媒体库列表页的屏幕测试：库卡片网格（名称 / 条目数）、OK 进库浏览
- * （复用 [TvCloudLibrary]）、BACK 逐层回退（库页 → 列表页 → 关页）、空态引导。
+ * 媒体库页的屏幕测试：拼贴卡网格（名称 / 条目数）、OK 进库浏览
+ * （复用 [TvCloudLibrary]）、BACK 逐层回退（库页 → 列表页 → 关页）、
+ * 加载骨架、空态引导、返回不重拉（列表数据页级持有）。
  *
  * catalog 取数走 [com.dvplayer.data.CloudCatalogRepository.gateway] 的假核心
  * 转发（JVM 上 JNI 不可用）：按请求里的 op 回 home / status / list 的信封。
+ * 拼贴封面在 JVM 上合成不出位图（仓库位图口回 null），卡片走回退链
+ * （标题 / meta 可见），封面态由模拟器实跑核对。
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -136,6 +144,67 @@ class TvLibraryUiTest {
         awaitUi { hasNode("还没有媒体库。") }
         compose.onNodeWithText("还没有媒体库。").assertExists()
         compose.onNodeWithText("可在设置页的网盘工作台浏览网盘文件，并新建媒体库。").assertExists()
+    }
+
+    @Test
+    fun `loading shows the skeleton grid and replaces it with library cards`() {
+        val repo = FakeDvRepo(context)
+        val gate = CompletableDeferred<Unit>()
+        repo.catalog.gateway = { payload ->
+            when {
+                payload.contains("\"op\":\"home\"") -> {
+                    // 挂起在假核心里，钉住加载态（home 在 IO 线程跑，阻塞它不挡主线程）。
+                    runBlocking { gate.await() }
+                    """{"ok":true,"data":{"shortcuts":[],"libraries":[{"id":7,"name":"琅琊榜馆","count":42,"mode":"tv"}]}}"""
+                }
+                else -> """{"ok":true,"data":{}}"""
+            }
+        }
+        render(repo)
+        // 加载态：骨架网格（与拼贴卡同版式），不是旧版式的一行文字。
+        compose.onNodeWithContentDescription("正在读取媒体库…").assertExists()
+        compose.onNodeWithText("琅琊榜馆").assertDoesNotExist()
+        gate.complete(Unit)
+        awaitUi { hasNode("琅琊榜馆") }
+        // 数据回来：骨架撤掉、真卡片顶上。
+        compose.onNodeWithContentDescription("正在读取媒体库…").assertDoesNotExist()
+        compose.onNodeWithText("琅琊榜馆").assertExists()
+        compose.onNodeWithText("42 个视频 · 剧集").assertExists()
+    }
+
+    @Test
+    fun `returning from the library page does not refetch the list`() {
+        val repo = FakeDvRepo(context)
+        val homeCalls = AtomicInteger(0)
+        repo.catalog.gateway = { payload ->
+            when {
+                payload.contains("\"op\":\"home\"") -> {
+                    homeCalls.incrementAndGet()
+                    """{"ok":true,"data":{"shortcuts":[],"libraries":[{"id":7,"name":"琅琊榜馆","count":42,"mode":"tv"},{"id":8,"name":"电影库","count":120,"mode":"movie"}]}}"""
+                }
+                payload.contains("\"op\":\"status\"") ->
+                    """{"ok":true,"data":{"running":false,"message":"","files":0,"dirs":0,"scraped":0}}"""
+                payload.contains("\"op\":\"list\"") ->
+                    """{"ok":true,"data":{"items":[],"more":false}}"""
+                else -> """{"ok":true,"data":{}}"""
+            }
+        }
+        render(repo)
+        awaitUi { hasNode("琅琊榜馆") }
+        assertEquals("列表首次加载只拉一次 home", 1, homeCalls.get())
+
+        // OK 进库浏览：库页有自己的 home / status / list 取数。
+        compose.onNode(hasText("琅琊榜馆") and hasClickAction()).performClick()
+        settle()
+        awaitUi { hasNode("重新扫描") }
+        awaitUi { homeCalls.get() >= 2 }
+
+        // BACK 回列表：列表层数据页级持有，不得重拉（重拉会闪加载态、丢滚动）。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        awaitUi { hasNode("42 个视频 · 剧集") }
+        compose.waitForIdle()
+        assertEquals("返回时列表不得重拉 home", 2, homeCalls.get())
     }
 
     private fun hasNode(text: String): Boolean = runCatching {
