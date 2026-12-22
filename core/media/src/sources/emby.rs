@@ -302,7 +302,9 @@ impl EmbySource {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct ViewsDto {
-            #[serde(default)]
+            // 与 jellyfin 同型容错：会发显式 null 的服务器在账号无库时
+            // Items 给 null，严格解析失败会让整条库列表静默空白。
+            #[serde(default, deserialize_with = "null_as_default")]
             items: Vec<ItemDto>,
         }
 
@@ -1751,6 +1753,26 @@ impl MediaSource for EmbySource {
 // Emby 用 PascalCase；字段几乎都能缺省，所以一律 `default`，
 // 少一个字段不至于整条解析失败。
 
+/// 「显式 null」宽容反序列化：null 当类型默认值。
+///
+/// 公益 / 聚合类服务器（实测某 Emby 4.7 公益服）会忽略 `Fields` 参数返回
+/// 全量 DTO，并把「没有值」的字段序列化成显式 `null`（`Genres: null`、
+/// `Chapters: null` ……），标准 Emby 则整个省略这些字段。`#[serde(default)]`
+/// 只覆盖「字段缺失」，不覆盖 `null`——严格类型会整条响应解析失败，
+/// 调用方只能当「返回无法解析」报错。这个 helper 把 `null` 映射成
+/// `T::default()`，其余值照常解析。jellyfin 的私有 DTO 同因，复用这里。
+pub(super) fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(T::default());
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UserDto {
@@ -1761,16 +1783,16 @@ struct UserDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemQueryDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     items: Vec<ItemDto>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     total_record_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     id: String,
     /// 文件 / 目录路径（`Fields=Path`），详情页「位置」用。
     #[serde(default)]
@@ -1781,9 +1803,9 @@ struct ItemDto {
     /// 文件大小（字节）。有的版本只在 `MediaSources` 里给，两处都收。
     #[serde(default)]
     size: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     name: String,
-    #[serde(default, rename = "Type")]
+    #[serde(default, rename = "Type", deserialize_with = "null_as_default")]
     item_type: String,
     #[serde(default)]
     collection_type: Option<String>,
@@ -1830,7 +1852,8 @@ struct ItemDto {
     #[serde(default)]
     provider_ids: Option<ProviderIdsDto>,
     /// 风格名数组（`Genres`），详情页 genre 行用；源没给就为空。
-    #[serde(default)]
+    /// 聚合类服务器会显式给 `null`（实测），按空数组处理。
+    #[serde(default, deserialize_with = "null_as_default")]
     genres: Vec<String>,
 }
 
@@ -1862,11 +1885,11 @@ struct PersonDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UserDataDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     playback_position_ticks: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     played: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     is_favorite: bool,
     #[serde(default)]
     played_percentage: Option<f64>,
@@ -3006,6 +3029,126 @@ mod tests {
         })
     }
 
+    /// 没有片长的条目照旧丢弃（进度算不了，界面也显示不了「看到了哪」）。
+    #[test]
+    fn records_drop_items_without_runtime() {
+        let body = serde_json::json!({
+            "Items": [
+                {
+                    "Id": "m1",
+                    "Name": "没片长",
+                    "Type": "Movie",
+                    "UserData": { "PlaybackPositionTicks": 1000000000i64 }
+                },
+                {
+                    "Id": "m2",
+                    "Name": "有片长",
+                    "Type": "Movie",
+                    "RunTimeTicks": 72000000000i64,
+                    "UserData": { "PlaybackPositionTicks": 9000000000i64 }
+                }
+            ],
+            "TotalRecordCount": 2
+        })
+        .to_string();
+        let (address, _rx) = mock_server(vec![("200 OK", body)]);
+
+        let mut src = source();
+        src.base = format!("http://{address}");
+        src.user_id = Some("user-1".into());
+        src.auth.set("test-key".into());
+
+        let records = src.records().unwrap();
+        let ids: Vec<&str> = records.iter().map(|r| r.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["m2"]);
+    }
+
+    /// 聚合 / 公益类服务器实测形态：服务器忽略 `Fields` 返回全量 DTO，
+    /// 把「没有值」的字段序列化成显式 `null`（`Genres: null` 等）。
+    /// `#[serde(default)]` 只覆盖字段缺失，严格 `Vec<String>` 遇到 `null`
+    /// 会整条解析失败——继续观看因此静默空白。修复后 null 字段按默认值，
+    /// 其余字段照常解析。
+    #[test]
+    fn item_json_tolerates_explicit_nulls_from_aggregate_servers() {
+        let json = r#"{
+            "Id": "movie-1",
+            "Name": "某电影",
+            "Type": "Movie",
+            "RunTimeTicks": 72000000000,
+            "ProductionYear": 2024,
+            "Genres": null,
+            "Chapters": null,
+            "ProviderIds": null,
+            "Studios": null,
+            "Taglines": null,
+            "RemoteTrailers": null,
+            "UserData": {
+                "PlaybackPositionTicks": 9000000000,
+                "Played": null,
+                "IsFavorite": null,
+                "LastPlayedDate": "2026-12-20T12:00:00.0000000Z"
+            }
+        }"#;
+
+        let dto: ItemDto = serde_json::from_str(json).unwrap();
+        assert_eq!(dto.id, "movie-1");
+        assert_eq!(dto.name, "某电影");
+        assert!(dto.genres.is_empty(), "Genres: null 应按空数组");
+        assert_eq!(dto.run_time_ticks, Some(72000000000));
+        assert_eq!(dto.production_year, Some(2024));
+        let user = dto.user_data.expect("UserData 应解析");
+        assert_eq!(user.playback_position_ticks, 9000000000);
+        assert!(!user.played, "Played: null 应按 false");
+        assert!(!user.is_favorite, "IsFavorite: null 应按 false");
+        assert_eq!(
+            user.last_played_date.as_deref(),
+            Some("2026-12-20T12:00:00.0000000Z")
+        );
+
+        // 外壳字段也宽容：Items / TotalRecordCount 给 null 不炸整条。
+        let envelope: ItemQueryDto =
+            serde_json::from_str(r#"{"Items": null, "TotalRecordCount": null}"#).unwrap();
+        assert!(envelope.items.is_empty());
+        assert_eq!(envelope.total_record_count, 0);
+    }
+
+    /// 聚合服 null 形态端到端：Resume 响应带 `Genres: null` 等显式 null
+    /// 字段，records() 必须照常解析出记录（修复前整条解析失败 → 界面空白）。
+    #[test]
+    fn records_parse_resume_responses_with_explicit_nulls() {
+        let body = serde_json::json!({
+            "Items": [{
+                "Id": "movie-1",
+                "Name": "某电影",
+                "Type": "Movie",
+                "RunTimeTicks": 72000000000i64,
+                "Genres": null,
+                "ProviderIds": null,
+                "UserData": {
+                    "PlaybackPositionTicks": 9000000000i64,
+                    "Played": null,
+                    "IsFavorite": null,
+                    "LastPlayedDate": "2026-12-20T12:00:00.0000000Z"
+                }
+            }],
+            "TotalRecordCount": 1
+        })
+        .to_string();
+        let (address, _rx) = mock_server(vec![("200 OK", body)]);
+
+        let mut src = source();
+        src.base = format!("http://{address}");
+        src.user_id = Some("user-1".into());
+        src.auth.set("test-key".into());
+
+        let records = src.records().unwrap();
+        assert_eq!(records.len(), 1, "null 字段不应拖垮整条响应");
+        assert_eq!(records[0].item_id, "movie-1");
+        assert_eq!(records[0].position_seconds, 900);
+        assert_eq!(records[0].duration_seconds, 7200);
+        assert_eq!(records[0].last_played, parse_iso8601_seconds("2026-12-20T12:00:00Z"));
+    }
+
     /// token 被同 DeviceId 重登顶掉（服务器只认新 token）后：下一个请求
     /// 401 → 自动重登一次 → 用新 token 重发成功。登录总数恰为 2
     /// （初次 + 重登），不再有第三次。
@@ -3497,5 +3640,209 @@ mod tests {
 
     fn watched_visible(items: &[MediaItem]) -> usize {
         items.iter().filter(|i| i.is_watched.is_some()).count()
+    }
+
+    // —— 真机探测：继续观看 Resume 端点与 null 形态解析（联网冒烟，默认跳过，CI 不联网）——
+    //
+    // 用法：cargo test -p dvplayer-media --lib live_records_probe -- --ignored --nocapture
+    // 从本机 DvPlayer settings.json 读 Emby 源；凭据只进内存，不打印不落盘。
+    // 用配置里真实的源 id 作 DeviceId：与用户 app 同一设备，不占服务器设备槽位。
+    // DVPLAYER_LIVE_EMBY_NAME 指定源名，默认取第一个 Emby 源。
+
+    #[test]
+    #[ignore = "network: needs a configured Emby source and cargo test -- --ignored"]
+    fn live_records_probe_resume() {
+        let home = std::env::var("HOME").expect("HOME");
+        let settings = std::fs::read_to_string(format!(
+            "{home}/Library/Application Support/DvPlayer/settings.json"
+        ))
+        .expect("读不到 settings.json");
+        let value: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        let wanted = std::env::var("DVPLAYER_LIVE_EMBY_NAME").ok();
+        let source = value["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["kind"] == "emby")
+            .find(|s| {
+                wanted
+                    .as_deref()
+                    .map_or(true, |name| s["name"].as_str() == Some(name))
+            })
+            .expect("settings 里没有可用的 Emby 源")
+            .clone();
+
+        let mut emby = EmbySource::new(
+            source["id"].as_str().unwrap_or("live-probe").to_string(),
+            "live".into(),
+            "Emby".into(),
+            source["base"].as_str().unwrap_or_default().to_string(),
+            source["username"].as_str().unwrap_or_default().to_string(),
+            source["password"].as_str().unwrap_or_default().to_string(),
+            source["proxy"].as_str().unwrap_or_default().to_string(),
+        );
+        println!("探测目标：{}（{}）", emby.name, emby.base);
+        emby.login().expect("登录失败");
+
+        // 0. 服务器版本（免鉴权）。
+        match emby.get::<serde_json::Value>("/System/Info/Public", &[]) {
+            Ok(info) => println!(
+                "服务器：{}，版本 {}",
+                info["ServerName"].as_str().unwrap_or("?"),
+                info["Version"].as_str().unwrap_or("?")
+            ),
+            Err(err) => println!("服务器版本查询失败：{err}"),
+        }
+
+        let user = emby.user_id().expect("user id").to_string();
+
+        // 1. 裸 Resume（不带任何参数）。
+        probe_step(
+            &emby,
+            "裸 Resume",
+            &format!("/Users/{user}/Items/Resume"),
+            &[],
+        );
+
+        // 2. 客户端实际发的 Resume 请求（与 records() 同参数）。
+        let resume_query = vec![
+            ("MediaTypes", "Video".to_string()),
+            ("Limit", "30".to_string()),
+            ("Fields", LIST_FIELDS.to_string()),
+            ("EnableImages", "true".to_string()),
+            ("ImageTypeLimit", "2".to_string()),
+            ("EnableImageTypes", "Primary,Backdrop".to_string()),
+        ];
+        probe_step(
+            &emby,
+            "客户端 Resume 请求",
+            &format!("/Users/{user}/Items/Resume"),
+            &resume_query,
+        );
+
+        // 3. 端到端：records() 必须能拿到带续播点的条目。
+        let started = std::time::Instant::now();
+        match emby.records() {
+            Ok(records) => {
+                println!(
+                    "records() 端到端：{:?} 返回 {} 条",
+                    started.elapsed(),
+                    records.len()
+                );
+                for record in records.iter().take(10) {
+                    println!(
+                        "  - {}（{}/{}s）{}",
+                        record.title, record.position_seconds, record.duration_seconds, record.item_id
+                    );
+                }
+            }
+            Err(err) => println!("records() 失败：{err}"),
+        }
+
+        // 4. records() / list() 的真实解析路径诊断：Resume 响应按
+        //    ItemQueryDto 解析，打印错误原文与首条字段类型（定位 null 形态）。
+        probe_parse_and_dump(
+            &emby,
+            "Resume 响应",
+            &format!("/Users/{user}/Items/Resume"),
+            &resume_query,
+        );
+
+        // 5. 普通库列表（浏览路径）解析诊断：核实是否同样带显式 null 字段。
+        probe_parse_and_dump(
+            &emby,
+            "库列表响应",
+            &format!("/Users/{user}/Items"),
+            &[
+                ("Recursive", "true".to_string()),
+                ("Limit", "3".to_string()),
+                ("Fields", LIST_FIELDS.to_string()),
+                ("EnableUserData", "true".to_string()),
+            ],
+        );
+    }
+
+    /// 抓原始响应并按 ItemQueryDto（records() / list() 的真实路径）解析，
+    /// 打印解析结果；再打印首条各字段的 JSON 类型，定位 null 形态。
+    fn probe_parse_and_dump(emby: &EmbySource, label: &str, path: &str, query: &[(&str, String)]) {
+        let raw: serde_json::Value = match emby.get(path, query) {
+            Ok(value) => value,
+            Err(err) => {
+                println!("[{label}] 抓取失败：{err}");
+                return;
+            }
+        };
+        match serde_json::from_value::<ItemQueryDto>(raw.clone()) {
+            Ok(dto) => println!("[{label}] ItemQueryDto 解析成功：{} 条", dto.items.len()),
+            Err(err) => println!("[{label}] ItemQueryDto 解析失败：{err}"),
+        }
+        if let Some(items) = raw["Items"].as_array().and_then(|items| items.first()) {
+            let Some(obj) = items.as_object() else {
+                println!("  首条不是对象");
+                return;
+            };
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort();
+            println!("  首条字段（键: 类型 预览）：");
+            for key in keys {
+                let value = &obj[key];
+                let (kind, preview) = match value {
+                    serde_json::Value::Null => ("null", "null".to_string()),
+                    serde_json::Value::Bool(flag) => ("bool", flag.to_string()),
+                    serde_json::Value::Number(number) => ("number", number.to_string()),
+                    serde_json::Value::String(text) => {
+                        let head: String = text.chars().take(40).collect();
+                        ("string", format!("\"{head}\""))
+                    }
+                    serde_json::Value::Array(list) => ("array", format!("[{} 项]", list.len())),
+                    serde_json::Value::Object(map) => ("object", format!("{{{} 键}}", map.len())),
+                };
+                println!("    {key}: {kind} {preview}");
+            }
+        }
+    }
+
+    /// 发一条探测请求并打印耗时与响应条目的非敏感元数据（串行，由调用方控制顺序）。
+    fn probe_step(emby: &EmbySource, label: &str, path: &str, query: &[(&str, String)]) {
+        let started = std::time::Instant::now();
+        match emby.get::<serde_json::Value>(path, query) {
+            Ok(value) => {
+                let Some(items) = value["Items"].as_array() else {
+                    println!("[{label}] 200（{:?}）：响应没有 Items 数组", started.elapsed());
+                    return;
+                };
+                println!(
+                    "[{label}] 200（{:?}）：{} 条，TotalRecordCount={}",
+                    started.elapsed(),
+                    items.len(),
+                    value["TotalRecordCount"]
+                );
+                for item in items.iter().take(8) {
+                    let user_data = &item["UserData"];
+                    let runtime = item
+                        .get("RunTimeTicks")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "<无字段>".to_string());
+                    let position = user_data["PlaybackPositionTicks"]
+                        .as_i64()
+                        .map(|ticks| ticks.to_string())
+                        .unwrap_or_else(|| "<无>".to_string());
+                    println!(
+                        "  - {} [{}] id={} RunTimeTicks={} UserData={} pos={} lastPlayed={}",
+                        item["Name"].as_str().unwrap_or("?"),
+                        item["Type"].as_str().unwrap_or("?"),
+                        item["Id"].as_str().unwrap_or("?"),
+                        runtime,
+                        if user_data.is_null() { "无" } else { "有" },
+                        position,
+                        user_data["LastPlayedDate"].as_str().unwrap_or("<无>"),
+                    );
+                }
+                if items.len() > 8 {
+                    println!("  …（其余 {} 条省略）", items.len() - 8);
+                }
+            }
+            Err(err) => println!("[{label}] 失败（{:?}）：{err}", started.elapsed()),
+        }
     }
 }

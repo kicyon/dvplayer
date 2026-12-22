@@ -45,6 +45,8 @@ use crate::sources::{
     subtitle_extension, MediaSource,
 };
 use crate::sources::{auth, routing};
+// 与 emby 同因：公益 / 聚合类服务器返回显式 null 字段，严格类型整条解析失败。
+use super::emby::null_as_default;
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
 
@@ -173,7 +175,7 @@ impl JellyfinSource {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct LoginDto {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_default")]
             access_token: String,
             #[serde(default)]
             user: Option<UserDto>,
@@ -274,7 +276,7 @@ impl JellyfinSource {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct PublicInfo {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_default")]
             server_name: String,
         }
 
@@ -347,7 +349,7 @@ impl JellyfinSource {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct ViewsDto {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_default")]
             items: Vec<ItemDto>,
         }
 
@@ -1847,16 +1849,16 @@ struct UserDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemQueryDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     items: Vec<ItemDto>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     total_record_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     id: String,
     /// 文件 / 目录路径（`Fields=Path`），详情页「位置」用。
     #[serde(default)]
@@ -1867,9 +1869,9 @@ struct ItemDto {
     /// 文件大小（字节）。有的版本只在 `MediaSources` 里给，两处都收。
     #[serde(default)]
     size: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     name: String,
-    #[serde(default, rename = "Type")]
+    #[serde(default, rename = "Type", deserialize_with = "null_as_default")]
     item_type: String,
     #[serde(default)]
     collection_type: Option<String>,
@@ -1917,7 +1919,8 @@ struct ItemDto {
     #[serde(default)]
     provider_ids: Option<ProviderIdsDto>,
     /// 风格名数组（`Genres`），详情页 genre 行用；源没给就为空。
-    #[serde(default)]
+    /// 聚合类服务器会显式给 `null`（实测），按空数组处理。
+    #[serde(default, deserialize_with = "null_as_default")]
     genres: Vec<String>,
 }
 
@@ -1949,11 +1952,11 @@ struct PersonDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UserDataDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     playback_position_ticks: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     played: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     is_favorite: bool,
     #[serde(default)]
     played_percentage: Option<f64>,
@@ -2333,6 +2336,86 @@ mod tests {
         assert_eq!(item.backdrop_path.as_deref(), Some("abc123/Backdrop/0"));
         assert_eq!(item.last_played, parse_iso8601_seconds("2026-11-19T12:00:00Z"));
         assert_eq!(item.parent_title.as_deref(), Some("某剧"));
+    }
+
+    /// 聚合 / 公益类服务器实测形态（与 emby 同因）：服务器把「没有值」的
+    /// 字段序列化成显式 `null`（`Genres: null` 等）。`#[serde(default)]`
+    /// 只覆盖字段缺失，严格类型遇到 `null` 会整条解析失败——继续观看因此
+    /// 静默空白。修复后 null 字段按默认值，其余字段照常解析。
+    #[test]
+    fn item_json_tolerates_explicit_nulls_from_aggregate_servers() {
+        let json = r#"{
+            "Id": "movie-1",
+            "Name": "某电影",
+            "Type": "Movie",
+            "RunTimeTicks": 72000000000,
+            "Genres": null,
+            "Chapters": null,
+            "ProviderIds": null,
+            "UserData": {
+                "PlaybackPositionTicks": 9000000000,
+                "Played": null,
+                "IsFavorite": null,
+                "LastPlayedDate": "2026-12-20T12:00:00.0000000Z"
+            }
+        }"#;
+
+        let dto: ItemDto = serde_json::from_str(json).unwrap();
+        assert_eq!(dto.id, "movie-1");
+        assert_eq!(dto.name, "某电影");
+        assert!(dto.genres.is_empty(), "Genres: null 应按空数组");
+        assert_eq!(dto.run_time_ticks, Some(72000000000));
+        let user = dto.user_data.expect("UserData 应解析");
+        assert_eq!(user.playback_position_ticks, 9000000000);
+        assert!(!user.played, "Played: null 应按 false");
+        assert!(!user.is_favorite, "IsFavorite: null 应按 false");
+        assert_eq!(
+            user.last_played_date.as_deref(),
+            Some("2026-12-20T12:00:00.0000000Z")
+        );
+
+        // 外壳字段也宽容：Items / TotalRecordCount 给 null 不炸整条。
+        let envelope: ItemQueryDto =
+            serde_json::from_str(r#"{"Items": null, "TotalRecordCount": null}"#).unwrap();
+        assert!(envelope.items.is_empty());
+        assert_eq!(envelope.total_record_count, 0);
+    }
+
+    /// 聚合服 null 形态端到端：Resume 响应带 `Genres: null` 等显式 null
+    /// 字段，records() 必须照常解析出记录（修复前整条解析失败 → 界面空白）。
+    #[test]
+    fn records_parse_resume_responses_with_explicit_nulls() {
+        let body = serde_json::json!({
+            "Items": [{
+                "Id": "movie-1",
+                "Name": "某电影",
+                "Type": "Movie",
+                "RunTimeTicks": 72000000000i64,
+                "Genres": null,
+                "ProviderIds": null,
+                "UserData": {
+                    "PlaybackPositionTicks": 9000000000i64,
+                    "Played": null,
+                    "IsFavorite": null,
+                    "LastPlayedDate": "2026-12-20T12:00:00.0000000Z"
+                }
+            }],
+            "TotalRecordCount": 1
+        })
+        .to_string();
+        let (address, _rx) = mock_server(vec![("200 OK", body)]);
+
+        let mut src = source();
+        src.base = format!("http://{address}");
+        src.user_id = Some("user-1".into());
+        src.auth.set("test-key".into());
+
+        let records = src.records().unwrap();
+        assert_eq!(records.len(), 1, "null 字段不应拖垮整条响应");
+        assert_eq!(records[0].item_id, "movie-1");
+        assert_eq!(records[0].position_seconds, 900);
+        assert_eq!(records[0].duration_seconds, 7200);
+        assert_eq!(records[0].last_played, parse_iso8601_seconds("2026-12-20T12:00:00Z"));
     }
 
     #[test]
