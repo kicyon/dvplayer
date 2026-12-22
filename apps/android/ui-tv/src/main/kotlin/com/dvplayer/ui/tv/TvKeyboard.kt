@@ -43,8 +43,16 @@ import com.dvplayer.design.DvTheme
  * （凭据类输入要能打出混合大小写）。大小写键只在字母层出现：中文层的
  * 字母是拼音、本就该小写（进中文层时大小写复位），符号层没有字母、不受影响。
  *
+ * 全键盘共用一套网格对齐规范（[gridKeyWidth]）：数字行 10 列是基准宽，
+ * 所有键宽取列宽整数倍（1 / 2 / 3 / 7 列），整行居中——总宽恰为 10 列的
+ * 行（数字行、符号层退格+空格行、字母层第三行、底排英文态、候选行满页）
+ * 铺满且逐列对齐，其余行（符号行、底排中文态等）整行居中，键宽节奏与
+ * 网格一致。符号层与字母层同规范：符号行键宽同字母键，退格两页同宽
+ * （3 列），底排同名键列数一致，切层不跳动。
+ *
  * [symbols] 给地址 / 目录 / 凭据类输入加一层符号开关（功能行的「符号」键）：
- * 打开后字母三行换成常用符号行（`. : / - _ @ # +`），再按回「字母」。
+ * 打开后字母三行换成两行符号集（[SYMBOL_ROWS]，对齐标准 IME 符号页口径），
+ * 再按回「字母」。
  * [confirmLabel] 是主键文案（搜索页是「搜索」，表单里是「完成」）。
  *
  * [chinese] 给名称类字段开屏上拼音候选层（功能行的「中」键切换，英/中两态）：
@@ -65,7 +73,7 @@ fun TvKeyboard(
     chinese: Boolean = false,
     confirmLabel: String = "搜索",
 ) {
-    val keyWidth = 70.dp
+    val keyWidth = keyGridUnit
     val keyHeight = 50.dp
     val gap = 7.dp
     // 初始焦点落第一个键：进搜索页 / 点开输入时焦点已经在键盘上，少按一次键。
@@ -181,10 +189,19 @@ fun TvKeyboard(
         )
         Spacer(Modifier.height(gap))
         if (symbolMode) {
-            // 符号行：地址 / 端口 / 目录 / 凭据要用的字符一次给齐。
+            // 符号层：两行 × 10 列对齐标准 IME 符号页口径，每行恰铺满 10 列
+            // 网格（键宽同字母键，与数字行同规范）。
             TvKeyRow(
-                keys = listOf(".", ":", "/", "-", "_", "@", "#", "+"),
-                width = 88.dp,
+                keys = SYMBOL_ROWS[0],
+                width = keyWidth,
+                height = keyHeight,
+                gap = gap,
+                onKey = ::typeKey,
+            )
+            Spacer(Modifier.height(gap))
+            TvKeyRow(
+                keys = SYMBOL_ROWS[1],
+                width = keyWidth,
                 height = keyHeight,
                 gap = gap,
                 onKey = ::typeKey,
@@ -208,13 +225,15 @@ fun TvKeyboard(
         }
         Spacer(Modifier.height(gap))
         if (symbolMode) {
-            // 符号模式：退格加宽一档好按，空格占满剩余宽度。
+            // 符号模式第三行：退格 3 列 + 空格 7 列，合计恰为数字行 10 列宽——
+            // 整行铺满、逐列对齐；退格与字母层退格同宽（3 列）。
             Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
-                TvKey(label = "⌫", width = 280.dp, height = keyHeight, onClick = ::backspaceKey)
-                TvKey(label = "空格", width = 460.dp, height = keyHeight, onClick = ::spaceKey)
+                TvKey(label = "⌫", width = gridKeyWidth(3, keyWidth, gap), height = keyHeight, onClick = ::backspaceKey)
+                TvKey(label = "空格", width = gridKeyWidth(7, keyWidth, gap), height = keyHeight, onClick = ::spaceKey)
             }
         } else {
-            // 最后一行字母 + 退格：退格加宽一档，遥控器上误触少。
+            // 最后一行字母 + 退格：退格 3 列（224dp），与数字行右缘对齐，
+            // 遥控器上误触少；符号层退格同宽。
             Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
                 TvKeyRow(
                     keys = letters(listOf("z", "x", "c", "v", "b", "n", "m")),
@@ -226,13 +245,15 @@ fun TvKeyboard(
                 Spacer(Modifier.width(gap))
                 TvKey(
                     label = "⌫",
-                    width = keyWidth + 24.dp,
+                    width = gridKeyWidth(3, keyWidth, gap),
                     height = keyHeight,
                     onClick = ::backspaceKey,
                 )
             }
-            Spacer(Modifier.height(gap))
         }
+        // 行 3 与底排之间的行缝两层共用：原先写在字母层分支里，符号层
+        // 第三行会贴着底排（回归点，截图核过）。
+        Spacer(Modifier.height(gap))
         if (candidateVisible) {
             // 拼音候选行：拼音页码键翻页 + 候选键上屏（DPAD 全程可操作）。
             TvCandidateRow(
@@ -252,27 +273,25 @@ fun TvKeyboard(
             Spacer(Modifier.height(gap))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
+            // 底排：独立分组整行居中，键宽取网格整数列——空格 / 清空 / 层切换键
+            // 2 列，ABC / 中 1 列，主键 2 列。字母层英文态合计恰为数字行 10 列宽
+            // （铺满对齐）；符号层 / 中文态等键少的行居中，键宽节奏仍与网格一致。
+            // 符号层与字母层同名键列数一致，切层底排不跳动。
             if (!symbolMode) {
-                // 空格宽度给大小写键让位：中文字段且大小写键在（英文态）最窄一档，
-                // 其余 240（原英文字段 280 让出 40 给大小写键；中文态大小写键不出现，
-                // 维持原 240）。功能行合计不超数字行 763dp。
                 TvKey(
                     label = "空格",
-                    width = when {
-                        !chineseMode && chinese -> 170.dp
-                        else -> 240.dp
-                    },
+                    width = gridKeyWidth(2, keyWidth, gap),
                     height = keyHeight,
                     onClick = ::spaceKey,
                 )
             }
-            TvKey(label = "清空", width = 130.dp, height = keyHeight, onClick = ::clearKey)
+            TvKey(label = "清空", width = gridKeyWidth(2, keyWidth, gap), height = keyHeight, onClick = ::clearKey)
             if (!chineseMode) {
                 // 大小写切换键：标签是「按下后得到的形态」（同 符号/字母 键口径）。
                 // 中文层不渲染——字母是拼音、本就该小写（口径见 [toggleCaseLayer]）。
                 TvKey(
                     label = if (capsMode) "abc" else "ABC",
-                    width = 80.dp,
+                    width = keyWidth,
                     height = keyHeight,
                     onClick = { capsMode = toggleCaseLayer(chineseMode, capsMode) },
                 )
@@ -280,7 +299,7 @@ fun TvKeyboard(
             if (chinese) {
                 TvKey(
                     label = if (chineseMode) "英" else "中",
-                    width = 80.dp,
+                    width = keyWidth,
                     height = keyHeight,
                     focusRequester = zhKey,
                     onClick = {
@@ -297,7 +316,7 @@ fun TvKeyboard(
             if (symbols) {
                 TvKey(
                     label = if (symbolMode) "字母" else "符号",
-                    width = 110.dp,
+                    width = gridKeyWidth(2, keyWidth, gap),
                     height = keyHeight,
                     onClick = {
                         val nextSymbol = toggleSymbolLayer(symbols, symbolMode, chineseMode)
@@ -311,14 +330,37 @@ fun TvKeyboard(
                     },
                 )
             }
-            TvKey(label = confirmLabel, width = 150.dp, height = keyHeight, accent = true, onClick = ::confirmKey)
+            TvKey(label = confirmLabel, width = gridKeyWidth(2, keyWidth, gap), height = keyHeight, accent = true, onClick = ::confirmKey)
         }
     }
 }
 
 /**
+ * 符号层两行符号集（对齐标准 IME 符号页口径）：行 1 标点与常用符号，
+ * 行 2 密码 / 凭据常用符号。每行 10 键恰铺满 10 列网格；键即插入字符，
+ * 路由走 [TvKeyboard] 的 typeKey（符号键非拼音字母，直入目标文本）。
+ */
+internal val SYMBOL_ROWS: List<List<String>> = listOf(
+    listOf(".", ",", ":", ";", "!", "?", "'", "\"", "(", ")"),
+    listOf("$", "&", "@", "#", "%", "*", "+", "-", "_", "/"),
+)
+
+/**
+ * 键盘网格单位：单列键宽。数字行（10 列）是基准宽，全键盘键宽取它的
+ * 整数列倍，宽键按 [gridKeyWidth] 折算（含列内缝）。
+ */
+private val keyGridUnit = 70.dp
+
+/**
+ * 网格对齐规范：n 列宽键的宽度 = n × [unit] + (n-1) × 列缝。总宽恰为
+ * 10 列的行铺满且逐列对齐，其余行整行居中（规范见 [TvKeyboard]）。
+ */
+private fun gridKeyWidth(cols: Int, unit: Dp, gap: Dp): Dp = unit * cols + gap * (cols - 1)
+
+/**
  * 拼音候选行：行首「拼音 + 页码」键（OK 翻下一页，单页时无操作），
- * 后随本页候选键（OK 上屏）。键宽合计不超键盘最宽行（数字行 763dp）。
+ * 后随本页候选键（OK 上屏）。键宽走网格规范：页码键 2 列、候选键 1 列，
+ * 满页 8 候选时合计恰为数字行 10 列宽（铺满对齐）。
  */
 @Composable
 private fun TvCandidateRow(
@@ -334,12 +376,12 @@ private fun TvCandidateRow(
     Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
         TvKey(
             label = if (pageCount > 1) "$pinyinText ${page + 1}/$pageCount" else pinyinText,
-            width = 100.dp,
+            width = gridKeyWidth(2, keyGridUnit, gap),
             height = height,
             onClick = onPageNext,
         )
         items.forEach { word ->
-            TvKey(label = word, width = 72.dp, height = height, onClick = { onCommit(word) })
+            TvKey(label = word, width = keyGridUnit, height = height, onClick = { onCommit(word) })
         }
     }
 }

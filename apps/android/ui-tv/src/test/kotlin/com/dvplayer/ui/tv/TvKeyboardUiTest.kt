@@ -98,6 +98,28 @@ class TvKeyboardUiTest {
     }
 
     @Test
+    fun `symbol layer covers the standard two-row symbol set`() {
+        val typed = mutableListOf<String>()
+        compose.setContent {
+            TvKeyboard(
+                onType = { typed += it },
+                onBackspace = {},
+                onClear = {},
+                onSearch = {},
+                symbols = true,
+            )
+        }
+        clickKey("符号")
+        // 两行 × 10 键全在（标准 IME 符号页口径，含密码常用符号）。
+        SYMBOL_ROWS.flatten().forEach { compose.onNodeWithText(it).assertExists() }
+        // 符号键即插入字符：点按直入回调（映射随集合纯扩展，路由不变）。
+        clickKey("*")
+        clickKey("?")
+        clickKey("\"")
+        assertEquals(listOf("*", "?", "\""), typed)
+    }
+
+    @Test
     fun `chinese layer buffers pinyin and commits candidates`() {
         val typed = mutableListOf<String>()
         compose.setContent {

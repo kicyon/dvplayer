@@ -63,7 +63,7 @@ internal object PinyinDictionaryParser {
 /** 候选总量上限：分页最多 60/8 = 8 页，够用且不让翻页变马拉松。 */
 internal const val PINYIN_CANDIDATE_LIMIT = 60
 
-/** 每页候选数：一行 8 个键宽（72dp）+ 拼音页码键（100dp），不超键盘最宽行。 */
+/** 每页候选数：候选键 1 列（70dp）+ 拼音页码键 2 列（147dp），满页恰铺满键盘最宽行 763dp。 */
 internal const val CANDIDATE_PAGE_SIZE = 8
 
 /** 前缀音节兜底时每个音节最多取几个字：防止短前缀（如「a」）刷出满屏。 */
