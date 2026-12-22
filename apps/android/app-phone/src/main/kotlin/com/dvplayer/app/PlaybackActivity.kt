@@ -1249,7 +1249,7 @@ class PlaybackActivity : ComponentActivity() {
 
     /**
      * 网络 DV 候选的起播前定案：`/stream` 没给 profile 而条目有 DV 嫌疑（条目级
-     * DV 标志，或 HEVC 家族编码——服务器把 DV 片报成 SDR 时标志会撒谎，编码是
+     * DV 标志，或 HEVC 家族编码——服务器元数据缺失或把 DV 报成 SDR 时标志会撒谎，编码是
      * 仅剩的嫌疑信号，见 [DolbyVisionProbe.needsRemoteProbe]）时，用 HTTP Range
      * 读码流头尾扫 dvcC / dvvC，起播前就定下软解 / 硬解——否则只能赌起播后的
      * 补判窗（赶上也是首帧附近的事，赶不上整片硬解 DV 偏色）。
@@ -1363,7 +1363,7 @@ class PlaybackActivity : ComponentActivity() {
                 // （飞牛 dv_profile / Emby / Jellyfin 的 dolby_vision_profile）：拿得到
                 // 就在 load 前定下软解 / SDR 呈现，不再等起播后的补判闪窗口。
                 // 拿不到（null）分两种：有 DV 嫌疑（条目级 DV 标志，或 HEVC 家族
-                // 编码——服务器把 DV 报成 SDR 时标志会撒谎）→ 起播前远端探测码流
+                // 编码——服务器元数据缺失或把 DV 报成 SDR 时标志会撒谎）→ 起播前远端探测码流
                 // 头尾定案（只这一类源付探测延迟）；连嫌疑都没有 → 不额外读码流，
                 // 由 mpv 打开文件后从容器头里报补判兜住。
                 val dvProfile = if (play.url.contains("://")) {

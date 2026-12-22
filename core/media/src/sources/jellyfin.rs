@@ -2153,8 +2153,8 @@ fn resolution_label(video: &StreamDto) -> Option<String> {
 
 /// HDR 标签：优先用服务器给的 `VideoRangeType`，没有再按色彩参数猜。
 fn color_label(video: &StreamDto) -> Option<String> {
-    // DV fourcc 补服务器 range 声明的漏：VideoRangeType 会撒谎（报 SDR、流实为
-    // DV），dvh1 / dvhe / dvav / dav1 是元数据层仅剩的可信信号。range 已声明
+    // DV fourcc 补服务器 range 声明的漏：VideoRangeType 会撒谎（字段缺失或
+    // 报 SDR、流实为 DV），dvh1 / dvhe / dvav / dav1 是元数据层仅剩的可信信号。range 已声明
     // DOVI* 家族时走下面的原分支（含 DOVIInvalid 口径），行为不变。
     let range_is_dovi = video
         .video_range_type
@@ -2233,7 +2233,7 @@ fn is_dolby_vision(video: &StreamDto) -> bool {
 /// DV 专用 codec fourcc（容器里的 sample entry 名）：`dvh1`（P7 / P8 的 BL）、
 /// `dvhe`（P5 起的 MP4）、`dvav`（AVC 基底，derived from avc3）、`dav1`
 /// （AV1 基底，consistent with av01）。服务器的 VideoRangeType
-/// 会撒谎（报 SDR、流实为 DV），这时 fourcc 是元数据层仅剩的可信 DV 信号：
+/// 会撒谎（字段缺失或报 SDR、流实为 DV），这时 fourcc 是元数据层仅剩的可信 DV 信号：
 /// DV 标志据此恢复为真，播放端（Android 壳层）据此触发码流头尾探测，面板
 /// 口径也归一到 DV。
 fn is_dv_codec(codec: &str) -> bool {

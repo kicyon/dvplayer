@@ -47,7 +47,7 @@ object DolbyVisionProbe {
      * 条目级标记说它是 DV，**或**视频编码属于 HEVC 家族。
      *
      * 为什么要看编码：条目级 DV 标记来自服务器元数据（Emby / Jellyfin 的
-     * VideoRangeType / DvProfile），服务器会撒谎——报 SDR、流实为 DV。这时标记
+     * VideoRangeType / DvProfile），服务器会撒谎——字段缺失或报 SDR、流实为 DV。这时标记
      * 为 false，起播前探测被旁路，只剩起播后的补判窗兜底；补判一旦落空（容器
      * DV 标记没被内核报出）就整片按普通 HEVC 硬解、色彩映射全错。HEVC 是 DV 的
      * 绝对多数载体（P5 / P7 / P8 全是 HEVC），把「HEVC 家族」也当嫌疑信号，
