@@ -173,6 +173,13 @@ fun TvPlaybackScreen(
             ui.closeControls()
         }
     }
+    // 出错强制控制层让位（chromeVisible 含 error == null）：这也是一条隐藏路径，
+    // 与 BACK / 自动隐藏同口径同步清焦点 / 面板标志——否则标志残留在「可见但
+    // 让位」的错位态，OK / ↓ 会被控制层分支吞掉（错误层写着「按 OK 重试」却
+    // 按不通）。错误消失（重试成功）不动状态：控制层保持隐藏，按键再唤出。
+    LaunchedEffect(error) {
+        if (error != null) ui.closeControls()
+    }
     // Activity 请求把焦点送进底部标签行第一颗标签：等组合完再要焦点。
     // 焦点落在标签上会由 onFocusChanged 自动展开对应内容（focusTag）。
     LaunchedEffect(ui.focusBarRequested, ui.controlsVisible, loadingNow) {
@@ -1432,8 +1439,9 @@ private fun TvEpisodeDrawer(
                         selected = index == activeSeason,
                         onFocusedChange = { focused ->
                             // 季胶囊聚焦状态：键路由靠它分 ↑ 的落点（胶囊行 ↑ 回
-                            // 标签行，剧集行 ↑ 先回胶囊行）。
-                            ui.drawerOnSeasons = focused
+                            // 标签行，剧集行 ↑ 先回胶囊行）。仅控制层可见时置位：
+                            // 隐藏过渡（退场动画）里胶囊短暂重获焦点不残留标志。
+                            if (ui.controlsVisible) ui.drawerOnSeasons = focused
                         },
                     ) { onSeason(index) }
                 }

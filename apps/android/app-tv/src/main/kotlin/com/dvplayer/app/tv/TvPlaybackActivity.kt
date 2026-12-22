@@ -14,7 +14,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -28,8 +30,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -56,8 +60,10 @@ import com.dvplayer.player.TrackKind
 import com.dvplayer.player.TvRoutePolicy
 import com.dvplayer.player.VideoDecoderProbe
 import com.dvplayer.ui.tv.LocalDvRepo
+import com.dvplayer.ui.tv.TvBackExitGate
 import com.dvplayer.ui.tv.TvDensityScale
 import com.dvplayer.ui.tv.TvEpisode
+import com.dvplayer.ui.tv.TvExitHint
 import com.dvplayer.ui.tv.TvPlaybackLoadingScreen
 import com.dvplayer.ui.tv.TvPlaybackScreen
 import com.dvplayer.ui.tv.TvPlaybackSettings
@@ -88,7 +94,9 @@ import com.dvplayer.data.runCatchingNoCancellation
  *   播放）、下一集/上一集（无选集忽略不报错）；
  * - 控制条可见且无操作 4.5s 淡出（焦点在标签行 / 面板 / 抽屉里也照常淡出）；
  * - 暂停时屏幕中央显示大播放按钮；播完自动下一集（设置默认开）；
- * - BACK（控制层隐藏时）停播退出。
+ * - BACK：控制层可见时只隐藏控制条；隐藏时双击退出——第一下 toast 提示
+ *   「再按一次退出」，约 2s 窗口内第二下才停播退出，超窗重新起算
+ *   （见 [TvBackExitGate]）。
  *
  * TV 不做 PiP / 投屏 / 弹幕，会话是 [TvPlaybackSession] 精简版。
  */
@@ -99,6 +107,12 @@ class TvPlaybackActivity : ComponentActivity() {
 
     /** 当前会话；[dispatchKeyEvent] 和退出回调都要摸它。 */
     @Volatile private var sessionRef: TvPlaybackSession? = null
+
+    /** 双击 BACK 退出确认门（控制层隐藏时第一下提示、窗口内第二下退出）。 */
+    private val exitGate = TvBackExitGate()
+
+    /** 暗色退出提示的触发计数（SHOW_HINT 递增，[TvExitHint] 据此显示并自动消失）。 */
+    private var exitHintTick by mutableIntStateOf(0)
 
     /** 当前 ←/→ 按下的起点 eventTime（长按阶梯加速计时）；-1 = 没有按下的。 */
     @Volatile private var seekPressStartMs = -1L
@@ -119,13 +133,21 @@ class TvPlaybackActivity : ComponentActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                // 控制层可见时 BACK 只隐藏控制条（面板一起收），再按 BACK 才退出播放页。
+                // 控制层可见时 BACK 只隐藏控制条（面板一起收）。
                 if (ui.controlsVisible) {
                     ui.closeControls()
                     return
                 }
-                sessionRef?.close()
-                finish()
+                // 控制层隐藏时双击 BACK 退出：第一下只暗色应用内提示
+                // 「再按一次退出」（[TvExitHint]），窗口内第二下才停播退出
+                // （防误触直接退页）；超窗重新起算（见 [TvBackExitGate]）。
+                when (exitGate.onBack()) {
+                    TvBackExitGate.Decision.SHOW_HINT -> exitHintTick++
+                    TvBackExitGate.Decision.EXIT -> {
+                        sessionRef?.close()
+                        finish()
+                    }
+                }
             }
         })
 
@@ -160,6 +182,7 @@ class TvPlaybackActivity : ComponentActivity() {
             TvDensityScale {
                 // 强调色跟着设置走（和 TvApp / 详情页同款约定）。
                 DvTheme(darkTheme = true, accent = AppearancePrefs.accentOf(this)) {
+                    Box(Modifier.fillMaxSize()) {
                     TvPlaybackRoute(
                         itemId = itemId,
                         live = live,
@@ -194,6 +217,16 @@ class TvPlaybackActivity : ComponentActivity() {
                         },
                         playbackPrefs = playbackPrefs,
                     )
+                    // 双击 BACK 退出的暗色应用内提示：屏幕底部居中（系统 Toast
+                    // 同位置），最顶层、不参与焦点、不打断按键。
+                    TvExitHint(
+                        text = TvBackExitGate.HINT_TEXT,
+                        tick = exitHintTick,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 48.dp),
+                    )
+                    }
                 }
             }
         }
@@ -254,7 +287,11 @@ class TvPlaybackActivity : ComponentActivity() {
         }
         val consumed = routeTvKey(
             event.action, event.keyCode, ui, sessionRef, holdMs, seekAllowed,
+            focusProbe = ::hasRealFocus,
         )
+        // 控制层可见期间清掉待确认的退出：再隐藏后 BACK 重新从第一下起算
+        // （口径要求「控制层隐藏时第一次 BACK 提示」，唤出 / 收起的来回不累积）。
+        if (ui.controlsVisible) exitGate.reset()
         if (consumed && event.action == KeyEvent.ACTION_DOWN &&
             event.keyCode == KeyEvent.KEYCODE_MEDIA_STOP
         ) {
@@ -263,6 +300,16 @@ class TvPlaybackActivity : ComponentActivity() {
         }
         return consumed
     }
+
+    /**
+     * 键路由透传守卫的焦点探针（见 [routeTvKey]）：焦点是否确实存在于可见 view。
+     * 控制栏隐藏但焦点标志残留（隐藏过渡窗口）时，透传分支靠它校验：焦点已不
+     * 存在则透传 = 按键被焦点系统吞掉（死状态），改按隐藏态语义处理。查询异常
+     * 按「焦点存在」处理（照常透传，不误伤守卫）。
+     */
+    private fun hasRealFocus(): Boolean = runCatching {
+        window.decorView.findFocus()?.isShown == true
+    }.getOrDefault(true)
 
     private fun goFullscreen() {
         WindowInsetsControllerCompat(window, window.decorView).apply {

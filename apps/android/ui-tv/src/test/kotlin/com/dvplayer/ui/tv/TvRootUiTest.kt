@@ -20,6 +20,8 @@ import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.discover.DiscoverStore
 import com.dvplayer.design.DvTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -157,6 +159,63 @@ class TvRootUiTest : TvScreenTestBase() {
         advanceFrames()
         compose.onNodeWithText("先添加一个媒体源，首页才会展示内容。").assertExists()
         compose.onNodeWithText("没有继续观看的内容").assertDoesNotExist()
+    }
+
+    @Test
+    fun `home back double press exits with hint on first press`() {
+        renderRoot()
+        // 首页第一下 BACK：只弹暗色应用内提示「再按一次退出」，不退出。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        compose.onNodeWithText(TvBackExitGate.HINT_TEXT).assertExists()
+        assertFalse(compose.activity.isFinishing)
+        // 提示时长对齐双击窗口：窗口期满自动消失。
+        compose.mainClock.advanceTimeBy(TvBackExitGate.WINDOW_MS)
+        settle()
+        compose.onNodeWithText(TvBackExitGate.HINT_TEXT).assertDoesNotExist()
+        // 窗口内第二下 BACK（真实间隔仍小于 2s 门窗口）：退出应用。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        assertTrue(compose.activity.isFinishing)
+    }
+
+    @Test
+    fun `closing drawer then backing starts fresh exit confirmation`() {
+        renderRoot()
+        openDrawer()
+        // 第一下 BACK 收抽屉（逐层语义，不算退出双击）。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        advanceFrames()
+        compose.onNodeWithText("DVPlayer").assertDoesNotExist()
+        assertFalse(compose.activity.isFinishing)
+        // 再按：退出双击的第一下 → 暗色提示（不是直接退出）。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        compose.onNodeWithText(TvBackExitGate.HINT_TEXT).assertExists()
+        assertFalse(compose.activity.isFinishing)
+        // 第三下：退出。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        assertTrue(compose.activity.isFinishing)
+    }
+
+    @Test
+    fun `exit confirmation resets after drawer round trip following hint`() {
+        renderRoot()
+        // 第一下 BACK：暗色提示。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        compose.onNodeWithText(TvBackExitGate.HINT_TEXT).assertExists()
+        // 提示后开抽屉再收抽屉（状态变化 = 用户另有意图，门重置）。
+        openDrawer()
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        advanceFrames()
+        compose.onNodeWithText("DVPlayer").assertDoesNotExist()
+        // 再按：应是新的第一下（提示），不是直接退出。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        compose.onNodeWithText(TvBackExitGate.HINT_TEXT).assertExists()
+        assertFalse(compose.activity.isFinishing)
     }
 
     @Test

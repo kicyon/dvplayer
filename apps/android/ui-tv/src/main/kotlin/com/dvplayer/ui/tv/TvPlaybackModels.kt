@@ -124,8 +124,15 @@ class TvPlaybackUi {
      */
     var panelOnSeasonsRequest by mutableStateOf(false)
 
-    /** 标签获得焦点：自动展开对应内容（选集 = 抽屉；其它 = 面板），不再需要 OK 确认。 */
+    /**
+     * 标签获得焦点：自动展开对应内容（选集 = 抽屉；其它 = 面板），不再需要 OK 确认。
+     *
+     * 仅控制层可见时生效：隐藏过渡（退场动画）里节点可能短暂仍持焦点，焦点回调
+     * 此刻再置位会让焦点标志残留在隐藏态——键路由的透传分支会因此把按键交给
+     * 焦点系统吞掉（控制栏再也唤不出来的死状态）。隐藏态的重入一律忽略。
+     */
     fun focusTag(tab: TvPlaybackTab) {
+        if (!controlsVisible) return
         activeTab = tab
         panelOpen = true
         drawerOpen = tab == TvPlaybackTab.EPISODES
@@ -139,8 +146,12 @@ class TvPlaybackUi {
         drawerOnSeasons = false
     }
 
-    /** 底部「信息」标签获得焦点：自动显示信息层，收起面板内容。 */
+    /**
+     * 底部「信息」标签获得焦点：自动显示信息层，收起面板内容。
+     * 仅控制层可见时生效（同 [focusTag]：隐藏态的焦点回调重入一律忽略）。
+     */
     fun focusInfoTag() {
+        if (!controlsVisible) return
         infoOpen = true
         panelOpen = false
         drawerOpen = false

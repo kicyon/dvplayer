@@ -239,12 +239,31 @@ internal fun TvRoot(
             TvKeyHook.onSettingsKey = null
         }
     }
-    // BACK 语义（对齐手机侧 PhoneApp，叠一层抽屉优先级）：侧边抽屉开着先收抽屉；
-    // 非首页的 tab 再回首页。用 enabled 互斥保证同一时刻只有一个 handler 生效；
-    // 页内弹层（搜索键盘 / 设置弹层 / 源管理弹层组）自己的 BackHandler 组合得
-    // 更晚、先命中，BACK 永远先收页内弹层。
+    // BACK 语义（对齐手机侧 PhoneApp，叠两层）：侧边抽屉开着先收抽屉；非首页的
+    // tab 再回首页；首页（抽屉关着）双击 BACK 退出应用——第一下暗色应用内提示
+    // 「再按一次退出」（[TvExitHint]），窗口内第二下才退出（同播放页口径，见
+    // [TvBackExitGate]）。
+    // 用 enabled 互斥保证同一时刻只有一个 handler 生效；页内弹层（搜索键盘 /
+    // 设置弹层 / 源管理弹层组 / 媒体库覆盖层）自己的 BackHandler 组合得更晚、
+    // 先命中，BACK 永远先收页内弹层。
+    // 逐层退出（收抽屉 / 回首页 / 关覆盖层）不算退出双击：状态一变就 [TvBackExitGate.reset]，
+    // 下一次 BACK 重新从第一下起算（那些操作说明用户另有意图，不应累积成退出）。
+    val exitGate = remember { TvBackExitGate() }
+    // 暗色退出提示的触发计数（SHOW_HINT 递增，[TvExitHint] 据此显示并自动消失）。
+    var exitHintTick by remember { mutableIntStateOf(0) }
+    // Activity 引用在组合期取好（CompositionLocal 只能在 composable 上下文读），
+    // 退出双击的回调里直接用。
+    val activity = androidx.activity.compose.LocalActivity.current
+    androidx.compose.runtime.LaunchedEffect(drawerOpen, tab, libraryOpen) { exitGate.reset() }
     BackHandler(enabled = drawerOpen) { drawerOpen = false }
     BackHandler(enabled = !drawerOpen && tab != 0) { tab = 0 }
+    BackHandler(enabled = !drawerOpen && tab == 0 && !libraryOpen) {
+        when (exitGate.onBack()) {
+            TvBackExitGate.Decision.SHOW_HINT -> exitHintTick++
+            TvBackExitGate.Decision.EXIT ->
+                activity?.finish()
+        }
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -328,6 +347,15 @@ internal fun TvRoot(
             },
             onManageSources = openSettingsPage,
             onClose = { drawerOpen = false },
+        )
+        // 双击 BACK 退出的暗色应用内提示：屏幕底部居中（系统 Toast 同位置），
+        // 最顶层、不参与焦点。
+        TvExitHint(
+            text = TvBackExitGate.HINT_TEXT,
+            tick = exitHintTick,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 56.dp),
         )
     }
     // 初始焦点落播放按钮（环不能干等顶部胶囊；播放是

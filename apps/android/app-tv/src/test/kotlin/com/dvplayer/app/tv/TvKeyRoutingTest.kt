@@ -737,4 +737,194 @@ class TvKeyRoutingTest {
         assertNull(neighborEpisodeId(emptyList(), "e1", 1))
         assertNull(neighborEpisodeId(list, "e1", 0))
     }
+
+    // ------------------------------------------------------------ 隐藏态残留焦点标志（防死状态守卫）
+
+    /**
+     * 回归（Bug 报告序列）：DOWN → DOWN（选集抽屉进剧集行）→ BACK（隐藏控制栏）
+     * → 再按 ↓。BACK 走 closeControls 全清标志，隐藏态 ↓ 正常唤出控制条，无死
+     * 状态；探针给 false（焦点已不在）也必须唤出——守卫不能挡正常路径。
+     */
+    @Test
+    fun `报告序列 DOWN DOWN BACK 再按 DOWN 无死状态`() {
+        val ui = TvPlaybackUi().apply { episodesAvailable = true }
+        // ↓ #1：唤出控制条并请求焦点进标签行（路由结果）。
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
+        assertTrue(ui.controlsVisible)
+        // 焦点落「选集」标签（等价焦点回调 focusTag）：抽屉自动展开。
+        ui.focusBarRequested = false
+        ui.focusTag(TvPlaybackTab.EPISODES)
+        assertTrue(ui.drawerOpen)
+        // ↓ #2：焦点从标签行进剧集内容。
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
+        assertTrue(ui.panelContentFocused)
+        assertTrue(ui.drawerOpen)
+        // BACK：控制层可见 → 隐藏（Activity dispatcher 语义，等价 closeControls）。
+        assertTrue(ui.controlsVisible)
+        ui.closeControls()
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.drawerOpen)
+        assertFalse(ui.panelContentFocused)
+        // ↓ #3：隐藏态必须消费并唤出控制条（探针 false 也不留死状态）。
+        val consumed = routeTvKey(
+            down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls(),
+            focusProbe = { false },
+        )
+        assertTrue("隐藏态 ↓ 必须消费唤出控制条", consumed)
+        assertTrue(ui.controlsVisible)
+        assertTrue(ui.focusBarRequested)
+    }
+
+    /**
+     * 多季抽屉态同样序列：↓ 唤出 → 选集标签 → ↓ 进剧集行 → ↑ 回季胶囊行 →
+     * BACK 隐藏 → 再按 ↓ 唤出。逐层焦点标志（panelOnSeasonsRequest 等）
+     * 随 closeControls 全清，隐藏态 ↓ 无死状态。
+     */
+    @Test
+    fun `多季抽屉序列 BACK 后再按 DOWN 无死状态`() {
+        val ui = TvPlaybackUi().apply { episodesAvailable = true }
+        // ↓ #1 唤出 → 焦点落选集标签（抽屉展开）。
+        routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls())
+        ui.focusBarRequested = false
+        ui.focusTag(TvPlaybackTab.EPISODES)
+        // ↓ #2 进剧集行。
+        routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls())
+        assertTrue(ui.panelContentFocused)
+        // ↑ 回季胶囊行（多季语义：请求标记置位）。
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, FakeControls()))
+        assertTrue(ui.panelOnSeasonsRequest)
+        // BACK 隐藏：全清。
+        ui.closeControls()
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.panelOnSeasonsRequest)
+        // 再按 ↓（探针 false）：唤出，无死状态。
+        assertTrue(
+            routeTvKey(
+                down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls(),
+                focusProbe = { false },
+            ),
+        )
+        assertTrue(ui.controlsVisible)
+        assertTrue(ui.focusBarRequested)
+    }
+
+    /**
+     * 残留场景（防御）：控制栏隐藏但焦点标志残留（隐藏过渡窗口没清干净）。
+     * 探针 false（焦点已不在任何可见 view）：不透传，清残留并按隐藏态语义
+     * 唤出控制条——这是「隐藏后 ↓ 无法唤起」死状态的堵法。
+     */
+    @Test
+    fun `隐藏态残留标志 探针焦点不存在时清残留并唤出`() {
+        val ui = TvPlaybackUi().apply {
+            drawerOpen = true
+            panelOpen = true
+            panelFocused = true
+            panelContentFocused = true
+        }
+        assertFalse(ui.controlsVisible)
+        val controls = FakeControls()
+        val consumed = routeTvKey(
+            down, KeyEvent.KEYCODE_DPAD_DOWN, ui, controls,
+            focusProbe = { false },
+        )
+        assertTrue("守卫触发后 ↓ 消费并唤出", consumed)
+        assertTrue(ui.controlsVisible)
+        assertTrue(ui.focusBarRequested)
+        assertFalse("残留抽屉标志应清掉", ui.drawerOpen)
+        assertFalse("残留面板标志应清掉", ui.panelOpen)
+        assertFalse(ui.panelContentFocused)
+        assertTrue("唤出这一步不该碰会话", controls.calls.isEmpty())
+    }
+
+    /**
+     * 残留场景：探针说焦点确实存在（如退场动画窗口内节点仍持焦点）或无探针
+     * （旧口径）：透传分支照常放行进焦点系统，不清标志、不唤出。
+     */
+    @Test
+    fun `隐藏态残留标志 探针焦点存在或无探针时照常透传`() {
+        val ui = TvPlaybackUi().apply { drawerOpen = true }
+        assertFalse(
+            routeTvKey(
+                down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls(),
+                focusProbe = { true },
+            ),
+        )
+        assertTrue(ui.drawerOpen)
+        assertFalse(ui.controlsVisible)
+        // 无探针（旧口径 / 单测默认）：照常透传。
+        assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls()))
+        assertTrue(ui.drawerOpen)
+    }
+
+    /**
+     * OK 与 ←→ 的同类守卫：隐藏态残留标志 + 探针焦点不存在时，OK 不透传
+     * （按隐藏态：暂停 / 重试），←→ 不透传（按隐藏态：seek）；探针存在 /
+     * 无探针时照常透传。
+     */
+    @Test
+    fun `OK 与左右键隐藏态残留标志按隐藏态语义处理`() {
+        // OK：残留抽屉标志 + 探针 false → 暂停（有会话无错）。
+        val okUi = TvPlaybackUi().apply { drawerOpen = true }
+        val controls = FakeControls()
+        assertTrue(
+            routeTvKey(
+                down, KeyEvent.KEYCODE_DPAD_CENTER, okUi, controls,
+                focusProbe = { false },
+            ),
+        )
+        assertEquals(listOf("togglePause"), controls.calls)
+        assertFalse("残留标志应清掉", okUi.drawerOpen)
+
+        // ←→：残留标签行焦点 + 探针 false → seek。
+        val seekUi = TvPlaybackUi().apply { barFocused = true }
+        val seekControls = FakeControls(positionMs = 50_000)
+        assertTrue(
+            routeTvKey(
+                down, KeyEvent.KEYCODE_DPAD_RIGHT, seekUi, seekControls,
+                focusProbe = { false },
+            ),
+        )
+        assertEquals(listOf("seekTo:60000"), seekControls.calls)
+        assertFalse(seekUi.barFocused)
+
+        // 探针 true / 无探针：照常透传（旧口径不变）。
+        val passUi = TvPlaybackUi().apply { drawerOpen = true }
+        assertFalse(
+            routeTvKey(
+                down, KeyEvent.KEYCODE_DPAD_CENTER, passUi, FakeControls(),
+                focusProbe = { true },
+            ),
+        )
+        assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_LEFT, passUi, FakeControls()))
+    }
+
+    /**
+     * 守卫只在隐藏态介入：控制条可见时残留标志 + 探针 false 不透传也不清
+     * （可见态过渡帧有待落的焦点请求，误介入会抢焦点；可见态的死状态由
+     * ↑ 回标签行等既有语义兜底，不在本守卫范围）。
+     */
+    @Test
+    fun `控制条可见时守卫不介入`() {
+        val ui = TvPlaybackUi().apply {
+            controlsVisible = true
+            drawerOpen = true
+            panelContentFocused = true
+        }
+        // ↓：透传（焦点系统处理），不清标志。
+        assertFalse(
+            routeTvKey(
+                down, KeyEvent.KEYCODE_DPAD_DOWN, ui, FakeControls(),
+                focusProbe = { false },
+            ),
+        )
+        assertTrue(ui.drawerOpen)
+        assertTrue(ui.panelContentFocused)
+        // OK：透传。
+        assertFalse(
+            routeTvKey(
+                down, KeyEvent.KEYCODE_DPAD_CENTER, ui, FakeControls(),
+                focusProbe = { false },
+            ),
+        )
+    }
 }

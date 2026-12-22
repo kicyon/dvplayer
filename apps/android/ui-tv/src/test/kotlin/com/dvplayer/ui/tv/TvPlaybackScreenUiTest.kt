@@ -701,6 +701,27 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         compose.onNodeWithText("正在起播…").assertDoesNotExist()
     }
 
+    @Test
+    fun `error occurrence clears control layer flags like a hide path`() {
+        // 出错强制控制层让位（chromeVisible 含 error == null）也是一条隐藏路径：
+        // 焦点 / 面板标志必须同步清——否则残留在「可见但让位」的错位态，
+        // OK / ↓ 被控制层分支吞掉（错误层写着「按 OK 重试」却按不通）。
+        val ui = visibleUi().apply {
+            focusTag(TvPlaybackTab.EPISODES)
+            focusPanelContent()
+        }
+        assertTrue(ui.controlsVisible)
+        assertTrue(ui.drawerOpen)
+        render(ui = ui, error = "内核初始化失败")
+        settle()
+        assertFalse(ui.controlsVisible)
+        assertFalse(ui.barFocused)
+        assertFalse(ui.panelContentFocused)
+        assertFalse(ui.drawerOpen)
+        assertFalse(ui.panelOpen)
+        compose.onNodeWithText("播放失败").assertExists()
+    }
+
     // ------------------------------------------------------------ 淡出 / 活跃键 / seek 提示
 
     @Test

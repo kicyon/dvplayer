@@ -44,11 +44,19 @@ interface TvPlaybackControls {
  *   先回季胶囊行（[focusDrawerSeasons]）、胶囊行与其它面板内容直接回标签行；
  *   标签行聚焦时无操作（控制条继续显示）；非控制态消费但不做任何事；
  * - BACK：不在这里消费（放行进默认链的 OnBackPressedDispatcher）；Activity 在
- *   控制条可见时先隐藏控制条，否则退出播放页；
+ *   控制条可见时先隐藏控制条，隐藏时双击 BACK 退出（第一下提示「再按一次退出」，
+ *   窗口内第二下才停播退出，见 [com.dvplayer.ui.tv.TvBackExitGate]）；
  * - ←→：控制层焦点里交给焦点系统（标签行里移焦切标签、内容随之切换）；
  *   非控制态 seek ±10s，长按阶梯加速（[seekStepMs]）；直播直链禁用；
  * - 物理媒体键始终有效（不让位 UI 状态）：播放 / 暂停、快进 / 快退（±10s，直播禁用）、
  *   停止（= 退出播放）、下一集 / 上一集（无选集忽略不报错）。
+ *
+ * 死状态防御守卫（[focusProbe]）：控制层隐藏但焦点标志残留（隐藏过渡窗口没清
+ * 干净）时，OK / ↓ / ←→ 的「交给焦点系统」透传分支会把按键吞掉——焦点已不在
+ * 任何可见节点上时按了等于没按，控制栏再也唤不出来。透传前用 [focusProbe] 校验
+ * 焦点确实存在于可见 view：不存在则清掉残留标志，按对应键的隐藏态语义处理
+ * （↓ 唤出控制条、OK 播放/暂停、←→ seek）。控制条可见时守卫不介入（过渡帧有
+ * 待落的焦点请求，误介入会抢焦点）。
  *
  * [action] / [keyCode] 取 [KeyEvent] 的 ACTION_DOWN / KEYCODE_* 值；
  * [ui] 是键位分发和 Compose 共用的 UI 状态（[TvPlaybackUi]）。
@@ -58,6 +66,9 @@ interface TvPlaybackControls {
  * 0 = 单击。由调用方（Activity）用 KeyEvent.eventTime 计时。
  * [seekAllowed] 是本次事件是否允许触发 seek：长按重复事件由调用方节流
  * （见 [TvPlaybackActivity] 的重复间隔），单击恒为 true。
+ * [focusProbe] 是透传守卫的焦点探针（见上「死状态防御守卫」）：返回焦点是否
+ * 确实存在于可见 view；null = 无探针（旧口径，透传分支不守卫）。守卫只在
+ * 「控制栏隐藏但焦点标志残留」时介入。
  */
 internal fun routeTvKey(
     action: Int,
@@ -66,6 +77,7 @@ internal fun routeTvKey(
     controls: TvPlaybackControls?,
     holdMs: Long = 0,
     seekAllowed: Boolean = true,
+    focusProbe: (() -> Boolean)? = null,
 ): Boolean {
     if (action != KeyEvent.ACTION_DOWN) return false
     // 任何按键只重置已可见控制层的 4.5s 淡出计时，不再唤出控制层。
@@ -91,6 +103,15 @@ internal fun routeTvKey(
         }
 
         KeyEvent.KEYCODE_DPAD_CENTER -> {
+            // 透传守卫（防死状态，同 ↓）：控制栏隐藏但焦点标志残留、且焦点已
+            // 不确实存在时，不进内容也不透传——按隐藏态语义处理（暂停 / 重试）。
+            if (!ui.controlsVisible &&
+                (ui.barFocused || ui.drawerOpen || ui.panelOpen ||
+                    ui.panelFocused || ui.panelContentFocused) &&
+                focusProbe?.invoke() == false
+            ) {
+                ui.closeControls()
+            }
             // 标签行聚焦：OK 进当前标签内容第一项（与 ↓ 同向，内容就在标签行下方）；
             // 信息标签没有内容，放行给焦点系统（点击 = 重聚焦空操作）。
             if (ui.barFocused && !ui.infoOpen) {
@@ -113,6 +134,18 @@ internal fun routeTvKey(
         }
 
         KeyEvent.KEYCODE_DPAD_DOWN -> {
+            // 透传守卫（防死状态）：控制栏隐藏但焦点标志残留（隐藏过渡窗口没清
+            // 干净）时，下面的分支会把按键透传给焦点系统——焦点已不确实存在时
+            // 透传 = 按键被吞、控制栏永远唤不出来。探针校验焦点确实存在于可见
+            // view；不存在则清掉残留标志，落到隐藏态语义（唤出控制条）。控制条
+            // 可见时不介入：过渡帧有待落的焦点请求，误介入会抢焦点。
+            if (!ui.controlsVisible &&
+                (ui.barFocused || ui.drawerOpen || ui.panelOpen ||
+                    ui.panelFocused || ui.panelContentFocused) &&
+                focusProbe?.invoke() == false
+            ) {
+                ui.closeControls()
+            }
             // 标签行聚焦：↓ 进入当前标签的内容第一项（信息标签没有内容，吃掉不动）。
             if (ui.barFocused) {
                 if (!ui.infoOpen) ui.focusPanelContent()
@@ -158,7 +191,13 @@ internal fun routeTvKey(
         KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
             // 控制层 / 面板 / 抽屉开着且焦点在里面：交给焦点系统移焦 / 切标签。
             if (ui.drawerOpen || ui.panelOpen || ui.barFocused) {
-                return false
+                // 透传守卫（防死状态，同 ↓）：控制栏隐藏但标志残留、且焦点已不
+                // 确实存在时不透传——按隐藏态语义处理（seek）。
+                if (!ui.controlsVisible && focusProbe?.invoke() == false) {
+                    ui.closeControls()
+                } else {
+                    return false
+                }
             }
             // 控制条可见但焦点不在任何处（刚唤出 / 回控制条的过渡帧）：补送焦点，别当 seek。
             if (ui.controlsVisible) {
