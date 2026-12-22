@@ -6,13 +6,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.dvplayer.core.DiscoveryResult
 import com.dvplayer.core.MediaItem
 import com.dvplayer.data.DvRepository
 import com.dvplayer.design.DvTheme
+import com.dvplayer.ui.phone.screens.RequestGate
+import com.dvplayer.ui.phone.screens.awaitAtLeast
+import com.dvplayer.ui.phone.screens.awaitPayload
+import com.dvplayer.ui.phone.screens.awaitText
 import com.dvplayer.ui.phone.ui.LocalRepo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -23,6 +26,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 自建媒体库页的状态保留：进详情返回后管理列表 / 海报墙不重拉、内容原样
@@ -45,7 +49,7 @@ class CloudLibraryRetentionUiTest {
 
     /** 取数替身：海报墙 discover 计次并回一条作品。 */
     private class FakeRepo(context: Context) : DvRepository(context) {
-        var discoverCalls = 0
+        val discoverCalls = AtomicInteger()
 
         override suspend fun discover(
             query: String,
@@ -54,7 +58,7 @@ class CloudLibraryRetentionUiTest {
             offset: Int,
             limit: Int,
         ): DiscoveryResult {
-            discoverCalls++
+            discoverCalls.incrementAndGet()
             return DiscoveryResult(
                 items = listOf(
                     MediaItem(id = "wall-item-1", title = "墙作品1", kind = "movie", sourceId = "wall-src"),
@@ -62,29 +66,6 @@ class CloudLibraryRetentionUiTest {
                 total = 1,
                 more = false,
             )
-        }
-    }
-
-    /** 等文本上屏：取数可能切到 IO 调度器，waitForIdle 不等它，轮询到可见为止。 */
-    private fun awaitText(text: String) {
-        val deadline = System.currentTimeMillis() + 30_000
-        while (true) {
-            compose.waitForIdle()
-            if (compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()) return
-            if (System.currentTimeMillis() >= deadline) {
-                compose.onNodeWithText(text).assertExists()
-            }
-            Thread.sleep(25)
-        }
-    }
-
-    /** 等条件成立：同 awaitText，用于计次类断言（请求在 IO 调度器上发出）。 */
-    private fun awaitTrue(condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 30_000
-        while (!condition()) {
-            compose.waitForIdle()
-            if (System.currentTimeMillis() >= deadline) error("awaitTrue 超时，条件未成立")
-            Thread.sleep(25)
         }
     }
 
@@ -98,20 +79,22 @@ class CloudLibraryRetentionUiTest {
             """"itemId":"s:a1"},"title":"作品1","asset":11,"state":"matched","kind":"movie","count":1,"details":{}}],""" +
             """"more":false}}"""
 
-    /** 管理工作台模式的网关：home / list / status；各自计次。 */
+    /**
+     * 管理工作台模式的网关：home / list 各自用 [RequestGate] 计次
+     * （两个 op 的请求可能同时在 IO 线程上到达，计次必须并发安全），
+     * status 只回空信封。
+     */
     private inner class ManagerGateway(val libraryId: Long, val sourceId: String) {
-        var homeCalls = 0
-        var listCalls = 0
-        val payloads = mutableListOf<String>()
+        val homeGate = RequestGate()
+        val listGate = RequestGate()
         val fn = { payload: String ->
             when {
                 payload.contains("\"op\":\"home\"") -> {
-                    homeCalls++
+                    homeGate.record()
                     homeJson(libraryId, sourceId)
                 }
                 payload.contains("\"op\":\"list\"") -> {
-                    listCalls++
-                    payloads += payload
+                    listGate.record(payload)
                     listJson()
                 }
                 payload.contains("\"op\":\"status\"") ->
@@ -142,10 +125,12 @@ class CloudLibraryRetentionUiTest {
             }
         }
         compose.waitForIdle()
-        awaitText("作品1")
-        awaitTrue { gateway.homeCalls >= 1 }
-        assertEquals(1, gateway.homeCalls)
-        assertEquals(1, gateway.listCalls)
+        // home / list 各拉一次（事件驱动等落账，非轮询）。
+        assertTrue("管理台首组合应发出 home 请求", gateway.homeGate.awaitAtLeast(compose, 1))
+        assertTrue("管理台首组合应发出 list 请求", gateway.listGate.awaitAtLeast(compose, 1))
+        awaitText(compose, "作品1")
+        assertEquals(1, gateway.homeGate.count())
+        assertEquals(1, gateway.listGate.count())
 
         // 进详情（本页移出组合）再返回：元信息与列表都复用缓存，不重拉。
         var showing by mutableStateOf(true)
@@ -153,9 +138,9 @@ class CloudLibraryRetentionUiTest {
         compose.waitForIdle()
         showing = true
         compose.waitForIdle()
-        assertEquals(1, gateway.homeCalls)
-        assertEquals(1, gateway.listCalls)
-        awaitText("作品1")
+        assertEquals(1, gateway.homeGate.count())
+        assertEquals(1, gateway.listGate.count())
+        awaitText(compose, "作品1")
     }
 
     @Test
@@ -179,14 +164,19 @@ class CloudLibraryRetentionUiTest {
             }
         }
         compose.waitForIdle()
-        awaitText("作品1")
-        assertEquals(1, gateway.listCalls)
+        assertTrue("管理台首组合应发出 list 请求", gateway.listGate.awaitAtLeast(compose, 1))
+        awaitText(compose, "作品1")
+        assertEquals(1, gateway.listGate.count())
 
         // 切「待匹配」筛选：照常重拉，且请求带上新状态。
         compose.onNodeWithText("待匹配").performClick()
-        awaitTrue { gateway.payloads.any { it.contains("\"status\":\"unmatched\"") } }
-        assertEquals(2, gateway.listCalls)
-        assertTrue(gateway.payloads.last().contains("\"status\":\"unmatched\""))
+        assertTrue("筛选切换应触发 list 重拉", gateway.listGate.awaitAtLeast(compose, 2))
+        assertTrue(
+            "重拉请求应带上新状态",
+            gateway.listGate.awaitPayload(compose, { it.contains("\"status\":\"unmatched\"") }),
+        )
+        assertEquals(2, gateway.listGate.count())
+        assertTrue(gateway.listGate.recorded().last().contains("\"status\":\"unmatched\""))
     }
 
     @Test
@@ -210,13 +200,14 @@ class CloudLibraryRetentionUiTest {
             }
         }
         compose.waitForIdle()
-        awaitText("作品1")
-        val firstRound = gateway.listCalls
+        assertTrue("管理台首组合应发出 list 请求", gateway.listGate.awaitAtLeast(compose, 1))
+        awaitText(compose, "作品1")
+        val firstRound = gateway.listGate.count()
 
         // 扫描完成等会 bump catalogRevision：静默重拉一次，让列表跟上。
         repo.notifyCatalogChanged()
-        awaitTrue { gateway.listCalls > firstRound }
-        awaitText("作品1")
+        assertTrue("修订变化应触发 list 静默重拉", gateway.listGate.awaitAtLeast(compose, firstRound + 1))
+        awaitText(compose, "作品1")
     }
 
     @Test
@@ -248,8 +239,8 @@ class CloudLibraryRetentionUiTest {
             }
         }
         compose.waitForIdle()
-        awaitText("墙作品1")
-        val firstRound = repo.discoverCalls
+        awaitText(compose, "墙作品1")
+        val firstRound = repo.discoverCalls.get()
         assertTrue(firstRound >= 1)
 
         // 进详情（本页移出组合）再返回：海报墙复用缓存，不重拉。
@@ -257,7 +248,7 @@ class CloudLibraryRetentionUiTest {
         compose.waitForIdle()
         showing = true
         compose.waitForIdle()
-        assertEquals(firstRound, repo.discoverCalls)
-        awaitText("墙作品1")
+        assertEquals(firstRound, repo.discoverCalls.get())
+        awaitText(compose, "墙作品1")
     }
 }

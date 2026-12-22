@@ -5,8 +5,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithText
 import com.dvplayer.core.PlayRecord
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.SourceConnection
@@ -42,21 +40,22 @@ class SourceListRetentionUiTest {
 
     /** 取数替身：records 计次（返回本页会再刷，是有意行为）。 */
     private class FakeRepo(context: Context) : DvRepository(context) {
-        var recordCalls = 0
+        val recordsGate = RequestGate()
 
         override suspend fun records(): List<PlayRecord> {
-            recordCalls++
+            recordsGate.record()
             return emptyList()
         }
     }
 
-    /** 假核心转发：按 op 回信封；profile 计次。 */
+    /** 假核心转发：按 op 回信封；profile 计次走 [RequestGate]（多源资料
+     *  请求可能同时在 IO 线程上到达，计次必须并发安全）。 */
     private class CountingGateway {
-        var profileCalls = 0
+        val profileGate = RequestGate()
         val fn = { payload: String ->
             when {
                 payload.contains("\"op\":\"profile\"") -> {
-                    profileCalls++
+                    profileGate.record()
                     """{"ok":true,"data":{"name":"测试账号","userId":"u1","vip":false}}"""
                 }
                 else -> """{"ok":true,"data":{}}"""
@@ -89,23 +88,6 @@ class SourceListRetentionUiTest {
         }
     }
 
-    /** 等文本上屏：取数可能切到 IO 调度器，waitForIdle 不等它，轮询到可见为止。 */
-    private fun awaitText(text: String, substring: Boolean = false) {
-        val deadline = System.currentTimeMillis() + 30_000
-        while (true) {
-            compose.waitForIdle()
-            if (compose.onAllNodesWithText(text, substring = substring)
-                    .fetchSemanticsNodes().isNotEmpty()
-            ) {
-                return
-            }
-            if (System.currentTimeMillis() >= deadline) {
-                compose.onNodeWithText(text, substring = substring).assertExists()
-            }
-            Thread.sleep(25)
-        }
-    }
-
     @Test
     fun `returning from source home keeps profile without refetching`() {
         val context = RuntimeEnvironment.getApplication()
@@ -121,19 +103,20 @@ class SourceListRetentionUiTest {
         render(repo, prefs) { showing }
         compose.waitForIdle()
         // 资料卡上屏、profile 拉了一次（displayName 拼了 userId，用子串匹配）。
-        awaitText("测试账号", substring = true)
-        assertEquals(1, gateway.profileCalls)
+        assertTrue("源列表首组合应发出 profile 请求", gateway.profileGate.awaitAtLeast(compose, 1))
+        awaitText(compose, "测试账号", substring = true)
+        assertEquals(1, gateway.profileGate.count())
 
         // 进源首页（本页移出组合）再返回：资料复用缓存，不重发。
         showing = false
         compose.waitForIdle()
         showing = true
         compose.waitForIdle()
-        assertEquals(1, gateway.profileCalls)
-        awaitText("测试账号", substring = true)
+        assertEquals(1, gateway.profileGate.count())
+        awaitText(compose, "测试账号", substring = true)
 
         // 「最后播放」是返回本页时的有意重取（播放完回来要跟上），不守卫。
-        assertTrue(repo.recordCalls >= 2)
+        assertTrue("返回本页应重取最后播放", repo.recordsGate.awaitAtLeast(compose, 2))
     }
 
     @Test
@@ -158,11 +141,12 @@ class SourceListRetentionUiTest {
             }
         }
         compose.waitForIdle()
-        assertEquals(1, gateway.profileCalls)
+        assertTrue("源列表首组合应发出 profile 请求", gateway.profileGate.awaitAtLeast(compose, 1))
+        assertEquals(1, gateway.profileGate.count())
 
         // 加第二个网盘源：资料键变了 → 照常重取（两个源各拉一次）。
         repo.addSource(cloudSource("src-add-2-sl"))
-        compose.waitForIdle()
-        assertEquals(3, gateway.profileCalls)
+        assertTrue("加源后应重取全部源的资料", gateway.profileGate.awaitAtLeast(compose, 3))
+        assertEquals(3, gateway.profileGate.count())
     }
 }

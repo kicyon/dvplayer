@@ -7,7 +7,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
@@ -16,6 +15,7 @@ import com.dvplayer.data.DvRepository
 import com.dvplayer.design.DvTheme
 import com.dvplayer.ui.phone.data.HomeLibraryPrefs
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -45,7 +45,9 @@ class MyMediaRetentionUiTest {
     /** 取数替身：固定库数的清单；记录 refreshCounts 调用次数。 */
     private class FakeRepo(context: Context, private val libraryCount: Int) : DvRepository(context) {
         var sourceId: String = ""
-        var refreshCalls = 0
+
+        /** refreshCounts 计次（事件驱动等待用）。 */
+        val refreshGate = RequestGate()
 
         override fun libraryOf(sourceId: String): List<MediaLibrary> =
             if (sourceId == this.sourceId) {
@@ -55,7 +57,7 @@ class MyMediaRetentionUiTest {
             }
 
         override suspend fun refreshCounts(sourceId: String) {
-            refreshCalls++
+            refreshGate.record()
         }
     }
 
@@ -75,23 +77,6 @@ class MyMediaRetentionUiTest {
         }
     }
 
-    /** 等文本上屏：取数可能切到 IO 调度器，waitForIdle 不等它，轮询到可见为止。 */
-    private fun awaitText(text: String, substring: Boolean = false) {
-        val deadline = System.currentTimeMillis() + 30_000
-        while (true) {
-            compose.waitForIdle()
-            if (compose.onAllNodesWithText(text, substring = substring)
-                    .fetchSemanticsNodes().isNotEmpty()
-            ) {
-                return
-            }
-            if (System.currentTimeMillis() >= deadline) {
-                compose.onNodeWithText(text, substring = substring).assertExists()
-            }
-            Thread.sleep(25)
-        }
-    }
-
     @Test
     fun `returning from category keeps scroll and editing state`() {
         val context = RuntimeEnvironment.getApplication()
@@ -100,12 +85,12 @@ class MyMediaRetentionUiTest {
         var showing by mutableStateOf(true)
         render(repo, prefs) { showing }
         compose.waitForIdle()
-        awaitText("库1")
+        awaitText(compose, "库1")
 
         // 进编辑态（头部按钮可见时点），再滚到底部让「库20」上屏。
         compose.onNodeWithText("编辑").performClick()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("库20"))
-        awaitText("库20")
+        awaitText(compose, "库20")
 
         // 进分类页（本页移出组合）再返回（重新入组合）。
         showing = false
@@ -113,11 +98,11 @@ class MyMediaRetentionUiTest {
         showing = true
         compose.waitForIdle()
         // 滚动位置保住：「库20」仍在视口里（没寄存的话会回顶部）。
-        awaitText("库20")
+        awaitText(compose, "库20")
         // 编辑态保住：底部出现「恢复默认顺序与名称」（丢了编辑态就没有这一行，
         // 滚过去会直接失败）。
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("恢复默认顺序与名称"))
-        awaitText("恢复默认顺序与名称")
+        awaitText(compose, "恢复默认顺序与名称")
     }
 
     @Test
@@ -133,17 +118,17 @@ class MyMediaRetentionUiTest {
         var showing by mutableStateOf(true)
         render(repo, prefs) { showing }
         compose.waitForIdle()
-        awaitText("已隐藏")
+        awaitText(compose, "已隐藏")
         // 展开「已隐藏」：被藏的库上屏。
         compose.onNodeWithText("已隐藏").performClick()
-        awaitText("库1")
+        awaitText(compose, "库1")
 
         showing = false
         compose.waitForIdle()
         showing = true
         compose.waitForIdle()
         // 返回：展开态保住（寄存的 showHidden 仍为 true）。
-        awaitText("库1")
+        awaitText(compose, "库1")
     }
 
     @Test
@@ -155,7 +140,8 @@ class MyMediaRetentionUiTest {
         render(repo, prefs) { showing }
         compose.waitForIdle()
         // 首次进入补拉一次（counts 缺失）。
-        assertEquals(1, repo.refreshCalls)
+        assertTrue("首次进入应补拉一次计数", repo.refreshGate.awaitAtLeast(compose, 1))
+        assertEquals(1, repo.refreshGate.count())
 
         showing = false
         compose.waitForIdle()
@@ -163,6 +149,7 @@ class MyMediaRetentionUiTest {
         compose.waitForIdle()
         // counts 在仓库层本就保留不了（JVM 替身没写回），每次进入重试是
         // 既有自愈语义——不做寄存守卫，离线 / 失败后回来还能再补。
-        assertEquals(2, repo.refreshCalls)
+        assertTrue("返回应再补拉一次计数", repo.refreshGate.awaitAtLeast(compose, 2))
+        assertEquals(2, repo.refreshGate.count())
     }
 }

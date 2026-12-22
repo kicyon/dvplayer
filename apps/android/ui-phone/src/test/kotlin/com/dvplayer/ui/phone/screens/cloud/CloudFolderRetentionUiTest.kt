@@ -5,12 +5,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.dvplayer.core.CatalogNode
 import com.dvplayer.data.DvRepository
 import com.dvplayer.design.DvTheme
+import com.dvplayer.ui.phone.screens.RequestGate
+import com.dvplayer.ui.phone.screens.awaitAtLeast
+import com.dvplayer.ui.phone.screens.awaitPayload
+import com.dvplayer.ui.phone.screens.awaitText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -47,29 +50,6 @@ class CloudFolderRetentionUiTest {
             } +
             """],"next":null}}"""
 
-    /** 等文本上屏：取数可能切到 IO 调度器，waitForIdle 不等它，轮询到可见为止。 */
-    private fun awaitText(text: String) {
-        val deadline = System.currentTimeMillis() + 30_000
-        while (true) {
-            compose.waitForIdle()
-            if (compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()) return
-            if (System.currentTimeMillis() >= deadline) {
-                compose.onNodeWithText(text).assertExists()
-            }
-            Thread.sleep(25)
-        }
-    }
-
-    /** 等条件成立：同 awaitText，用于计次类断言（请求在 IO 调度器上发出）。 */
-    private fun awaitTrue(condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 30_000
-        while (!condition()) {
-            compose.waitForIdle()
-            if (System.currentTimeMillis() >= deadline) error("awaitTrue 超时，条件未成立")
-            Thread.sleep(25)
-        }
-    }
-
     private fun render(repo: DvRepository, sourceId: String, showing: () -> Boolean) {
         compose.setContent {
             DvTheme(darkTheme = true) {
@@ -92,11 +72,13 @@ class CloudFolderRetentionUiTest {
         val context = RuntimeEnvironment.getApplication()
         val sourceId = "src-retain-cf"
         val repo = DvRepository(context)
-        var pageCalls = 0
+        // 首组合目录 / 排序两个 effect 各发一次 page 请求，且可能在两个 IO
+        // 工作线程上同时到达：计次走 [RequestGate]（原子 + 信号），不裸 ++。
+        val gate = RequestGate()
         repo.catalog.gateway = { payload ->
             when {
                 payload.contains("\"op\":\"page\"") -> {
-                    pageCalls++
+                    gate.record()
                     pageJson(sourceId)
                 }
                 else -> """{"ok":true,"data":{"shortcuts":[],"libraries":[]}}"""
@@ -105,19 +87,18 @@ class CloudFolderRetentionUiTest {
         var showing by mutableStateOf(true)
         render(repo, sourceId) { showing }
         compose.waitForIdle()
-        awaitText("文件1")
-        // 首次组合目录 / 排序两个 effect 各拉一次（既有首组合行为）；
-        // 等两个并行请求都落定再读基线。
-        awaitTrue { pageCalls >= 2 }
-        val firstRound = pageCalls
+        // 等两个并行请求都落定再读基线（事件驱动，非轮询）。
+        assertTrue("目录首组合应发出 2 次 page 请求", gate.awaitAtLeast(compose, 2))
+        awaitText(compose, "文件1")
+        val firstRound = gate.count()
 
         // 进详情（本页移出组合）再返回：目录复用缓存，不重拉。
         showing = false
         compose.waitForIdle()
         showing = true
         compose.waitForIdle()
-        assertEquals(firstRound, pageCalls)
-        awaitText("文件1")
+        assertEquals(firstRound, gate.count())
+        awaitText(compose, "文件1")
     }
 
     @Test
@@ -125,11 +106,11 @@ class CloudFolderRetentionUiTest {
         val context = RuntimeEnvironment.getApplication()
         val sourceId = "src-sort-cf"
         val repo = DvRepository(context)
-        val payloads = mutableListOf<String>()
+        val gate = RequestGate()
         repo.catalog.gateway = { payload ->
             when {
                 payload.contains("\"op\":\"page\"") -> {
-                    payloads += payload
+                    gate.record(payload)
                     pageJson(sourceId)
                 }
                 else -> """{"ok":true,"data":{"shortcuts":[],"libraries":[]}}"""
@@ -137,12 +118,15 @@ class CloudFolderRetentionUiTest {
         }
         render(repo, sourceId) { true }
         compose.waitForIdle()
-        awaitText("文件1")
+        awaitText(compose, "文件1")
 
         // 切「日期」排序：照常重拉，且请求带上新排序。
         compose.onNodeWithText("日期").performClick()
-        awaitTrue { payloads.any { it.contains("\"sort\":\"modified\"") } }
-        assertTrue(payloads.last().contains("\"sort\":\"modified\""))
+        assertTrue(
+            "切排序后应出现带新排序的 page 请求",
+            gate.awaitPayload(compose, { it.contains("\"sort\":\"modified\"") }),
+        )
+        assertTrue(gate.recorded().last().contains("\"sort\":\"modified\""))
     }
 
     @Test
@@ -152,13 +136,15 @@ class CloudFolderRetentionUiTest {
         val repo = DvRepository(context)
         // 第 3 个 page 请求（切排序触发的重拉）的响应扣在 latch 上：
         // 精确构造「请求发出后、响应落账前目录修订变化」的时序。
+        // 计次走 [RequestGate]：首组合两个 page 请求可能同时在两个 IO 线程
+        // 上到达，裸 ++ 会丢更新，「第 3 个请求」的判定就不可靠了。
         val release = java.util.concurrent.CountDownLatch(1)
-        var pageCalls = 0
+        val gate = RequestGate()
         repo.catalog.gateway = { payload ->
             when {
                 payload.contains("\"op\":\"page\"") -> {
-                    pageCalls++
-                    if (pageCalls > 2) release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    gate.record()
+                    if (gate.count() > 2) release.await(5, java.util.concurrent.TimeUnit.SECONDS)
                     pageJson(sourceId)
                 }
                 else -> """{"ok":true,"data":{"shortcuts":[],"libraries":[]}}"""
@@ -167,19 +153,20 @@ class CloudFolderRetentionUiTest {
         var showing by mutableStateOf(true)
         render(repo, sourceId) { showing }
         compose.waitForIdle()
-        awaitText("文件1")
-        awaitTrue { pageCalls >= 2 }
-        val firstRound = pageCalls
+        assertTrue("目录首组合应发出 2 次 page 请求", gate.awaitAtLeast(compose, 2))
+        awaitText(compose, "文件1")
+        val firstRound = gate.count()
 
         // 切排序触发第 3 次拉取，响应被 latch 扣住（模拟慢网络）。
         compose.onNodeWithText("日期").performClick()
-        awaitTrue { pageCalls > firstRound }
+        assertTrue("切排序应触发第 3 次 page 请求", gate.awaitAtLeast(compose, firstRound + 1))
 
         // 在飞期间目录有新文件：revision 变化。
         repo.notifyCatalogChanged()
 
         // 放行在飞响应并等它落账：它对应的是旧修订时发出的请求，
         // 落账不得把「已取到最新修订」的标记推进到新 revision。
+        // （固定窗口等待，非轮询：让被扣住的响应在切换组合前完成落账。）
         release.countDown()
         repeat(20) { compose.waitForIdle(); Thread.sleep(50) }
 
@@ -188,8 +175,8 @@ class CloudFolderRetentionUiTest {
         compose.waitForIdle()
         showing = true
         compose.waitForIdle()
-        awaitTrue { pageCalls > firstRound + 1 }
-        awaitText("文件1")
+        assertTrue("返回时应重拉（陈旧响应不得吸收修订变化）", gate.awaitAtLeast(compose, firstRound + 2))
+        awaitText(compose, "文件1")
     }
 
     @Test
@@ -197,11 +184,11 @@ class CloudFolderRetentionUiTest {
         val context = RuntimeEnvironment.getApplication()
         val sourceId = "src-rev-cf"
         val repo = DvRepository(context)
-        var pageCalls = 0
+        val gate = RequestGate()
         repo.catalog.gateway = { payload ->
             when {
                 payload.contains("\"op\":\"page\"") -> {
-                    pageCalls++
+                    gate.record()
                     pageJson(sourceId)
                 }
                 else -> """{"ok":true,"data":{"shortcuts":[],"libraries":[]}}"""
@@ -210,9 +197,9 @@ class CloudFolderRetentionUiTest {
         var showing by mutableStateOf(true)
         render(repo, sourceId) { showing }
         compose.waitForIdle()
-        awaitText("文件1")
-        awaitTrue { pageCalls >= 2 }
-        val firstRound = pageCalls
+        assertTrue("目录首组合应发出 2 次 page 请求", gate.awaitAtLeast(compose, 2))
+        awaitText(compose, "文件1")
+        val firstRound = gate.count()
 
         // 目录里有新文件会 bump catalogRevision：返回时静默重拉一次。
         repo.notifyCatalogChanged()
@@ -220,7 +207,7 @@ class CloudFolderRetentionUiTest {
         compose.waitForIdle()
         showing = true
         compose.waitForIdle()
-        awaitTrue { pageCalls > firstRound }
-        awaitText("文件1")
+        assertTrue("返回时应重拉（修订变化）", gate.awaitAtLeast(compose, firstRound + 1))
+        awaitText(compose, "文件1")
     }
 }
