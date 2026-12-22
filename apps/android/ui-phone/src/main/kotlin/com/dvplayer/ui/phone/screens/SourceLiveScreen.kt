@@ -45,7 +45,6 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.dvplayer.core.LiveProgramme
 import com.dvplayer.core.MediaItem
 import com.dvplayer.data.DvRepository
@@ -404,8 +403,8 @@ private fun LiveHero(
             }
             Spacer(Modifier.weight(1f))
             Text(
-                title, style = DvType.SectionTitle, color = Color.White, fontSize = 21.sp, lineHeight = 26.sp,
-                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                title, style = DvType.SectionTitle, color = Color.White,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             Text(
                 subtitle, style = DvType.Caption, color = Color.White.copy(alpha = 0.78f),
@@ -508,21 +507,20 @@ private fun LiveChannelAvatar(repo: DvRepository, item: MediaItem) {
         Image(
             bitmap = bitmap.asImageBitmap(),
             contentDescription = null,
-            modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)),
+            modifier = Modifier.size(34.dp).clip(RoundedCornerShape(DvRadius.Control)),
             contentScale = ContentScale.Crop,
         )
     } else {
         val p = DvTheme.palette
         Box(
-            Modifier.size(34.dp).clip(RoundedCornerShape(8.dp))
+            Modifier.size(34.dp).clip(RoundedCornerShape(DvRadius.Control))
                 .background(LiveBadgePalette[liveBadgeColorIndex(item.title) % LiveBadgePalette.size]),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 liveBadgeLabel(item.title),
+                style = DvType.Micro,
                 color = p.surface,
-                fontSize = 11.sp,
-                lineHeight = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
