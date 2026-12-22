@@ -2058,16 +2058,26 @@ fn resolution_label(video: &StreamDto) -> Option<String> {
 /// HDR 标签：优先用服务器给的 `VideoRangeType`，没有再按色彩参数猜。
 fn color_label(video: &StreamDto) -> Option<String> {
     if let Some(range) = video.video_range_type.as_deref().filter(|r| !r.is_empty()) {
+        // DOVI* 全家族（含 DOVIWith*）与 DV 判定（is_dovi_video_range）走同一
+        // 前缀匹配，归一成 Dolby Vision 口径显示：枚举原始串（DOVIWithEL 等）
+        // 用户不可读，也和各端 chip 的缩写口径对不上，不再透出。
+        if is_dovi_video_range(range) {
+            // DOVIInvalid 是无效 DV 配置：profile 数字可得也不附注，退回通用
+            // 标签，不误导。
+            if range.eq_ignore_ascii_case("DOVIInvalid") {
+                return Some(dv_label(None));
+            }
+            return Some(dv_label(video.dv_profile_number()));
+        }
         return match range {
-            "DOVI" => Some("DV".into()),
             "HDR10" | "HDR10Plus" | "HLG" => Some(range.to_string()),
             "SDR" | "Unknown" => None,
             other => Some(other.to_string()),
         };
     }
 
-    if video.dv_profile_number().is_some() {
-        return Some("DV".into());
+    if let Some(profile) = video.dv_profile_number() {
+        return Some(dv_label(Some(profile)));
     }
 
     let transfer = video.color_transfer.as_deref().unwrap_or_default();
@@ -2079,6 +2089,16 @@ fn color_label(video: &StreamDto) -> Option<String> {
     }
 
     None
+}
+
+/// Dolby Vision 显示口径：措辞与飞牛面板的「Dolby Vision」对齐；profile 数字
+/// 可得时附「 P{n}」（如「Dolby Vision P7」）提升信息量。手机 chip 的
+/// shortColorRange 把含 "dolby" 的串缩写成 "DV"，各端口径因此一致。
+fn dv_label(profile: Option<i32>) -> String {
+    match profile {
+        Some(profile) => format!("Dolby Vision P{profile}"),
+        None => "Dolby Vision".into(),
+    }
 }
 
 /// Jellyfin 官方 VideoRangeType 的 DV 取值是一个 DOVI* 家族（DOVI、
@@ -2262,7 +2282,7 @@ mod tests {
             dolby_vision_profile: Some(8),
             ..Default::default()
         };
-        assert_eq!(color_label(&dv).as_deref(), Some("DV"));
+        assert_eq!(color_label(&dv).as_deref(), Some("Dolby Vision P8"));
 
         let sdr = StreamDto {
             kind: "Video".into(),
@@ -2343,6 +2363,107 @@ mod tests {
         let profile_only: StreamDto =
             serde_json::from_str(r#"{"Type": "Video", "DvProfile": 7}"#).unwrap();
         assert!(is_dolby_vision(&profile_only));
+    }
+
+    /// 显示口径：DOVI* 全 8 枚举统一归一成 Dolby Vision，不透出枚举原始串；
+    /// profile 可得时附「 P{n}」；DOVIInvalid 是无效配置，数字可得也退回
+    /// 通用标签不误导。
+    #[test]
+    fn dovi_family_display_is_unified() {
+        for range in [
+            "DOVI",
+            "DOVIWithEL",
+            "DOVIWithHDR10",
+            "DOVIWithHLG",
+            "DOVIWithSDR",
+            "DOVIWithHDR10Plus",
+            "DOVIWithELHDR10Plus",
+            "DOVIInvalid",
+        ] {
+            // profile 不可得：通用标签。
+            let without_profile = StreamDto {
+                kind: "Video".into(),
+                video_range_type: Some(range.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                color_label(&without_profile).as_deref(),
+                Some("Dolby Vision"),
+                "{range} 无 profile 应退回通用标签"
+            );
+
+            // profile 可得：DOVIInvalid 不附注，其余附「 P7」。
+            let with_profile = StreamDto {
+                kind: "Video".into(),
+                video_range_type: Some(range.to_string()),
+                dolby_vision_profile: Some(7),
+                ..Default::default()
+            };
+            let expected = if range == "DOVIInvalid" {
+                "Dolby Vision"
+            } else {
+                "Dolby Vision P7"
+            };
+            assert_eq!(
+                color_label(&with_profile).as_deref(),
+                Some(expected),
+                "{range} 带 profile 的显示"
+            );
+        }
+
+        // 大小写不敏感：与判定的前缀匹配口径一致。
+        let lower = StreamDto {
+            kind: "Video".into(),
+            video_range_type: Some("doviwithel".into()),
+            dolby_vision_profile: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(color_label(&lower).as_deref(), Some("Dolby Vision P7"));
+    }
+
+    /// 显示回归：非 DV 枚举与空字段行为不变。
+    #[test]
+    fn non_dovi_display_unchanged() {
+        for (range, expected) in [
+            ("HDR10", Some("HDR10")),
+            ("HDR10Plus", Some("HDR10Plus")),
+            ("HLG", Some("HLG")),
+            ("SDR", None),
+            ("Unknown", None),
+        ] {
+            let video = StreamDto {
+                kind: "Video".into(),
+                video_range_type: Some(range.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                color_label(&video).as_deref(),
+                expected,
+                "{range} 显示应不变"
+            );
+        }
+
+        // 没有 range 也没有 profile：None（面板侧走探测 / 未提供回退）。
+        let empty = StreamDto {
+            kind: "Video".into(),
+            ..Default::default()
+        };
+        assert_eq!(color_label(&empty), None);
+    }
+
+    /// 没有 range 字符串、只有 profile 数字时与 DOVI* 家族同口径：可得附注，
+    /// 0 当缺失不透出 DV 标签。
+    #[test]
+    fn profile_only_display_matches_family() {
+        let with_profile: StreamDto =
+            serde_json::from_str(r#"{"Type": "Video", "DvProfile": 7}"#).unwrap();
+        assert_eq!(
+            color_label(&with_profile).as_deref(),
+            Some("Dolby Vision P7")
+        );
+
+        let zero: StreamDto = serde_json::from_str(r#"{"Type": "Video", "DvProfile": 0}"#).unwrap();
+        assert_eq!(color_label(&zero), None, "0 当缺失，不透出 DV 标签");
     }
 
     #[test]
