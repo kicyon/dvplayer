@@ -2,7 +2,6 @@ package com.dvplayer.ui.tv
 
 import android.graphics.BitmapFactory
 import android.util.Base64
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -50,7 +49,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +67,7 @@ import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.data.sourceKindLabel
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -162,7 +161,6 @@ private fun TvCloudHome(
     onBack: () -> Unit,
 ) {
     val palette = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val cfg = remember(repo.configs.toList(), sourceId) { repo.configs.firstOrNull { it.id == sourceId } }
     val isCloud = cfg?.let { it.kind == "p115" || it.kind == "quark" } == true
@@ -440,7 +438,6 @@ private fun TvCloudFiles(
     onBack: () -> Unit,
 ) {
     val palette = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sourceId = route.sourceId
     val current = route.path.last()
@@ -505,8 +502,8 @@ private fun TvCloudFiles(
                 scrapeTarget = null
                 scope.launch {
                     runCatchingNoCancellation { repo.catalog.scrape(lib.id, mode, node) }
-                        .onSuccess { Toast.makeText(context, "已开始刮削目录", Toast.LENGTH_SHORT).show() }
-                        .onFailure { Toast.makeText(context, it.message ?: "刮削失败", Toast.LENGTH_SHORT).show() }
+                        .onSuccess { DvToasts.show("已开始刮削目录") }
+                        .onFailure { DvToasts.show(it.message ?: "刮削失败") }
                 }
             },
             onDismiss = { scrapeTarget = null },
@@ -537,11 +534,7 @@ private fun TvCloudFiles(
                             .onFailure { failure = it.message }
                     }
                     refreshTick++
-                    Toast.makeText(
-                        context,
-                        failure ?: "已添加到「${lib.name}」并开始扫描",
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    DvToasts.show(failure ?: "已添加到「${lib.name}」并开始扫描")
                 }
             },
             onDismiss = { pickingLibrary = false },
@@ -558,10 +551,10 @@ private fun TvCloudFiles(
                 scope.launch {
                     runCatchingNoCancellation { repo.catalog.pin(menuNode) }
                         .onSuccess {
-                            Toast.makeText(context, "已固定到首页", Toast.LENGTH_SHORT).show()
+                            DvToasts.show("已固定到首页")
                             refreshTick++
                         }
-                        .onFailure { Toast.makeText(context, it.message ?: "固定失败", Toast.LENGTH_SHORT).show() }
+                        .onFailure { DvToasts.show(it.message ?: "固定失败") }
                 }
             },
             onCreate = { onOpenCreate(listOf(menuNode)) },
@@ -572,11 +565,11 @@ private fun TvCloudFiles(
                         repo.catalog.scan(lib.id, menuNode)
                     }
                         .onSuccess {
-                            Toast.makeText(context, "已添加到「${lib.name}」并开始扫描", Toast.LENGTH_SHORT).show()
+                            DvToasts.show("已添加到「${lib.name}」并开始扫描")
                             refreshTick++
                             scope.launch { awaitTvCatalogIdle(repo, lib.id) }
                         }
-                        .onFailure { Toast.makeText(context, it.message ?: "添加失败", Toast.LENGTH_SHORT).show() }
+                        .onFailure { DvToasts.show(it.message ?: "添加失败") }
                 }
             },
             onOpenLibrary = { lib -> onOpenLibrary(lib) },
@@ -584,10 +577,10 @@ private fun TvCloudFiles(
                 scope.launch {
                     runCatchingNoCancellation { repo.catalog.scan(lib.id, menuNode) }
                         .onSuccess {
-                            Toast.makeText(context, "已开始扫描目录", Toast.LENGTH_SHORT).show()
+                            DvToasts.show("已开始扫描目录")
                             awaitTvCatalogIdle(repo, lib.id)
                         }
-                        .onFailure { Toast.makeText(context, it.message ?: "扫描失败", Toast.LENGTH_SHORT).show() }
+                        .onFailure { DvToasts.show(it.message ?: "扫描失败") }
                 }
             },
             onScrape = { lib -> scrapeTarget = lib to menuNode },
@@ -595,10 +588,10 @@ private fun TvCloudFiles(
                 scope.launch {
                     runCatchingNoCancellation { repo.catalog.unbind(lib.id, menuNode) }
                         .onSuccess {
-                            Toast.makeText(context, "已从「${lib.name}」解绑", Toast.LENGTH_SHORT).show()
+                            DvToasts.show("已从「${lib.name}」解绑")
                             refreshTick++
                         }
-                        .onFailure { Toast.makeText(context, it.message ?: "解绑失败", Toast.LENGTH_SHORT).show() }
+                        .onFailure { DvToasts.show(it.message ?: "解绑失败") }
                 }
             },
             onDismiss = { actionNode = null },
@@ -702,7 +695,7 @@ private fun TvCloudFiles(
                     } else if (node.itemId.isNotBlank()) {
                         onOpenDetail(node.itemId)
                     } else {
-                        Toast.makeText(context, "该条目暂时无法打开", Toast.LENGTH_SHORT).show()
+                        DvToasts.show("该条目暂时无法打开")
                     }
                 },
             )
@@ -736,7 +729,6 @@ internal fun TvCloudLibrary(
     onBack: () -> Unit,
 ) {
     val palette = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var home by remember(libraryId) { mutableStateOf<CatalogHome?>(null) }
     var status by remember(libraryId) { mutableStateOf<CatalogScanStatus?>(null) }
@@ -856,10 +848,10 @@ internal fun TvCloudLibrary(
                         repo.catalog.bind(libraryId, node)
                         repo.catalog.scan(libraryId, node)
                     }.onSuccess {
-                        Toast.makeText(context, "已添加来源目录并开始扫描", Toast.LENGTH_SHORT).show()
+                        DvToasts.show("已添加来源目录并开始扫描")
                         polling = true
                         refreshTick++
-                    }.onFailure { Toast.makeText(context, it.message ?: "添加失败", Toast.LENGTH_SHORT).show() }
+                    }.onFailure { DvToasts.show(it.message ?: "添加失败") }
                 }
             },
             onDismiss = { addRoot = false },
@@ -892,10 +884,10 @@ internal fun TvCloudLibrary(
                 scope.launch {
                     runCatchingNoCancellation { repo.catalog.scrape(libraryId, mode, null) }
                         .onSuccess {
-                            Toast.makeText(context, "已开始刮削", Toast.LENGTH_SHORT).show()
+                            DvToasts.show("已开始刮削")
                             polling = true
                         }
-                        .onFailure { Toast.makeText(context, it.message ?: "刮削失败", Toast.LENGTH_SHORT).show() }
+                        .onFailure { DvToasts.show(it.message ?: "刮削失败") }
                 }
             },
             onDismiss = { scrapeOpen = false },
@@ -911,7 +903,7 @@ internal fun TvCloudLibrary(
             onSaved = {
                 prefsOpen = false
                 refreshTick++
-                Toast.makeText(context, "刮削偏好已保存", Toast.LENGTH_SHORT).show()
+                DvToasts.show("刮削偏好已保存")
             },
         )
         return
@@ -937,11 +929,11 @@ internal fun TvCloudLibrary(
                                 scope.launch {
                                     runCatchingNoCancellation { repo.catalog.unbind(libraryId, root) }
                                         .onSuccess {
-                                            Toast.makeText(context, "已解绑来源目录", Toast.LENGTH_SHORT).show()
+                                            DvToasts.show("已解绑来源目录")
                                             rootsOpen = false
                                             refreshTick++
                                         }
-                                        .onFailure { Toast.makeText(context, it.message ?: "解绑失败", Toast.LENGTH_SHORT).show() }
+                                        .onFailure { DvToasts.show(it.message ?: "解绑失败") }
                                 }
                             }
                         },
@@ -970,7 +962,7 @@ internal fun TvCloudLibrary(
                 scope.launch {
                     runCatchingNoCancellation { repo.catalog.remove(libraryId) }
                         .onSuccess { onBack() }
-                        .onFailure { Toast.makeText(context, it.message ?: "移除失败", Toast.LENGTH_SHORT).show() }
+                        .onFailure { DvToasts.show(it.message ?: "移除失败") }
                 }
             },
             onDismiss = { removeConfirm = false },
@@ -1025,10 +1017,10 @@ internal fun TvCloudLibrary(
                             scope.launch {
                                 runCatchingNoCancellation { repo.catalog.unlock(libraryId, selectedRow.asset, selectedRow.revision) }
                                     .onSuccess {
-                                        Toast.makeText(context, "已恢复自动识别", Toast.LENGTH_SHORT).show()
+                                        DvToasts.show("已恢复自动识别")
                                         refreshTick++
                                     }
-                                    .onFailure { Toast.makeText(context, it.message ?: "解锁失败", Toast.LENGTH_SHORT).show() }
+                                    .onFailure { DvToasts.show(it.message ?: "解锁失败") }
                             }
                         }
                     }
@@ -1085,10 +1077,10 @@ internal fun TvCloudLibrary(
                     scope.launch {
                         runCatchingNoCancellation { repo.catalog.scan(libraryId) }
                             .onSuccess {
-                                Toast.makeText(context, "已开始扫描", Toast.LENGTH_SHORT).show()
+                                DvToasts.show("已开始扫描")
                                 polling = true
                             }
-                            .onFailure { Toast.makeText(context, it.message ?: "扫描失败", Toast.LENGTH_SHORT).show() }
+                            .onFailure { DvToasts.show(it.message ?: "扫描失败") }
                     }
                 }
             })
@@ -1100,10 +1092,10 @@ internal fun TvCloudLibrary(
                             .onSuccess {
                                 status = it
                                 polling = false
-                                Toast.makeText(context, "已请求取消任务", Toast.LENGTH_SHORT).show()
+                                DvToasts.show("已请求取消任务")
                                 refreshTick++
                             }
-                            .onFailure { Toast.makeText(context, it.message ?: "取消失败", Toast.LENGTH_SHORT).show() }
+                            .onFailure { DvToasts.show(it.message ?: "取消失败") }
                     }
                 })
             }

@@ -1,6 +1,5 @@
 package com.dvplayer.ui.tv
 
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -38,7 +37,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +52,8 @@ import com.dvplayer.data.discover.DiscoverStore
 import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
+import com.dvplayer.design.DvToastDuration
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -362,7 +362,6 @@ private fun TvDiscoverDetailScreen(
     onOpenResource: (String) -> Unit,
 ) {
     val palette = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var detail by remember(item.id) { mutableStateOf(item) }
     var loadError by remember(item.id) { mutableStateOf<String?>(null) }
@@ -468,10 +467,10 @@ private fun TvDiscoverDetailScreen(
                                     val error = store.subscribe(detail, prefs)
                                     subscribing = false
                                     if (error != null) {
-                                        Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+                                        DvToasts.show(error, DvToastDuration.LONG_MS)
                                     } else {
                                         detail = detail.copy(subscribed = true)
-                                        Toast.makeText(context, "已推送到 MoviePilot", Toast.LENGTH_SHORT).show()
+                                        DvToasts.show("已推送到 MoviePilot")
                                     }
                                 }
                             },

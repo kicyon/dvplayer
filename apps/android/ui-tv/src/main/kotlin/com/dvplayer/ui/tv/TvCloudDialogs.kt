@@ -1,6 +1,5 @@
 package com.dvplayer.ui.tv
 
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,7 +35,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -55,6 +53,7 @@ import com.dvplayer.data.sourceKindLabel
 import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -777,7 +776,6 @@ internal fun TvCloudScrapePrefsDialog(
     onSaved: () -> Unit,
 ) {
     val palette = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -973,7 +971,6 @@ internal fun TvCloudMatchDialog(
     onDone: () -> Unit,
 ) {
     val palette = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var title by remember { mutableStateOf(row.title.ifBlank { row.node.name }) }
     var year by remember { mutableStateOf(row.year?.toString().orEmpty()) }
@@ -1075,7 +1072,7 @@ internal fun TvCloudMatchDialog(
                         wholeGroup = wholeGroup,
                     )
                 }.onSuccess {
-                    Toast.makeText(context, "海报已更新", Toast.LENGTH_SHORT).show()
+                    DvToasts.show("海报已更新")
                     onDone()
                 }.onFailure { message = "保存失败：${it.message}" }
                 busy = false
@@ -1108,7 +1105,7 @@ internal fun TvCloudMatchDialog(
                     wholeGroup = wholeGroup,
                 )
             }.onSuccess {
-                Toast.makeText(context, "匹配已保存", Toast.LENGTH_SHORT).show()
+                DvToasts.show("匹配已保存")
                 onDone()
             }.onFailure { message = "保存失败：${it.message}" }
             busy = false

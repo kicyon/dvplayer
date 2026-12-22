@@ -1,6 +1,10 @@
 package com.dvplayer.ui.tv
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -10,6 +14,7 @@ import androidx.compose.ui.test.hasTextExactly
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.dp
 import com.dvplayer.core.ItemSource
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaItem
@@ -17,6 +22,8 @@ import com.dvplayer.core.Page
 import com.dvplayer.core.Person
 import com.dvplayer.core.PlayRecord
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastDuration
+import com.dvplayer.design.DvToastHost
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -63,7 +70,12 @@ class TvDetailScreenUiTest : TvScreenTestBase() {
         compose.setContent {
             CompositionLocalProvider(LocalDvRepo provides repo) {
                 DvTheme(darkTheme = true) {
-                    TvDetailScreen(itemId, onPlay, onOpenDetail)
+                    Box {
+                        TvDetailScreen(itemId, onPlay, onOpenDetail)
+                        // 应用内通知宿主：生产里在 TvRoot 根部，这里直组详情页，
+                        // 宿主随组合补上（替代系统 Toast 的暗色通知在此落屏）。
+                        DvToastHost(Modifier.align(Alignment.BottomCenter).padding(bottom = 56.dp))
+                    }
                 }
             }
         }
@@ -371,6 +383,12 @@ class TvDetailScreenUiTest : TvScreenTestBase() {
         awaitUi { repo.personWorksCalls.get() == 1 }
         settle()
         compose.onNodeWithText("部作品").assertDoesNotExist()
+        // 空作品提示走统一暗色应用内通知（替代系统 Toast 的白底卡片）。
+        compose.onNodeWithText("没有找到 甲 的作品").assertExists()
+        // 时长对齐原 LENGTH_SHORT 档（约 2 秒）：到期自动消失。
+        compose.mainClock.advanceTimeBy(DvToastDuration.SHORT_MS)
+        settle()
+        compose.onNodeWithText("没有找到 甲 的作品").assertDoesNotExist()
     }
 
     @Test

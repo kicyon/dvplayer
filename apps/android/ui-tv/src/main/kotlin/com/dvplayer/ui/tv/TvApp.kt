@@ -61,6 +61,7 @@ import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.discover.DiscoverStore
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastHost
 import com.dvplayer.design.R
 
 /** 侧边抽屉的导航项，镜像手机端六个页签（docs/M2-ANDROID.md §10）：直播紧随首页，与手机同 index 语义。 */
@@ -353,6 +354,14 @@ internal fun TvRoot(
         TvExitHint(
             text = TvBackExitGate.HINT_TEXT,
             tick = exitHintTick,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 56.dp),
+        )
+        // 统一暗色应用内通知的宿主：页面与弹层里经 DvToasts.show 触发的全部
+        // 通知在此显示（替代系统 Toast 的白底卡片）；与退出提示同位（底部
+        // 居中），最顶层、不参与焦点、不拦截按键。
+        DvToastHost(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 56.dp),

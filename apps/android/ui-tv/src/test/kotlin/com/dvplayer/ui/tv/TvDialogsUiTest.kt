@@ -1,12 +1,20 @@
 package com.dvplayer.ui.tv
 
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.dvplayer.data.TvKeyboardMode
+import com.dvplayer.design.DvToastDuration
+import com.dvplayer.design.DvToastHost
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -15,7 +23,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import org.robolectric.shadows.ShadowToast
 
 /**
  * TvConfirmDialog / TvInputDialog 的按钮点击、输入回填与取消试点。
@@ -131,9 +138,17 @@ class TvDialogsUiTest {
         // Robolectric 环境没有可用 IME：选了系统键盘也回退屏幕键盘
         //（键面照常可用），并提示一次——不留「弹不出来且无提示」的死路。
         var saved: String? = null
+        // 键盘模式先落屏幕键盘档、组合收敛后再切系统键盘档：回退提示由
+        // TvImeFallbackNotice 的 LaunchedEffect(mode) 在模式变化时触发，
+        // 此时通知宿主已订阅，不依赖同帧内 effect 的执行顺序。
+        val mode = mutableStateOf(TvKeyboardMode.Screen)
         compose.setContent {
-            CompositionLocalProvider(LocalTvKeyboardMode provides TvKeyboardMode.System) {
-                TvInputDialog(title = "改名称", initial = "ab", onConfirm = { saved = it }, onDismiss = {})
+            CompositionLocalProvider(LocalTvKeyboardMode provides mode.value) {
+                Box {
+                    TvInputDialog(title = "改名称", initial = "ab", onConfirm = { saved = it }, onDismiss = {})
+                    // 生产里宿主在 TvRoot 根部；这里直组弹层，宿主随组合补上。
+                    DvToastHost(Modifier.align(Alignment.BottomCenter))
+                }
             }
         }
         compose.onNodeWithText("ab").assertExists()
@@ -141,6 +156,13 @@ class TvDialogsUiTest {
         compose.onNodeWithText("abc").assertExists()
         compose.onNodeWithText("完成").performClick()
         assertEquals("abc", saved)
-        assertEquals("未检测到可用输入法，已使用屏幕键盘", ShadowToast.getTextOfLatestToast())
+        // 切系统键盘档：无可用 IME → 暗色应用内通知（替代系统 Toast）。
+        mode.value = TvKeyboardMode.System
+        compose.waitForIdle()
+        compose.onNodeWithText("未检测到可用输入法，已使用屏幕键盘").assertExists()
+        // 时长对齐原 LENGTH_LONG 档（约 3.5 秒）：到期自动消失。
+        compose.mainClock.advanceTimeBy(DvToastDuration.LONG_MS)
+        compose.waitForIdle()
+        compose.onNodeWithText("未检测到可用输入法，已使用屏幕键盘").assertDoesNotExist()
     }
 }

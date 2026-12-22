@@ -1,7 +1,6 @@
 package com.dvplayer.ui.tv
 
 import android.os.Build
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -62,6 +61,8 @@ import com.dvplayer.data.sourceSubtitle
 import com.dvplayer.design.DvAccentPreset
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastDuration
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.SourceIcon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -177,7 +178,7 @@ fun TvSettingsScreen(
         if (flow is TvUpdateFlow.Downloading) return
         // Android 8+ 装 APK 要用户单独授权；没授权先跳授权页，回来再点一次。
         if (!ApkUpdater.canInstall(context)) {
-            Toast.makeText(context, "请先允许 DVPlayer 安装未知应用", Toast.LENGTH_LONG).show()
+            DvToasts.show("请先允许 DVPlayer 安装未知应用", DvToastDuration.LONG_MS)
             ApkUpdater.openInstallPermission(context)
             return
         }
@@ -198,7 +199,7 @@ fun TvSettingsScreen(
                 throw err
             } catch (err: Exception) {
                 flow = TvUpdateFlow.Available(release)
-                Toast.makeText(context, err.message ?: "下载失败", Toast.LENGTH_LONG).show()
+                DvToasts.show(err.message ?: "下载失败", DvToastDuration.LONG_MS)
             }
         }
     }
@@ -322,11 +323,7 @@ fun TvSettingsScreen(
                     onClick = {
                         scope.launch {
                             val error = DiscoverApi.checkPilot(discoverPrefs)
-                            Toast.makeText(
-                                context,
-                                error ?: "连接正常",
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            DvToasts.show(error ?: "连接正常")
                         }
                     },
                 )
@@ -540,7 +537,7 @@ fun TvSettingsScreen(
             onPick = { index ->
                 val picked = TvKeyboardMode.entries[index]
                 if (picked == TvKeyboardMode.System && !tvHasUsableIme(context)) {
-                    Toast.makeText(context, "未检测到可用输入法，保持屏幕键盘", Toast.LENGTH_LONG).show()
+                    DvToasts.show("未检测到可用输入法，保持屏幕键盘", DvToastDuration.LONG_MS)
                 } else {
                     keyboard.chooseMode(picked)
                 }
@@ -587,11 +584,7 @@ fun TvSettingsScreen(
                     TvDiscoverField.PilotUrl -> discoverPrefs.savePilot(draft, discoverPrefs.moviePilotToken)
                     TvDiscoverField.PilotToken -> discoverPrefs.savePilot(discoverPrefs.moviePilotUrl, draft)
                 }
-                Toast.makeText(
-                    context,
-                    if (saved) "已保存" else "保存失败，请检查系统安全存储",
-                    Toast.LENGTH_SHORT,
-                ).show()
+                DvToasts.show(if (saved) "已保存" else "保存失败，请检查系统安全存储")
                 if (saved) discoverField = null
             },
             onDismiss = { discoverField = null },
@@ -606,7 +599,7 @@ fun TvSettingsScreen(
             symbols = true,
             onConfirm = { draft ->
                 updatePrefs.saveGithubProxy(draft)
-                Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+                DvToasts.show("已保存")
                 editProxyField = false
             },
             onDismiss = { editProxyField = false },

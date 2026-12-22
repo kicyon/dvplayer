@@ -1,7 +1,11 @@
 package com.dvplayer.ui.tv
 
 import android.content.Context
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -12,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.dp
 import com.dvplayer.data.AppearancePrefs
 import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.PlaybackPrefs
@@ -22,6 +27,7 @@ import com.dvplayer.data.UpdateChecker
 import com.dvplayer.data.UpdatePrefs
 import com.dvplayer.design.DvAccentPreset
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastHost
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -88,7 +94,12 @@ class TvSettingsUiTest : TvScreenTestBase() {
         compose.setContent {
             CompositionLocalProvider(LocalDvRepo provides repo) {
                 DvTheme(darkTheme = true) {
-                    TvSettingsScreen(repo, playback, appearance, discoverPrefs, sourcePrefs, keyboardPrefs)
+                    Box {
+                        TvSettingsScreen(repo, playback, appearance, discoverPrefs, sourcePrefs, keyboardPrefs)
+                        // 应用内通知宿主：生产里在 TvRoot 根部，这里直组设置页，
+                        // 宿主随组合补上（替代系统 Toast 的暗色通知在此落屏）。
+                        DvToastHost(Modifier.align(Alignment.BottomCenter).padding(bottom = 56.dp))
+                    }
                 }
             }
         }
@@ -336,6 +347,9 @@ class TvSettingsUiTest : TvScreenTestBase() {
         assertEquals(TvKeyboardMode.Screen, keyboardPrefs.mode)
         compose.onNodeWithText("屏幕键盘是应用内拼音键盘；系统键盘使用设备输入法。改动即时生效。")
             .assertDoesNotExist()
+        // 回退提示走统一暗色应用内通知（替代系统 Toast 的白底卡片）：
+        // 弹层收起后提示仍在屏上。
+        compose.onNodeWithText("未检测到可用输入法，保持屏幕键盘").assertExists()
     }
 
     @Test

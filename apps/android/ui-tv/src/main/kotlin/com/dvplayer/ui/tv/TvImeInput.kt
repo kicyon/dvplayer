@@ -4,7 +4,6 @@ import android.content.Context
 import android.view.inputmethod.InputMethodInfo
 import android.view.inputmethod.InputMethodSubtype
 import android.view.inputmethod.InputMethodManager
-import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -35,6 +34,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import com.dvplayer.data.TvKeyboardMode
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
+import com.dvplayer.design.DvToastDuration
 
 /**
  * 当前生效的键盘模式：TvApp 按 TvKeyboardPrefs 提供，设置页切换即时生效。
@@ -101,7 +102,7 @@ internal fun TvImeFallbackNotice() {
     val mode = LocalTvKeyboardMode.current
     androidx.compose.runtime.LaunchedEffect(mode) {
         if (mode == TvKeyboardMode.System && !tvHasUsableIme(context)) {
-            Toast.makeText(context, "未检测到可用输入法，已使用屏幕键盘", Toast.LENGTH_LONG).show()
+            DvToasts.show("未检测到可用输入法，已使用屏幕键盘", DvToastDuration.LONG_MS)
         }
     }
 }

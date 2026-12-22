@@ -1,6 +1,5 @@
 package com.dvplayer.ui.tv
 
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -45,7 +44,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,6 +57,7 @@ import com.dvplayer.core.Person
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvPalette
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
 import com.dvplayer.data.runCatchingNoCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filter
@@ -114,9 +113,8 @@ fun TvDetailScreen(
 ) {
     val repo = LocalDvRepo.current
     val palette = DvTheme.palette
-    // 收藏 / 标记已看切换要发仓库请求、失败要 Toast；演职人员作品异步取。
+    // 收藏 / 标记已看切换要发仓库请求、失败要应用内通知；演职人员作品异步取。
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
     var detail by remember(itemId) { mutableStateOf<MediaDetail?>(null) }
     var loading by remember(itemId) { mutableStateOf(true) }
     var failed by remember(itemId) { mutableStateOf(false) }
@@ -301,7 +299,7 @@ fun TvDetailScreen(
             worksLoading = false
             if (items.isEmpty()) {
                 // 源没给这个人的作品数据：提示不进页（桌面端作品浮层同口径）。
-                Toast.makeText(context, "没有找到 ${person.name} 的作品", Toast.LENGTH_SHORT).show()
+                DvToasts.show("没有找到 ${person.name} 的作品")
             } else {
                 works = items
                 worksPerson = person
@@ -429,7 +427,7 @@ fun TvDetailScreen(
                                         runCatchingNoCancellation { repo.setFavorite(d.id, next) }
                                             .onFailure { err ->
                                                 favorite = !next
-                                                Toast.makeText(context, err.message ?: "收藏失败", Toast.LENGTH_SHORT).show()
+                                                DvToasts.show(err.message ?: "收藏失败")
                                             }
                                     }
                                 },
@@ -450,7 +448,7 @@ fun TvDetailScreen(
                                             }
                                             .onFailure { err ->
                                                 watched = !next
-                                                Toast.makeText(context, err.message ?: "操作失败", Toast.LENGTH_SHORT).show()
+                                                DvToasts.show(err.message ?: "操作失败")
                                             }
                                     }
                                 },
