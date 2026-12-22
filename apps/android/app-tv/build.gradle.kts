@@ -41,6 +41,8 @@ dependencies {
     implementation(libs.compose.foundation)
     implementation(libs.compose.material3)
     implementation(libs.androidx.activity.compose)
+    // Media3 字幕 cue 的 SubtitleView 叠层（播放页 Media3 内核时接线；mpv 自己画字幕）。
+    implementation(libs.androidx.media3.ui)
     // 直播请求头 extras 的 JSON 解析（与 :core 同一份库，APK 无新增体积）。
     implementation(libs.kotlinx.serialization.json)
     debugImplementation(libs.compose.ui.tooling)

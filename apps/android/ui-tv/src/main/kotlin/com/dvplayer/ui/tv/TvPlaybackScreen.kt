@@ -134,6 +134,13 @@ fun TvPlaybackScreen(
     onToggleAutoNext: (Boolean) -> Unit = {},
     onToggleDecodeMode: (Boolean) -> Unit = {},
     video: @Composable () -> Unit,
+    /**
+     * 视频之上、控制层之下的字幕叠层（宿主给 Media3 的 SubtitleView；ui-tv
+     * 自身不依赖 media3-ui）。默认空：mpv 内核自己把字画进画面，不叠。
+     */
+    subtitleOverlay: @Composable () -> Unit = {},
+    /** 字幕面板的诚实提示（如 embed 直出不渲染字幕）；null 不显示。 */
+    subtitleNote: String? = null,
 ) {
     val palette = DvTheme.palette
     // 打开阶段：内核还没起播（started=false）且时长未知。直播 / 无时长流时长恒为 0，
@@ -318,6 +325,15 @@ fun TvPlaybackScreen(
     Box(Modifier.fillMaxSize()) {
         video()
 
+        // Media3 字幕 cue 叠层：底部居中、不抢焦点不吃按键（SubtitleView 只是画）。
+        Box(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth(),
+        ) {
+            subtitleOverlay()
+        }
+
         // 顶部标题层：和控制层一起显示、无操作淡出（全屏看片不挡画面）。
         AnimatedVisibility(
             visible = ui.controlsVisible && error == null,
@@ -462,6 +478,7 @@ fun TvPlaybackScreen(
                                     spec = spec,
                                     settings = settings,
                                     aspectMode = aspectMode,
+                                    subtitleNote = subtitleNote,
                                     onSelectTrack = onSelectTrack,
                                     onSetSpeed = onSetSpeed,
                                     onSetAspect = onSetAspect,
@@ -843,6 +860,7 @@ private fun TvControlPanel(
     spec: TvSpec?,
     settings: TvPlaybackSettings,
     aspectMode: String,
+    subtitleNote: String? = null,
     onSelectTrack: (TvTrackPanelKind, String?) -> Unit,
     onSetSpeed: (Float) -> Unit,
     onSetAspect: (String) -> Unit,
@@ -867,6 +885,7 @@ private fun TvControlPanel(
             tracks = state.subtitles,
             showOff = true,
             offSelected = state.subtitles.none { it.selected },
+            note = subtitleNote,
             onSelect = { id -> onSelectTrack(TvTrackPanelKind.SUBTITLE, id) },
         )
         TvPlaybackTab.AUDIO -> TrackListPanel(
@@ -948,11 +967,14 @@ private fun TrackListPanel(
     tracks: List<TvTrack>,
     showOff: Boolean,
     offSelected: Boolean,
+    note: String? = null,
     onSelect: (String?) -> Unit,
 ) {
     val first = ui.panelFirstRequesters[tab]
     var pending = true
     PanelColumn {
+        // 诚实提示（如 embed 直出不渲染字幕）：面板顶部说明，轨道行照常可选。
+        note?.let { PanelHintText(it) }
         if (showOff) {
             PanelOptionRow(
                 label = "关",
