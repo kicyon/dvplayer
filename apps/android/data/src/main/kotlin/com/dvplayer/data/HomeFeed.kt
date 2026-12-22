@@ -190,8 +190,8 @@ class HomeFeed(
     /**
      * Hero 轮播取数，照手机端 SourceHomeScreen 的管线：
      * 每个已连接源取第一库一页（24 条、最新入库在前）当候选，有图过滤 + 去重 +
-     * 打散，先发布前 8 张基础卡；再分批拉详情补横版图 / 简介 / 评分，按
-     * 「有横版图 > 有简介 > 评分」排序逐步重发布。
+     * 打散，先发布前 8 张基础卡；再分批拉详情补横版图 / 简介 / 评分，按组内
+     * 随机化逐步重发布（按有无横版图分组、组内打散，见 [randomizeHeroOrder]）。
      *
      * 取数失败保留旧状态；候选池为空就保持空，界面回退续播卡。
      */
@@ -248,11 +248,11 @@ class HomeFeed(
             val backdropNow = upgraded.count { !it.backdrop.isNullOrBlank() }
             if (backdropNow == publishedBackdrops) return
             publishedBackdrops = backdropNow
-            val sorted = upgraded.sortedWith(
-                compareByDescending<HeroEntry> { !it.backdrop.isNullOrBlank() }
-                    .thenByDescending { !it.overview.isNullOrBlank() }
-                    .thenByDescending { it.rating },
-            )
+            // 组内随机化：按「有无横版图」分组、组内打散、跨档按画质档拼接。
+            // 旧「横版图 > 简介 > 评分」全局稳定排序让高评分 / 有简介的横版图卡恒排前，
+            // 候选打散被架空、轮播来回总是那几个；简介 / 评分是条目固定属性，画质档
+            // 只认横版图（hero 首屏主视觉）。详见 [randomizeHeroOrder]。
+            val sorted = randomizeHeroOrder(upgraded) { !it.backdrop.isNullOrBlank() }
             val merged = (sorted + fallback).distinctBy { it.hero.itemId }
             val withBackdrop = merged.filter { !it.backdrop.isNullOrBlank() }
             // 横版图够多就只用横版图；太少才拿竖版海报凑圆点。
@@ -318,13 +318,34 @@ class HomeFeed(
     }
 }
 
-/** hero 补全的中间产物：backdrop / overview / rating 用于排序，不进 UI 状态。 */
+/** hero 补全的中间产物：backdrop 供组内随机化分档；overview / rating 保留给 UI 与后续扩展。 */
 internal data class HeroEntry(
     val hero: HomeHero,
     val backdrop: String?,
     val overview: String?,
     val rating: Double,
 )
+
+/**
+ * Hero 组内随机化：按「有横版图 / 无横版图」分组，组内 shuffled，再按画质档
+ * 顺序拼接（横版图卡在前、海报卡在后）。
+ *
+ * 为什么不用全局固定排序（横版图 > 简介 > 评分）：简介 / 评分是条目固定属性，
+ * 稳定排序会让高评分的横版图卡恒排前面，候选打散被架空、轮播来回总是那几个。
+ * 横版图才是要保留的画质档（hero 首屏主视觉是横版图）；组内随机化保住横版图
+ * 优先，同时组内轮换——同一候选池每次取数顺序都不同。
+ *
+ * 手机 / TV 共用：手机 HeroCard、TV HeroEntry 都走它，保证两端行为一致。
+ *
+ * 用全局随机源（每次调用顺序不同）；hasBackdrop 是最后一个参数，调用方可用
+ * 尾部 lambda 语法。
+ */
+fun <T> randomizeHeroOrder(
+    entries: List<T>,
+    hasBackdrop: (T) -> Boolean,
+): List<T> =
+    entries.filter(hasBackdrop).shuffled() +
+        entries.filterNot(hasBackdrop).shuffled()
 
 /**
  * [MediaItem]（+ 可选详情）→ hero 卡。列表项常常没有横版图，详情回来之后补全；

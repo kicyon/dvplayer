@@ -99,6 +99,7 @@ import com.dvplayer.design.DvOnImage
 import com.dvplayer.data.DvRepository
 import com.dvplayer.data.SourceHomeSnapshot
 import com.dvplayer.data.libraryFallbackArts
+import com.dvplayer.data.randomizeHeroOrder
 import com.dvplayer.data.usePlexLibraryFallback
 import com.dvplayer.ui.phone.data.HomeLibraryPrefs
 import com.dvplayer.ui.phone.ui.HeroBackdrop
@@ -1585,7 +1586,8 @@ private suspend fun upgradeHeroes(
     }
 
     // 照桌面的 upgradeHeroes：列表项常常只有竖版海报，分批取详情补横版图，
-    // 有横版图 / 有简介 / 评分高的排前面；凑够几张就停，别把首屏拖太久。
+    // 发布时按「有无横版图」组内随机化（组内打散、横版图卡仍排前，见
+    // [randomizeHeroOrder]）；凑够几张就停，别把首屏拖太久。
     val fallback = state.heroes
     val upgraded = mutableListOf<HeroCard>()
     var publishedBackdrops = -1
@@ -1598,11 +1600,11 @@ private suspend fun upgradeHeroes(
         val backdropNow = upgraded.count { !it.backdrop.isNullOrBlank() }
         if (backdropNow == publishedBackdrops) return
         publishedBackdrops = backdropNow
-        val sorted = upgraded.sortedWith(
-            compareByDescending<HeroCard> { !it.backdrop.isNullOrBlank() }
-                .thenByDescending { !it.overview.isNullOrBlank() }
-                .thenByDescending { it.rating },
-        )
+        // 组内随机化：按「有无横版图」分组、组内打散、跨档按画质档拼接。
+        // 旧「横版图 > 简介 > 评分」全局稳定排序让高评分的横版图卡恒排前，候选
+        // 打散被架空、轮播来回总是那几个；简介 / 评分是条目固定属性，画质档只认
+        // 横版图（hero 首屏主视觉）。详见 [randomizeHeroOrder]。
+        val sorted = randomizeHeroOrder(upgraded) { !it.backdrop.isNullOrBlank() }
         val merged = (sorted + fallback).distinctBy { it.id }
         val withBackdrop = merged.filter { !it.backdrop.isNullOrBlank() }
         // 横版图够多就只用横版图；太少才拿竖版海报凑圆点。
