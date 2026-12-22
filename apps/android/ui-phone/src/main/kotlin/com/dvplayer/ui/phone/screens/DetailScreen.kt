@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
 import android.widget.Toast
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.border
@@ -44,9 +46,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -74,6 +78,7 @@ import com.dvplayer.design.DvOnImage
 import com.dvplayer.design.DvPalette
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvSafeTop
+import com.dvplayer.design.DvSkeleton
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.LocalDvWindow
@@ -408,7 +413,9 @@ private fun DetailBody(
     // 没变——快速连选多集时，旧回包不能盖掉新选中。
     LaunchedEffect(itemId, selectedEpisodeId) {
         val target = selectedEpisodeId ?: return@LaunchedEffect
-        val info = repo.mediaInfo(target)
+        // 与本页其他取数口同一口径：runCatchingNoCancellation 包住，取不到
+        // 媒体信息（核心不可用等）按「没有」处理，不把整页带崩。
+        val info = runCatchingNoCancellation { repo.mediaInfo(target) }.getOrNull()
         if (selectedEpisodeId != target) return@LaunchedEffect
         mediaInfo = info
         if (info != null) {
@@ -603,13 +610,23 @@ private fun DetailBody(
                         verticalAlignment = Alignment.Top,
                     ) {
                         if (twoColumn) {
-                            RemoteImage(
-                                path = d?.posterPath ?: d?.backdropPath,
-                                modifier = Modifier
-                                    .width(posterWidth)
-                                    .aspectRatio(2f / 3f)
-                                    .clip(RoundedCornerShape(DvRadius.Card)),
-                            )
+                            if (d == null && error == null) {
+                                // 加载态：海报位也用骨架块占住，数据回来后位置不跳。
+                                DvSkeleton(
+                                    Modifier
+                                        .width(posterWidth)
+                                        .aspectRatio(2f / 3f),
+                                    corner = DvRadius.Card,
+                                )
+                            } else {
+                                RemoteImage(
+                                    path = d?.posterPath ?: d?.backdropPath,
+                                    modifier = Modifier
+                                        .width(posterWidth)
+                                        .aspectRatio(2f / 3f)
+                                        .clip(RoundedCornerShape(DvRadius.Card)),
+                                )
+                            }
                         }
                         Box(
                             modifier = Modifier
@@ -622,12 +639,18 @@ private fun DetailBody(
                         ) {
                             // 标题位置在所有详情页都一致，不会因为简介长短忽上忽下。
                             if (d == null) {
-                                Text(
-                                    error ?: "加载中…",
-                                    style = DvType.Caption,
-                                    color = photoSubText(),
-                                    modifier = Modifier.padding(vertical = 24.dp),
-                                )
+                                val err = error
+                                if (err != null) {
+                                    // 错误态保留原有文字展示；骨架屏只接加载态。
+                                    Text(
+                                        err,
+                                        style = DvType.Caption,
+                                        color = photoSubText(),
+                                        modifier = Modifier.padding(vertical = 24.dp),
+                                    )
+                                } else {
+                                    DetailSkeleton(twoColumn = twoColumn)
+                                }
                             } else {
                                 Column {
                                     Text(
@@ -1396,6 +1419,89 @@ private fun RoundAction(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 6.dp),
         )
+    }
+}
+
+/**
+ * 详情页加载骨架：形状与真实版式一一对应——片名 / meta 行 / 风格行 /
+ * 简介两行 / 播放胶囊 / 动作行（圆钮 + 标签条），全部用 [DvSkeleton]
+ * 的呼吸明暗，数据回来时排版不跳（与源首页 / 观看页骨架同一口径）。
+ *
+ * 防闪烁：整层 180ms 淡入——核心缓存命中、详情秒回时骨架还没到全亮
+ * 就被内容替换，不硬闪；加载慢时与全 app 骨架同一节奏。错误态不走
+ * 这里（调用方保留原错误文字）。
+ */
+@Composable
+private fun DetailSkeleton(twoColumn: Boolean) {
+    // 手机 hero 文案居中、平板双栏左对齐，骨架条跟着同一对齐。
+    val align = if (twoColumn) Alignment.Start else Alignment.CenterHorizontally
+    // 淡入从 0 起：首帧透明，之后升到全亮（见函数注的防闪烁口径）。
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val fade by animateFloatAsState(
+        targetValue = if (shown) 1f else 0f,
+        animationSpec = tween(180),
+        label = "detailSkeletonFade",
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer { alpha = fade }
+            .testTag("detail-skeleton"),
+    ) {
+        // 片名（Display 30sp / 行高 36sp）：单行占位。
+        DvSkeleton(
+            Modifier.align(align).fillMaxWidth(0.62f).height(32.dp),
+            corner = 8.dp,
+        )
+        // meta 行（★ 评分 · 年 · 时长 · 画质 badge）。
+        DvSkeleton(
+            Modifier.padding(top = 12.dp).align(align).fillMaxWidth(0.46f).height(15.dp),
+            corner = 5.dp,
+        )
+        // 风格行。
+        DvSkeleton(
+            Modifier.padding(top = 9.dp).align(align).fillMaxWidth(0.58f).height(15.dp),
+            corner = 5.dp,
+        )
+        // 简介两行（第二行短一截）。
+        DvSkeleton(
+            Modifier.padding(top = 16.dp).align(align).fillMaxWidth().height(15.dp),
+            corner = 5.dp,
+        )
+        DvSkeleton(
+            Modifier.padding(top = 9.dp).align(align).fillMaxWidth(0.58f).height(15.dp),
+            corner = 5.dp,
+        )
+        // 播放胶囊：与 PlayPill 同宽同高（240dp 定宽；13dp 上下 padding + 20dp 行高）。
+        DvSkeleton(
+            Modifier.padding(top = 20.dp).align(align).width(PlayPillWidth).height(46.dp),
+            corner = 23.dp,
+        )
+        // 动作行：收藏 / 从头播放 / 标记已看三列——与 RoundAction 同尺寸
+        //（44dp 圆钮 + 56dp 等宽列 + 8dp 列距），标签用短条占位。
+        Row(
+            modifier = Modifier
+                .padding(top = 20.dp)
+                .fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(
+                ActionGap,
+                if (twoColumn) Alignment.Start else Alignment.CenterHorizontally,
+            ),
+        ) {
+            repeat(3) {
+                Column(
+                    modifier = Modifier.width(ActionColumnWidth),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    DvSkeleton(Modifier.size(44.dp), corner = 22.dp)
+                    DvSkeleton(
+                        Modifier.padding(top = 6.dp).width(34.dp).height(10.dp),
+                        corner = 4.dp,
+                    )
+                }
+            }
+        }
     }
 }
 

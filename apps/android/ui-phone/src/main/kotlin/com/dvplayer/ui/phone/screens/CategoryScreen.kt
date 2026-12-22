@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -24,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -121,18 +123,10 @@ fun CategoryScreen(
     val p = DvTheme.palette
     val scope = rememberCoroutineScope()
 
-    var items by remember(libraryId) { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var total by remember(libraryId) { mutableStateOf(0L) }
-    var page by remember(libraryId) { mutableStateOf(1) }
-    var sort by remember(libraryId) { mutableStateOf("added") }
-    var desc by remember(libraryId) { mutableStateOf(true) }
-    // 照 macOS 浏览页：全部 / 剧集 / 电影 / 风格 / 文件夹，风格再按 genre 筛。
-    var category by remember(libraryId) { mutableStateOf("全部") }
-    var genre by remember(libraryId) { mutableStateOf<String?>(null) }
-    var genres by remember(libraryId) { mutableStateOf<List<Genre>>(emptyList()) }
-    var loading by remember(libraryId) { mutableStateOf(true) }
-    var hasMore by remember(libraryId) { mutableStateOf(false) }
-    var error by remember(libraryId) { mutableStateOf<String?>(null) }
+    // 列表 / 筛选 / 滚动位置按（源, 库）寄存在组合外面：进详情会把本页移出
+    // 组合，`remember` 的东西全丢；返回时直接复用缓存，不再重拉首屏
+    //（SourceHomeScreen 首屏缓存同一套约定，见 [CategoryState]）。
+    val state = rememberCategoryState(sourceId, libraryId)
     // 网盘源：直接进 catalog page 目录浏览器（不拉旧 children、不取直链）。
     val sourceConfig = remember(sourceId) { repo.configs.firstOrNull { it.id == sourceId } }
     val sourceKind = sourceConfig?.kind.orEmpty()
@@ -151,7 +145,7 @@ fun CategoryScreen(
         return
     }
 
-    val kinds = when (category) {
+    val kinds = when (state.category) {
         "剧集" -> listOf("tv", "series")
         "电影" -> listOf("movie")
         "文件夹" -> listOf("folder")
@@ -159,54 +153,83 @@ fun CategoryScreen(
     }
     val query = ListQuery(
         kinds = kinds,
-        genre = genre.takeIf { category == "风格" },
-        sort = sort,
-        descending = desc,
+        genre = state.genre.takeIf { state.category == "风格" },
+        sort = state.sort,
+        descending = state.desc,
     )
+    // 筛选指纹：分类 / 风格 / 排序 / 升降序全同 → 返回本页时不重拉。
+    val queryKey = buildString {
+        append(state.category); append('|')
+        append(state.genre.orEmpty()); append('|')
+        append(state.sort); append('|')
+        append(state.desc)
+    }
 
-    // 风格列表按需取：桌面端也是切到「风格」才拉 genres。
-    LaunchedEffect(libraryId, category) {
-        if (category == "风格" && genres.isEmpty()) {
-            genres = runCatchingNoCancellation { repo.genres(libraryId) }.getOrDefault(emptyList())
+    // 风格列表按需取：桌面端也是切到「风格」才拉 genres；取过就复用
+    //（状态寄存在组合外，返回不重拉）。
+    LaunchedEffect(libraryId, state.category) {
+        if (state.category == "风格" && state.genres.isEmpty()) {
+            state.genres = runCatchingNoCancellation { repo.genres(libraryId) }.getOrDefault(emptyList())
         }
     }
 
-    LaunchedEffect(libraryId, category, genre, sort, desc) {
-        // 换筛选条件就先清掉旧列表 / 分页：请求期间不能拿上一屏冒充结果，
-        // 失败后也不能让「加载更多」按旧 page 追加到新 query 上。
-        items = emptyList()
-        total = 0
-        page = 1
-        hasMore = false
-        loading = true
-        error = null
+    LaunchedEffect(
+        libraryId, state.category, state.genre, state.sort, state.desc,
+        repo.watchedRevision,
+    ) {
+        val cached = state.loadedKey == queryKey
+        if (cached && state.watchedRevision == repo.watchedRevision) {
+            // 从详情返回本页：筛选没变、观看状态也没变——列表和滚动位置
+            // 都还在手里，直接复用，不重拉首屏。
+            return@LaunchedEffect
+        }
+        // 只有观看状态变了（详情里标记 / 取消已看、播放完成）才静默重拉：
+        // 旧列表先留着、滚动不丢，回来后整表替换，让「已看」角标跟上。
+        val silent = cached
+        if (!silent) {
+            // 换筛选条件就先清掉旧列表 / 分页：请求期间不能拿上一屏冒充结果，
+            // 失败后也不能让「加载更多」按旧 page 追加到新 query 上。
+            state.items = emptyList()
+            state.total = 0
+            state.page = 1
+            state.hasMore = false
+            state.error = null
+        }
+        // loading 两条路径都置位：静默重拉期间也挡住「加载更多」，
+        // 免得旧页追加和整表替换打架（列表非空，不会闪「加载中…」文字）。
+        state.loading = true
         val res = runCatchingNoCancellation {
             repo.items(libraryId, page = 1, pageSize = 60, query = query)
         }
         // repo.items 是阻塞 JNI，旧协程取消后仍可能晚到；别让它写回错误 / loading。
         if (!isActive) return@LaunchedEffect
         res.onSuccess {
-            items = it.items
-            total = it.total
-            hasMore = it.hasMore
+            state.items = it.items
+            state.total = it.total
+            state.hasMore = it.hasMore
+            state.page = 1
+            state.error = null
+            state.loadedKey = queryKey
+            state.watchedRevision = repo.watchedRevision
         }.onFailure {
-            error = it.message
+            // 静默重拉失败保留旧列表、不弹错（下次返回再试）；首拉失败才显错误。
+            if (!silent) state.error = it.message
         }
-        loading = false
+        state.loading = false
     }
 
     fun loadMore() {
-        if (loading || !hasMore) return
+        if (state.loading || !state.hasMore) return
         scope.launch {
-            loading = true
+            state.loading = true
             runCatchingNoCancellation {
-                repo.items(libraryId, page = page + 1, pageSize = 60, query = query)
+                repo.items(libraryId, page = state.page + 1, pageSize = 60, query = query)
             }.onSuccess {
-                items = items + it.items
-                page += 1
-                hasMore = it.hasMore
+                state.items = state.items + it.items
+                state.page += 1
+                state.hasMore = it.hasMore
             }
-            loading = false
+            state.loading = false
         }
     }
 
@@ -224,6 +247,8 @@ fun CategoryScreen(
 
     LazyVerticalGrid(
         // 照 macOS 的浏览页：标题 + 筛选 + 海报网格，没有大图 hero。
+        // 滚动状态寄存在组合外（state.grid）：进详情返回不丢位置。
+        state = state.grid,
         columns = GridCells.Fixed(LocalDvWindow.current.gridColumns()),
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
@@ -238,9 +263,9 @@ fun CategoryScreen(
             ScreenHeader(
                 title = title,
                 subtitle = buildString {
-                    if (total > 0) append("$total 部")
-                    if (total > 0) append(" · ")
-                    append(SortOptions.firstOrNull { it.first == sort }?.second.orEmpty())
+                    if (state.total > 0) append("${state.total} 部")
+                    if (state.total > 0) append(" · ")
+                    append(SortOptions.firstOrNull { it.first == state.sort }?.second.orEmpty())
                 },
                 onBack = onBack,
             )
@@ -256,25 +281,28 @@ fun CategoryScreen(
                     CategoryOptions.forEach { name ->
                         DvPill(
                             text = name,
-                            selected = category == name,
+                            selected = state.category == name,
                             onClick = {
-                                category = name
-                                genre = null
+                                state.category = name
+                                state.genre = null
                             },
                         )
                     }
                 }
-                if (category == "风格" && genres.isNotEmpty()) {
+                if (state.category == "风格" && state.genres.isNotEmpty()) {
                     FlowRow(
                         modifier = Modifier.padding(top = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        genres.forEach { g ->
+                        state.genres.forEach { g ->
                             DvPill(
                                 text = genreLabel(g.title),
-                                selected = genre == g.id,
-                                onClick = { genre = if (genre == g.id) null else g.id },
+                                selected = state.genre == g.id,
+                                onClick = {
+                                    state.genre =
+                                        if (state.genre == g.id) null else g.id
+                                },
                             )
                         }
                     }
@@ -290,22 +318,22 @@ fun CategoryScreen(
                     SortOptions.forEach { (value, label) ->
                         DvPill(
                             text = label,
-                            selected = sort == value,
-                            onClick = { sort = value },
+                            selected = state.sort == value,
+                            onClick = { state.sort = value },
                         )
                     }
                     Spacer(Modifier.width(2.dp))
                     DvPill(
-                        text = if (desc) "降序" else "升序",
+                        text = if (state.desc) "降序" else "升序",
                         selected = false,
-                        onClick = { desc = !desc },
+                        onClick = { state.desc = !state.desc },
                     )
                 }
             }
         }
 
             // 换筛选 / 排序后旧列表已清空，请求期间给个提示，别让页面像是被清掉了。
-            if (loading && items.isEmpty() && error == null) {
+            if (state.loading && state.items.isEmpty() && state.error == null) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth().padding(36.dp), contentAlignment = Alignment.Center) {
                         Text("加载中…", style = DvType.Caption, color = p.faint)
@@ -313,15 +341,16 @@ fun CategoryScreen(
                 }
             }
 
-            if (error != null) {
+            if (state.error != null) {
+                val err = state.error
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
-                        Text("加载失败：$error", style = DvType.Caption, color = p.danger)
+                        Text("加载失败：$err", style = DvType.Caption, color = p.danger)
                     }
                 }
             }
 
-            if (items.isEmpty() && !loading && error == null) {
+            if (state.items.isEmpty() && !state.loading && state.error == null) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth().padding(36.dp), contentAlignment = Alignment.Center) {
                         Text("没有匹配的条目", style = DvType.Caption, color = p.faint)
@@ -329,7 +358,7 @@ fun CategoryScreen(
                 }
             }
 
-            itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
+            itemsIndexed(state.items, key = { _, it -> it.id }) { index, item ->
                 PosterCard(
                     item = item,
                     onClick = {
@@ -347,7 +376,7 @@ fun CategoryScreen(
                 )
             }
 
-            if (hasMore) {
+            if (state.hasMore) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(
                         modifier = Modifier
@@ -357,7 +386,7 @@ fun CategoryScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            if (loading) "加载中…" else "加载更多",
+                            if (state.loading) "加载中…" else "加载更多",
                             style = DvType.Caption,
                             color = p.accentInk,
                         )
@@ -370,3 +399,51 @@ fun CategoryScreen(
             }
     }
 }
+
+/**
+ * 分类页的界面状态：按（源, 库）寄存在组合外面。
+ *
+ * 首页 → 详情会把分类页从组合里移除，`remember` 的东西全丢；照
+ * [SourceHomeState] 的约定寄存到这里，返回时直接复用——列表、筛选、
+ * 滚动位置都保住，也不再重拉首屏（已看角标靠 [DvRepository.watchedRevision]
+ * 变化时静默重拉跟进）。
+ *
+ * 开 `internal` 供单测直接构造。
+ */
+internal class CategoryState {
+    /** 网格滚动状态：跟列表一起寄存，返回不回到顶部。 */
+    val grid = LazyGridState()
+    var items by mutableStateOf<List<MediaItem>>(emptyList())
+    var total by mutableStateOf(0L)
+    var page by mutableIntStateOf(1)
+    var sort by mutableStateOf("added")
+    var desc by mutableStateOf(true)
+    var category by mutableStateOf("全部")
+    var genre by mutableStateOf<String?>(null)
+    var genres by mutableStateOf<List<Genre>>(emptyList())
+    var loading by mutableStateOf(true)
+    var hasMore by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+    /** 已成功取回首屏的筛选指纹；与当前一致且观看状态没变 → 返回不重拉。 */
+    var loadedKey: String? = null
+    /** 上次取首屏时的 [DvRepository.watchedRevision]；变了就静默重拉对角标。 */
+    var watchedRevision by mutableIntStateOf(-1)
+}
+
+/**
+ * 分类页状态缓存：最多留 8 个库（最近使用的优先），淘汰的库下次进入重拉。
+ * 只在主线程组合里读写，无需加锁。
+ */
+private val categoryStates = object : LinkedHashMap<String, CategoryState>(8, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<String, CategoryState>,
+    ): Boolean = size > MAX_CACHED_CATEGORY_STATES
+}
+
+private const val MAX_CACHED_CATEGORY_STATES = 8
+
+@Composable
+private fun rememberCategoryState(sourceId: String, libraryId: String): CategoryState =
+    remember(sourceId, libraryId) {
+        categoryStates.getOrPut("$sourceId/$libraryId") { CategoryState() }
+    }
