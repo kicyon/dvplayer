@@ -7,10 +7,10 @@ final class SourceKindCatalogTests: XCTestCase {
     func testAddableKindsKeepThreeEndOrder() {
         XCTAssertEqual(SourceKindCatalog.addable.map(\.id),
                        ["local", "p115", "quark", "smb", "nfs", "webdav", "strm", "fnos",
-                        "emby", "jellyfin", "plex", "iptv"])
+                        "emby", "jellyfin", "plex", "custom", "iptv"])
         XCTAssertEqual(SourceKindCatalog.addable.map(\.label),
                        ["本地文件夹", "115 网盘", "夸克网盘", "SMB", "NFS", "WebDAV", "STRM 文件夹", "飞牛影视",
-                        "Emby", "Jellyfin", "Plex", "IPTV"])
+                        "Emby", "Jellyfin", "Plex", "自定义源", "IPTV"])
     }
 
     func testGroupsMatchProductCopy() {
@@ -19,7 +19,7 @@ final class SourceKindCatalogTests: XCTestCase {
         XCTAssertEqual(SourceKindCatalog.entries(in: .storage).map(\.id),
                        ["local", "p115", "quark", "smb", "nfs", "webdav", "strm"])
         XCTAssertEqual(SourceKindCatalog.entries(in: .media).map(\.id),
-                       ["fnos", "emby", "jellyfin", "plex"])
+                       ["fnos", "emby", "jellyfin", "plex", "custom"])
         XCTAssertEqual(SourceKindCatalog.entries(in: .live).map(\.id), ["iptv"])
     }
 
@@ -34,6 +34,9 @@ final class SourceKindCatalogTests: XCTestCase {
         XCTAssertEqual(SourceKindCatalog.normalize("FNOS"), "fnos")
         XCTAssertEqual(SourceKindCatalog.normalize("future"), "fnos")
         XCTAssertEqual(SourceKindCatalog.entry("future"), nil)
+        XCTAssertEqual(SourceKindCatalog.normalize("custom"), "custom")
+        XCTAssertEqual(SourceKindCatalog.normalize("CUSTOM"), "custom")
+        XCTAssertEqual(SourceKindCatalog.entry("custom")?.label, "自定义源")
     }
 
     func testAddPickerGroupsFollowTheEntry() {

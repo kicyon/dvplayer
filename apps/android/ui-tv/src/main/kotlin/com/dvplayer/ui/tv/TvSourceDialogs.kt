@@ -62,7 +62,13 @@ import kotlinx.coroutines.launch
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TvSourceManagerDialogs(manager: TvSourceManager, scope: CoroutineScope) {
+fun TvSourceManagerDialogs(
+    manager: TvSourceManager,
+    scope: CoroutineScope,
+    onPlayItem: (String) -> Unit = {},
+    onPlayLive: (url: String, title: String, headersJson: String, proxy: String) -> Unit =
+        { _, _, _, _ -> },
+) {
     val repo = LocalDvRepo.current
 
     if (manager.kindPicker) {
@@ -72,8 +78,16 @@ fun TvSourceManagerDialogs(manager: TvSourceManager, scope: CoroutineScope) {
             options = TvSourceKinds.ids.map { sourceKindLabel(it) },
             selected = 0,
             onPick = { index ->
+                val kind = TvSourceKinds.ids[index]
                 manager.kindPicker = false
-                manager.form = TvSourceFormTarget(null, TvSourceKinds.ids[index])
+                if (TvSourceKinds.isCustom(kind)) {
+                    // 自定义源使用独立导入弹层，不进普通服务器 / 网盘表单。
+                    manager.form = null
+                    manager.custom = TvCustomTarget(null)
+                } else {
+                    manager.custom = null
+                    manager.form = TvSourceFormTarget(null, kind)
+                }
             },
             onDismiss = { manager.kindPicker = false },
         )
@@ -97,7 +111,15 @@ fun TvSourceManagerDialogs(manager: TvSourceManager, scope: CoroutineScope) {
         )
     }
 
+    manager.custom?.let { target ->
+        TvCustomSourceDialog(
+            initial = target.initial,
+            onDismiss = { manager.custom = null },
+        )
+    }
+
     manager.actionsFor?.let { cfg ->
+        val liveLibrary = repo.libraryOf(cfg.id).firstOrNull { it.category == "live" }
         TvSourceActionSheet(
             cfg = cfg,
             onEdit = { manager.openEdit(cfg) },
@@ -110,20 +132,47 @@ fun TvSourceManagerDialogs(manager: TvSourceManager, scope: CoroutineScope) {
                 manager.actionsFor = null
                 manager.cloudSource = cfg
             },
+            onOpenLive = liveLibrary?.let { lib ->
+                {
+                    manager.openLive(TvLiveTarget(cfg.id, lib.id, lib.title))
+                }
+            },
             onDismiss = { manager.actionsFor = null },
+        )
+    }
+
+    manager.live?.let { target ->
+        TvSourceLiveScreen(
+            sourceId = target.sourceId,
+            libraryId = target.libraryId,
+            title = target.title,
+            onClose = { manager.live = null },
+            onPlayLive = onPlayLive,
+            onPlayItem = onPlayItem,
         )
     }
 
     manager.deleteTarget?.let { cfg ->
         TvConfirmDialog(
             title = "删除源「${cfg.name}」？",
-            message = "删除后需要重新添加这个源。",
+            message = if (TvSourceKinds.isCustom(cfg.kind)) {
+                "会从这台设备移除这个自定义源及其私有资产；订阅原站和已导入的直播不受影响。"
+            } else {
+                "删除后需要重新添加这个源。"
+            },
             confirmText = "删除",
             onConfirm = {
                 manager.deleteTarget = null
-                repo.removeSource(cfg.id)
-                // MediaHub 没有移除接口：整表重连，旧句柄重建（同设置页旧口径）。
-                scope.launch { repo.connect() }
+                if (TvSourceKinds.isCustom(cfg.kind)) {
+                    scope.launch {
+                        repo.removeCustomSource(cfg)
+                        repo.connect()
+                    }
+                } else {
+                    repo.removeSource(cfg.id)
+                    // MediaHub 没有移除接口：整表重连，旧句柄重建（同设置页旧口径）。
+                    scope.launch { repo.connect() }
+                }
             },
             onDismiss = { manager.deleteTarget = null },
         )
@@ -143,6 +192,7 @@ private fun TvSourceActionSheet(
     onReconnect: () -> Unit,
     onDelete: () -> Unit,
     onOpenCloud: () -> Unit,
+    onOpenLive: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val repo = LocalDvRepo.current
@@ -188,7 +238,7 @@ private fun TvSourceActionSheet(
                 .verticalScroll(androidx.compose.foundation.rememberScrollState()),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                SourceIcon(cfg.kind, 22.dp)
+                TvSourceIcon(cfg, 22.dp)
                 Spacer(Modifier.width(9.dp))
                 Text(
                     cfg.name,
@@ -230,6 +280,10 @@ private fun TvSourceActionSheet(
                         modifier = Modifier.weight(1f),
                     )
                 }
+            }
+            if (onOpenLive != null) {
+                Spacer(Modifier.height(8.dp))
+                TvSheetOption(text = "直播频道", onClick = onOpenLive)
             }
             if (isCloud) {
                 Spacer(Modifier.height(10.dp))

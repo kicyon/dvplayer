@@ -202,6 +202,7 @@ public partial class SourcesPage : Page
         "plex" => "Plex",
         "p115" => "115 网盘",
         "quark" => "夸克网盘",
+        "custom" => "自定义源",
         _ => "服务器",
     };
 
@@ -218,6 +219,7 @@ public partial class SourcesPage : Page
         }
 
         var kind = SelectedKind();
+        var custom = kind == "custom";
         var local = kind is "local" or "strm";
         // 飞牛影视也要账号密码（原来漏了，加文件协议源时把凭据面板一起藏掉了）。
         // Plex 例外：它没有账号密码，走官方网页登录，凭据面板换成登录面板。
@@ -262,11 +264,12 @@ public partial class SourcesPage : Page
         }
         Services.Trace.Write($"source form kind={kind} credentials={CredentialPanel.Visibility}");
         // 只有走 HTTP 的服务器才有代理 / 多线路：本地目录、SMB / NFS / WebDAV 是系统挂载。
+        // 自定义源用专用导入 / 管理对话框，不在这里显示服务器地址、代理或登录字段。
         var http = kind is "fnos" or "feiniu" or "emby" or "jellyfin" or "plex" or "p115" or "quark";
         ProxyPanel.Visibility = http ? Visibility.Visible : Visibility.Collapsed;
         // Plex 的地址与线路由登录后自动带出，不再让用户手填；网盘没有地址。
         LinePanel.Visibility = http && !plex && !cloud ? Visibility.Visible : Visibility.Collapsed;
-        AddressPanel.Visibility = local || plex || cloud ? Visibility.Collapsed : Visibility.Visible;
+        AddressPanel.Visibility = local || plex || cloud || custom ? Visibility.Collapsed : Visibility.Visible;
         LocalPathsPanel.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
         if (OnlineScrapeCheck is not null)
         {
@@ -276,7 +279,7 @@ public partial class SourcesPage : Page
         {
             EnsureLocalPathRows();
         }
-        BaseLabel.Visibility = plex || cloud ? Visibility.Collapsed : Visibility.Visible;
+        BaseLabel.Visibility = plex || cloud || custom ? Visibility.Collapsed : Visibility.Visible;
         BaseLabel.Text = kind switch
         {
             "local" or "strm" => "文件夹 / ISO（可以加多个）",
@@ -288,6 +291,7 @@ public partial class SourcesPage : Page
 
         FormHint.Text = kind switch
         {
+            "custom" => "自定义源通过专用导入 / 管理对话框选择本地文件或在线地址；不使用服务器地址、用户名或密码。",
             "local" => "可以加多个目录：里面的每个视频是一个条目；剧按 Season / S01E01 分季分集，同目录的 .nfo 和海报会一起读。",
             "strm" => "目录里的每个 .strm 是一个条目；同目录 .nfo 和海报会一起读，播放时才解析 .strm 里的地址。默认不联网。",
             "smb" or "cifs" => "写到共享名，例如 smb://192.168.1.10/影视；系统挂载后直接读本地路径，ISO 原盘也能播。",
@@ -318,7 +322,7 @@ public partial class SourcesPage : Page
         // 切换类型时别把上一个类型的示例值留在框里。
         var sample = kind switch
         {
-            "local" or "strm" or "p115" or "quark" => string.Empty,
+            "local" or "strm" or "p115" or "quark" or "custom" => string.Empty,
             "smb" or "cifs" => "smb://192.168.1.10/影视",
             "nfs" => "nfs://192.168.1.10:/volume1/media",
             "webdav" => "https://192.168.1.10:5006/dav",
@@ -547,6 +551,11 @@ public partial class SourcesPage : Page
     /// <summary>卡片上的一行地址：多目录时显示数量 + 第一个路径；多线路时显示线路数。</summary>
     private static string AddressSummary(SourceConfig source)
     {
+        if (source.Kind == "custom")
+        {
+            return "自定义源";
+        }
+
         if (source.Kind is "p115" or "quark")
         {
             return string.IsNullOrWhiteSpace(source.Account)
@@ -570,6 +579,7 @@ public partial class SourcesPage : Page
 
     /// <summary>拖动排序：像手机桌面一样实时挤开同组卡片，松手后保存顺序。</summary>
     private Point _sourceDragStart;
+    private readonly Dictionary<string, ImageSource> _customIcons = new(StringComparer.Ordinal);
     private SourceCard? _sourceDragCard;
     private bool _sourceDragging;
     private FrameworkElement? _dragSourceCardVisual;
@@ -1063,8 +1073,8 @@ public partial class SourcesPage : Page
         foreach (var pair in _profiles.ToArray())
             if (!sources.Contains(pair.Value.Owner)) _profiles.Remove(pair.Key);
         var items = new List<object>();
-        var media = sources.Where(s => HttpKinds.Contains(s.Kind)).ToList();
-        var storage = sources.Where(s => !HttpKinds.Contains(s.Kind)).ToList();
+        var media = sources.Where(s => MediaKinds.Contains(s.Kind)).ToList();
+        var storage = sources.Where(s => !MediaKinds.Contains(s.Kind)).ToList();
         if (media.Count > 0)
         {
             items.Add(new SourceSection("媒体服务器"));
@@ -1094,12 +1104,19 @@ public partial class SourcesPage : Page
         "fnos", "feiniu", "emby", "jellyfin", "plex",
     };
 
+    /// <summary>「媒体服务器」分组：HTTP 服务器与自定义源（自定义源不走线路 / 统计）。</summary>
+    private static readonly HashSet<string> MediaKinds = new(StringComparer.Ordinal)
+    {
+        "fnos", "feiniu", "emby", "jellyfin", "plex", "custom",
+    };
+
     /// <summary>源卡片的一行数据：别名 / 统计 / 在线点 / 失败原因。</summary>
     private SourceCard MapCard(SourceConfig source, IReadOnlyList<SourceConnection> connections)
     {
         var connection = connections.FirstOrDefault(c => c.Id == source.Id);
         var connected = connection is { Ok: true };
         var http = HttpKinds.Contains(source.Kind);
+        var isCustom = source.Kind == "custom";
         var hasLines = http && source.AllLines.Count > 1;
         var lineName = _lineNames.TryGetValue(source.Id, out var name) && name.Length > 0
             ? name
@@ -1110,6 +1127,7 @@ public partial class SourcesPage : Page
         var profile = _profiles.TryGetValue(source.Id, out var cachedProfile) && cachedProfile.Owner == source
             ? cachedProfile.Profile : null;
         var subtitle = http ? lineName
+            : isCustom ? "自定义源"
             : profile is { Account.Length: > 0 } ? profile.Account : AddressSummary(source);
 
         var countsText = _stats.TryGetValue(source.Id, out var counts) ? counts.DisplayText : null;
@@ -1131,13 +1149,16 @@ public partial class SourcesPage : Page
             Id = source.Id,
             Name = source.Name,
             IconPath = SourceIcons.Pack(source.Kind),
+            IconImage = isCustom && _customIcons.TryGetValue(source.Base, out var customIcon)
+                ? customIcon
+                : new BitmapImage(new Uri(SourceIcons.Pack(source.Kind), UriKind.Absolute)),
             Membership = profile?.Membership ?? "",
             Avatar = profile?.Avatar,
             Capacity = profile?.Capacity ?? "",
             Fraction = profile?.Fraction ?? 0,
             ScrapeVisibility = source.Kind == "strm" ? Visibility.Visible : Visibility.Collapsed,
-            Base = subtitle,
-            BaseTip = http ? source.Base : subtitle,
+            Base = isCustom ? "自定义源" : subtitle,
+            BaseTip = http ? source.Base : isCustom ? "本机导入的自定义源" : subtitle,
             BaseVisibility = hasLines ? Visibility.Collapsed : Visibility.Visible,
             LineChipVisibility = hasLines ? Visibility.Visible : Visibility.Collapsed,
             LineChipText = lineName,
@@ -1174,7 +1195,44 @@ public partial class SourcesPage : Page
             "dvplayer");
 
         // 缓存和线路别名都是本地计算，先一次性读出来让卡片立刻完整。
+        var customAssets = await CustomSourceClient.ListAssetsAsync(CustomSourceClient.DataDir).ConfigureAwait(false);
+        if (generation != _cardDataGeneration)
+        {
+            return;
+        }
+        if (customAssets.Ok && customAssets.Data is { Count: > 0 } assets)
+        {
+            var icons = new Dictionary<string, ImageSource>(StringComparer.Ordinal);
+            foreach (var asset in assets)
+            {
+                if (string.IsNullOrWhiteSpace(asset.IconPng)) continue;
+                try
+                {
+                    using var stream = new MemoryStream(Convert.FromBase64String(asset.IconPng));
+                    var image = new BitmapImage();
+                    image.BeginInit();
+                    image.CacheOption = BitmapCacheOption.OnLoad;
+                    image.DecodePixelWidth = 84;
+                    image.StreamSource = stream;
+                    image.EndInit();
+                    image.Freeze();
+                    icons[asset.AssetId] = image;
+                }
+                catch (Exception e) when (e is FormatException or IOException or NotSupportedException or ArgumentException)
+                {
+                    // 损坏图标回退普通自定义源图标，不影响源卡片。
+                }
+            }
+            _customIcons.Clear();
+            foreach (var pair in icons) _customIcons[pair.Key] = pair.Value;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (generation == _cardDataGeneration) RefreshSources();
+            });
+        }
+
         var cached = await Task.Run(() => sources
+            .Where(source => source.Kind is not "custom")
             .Select(source => (source.Id, Result: MediaCore.CachedSourceCounts(source, cacheDir)))
             .Where(item => item.Result.Ok && item.Result.Data is { IsEmpty: false })
             .ToDictionary(item => item.Id, item => item.Result.Data!));
@@ -1291,12 +1349,26 @@ public partial class SourcesPage : Page
             return;
         }
 
+        if (kind == "custom")
+        {
+            OpenCustomImportDialog();
+            return;
+        }
+
         ShowAddForm(kind);
     }
 
     /// <summary>按弹框选定的类型展开添加表单（切页过来时也走这里）。</summary>
     public void ShowAddForm(string kind)
     {
+        // 自定义源走专用导入对话框，不进入服务器地址 / 用户名 / 密码表单。
+        if (kind == "custom")
+        {
+            _editingId = null;
+            OpenCustomImportDialog();
+            return;
+        }
+
         // 这一定是「添加」路径：把可能残留的编辑态清掉，
         // UpdateKindUi 里的网盘登录接线才认得出该走添加分支。
         _editingId = null;
@@ -1886,6 +1958,17 @@ public partial class SourcesPage : Page
             return;
         }
 
+        if (source.Kind == "custom")
+        {
+            if (AddPanel.Visibility == Visibility.Visible)
+            {
+                CloseAddPanel();
+            }
+
+            OpenCustomManageDialog(source);
+            return;
+        }
+
         _editingId = id;
         AddPanel.Visibility = Visibility.Visible;
         AnimateFormIn();
@@ -2324,6 +2407,12 @@ public partial class SourcesPage : Page
             return;
         }
 
+        if (source.Kind == "custom")
+        {
+            await RemoveCustomSourceAsync(source);
+            return;
+        }
+
         // 删除要重连整库，误触代价不小，先确认（用 app 自己的深色确认框）。
         var confirmed = ConfirmDialog.Ask(Window.GetWindow(this),
             "删除服务器",
@@ -2379,6 +2468,12 @@ public partial class SourcesPage : Page
             ? null
             : settings.Sources.FirstOrDefault(s => s.Id == _editingId);
         var kind = SourceTypeLock.EffectiveKind(editing?.Kind, SelectedKind());
+        if (kind == "custom")
+        {
+            CloseAddPanel();
+            OpenCustomImportDialog();
+            return;
+        }
 
         // 网盘：扫码 / Cookie 登录后的凭据直接进 SourceConfig；存盘时由
         // AppSettings 用 DPAPI 密封，不写明文。地址与账号密码都不适用。
@@ -2603,6 +2698,125 @@ public partial class SourcesPage : Page
         (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
     }
 
+    /// <summary>自定义源对话框里的重连回调：没有源时断开并更新界面，否则走常规重连。</summary>
+    private async Task<(bool Ok, string? Error)> ReconnectForCustomDialogAsync()
+    {
+        var settings = AppServices.Instance.Settings;
+        if (settings.Sources.Count == 0)
+        {
+            AppServices.Instance.Disconnect();
+            RefreshSources();
+            _ = RefreshCardDataAsync();
+            (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
+            StatusText.Text = "还没有服务器。";
+            return (true, null);
+        }
+
+        return await ReconnectAsync(null);
+    }
+
+    /// <summary>打开自定义源导入对话框（服务器页「添加 → 自定义源」与 ShowAddForm 共用）。</summary>
+    private void OpenCustomImportDialog()
+    {
+        var owner = Window.GetWindow(this);
+        var dialog = new CustomSourceDialog(null, ReconnectForCustomDialogAsync);
+        if (owner is not null)
+        {
+            dialog.Owner = owner;
+        }
+
+        var result = dialog.ShowDialog();
+        RefreshSources();
+        _ = RefreshCardDataAsync();
+        if (owner is MainWindow main)
+        {
+            main.RefreshSourceStatus();
+        }
+
+        if (!string.IsNullOrEmpty(dialog.ResultMessage))
+        {
+            StatusText.Text = dialog.ResultMessage;
+        }
+
+        if (result == true && dialog.ImportedSourceId is { } id && dialog.ImportConnected &&
+            owner is MainWindow addedMain)
+        {
+            addedMain.OpenSourceById(id);
+        }
+    }
+
+    /// <summary>打开自定义源管理对话框（卡片编辑按钮）。</summary>
+    private void OpenCustomManageDialog(SourceConfig source)
+    {
+        var owner = Window.GetWindow(this);
+        var dialog = new CustomSourceDialog(source, ReconnectForCustomDialogAsync);
+        if (owner is not null)
+        {
+            dialog.Owner = owner;
+        }
+
+        dialog.ShowDialog();
+        RefreshSources();
+        _ = RefreshCardDataAsync();
+        if (owner is MainWindow main)
+        {
+            main.RefreshSourceStatus();
+        }
+
+        if (!string.IsNullOrEmpty(dialog.ResultMessage))
+        {
+            StatusText.Text = dialog.ResultMessage;
+        }
+    }
+
+    /// <summary>从卡片删除自定义源：先清理核心实例与资产，再保存设置。</summary>
+    private async Task RemoveCustomSourceAsync(SourceConfig source)
+    {
+        var confirmed = ConfirmDialog.Ask(Window.GetWindow(this),
+            "删除自定义源",
+            $"删除自定义源「{source.Name}」？\n" +
+            "将删除本机实例数据（收藏、播放进度与设置）和资产文件。\n" +
+            "直播页中已有的订阅不会被删除。",
+            "删除");
+        if (!confirmed)
+        {
+            return;
+        }
+
+        var result = await CustomSourceClient.RemoveInstanceAsync(
+            CustomSourceClient.DataDir, source.Id, source.Base);
+        if (!result.Ok)
+        {
+            ConfirmDialog.Alert(Window.GetWindow(this), "删除自定义源", "删除失败：" + result.ErrorMessage);
+            return;
+        }
+
+        var settings = AppServices.Instance.Settings;
+        CustomSourceClient.RemoveStoredSource(settings, source.Id);
+        if (_editingId == source.Id)
+        {
+            CloseAddPanel();
+        }
+
+        if (!settings.Save())
+        {
+            ConfirmDialog.Alert(Window.GetWindow(this), "删除自定义源",
+                "实例已清理，但保存设置失败：" + (settings.LastSaveError ?? "无法写入"));
+            return;
+        }
+
+        if (settings.Sources.Count == 0)
+        {
+            AppServices.Instance.Disconnect();
+            RefreshSources();
+            (Window.GetWindow(this) as MainWindow)?.RefreshSourceStatus();
+            StatusText.Text = "已删除所有服务器。";
+            return;
+        }
+
+        await ReconnectAsync("已删除，其它源重新连好了。");
+    }
+
     /// <summary>重建聚合句柄（加/删源之后必须重连，hub 是新建的）。</summary>
     private async Task<(bool Ok, string? Error)> ReconnectAsync(string? okMessage)
     {
@@ -2697,6 +2911,7 @@ public partial class SourcesPage : Page
         public string Id { get; init; } = "";
         public string Name { get; init; } = "";
         public string IconPath { get; init; } = "";
+        public ImageSource? IconImage { get; init; }
         public ImageSource? Avatar { get; init; }
         public Visibility AvatarVisibility => Avatar == null ? Visibility.Collapsed : Visibility.Visible;
         public Visibility IconVisibility => Avatar == null ? Visibility.Visible : Visibility.Collapsed;

@@ -6,12 +6,14 @@ import android.graphics.BitmapFactory
 import android.util.Log
 import android.util.LruCache
 import com.dvplayer.core.CoreException
+import com.dvplayer.core.CustomSourceApi
 import com.dvplayer.core.DvCore
 import com.dvplayer.core.Genre
 import com.dvplayer.core.ImageSource
 import com.dvplayer.core.ItemSource
 import com.dvplayer.core.DiscoveryResult
 import com.dvplayer.core.ListQuery
+import com.dvplayer.core.LiveProgramme
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaHub
 import com.dvplayer.core.MediaInfo
@@ -586,6 +588,8 @@ open class DvRepository(context: Context) {
                 async(Dispatchers.IO) {
                     runCatching { h.items(lib.id, page = 1, pageSize = 1).total }
                         .getOrNull()
+                        // 自定义源可能不知道总数（-1 / 0）：不要当成真实计数显示。
+                        ?.takeIf { it > 0 }
                         ?.let { lib.id to it }
                 }
             }
@@ -693,6 +697,18 @@ open class DvRepository(context: Context) {
         store.removeCloudCredential(id)
     }
 
+    /**
+     * 删除自定义源：先清核心侧的实例 / 私有资产（asset 不再被引用时一并删除），
+     * 再删除普通配置。阻塞 JNI 调用放 IO 线程。
+     */
+    suspend fun removeCustomSource(config: SourceConfig) {
+        val dataDir = config.dataDir.ifBlank { appContext.filesDir.absolutePath }
+        withContext(Dispatchers.IO) {
+            runCatching { CustomSourceApi.removeInstance(dataDir, config.id, config.base) }
+        }
+        removeSource(config.id)
+    }
+
     fun removeSource(id: String) {
         store.remove(id)
         libraryCollagePrefs.remove(id)
@@ -748,6 +764,15 @@ open class DvRepository(context: Context) {
         runCatching { h.genres(scopeId) }.getOrDefault(emptyList())
     }
 
+    /** 直播频道节目单；按需调用，`refresh` 为 true 时强制刷新。 */
+    open suspend fun liveProgrammes(
+        channelId: String,
+        refresh: Boolean = false,
+    ): List<LiveProgramme> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.liveProgrammes(channelId, refresh)
+    }
+
     open suspend fun people(itemId: String): List<Person> = withContext(Dispatchers.IO) {
         val h = ensureHub() ?: return@withContext emptyList()
         runCatching { h.people(itemId) }
@@ -773,7 +798,7 @@ open class DvRepository(context: Context) {
     }
 
     /** 播放直链 / 续播点；播放页起播用。核心没加载时直接抛，让播放页出错误层。 */
-    suspend fun playSource(itemId: String): PlaySource = withContext(Dispatchers.IO) {
+    open suspend fun playSource(itemId: String): PlaySource = withContext(Dispatchers.IO) {
         val h = ensureHub() ?: throw CoreException("核心未加载")
         h.playSource(itemId)
     }
@@ -1226,7 +1251,7 @@ internal fun isLocalSourceKind(kind: String?): Boolean {
 internal object SourceNames {
 
     /** 旧表单预填过的默认名：不是用户取的名字。 */
-    private val defaultNames = setOf("服务器", "飞牛影视", "本地文件", "本地文件夹")
+    private val defaultNames = setOf("服务器", "飞牛影视", "本地文件", "本地文件夹", "自定义源")
 
     fun isPlaceholder(name: String, kind: String): Boolean {
         val trimmed = name.trim()

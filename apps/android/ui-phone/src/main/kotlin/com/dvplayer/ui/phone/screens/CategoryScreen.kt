@@ -209,7 +209,7 @@ fun CategoryScreen(
         res.onSuccess {
             state.items = it.items
             state.total = it.total
-            state.hasMore = it.hasMore
+            state.hasMore = it.more
             state.page = 1
             state.error = null
             state.loadedKey = queryKey
@@ -230,7 +230,7 @@ fun CategoryScreen(
             }.onSuccess {
                 state.items = state.items + it.items
                 state.page += 1
-                state.hasMore = it.hasMore
+                state.hasMore = it.more
             }
             state.loading = false
         }

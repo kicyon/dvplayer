@@ -7,8 +7,15 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import java.io.Closeable
 
-/** 核心返回 `{"ok":false}` 时抛出；[code] 是服务端的错误码（HTTP 状态之类）。 */
-class CoreException(message: String, val code: Long? = null) : Exception(message)
+/**
+ * 核心返回 `{"ok":false}` 时抛出；[code] 是服务端的数值错误码（HTTP 状态之类），
+ * [errorCode] 是结构化错误码（自定义源的 KEY_REQUIRED / HTTP_CONFIRM_REQUIRED 等）。
+ */
+class CoreException(
+    message: String,
+    val code: Long? = null,
+    val errorCode: String? = null,
+) : Exception(message)
 
 /**
  * 共享核心的 Kotlin 门面。
@@ -35,7 +42,9 @@ private inline fun <reified T> decodeEnvelope(text: String): T {
     } catch (err: SerializationException) {
         throw CoreException("核心响应解析失败：${err.message}（原文：${text.take(200)}）")
     }
-    if (!envelope.ok) throw CoreException(envelope.error ?: "核心返回失败", envelope.code)
+    if (!envelope.ok) {
+        throw CoreException(envelope.error ?: "核心返回失败", envelope.code, envelope.errorCode)
+    }
     return envelope.data ?: throw CoreException("核心响应缺少 data")
 }
 
@@ -52,7 +61,9 @@ private fun expectOk(text: String) {
     } catch (err: SerializationException) {
         throw CoreException("核心响应解析失败：${err.message}（原文：${text.take(200)}）")
     }
-    if (!envelope.ok) throw CoreException(envelope.error ?: "核心返回失败", envelope.code)
+    if (!envelope.ok) {
+        throw CoreException(envelope.error ?: "核心返回失败", envelope.code, envelope.errorCode)
+    }
 }
 
 /** 不依赖 hub 的几个入口：版本、适配器类型、DV 探测。 */
@@ -65,8 +76,15 @@ object DvCore {
             }
     }
 
-    /** 支持哪些适配器：`fnos` / `emby` / `jellyfin` / `local`。 */
+    /** 支持哪些适配器：`fnos` / `emby` / `jellyfin` / `local` / `custom` 等，以核心为准。 */
     fun sourceKinds(): List<String> = decodeEnvelope(Native.sourceKinds())
+
+    /**
+     * 自定义源统一入口（不依赖 hub）。返回核心的 `data` 部分；`key` 单独传，
+     * 不进入 payload / 日志。阻塞调用，界面在 IO 线程调。
+     */
+    fun customCall(op: String, payload: String, key: String? = null): JsonElement =
+        decodeEnvelope(Native.customCall(op, payload, key?.trim()?.takeIf { it.isNotEmpty() }))
 
     /**
      * 判定 DV P7 是 FEL 还是 MEL。
@@ -217,6 +235,10 @@ class MediaHub private constructor(private var handle: Long) : Closeable {
     /** 自建网盘媒体库统一入口：与 [DvCore.catalogCall] 同一份核心调用。 */
     fun catalogCall(payload: String): JsonElement = DvCore.catalogCall(payload)
 
+    /** 自定义源统一入口：与 [DvCore.customCall] 同一份核心调用。 */
+    fun customCall(op: String, payload: String, key: String? = null): JsonElement =
+        DvCore.customCall(op, payload, key)
+
     // —— 建连 ——
 
     /** 加一个源并登录。失败抛 [CoreException]，已加进来的源不受影响。 */
@@ -333,6 +355,10 @@ class MediaHub private constructor(private var handle: Long) : Closeable {
     )
 
     fun genres(scopeId: String): List<Genre> = decodeEnvelope(Native.hubGenres(raw(), scopeId))
+
+    /** 直播频道节目单；按需调用，`refresh` 为 true 时让核心重新拉取。 */
+    fun liveProgrammes(channelId: String, refresh: Boolean = false): List<LiveProgramme> =
+        decodeEnvelope(Native.hubLiveProgrammes(raw(), channelId, if (refresh) 1 else 0))
 
     fun detail(itemId: String): MediaDetail = decodeEnvelope(Native.hubDetail(raw(), itemId))
 

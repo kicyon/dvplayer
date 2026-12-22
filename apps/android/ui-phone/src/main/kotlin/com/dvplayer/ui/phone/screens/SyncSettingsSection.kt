@@ -517,8 +517,9 @@ internal fun buildSections(
     val sections = mutableMapOf<String, JsonElement>()
     val dataDir = context.filesDir.absolutePath
     if (selected.contains("servers")) {
+        // 自定义源的私有资产 / 订阅地址只在本机，固不走普通配置同步。
         val items = repo.configs
-            .filter { it.kind !in setOf("local", "strm", "p115", "quark") }
+            .filter { it.kind !in setOf("local", "strm", "p115", "quark", "custom") }
             .map {
                 buildJsonObject {
                     put("id", it.id)
@@ -634,7 +635,9 @@ internal fun applySections(
         ?: return false
     var changed = false
     val dataDir = context.filesDir.absolutePath
-    val specialKinds = setOf("local", "strm", "p115", "quark")
+    // 自定义源连同私有资产、在线订阅快照都不参与普通同步；
+    // 应用远端 sources 时整个跳过，不覆盖也不删除本机自定义源。
+    val specialKinds = setOf("local", "strm", "p115", "quark", "custom")
     fun replaceConfigsIfChanged(next: List<SourceConfig>) {
         if (next != repo.configs) {
             repo.replaceSources(next)
@@ -813,7 +816,7 @@ internal fun applySections(
 /** 导出 cloudAuth 节：p115 / quark 源配置 + 安全存储读出的凭据（仅非空时写入）。 */
 internal fun cloudAuthSection(configs: List<SourceConfig>): JsonObject {
     val items = configs.filter { it.kind == "p115" || it.kind == "quark" }.map { source ->
-        val node = sourceJson(source).toMutableMap()
+        val node = sourceJson(source, includeCredential = true).toMutableMap()
         if (source.credential.isEmpty()) node.remove("credential")
         buildJsonObject {
             put("id", source.id)
@@ -907,11 +910,16 @@ private fun decodeSources(
         }.getOrNull()
     }.orEmpty()
 
-private fun sourceJson(source: SourceConfig): JsonObject {
+private fun sourceJson(source: SourceConfig, includeCredential: Boolean = false): JsonObject {
     val base = syncJson.encodeToJsonElement(SourceConfig.serializer(), source).jsonObject
-    return JsonObject(
-        base.filterKeys { it !in setOf("dataDir", "proxy", "allowSelfSigned") },
-    )
+    // credential 只属于本机安全存储：网盘只走 cloudAuth 单独一节，普通 sources 永不导出。
+    val omit = buildSet {
+        add("dataDir")
+        add("proxy")
+        add("allowSelfSigned")
+        if (!includeCredential) add("credential")
+    }
+    return JsonObject(base.filterKeys { it !in omit })
 }
 
 private fun nullableJsonString(value: String): JsonElement =

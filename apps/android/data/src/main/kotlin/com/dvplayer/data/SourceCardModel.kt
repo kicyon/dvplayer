@@ -43,6 +43,7 @@ fun sourceKindLabel(kind: String): String = when (kind.lowercase()) {
     "smb", "cifs" -> "SMB"
     "nfs" -> "NFS"
     "webdav" -> "WebDAV"
+    "custom" -> "自定义源"
     else -> kind
 }
 
@@ -62,6 +63,7 @@ fun sourceBrandColor(kind: String, fallback: Color): Color = when (kind.lowercas
     "smb", "cifs" -> Color(0xFF2A6CB8)
     "nfs" -> Color(0xFFC05020)
     "webdav" -> Color(0xFF0F7A96)
+    "custom" -> Color(0xFF0E9F8C)
     else -> fallback
 }
 
@@ -75,6 +77,8 @@ fun sourceShortAddress(kind: String, base: String): String {
     if (kind.equals("local", true) || kind.equals("directory", true) ||
         kind.equals("strm", true)) return ""
     if (kind.equals("p115", true) || kind.equals("quark", true)) return ""
+    // 自定义源的 base 是本机资产 ID，不是可显示的地址。
+    if (kind.equals("custom", true)) return ""
     val trimmed = base.trim()
     val host = trimmed.substringAfter("://", trimmed).trimEnd('/')
     return host.substringBefore('/').ifBlank { trimmed }

@@ -21,11 +21,18 @@ struct ResolvedHomeLibrary: Identifiable {
 enum HomeLibraries {
     static let maxAlias = 24
 
+    /// 不进入普通首页 / 我的媒体 / 快照的媒体库分类：
+    /// `cloud` 由网盘账号首页单独承载，`hidden` 只在后台隐藏，`live` 从源入口进直播视图。
+    static func isHomeCategory(_ library: MediaLibrary) -> Bool {
+        !["cloud", "hidden", "live"].contains(library.category.lowercased())
+    }
+
     /// 某个源自己的库（调用方已经按源过滤好）。
     static func resolve(
         libs: [MediaLibrary],
         entries: [HomeLibraryEntry]
     ) -> [ResolvedHomeLibrary] {
+        let libs = libs.filter(isHomeCategory)
         let byId = Dictionary(libs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return normalize(libs: libs, entries: entries).compactMap { entry in
             guard let library = byId[entry.id] else { return nil }
@@ -44,7 +51,7 @@ enum HomeLibraries {
     ) -> [ResolvedHomeLibrary] {
         var order: [String] = []
         var groups: [String: [MediaLibrary]] = [:]
-        for lib in libs {
+        for lib in libs where isHomeCategory(lib) {
             if groups[lib.sourceId] == nil {
                 order.append(lib.sourceId)
             }

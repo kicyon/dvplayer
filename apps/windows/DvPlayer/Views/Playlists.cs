@@ -125,8 +125,8 @@ internal static class Playlists
             var result = await Task.Run(() => core.Children(id, page, ChildrenPageSize, query))
                 .ConfigureAwait(true);
             Trace.Write($"playlist page={page} id={id} ok={result.Ok} " +
-                        $"n={result.Data?.Items?.Count ?? 0}/{result.Data?.Total ?? 0} " +
-                        $"ms={pageClock.ElapsedMilliseconds}");
+                        $"n={result.Data?.Items?.Count ?? 0} total={result.Data?.KnownTotal?.ToString() ?? "?"} " +
+                        $"more={result.Data?.More} ms={pageClock.ElapsedMilliseconds}");
             if (!result.Ok)
             {
                 // 中途失败：已拿到的几页照用，但要标出来，别让界面以为这就是全部。
@@ -145,17 +145,17 @@ internal static class Playlists
             // 返回，按 Id 过滤再合并，否则选集列表重复、缺集号的兜底编号错位。
             EpisodeMerge.MergeById(all, items, seenIds);
 
-            var total = result.Data?.Total ?? 0;
-            if (items.Count < ChildrenPageSize || (total > 0 && all.Count >= total))
+            // 以核心的 hasMore 为准（自定义源拿不到总数，短页也可能还有下一页）。
+            if (result.Data?.More != true)
             {
                 break;
             }
 
             if (page == ChildrenMaxPages)
             {
-                // 服务端 Total 异常时别无限翻页，但要让调用方知道没取全。
+                // 服务端分页异常时别无限翻页，但要让调用方知道没取全。
                 complete = false;
-                Trace.Write($"playlist page cap id={id} pages={ChildrenMaxPages} loaded={all.Count}/{total}");
+                Trace.Write($"playlist page cap id={id} pages={ChildrenMaxPages} loaded={all.Count} more=true");
             }
         }
 

@@ -372,7 +372,7 @@
 
                       <!-- 名字左边是服务器自己的图标；连没连上用小状态点叠在图标右下角 -->
                       <Grid Grid.Column="0" Width="22" Height="20">
-                        <Image Width="18" Height="18" Source="{Binding IconPath}"
+                        <Image Width="18" Height="18" Source="{Binding IconImage}"
                                HorizontalAlignment="Left" VerticalAlignment="Center"
                                RenderOptions.BitmapScalingMode="HighQuality" />
 
@@ -444,7 +444,7 @@
                 <Border Background="Transparent" CornerRadius="{StaticResource TokenRadiusControl}" Padding="10,7"
                         Cursor="Hand" MouseLeftButtonUp="OnSourcePopupItemClick" Tag="{Binding Id}">
                   <StackPanel Orientation="Horizontal">
-                    <Image Width="18" Height="18" Source="{Binding IconPath}"
+                    <Image Width="18" Height="18" Source="{Binding IconImage}"
                            RenderOptions.BitmapScalingMode="HighQuality" />
                     <Ellipse Width="7" Height="7" Margin="6,0,0,0" VerticalAlignment="Center">
                       <Ellipse.Style>

@@ -108,7 +108,8 @@ final class MpvEngine {
     var sidecarPaths: [String] { sidecars.map(\.path) }
     private var audioId: Int64 = 0
     private var subtitleId: Int64 = 0
-    private var pendingLoad: (url: String, headers: [String: String], start: Double, proxy: String?)?
+    private var pendingLoad: (url: String, headers: [String: String], start: Double, proxy: String?,
+                             audioUrl: String?, decryptionKey: String?)?
 
     /// 字幕外观（设置页 / 播放页可调，跨文件保留）：
     /// 主字幕字号倍数、垂直位置（0–100，0 = 最上，100 = 默认底部），
@@ -384,7 +385,8 @@ final class MpvEngine {
         if let pendingLoad {
             self.pendingLoad = nil
             loadURL(pendingLoad.url, headers: pendingLoad.headers,
-                    start: pendingLoad.start, proxy: pendingLoad.proxy)
+                    start: pendingLoad.start, proxy: pendingLoad.proxy,
+                    audioUrl: pendingLoad.audioUrl, decryptionKey: pendingLoad.decryptionKey)
         }
     }
 
@@ -417,10 +419,11 @@ final class MpvEngine {
                         String(format: "%.4f", max(0, min(1, y)))])
     }
 
-    func loadURL(_ url: String, headers: [String: String], start: Double, proxy: String? = nil) {
+    func loadURL(_ url: String, headers: [String: String], start: Double, proxy: String? = nil,
+                 audioUrl: String? = nil, decryptionKey: String? = nil) {
         guard !shuttingDown else { return }
         guard ready else {
-            pendingLoad = (url, headers, start, proxy)
+            pendingLoad = (url, headers, start, proxy, audioUrl, decryptionKey)
             return
         }
 
@@ -463,6 +466,11 @@ final class MpvEngine {
 
         // 服务器的代理设置：设了就一直用，切集换成新源时会重新设。
         client.command(["set_property", "http-proxy", Self.normalizeProxy(proxy)])
+
+        // ClearKey CENC 的外挂音轨与临时密钥：只在本次播放源带值时设置。
+        let lavfOptions = decryptionKey.map { "decryption_key=\($0)" } ?? ""
+        client.command(["set_property", "demuxer-lavf-o", lavfOptions])
+        client.command(["set_property", "audio-files", audioUrl ?? ""])
 
         // 起播先停在第一帧：音频约 0.4 秒就出声，而首帧要 1 秒左右，
         // 直接播会「声音先出来、画面晚约 1 秒」。

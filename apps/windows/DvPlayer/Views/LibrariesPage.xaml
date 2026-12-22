@@ -504,9 +504,6 @@
               <Border x:Name="HeroBackdrop" Background="{DynamicResource SurfaceBrush}"
                       RenderOptions.BitmapScalingMode="HighQuality" />
               <Border x:Name="HeroBlur" Opacity="0.85" Visibility="Collapsed">
-                <Border.Effect>
-                  <BlurEffect Radius="48" KernelType="Gaussian" />
-                </Border.Effect>
                 <Border.Background>
                   <ImageBrush Stretch="UniformToFill" />
                 </Border.Background>
@@ -520,9 +517,6 @@
               <!-- 换帧时的交叉淡入：模糊层 + 完整图一起淡入，结束后落到上面两层。 -->
               <Grid x:Name="HeroFade" Opacity="0" Visibility="Collapsed" IsHitTestVisible="False">
                 <Border x:Name="HeroFadeBlur">
-                  <Border.Effect>
-                    <BlurEffect Radius="48" KernelType="Gaussian" />
-                  </Border.Effect>
                   <Border.Background>
                     <ImageBrush Stretch="UniformToFill" />
                   </Border.Background>
@@ -536,9 +530,24 @@
 
             </Grid>
 
-            <!-- 两层压暗（§1.3，同 mac bannerBackdrop）：左侧 86→55→12 给文字
-                 留出可读区，底部 0→35 收底。固定 0A0A0E 不跟外观——
-                 图上白字底下必垫这层深色。 -->
+              <Border x:Name="HeroNeutral" Visibility="Collapsed">
+                <Border.Background>
+                  <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                    <GradientStop Color="{DynamicResource SurfaceHoverColor}" Offset="0" />
+                    <GradientStop Color="{DynamicResource SurfaceColor}" Offset="1" />
+                  </LinearGradientBrush>
+                </Border.Background>
+              </Border>
+              <Border x:Name="HeroPoster" Visibility="Collapsed" Width="238" Height="336"
+                      HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,48,0"
+                      CornerRadius="{StaticResource TokenRadiusCard}"
+                      BorderBrush="{DynamicResource LineBrush}" BorderThickness="1">
+                <Border.Background>
+                  <ImageBrush x:Name="HeroPosterBrush" Stretch="UniformToFill" />
+                </Border.Background>
+              </Border>
+
+              <!-- 遮罩只给横图做可读性压暗；没有横图时只在左侧轻压暗，右侧海报保持清晰。 -->
               <Border IsHitTestVisible="False">
                 <Border.Background>
                   <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
@@ -558,7 +567,7 @@
               </Border>
 
               <!-- hero 底部渐隐到页面底色，避免大图与内容区出现硬边。 -->
-              <Rectangle Height="150" VerticalAlignment="Bottom" IsHitTestVisible="False"
+              <Rectangle x:Name="HeroBottomFade" Height="150" VerticalAlignment="Bottom" IsHitTestVisible="False"
                          Fill="{DynamicResource HeroFadeBrush}">
                 <Rectangle.OpacityMask>
                   <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">

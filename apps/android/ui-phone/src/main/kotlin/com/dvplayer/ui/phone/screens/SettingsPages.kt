@@ -66,7 +66,7 @@ import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvToastDuration
 import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
-import com.dvplayer.design.SourceIcon
+import com.dvplayer.ui.phone.ui.SourceConfigIcon
 import com.dvplayer.design.TabReserve
 import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
 import com.dvplayer.ui.phone.data.SubtitleStylePrefs
@@ -133,7 +133,7 @@ internal fun SettingsSourcesPage(
                     if (index > 0) SettingDivider()
                     val conn = repo.connections[cfg.id]
                     SourceRow(
-                        kind = cfg.kind,
+                        config = cfg,
                         name = cfg.name,
                         detail = sourceSubtitle(cfg.kind, cfg.base, cfg.paths),
                         failed = conn != null && !conn.ok,
@@ -792,7 +792,7 @@ private fun UpdateProxyRow(prefs: UpdatePrefs) {
 
 @Composable
 private fun SourceRow(
-    kind: String,
+    config: SourceConfig,
     name: String,
     detail: String,
     failed: Boolean,
@@ -808,7 +808,7 @@ private fun SourceRow(
             .padding(horizontal = DvSpace.CardPad, vertical = DvSpace.CardPad),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SourceIcon(kind, 32.dp)
+        SourceConfigIcon(config, 32.dp)
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             Text(

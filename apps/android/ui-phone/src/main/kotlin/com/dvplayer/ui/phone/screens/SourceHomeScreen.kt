@@ -1,5 +1,6 @@
 package com.dvplayer.ui.phone.screens
 
+import com.dvplayer.core.readableResolution
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -111,6 +112,7 @@ import com.dvplayer.ui.phone.ui.PosterCard
 import com.dvplayer.ui.phone.ui.ScreenHeader
 import com.dvplayer.ui.phone.ui.SectionHeader
 import com.dvplayer.design.SourceIcon
+import com.dvplayer.ui.phone.ui.SourceConfigIcon
 import com.dvplayer.ui.phone.ui.WideCard
 import com.dvplayer.data.runCatchingNoCancellation
 import kotlinx.coroutines.Dispatchers
@@ -178,8 +180,10 @@ fun SourceHomeScreen(
         .coerceIn(120f, 300f).dp
 
     val config = repo.configs.firstOrNull { it.id == sourceId }
-    // 服务器返回的全量库；首页只显示未被隐藏的，顺序 / 别名来自 homePrefs。
-    val allLibs = repo.libraryOf(sourceId)
+    // 服务器返回的全量库；过滤核心的 hidden 分类，顺序 / 别名来自 homePrefs。
+    val allLibs = remember(repo.libraries, sourceId) {
+        repo.libraryOf(sourceId).filterNot { it.category == "hidden" }
+    }
     val resolved = remember(allLibs, homePrefs.revision) {
         homePrefs.resolve(sourceId, allLibs, ::cleanTitle)
     }
@@ -573,14 +577,15 @@ fun SourceHomeScreen(
                             .padding(start = 7.dp, end = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // 源的种类图标（飞牛牛头 / Emby 绿三角 …），和媒体库列表的卡片同一张图。
-                        SourceIcon(
-                            kind = config?.kind ?: "local",
-                            size = 28.dp,
-                            modifier = Modifier
-                                // 图标本身是圆角方块，这里再裁一次圆，让它在胶囊里像枚徽章。
-                                .clip(RoundedCornerShape(percent = 30)),
-                        )
+                        // 源的种类图标（飞牛牛头 / Emby 绿三角 …），自定义源优先用清单内嵌图标。
+                        val sourceIconModifier = Modifier
+                            // 图标本身是圆角方块，这里再裁一次圆，让它在胶囊里像枚徽章。
+                            .clip(RoundedCornerShape(percent = 30))
+                        if (config != null) {
+                            SourceConfigIcon(config, 28.dp, sourceIconModifier)
+                        } else {
+                            SourceIcon("local", 28.dp, sourceIconModifier)
+                        }
                         Text(
                             config?.name ?: sourceId,
                             fontSize = DvType.SectionTitle.fontSize,
@@ -1324,7 +1329,7 @@ private fun heroOf(item: MediaItem, d: MediaDetail? = null): HeroCard {
     ).joinToString(" · ")
 
     val chips = listOfNotNull(
-        (d?.resolution ?: item.resolution)?.takeIf { it.isNotBlank() },
+        readableResolution(d?.resolution ?: item.resolution),
         d?.colorRange?.takeIf { it.isNotBlank() },
         d?.audioType?.takeIf { it.isNotBlank() },
     )

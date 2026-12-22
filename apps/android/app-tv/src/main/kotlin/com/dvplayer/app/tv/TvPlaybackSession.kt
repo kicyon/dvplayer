@@ -303,6 +303,11 @@ class TvPlaybackSession(
                 val fields = source.headers.joinToString(",") { "${it.name}: ${it.value}" }
                 engine.setProperty("http-header-fields", fields)
             }
+            engine.setProperty(
+                "demuxer-lavf-o",
+                source.decryptionKey?.takeIf { it.isNotBlank() }?.let { "decryption_key=$it" } ?: "",
+            )
+            engine.setProperty("audio-files", source.audioUrl?.takeIf { it.isNotBlank() } ?: "")
             val address = proxy.trim()
             if (address.isNotEmpty()) {
                 engine.setProperty(

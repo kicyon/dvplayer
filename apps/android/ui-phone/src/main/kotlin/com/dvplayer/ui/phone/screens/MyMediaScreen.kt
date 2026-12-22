@@ -81,7 +81,9 @@ fun MyMediaScreen(
     onOpenCategory: (String, String) -> Unit,
 ) {
     val p = DvTheme.palette
-    val allLibs = repo.libraryOf(sourceId)
+    val allLibs = remember(repo.libraries, sourceId) {
+        repo.libraryOf(sourceId).filterNot { it.category == "hidden" }
+    }
     val resolved = remember(allLibs, prefs.revision) {
         prefs.resolve(sourceId, allLibs, ::cleanTitle)
     }

@@ -253,6 +253,16 @@ public sealed class LibMpvProcess : IMpvEngine
             Opt("force-media-title", launch.Title);
         }
 
+        if (!string.IsNullOrWhiteSpace(launch.DecryptionKey))
+        {
+            Opt("demuxer-lavf-o", $"decryption_key={launch.DecryptionKey}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(launch.AudioFileUrl))
+        {
+            Opt("audio-files", EscapeListValue(launch.AudioFileUrl));
+        }
+
         if (launch.IsNetwork)
         {
             var bufferMb = MpvProcess.BufferSizeMb;

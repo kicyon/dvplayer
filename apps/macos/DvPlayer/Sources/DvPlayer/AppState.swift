@@ -286,6 +286,13 @@ final class AppState: ObservableObject {
         libraries.filter { $0.sourceId == sourceId }
     }
 
+    /// 某个源下标记为直播的媒体库；有它的源从源入口直接进直播视图。
+    func liveLibrary(for sourceId: String) -> MediaLibrary? {
+        libraries.first {
+            $0.sourceId == sourceId && $0.category.lowercased() == "live"
+        }
+    }
+
     func libraryCount(of sourceId: String) -> Int {
         libraries(of: sourceId).count
     }
@@ -373,7 +380,7 @@ final class AppState: ObservableObject {
         // 回来替换成新鲜数据并写回快照（见 HomeDiskCache）。
         if let snapshot = HomeDiskCache.load(from: HomeDiskCache.defaultFileURL()) {
             homeSnapshot = snapshot
-            libraries = snapshot.libraries
+            libraries = snapshot.libraries.filter(HomeLibraries.isHomeCategory)
             records = snapshot.records
             favorites = snapshot.favorites
         }
@@ -668,7 +675,7 @@ final class AppState: ObservableObject {
                                         kind: config.kind, ok: false, error: error)
             }
             if let connect = connects[config.id] {
-                return connect
+                return withCustomDisplayName(connect)
             }
             return SourceConnection(id: config.id, name: config.name,
                                     kind: config.kind, ok: false,
@@ -822,15 +829,29 @@ final class AppState: ObservableObject {
         await connectAll()
     }
 
+    /// 自定义源的显示名由本机配置决定（用户可重命名）；核心 DVPlayer
+    /// 登录会把连接名换成定义名，侧栏 / 源胶囊统一用配置里的名字。
+    private func withCustomDisplayName(_ connection: SourceConnection) -> SourceConnection {
+        guard connection.kind == "custom",
+              let configured = settings.sources.first(where: { $0.id == connection.id }),
+              !configured.name.isEmpty,
+              configured.name != connection.name else { return connection }
+        return SourceConnection(id: connection.id, name: configured.name,
+                                kind: connection.kind, ok: connection.ok, error: connection.error,
+                                latencyMs: connection.latencyMs, base: connection.base,
+                                offlineIndex: connection.offlineIndex)
+    }
+
     /// 单个源的连接结果到了：按 id 替换，清掉它的「连接中」标记。
     private func applyConnection(_ connection: SourceConnection) {
-        let normalized = connection.offlineIndex && connection.error != "网盘离线，仅可浏览本机索引"
-            ? SourceConnection(id: connection.id, name: connection.name,
-                               kind: connection.kind, ok: connection.ok,
+        let named = withCustomDisplayName(connection)
+        let normalized = named.offlineIndex && named.error != "网盘离线，仅可浏览本机索引"
+            ? SourceConnection(id: named.id, name: named.name,
+                               kind: named.kind, ok: named.ok,
                                error: "网盘离线，仅可浏览本机索引",
-                               latencyMs: connection.latencyMs, base: connection.base,
+                               latencyMs: named.latencyMs, base: named.base,
                                offlineIndex: true)
-            : connection
+            : named
         if let index = connections.firstIndex(where: { $0.id == normalized.id }) {
             connections[index] = normalized
         } else {
@@ -923,7 +944,9 @@ final class AppState: ObservableObject {
                                    favorites: [MediaItem]?) {
         guard libraries != nil || records != nil || favorites != nil else { return }
         let snapshot = HomeDiskCache.merging(homeSnapshot ?? HomeSnapshot(),
-                                             libraries: libraries,
+                                             libraries: libraries.map {
+                                                 $0.filter(HomeLibraries.isHomeCategory)
+                                             },
                                              records: records,
                                              favorites: favorites,
                                              sections: nil)
@@ -936,9 +959,10 @@ final class AppState: ObservableObject {
     func noteHomeSectionsLoaded(_ sections: [LibrarySection]) {
         guard !sections.isEmpty else { return }
         var snapshot = homeSnapshot ?? HomeSnapshot()
-        snapshot.sections = HomeDiskCache.mergedSections(snapshot.sections,
-                                                         incoming: sections,
-                                                         liveIds: Set(libraries.map(\.id)))
+        snapshot.sections = HomeDiskCache.mergedSections(
+            snapshot.sections,
+            incoming: sections,
+            liveIds: Set(libraries.filter(HomeLibraries.isHomeCategory).map(\.id)))
         snapshot.savedAt = Date()
         homeSnapshot = snapshot
         saveHomeSnapshot(snapshot)
@@ -965,7 +989,8 @@ final class AppState: ObservableObject {
 
     // MARK: - 源管理
 
-    /// 连接前把网盘凭据从 Keychain 注入；其它类型原样返回。
+    /// 连接前把网盘凭据从本机安全存储注入；`settings.json` 里只留非敏感配置。
+    /// 自定义源不需要客户端密钥。其它类型原样返回。
     private func cloudConfigWithCredential(_ config: SourceConfig) -> SourceConfig {
         guard ["p115", "quark"].contains(config.kind) else { return config }
         var copy = config
@@ -979,14 +1004,15 @@ final class AppState: ObservableObject {
     @discardableResult
     func saveSource(_ incoming: SourceConfig, collage: LibraryCollageOptions? = nil) async -> Bool {
         var config = incoming
-        // 本地 / 文件协议 / STRM / 网盘源一定要有 data_dir，否则进度只活在内存里。
+        // 本地 / 文件协议 / STRM / 网盘 / 自定义源一定要有 data_dir，否则进度只活在内存里。
         let cloud = ["p115", "quark"].contains(config.kind)
+        let custom = config.kind == "custom"
         if (config.kind == "local" || config.kind == "strm" ||
-            MountSources.isMount(config.kind) || cloud),
+            MountSources.isMount(config.kind) || cloud || custom),
            (config.dataDir ?? "").isEmpty {
             config.dataDir = AppSettings.directory.path
         }
-        // 网盘凭据进 Keychain，普通配置里只留账号名。
+        // 网盘凭据进本机安全存储，普通配置里不留凭据；自定义源由核心内置密钥处理。
         if cloud, let credential = config.credential, !credential.isEmpty {
             guard CloudCredentialStore.save(sourceId: config.id, credential: credential) else {
                 showToast("凭据写入本机存储失败，请检查权限后重试")
@@ -1024,6 +1050,12 @@ final class AppState: ObservableObject {
 
     func removeSource(_ id: String) async {
         await releaseMount(id)
+        // 自定义源：先清实例与无引用的私有资产，再删普通配置。
+        if let config = settings.sources.first(where: { $0.id == id }), config.kind == "custom" {
+            _ = try? await CustomSourceClient.removeInstance(
+                dataDir: config.dataDir ?? AppSettings.directory.path,
+                instanceId: id, assetId: config.base)
+        }
         CloudCredentialStore.delete(sourceId: id)
         settings.sources.removeAll { $0.id == id }
         settings.libraryCollages[id] = nil

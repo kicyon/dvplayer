@@ -110,6 +110,7 @@ import com.dvplayer.data.sourceUsable
 import com.dvplayer.data.relativeTime
 import androidx.compose.runtime.rememberCoroutineScope
 import com.dvplayer.design.SourceIcon
+import com.dvplayer.ui.phone.ui.SourceConfigIcon
 import com.dvplayer.ui.phone.ui.PrimaryButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -1182,7 +1183,7 @@ private fun SourceGridCard(
         // 避免「MiniSer…」「Debian-…」这种一进页面就被截断的标题。
         Row(verticalAlignment = Alignment.Top) {
             Box {
-                SourceIcon(config.kind, 30.dp)
+                SourceConfigIcon(config, 30.dp)
                 CardOnlineDot(
                     connected,
                     size = 8.dp,
@@ -1394,7 +1395,7 @@ private fun SourceListRow(
             .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SourceIcon(config.kind, 36.dp)
+        SourceConfigIcon(config, 36.dp)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(

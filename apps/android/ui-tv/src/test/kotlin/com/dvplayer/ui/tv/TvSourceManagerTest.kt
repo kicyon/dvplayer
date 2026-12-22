@@ -41,6 +41,17 @@ class TvSourceManagerTest {
         assertNull("编辑时动作菜单必须收掉", m.actionsFor)
         assertEquals(cfg, m.form?.initial)
         assertNull("编辑进入的表单不预设类型", m.form?.presetKind)
+        assertNull(m.custom)
+    }
+
+    @Test
+    fun `openEdit 自定义源走独立管理弹层`() {
+        val custom = SourceConfig(id = "c1", name = "自定义", kind = "custom", base = "cs-1234")
+        val m = TvSourceManager().apply { openActions(custom) }
+        m.openEdit(custom)
+        assertNull(m.actionsFor)
+        assertNull("自定义源不能进普通服务器表单", m.form)
+        assertEquals(custom, m.custom?.initial)
     }
 
     @Test
@@ -73,5 +84,17 @@ class TvSourceManagerTest {
         assertNull(m.form)
         assertNull(m.actionsFor)
         assertNull(m.deleteTarget)
+    }
+
+    @Test
+    fun `openLive 切到直播库目标并清掉动作菜单`() {
+        val custom = SourceConfig(id = "c1", name = "自定义", kind = "custom", base = "cs-1234")
+        val m = TvSourceManager().apply { openActions(custom) }
+        val target = TvLiveTarget(sourceId = "c1", libraryId = "l-1", title = "直播")
+        m.openLive(target)
+        assertNull(m.actionsFor)
+        assertSame(target, m.live)
+        m.closeAll()
+        assertNull(m.live)
     }
 }

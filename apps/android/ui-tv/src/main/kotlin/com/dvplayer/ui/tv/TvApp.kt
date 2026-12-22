@@ -314,6 +314,8 @@ internal fun TvRoot(
                             keyboard = keyboard,
                             sourceFocusTick = sourceFocusTick,
                             onOpenDetail = onOpenDetail,
+                            onPlayItem = onPlayItem,
+                            onPlayLive = onPlayLive,
                         )
                     }
                 }

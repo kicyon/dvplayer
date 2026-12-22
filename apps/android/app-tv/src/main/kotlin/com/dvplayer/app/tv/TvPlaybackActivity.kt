@@ -1116,7 +1116,12 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
             preference = preference,
             hdr10PlusToMedia3 = prefs.hdr10PlusToMedia3 && prefs.hdrPassthrough,
         )
-        val engineId = routeDecision.engine
+        // ClearKey CENC 依赖 mpv 的 lavf 解封装选项，固定走 mpv。
+        val engineId = if (!play.decryptionKey.isNullOrEmpty() || !play.audioUrl.isNullOrEmpty()) {
+            EngineId.MPV
+        } else {
+            routeDecision.engine
+        }
         Log.i(
             TAG,
             "TV 路由：pref=$preference engine=$engineId（dvProfile=$dvForRoute，" +

@@ -342,6 +342,7 @@ impl CloudSource {
             total: total.min(i64::MAX as u64) as i64,
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -478,6 +479,8 @@ impl CloudSource {
             audio_streams: Vec::new(),
             subtitle_streams: Vec::new(),
             proxy: self.proxy.clone(),
+            audio_url: String::new(),
+            decryption_key: String::new(),
         })
     }
 }
@@ -838,6 +841,7 @@ impl MediaSource for CloudSource {
             items,
             page: page.max(1),
             page_size: page_size.max(1),
+            has_more: None,
         })
     }
 

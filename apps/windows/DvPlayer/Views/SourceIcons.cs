@@ -1,3 +1,7 @@
+using System.IO;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
 namespace DvPlayer.Views;
 
 /// <summary>
@@ -13,12 +17,37 @@ internal static class SourceIcons
     {
         "feiniu" => "fnos",
         "cifs" => "smb",
-        "fnos" or "emby" or "jellyfin" or "plex" or "local" or "smb" or "nfs" or "webdav"
-            or "p115" or "quark" => kind,
+        "fnos" or "emby" or "jellyfin" or "plex" or "custom" or "local" or "smb" or "nfs"
+            or "webdav" or "p115" or "quark" => kind,
         _ => "local",
     };
 
     /// <summary>给 `Image.Source` 用的 pack URI。</summary>
     public static string Pack(string kind) =>
         $"pack://application:,,,/Assets/sources/{Name(kind)}.png";
+
+    public static ImageSource PackImage(string kind) =>
+        new BitmapImage(new Uri(Pack(kind), UriKind.Absolute));
+
+    public static ImageSource? FromPngBase64(string? encoded, int decodeWidth = 36)
+    {
+        if (string.IsNullOrWhiteSpace(encoded)) return null;
+        try
+        {
+            var bytes = Convert.FromBase64String(encoded);
+            using var stream = new MemoryStream(bytes);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.DecodePixelWidth = decodeWidth;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+            return image;
+        }
+        catch (Exception ex) when (ex is FormatException or IOException or NotSupportedException or ArgumentException)
+        {
+            return null;
+        }
+    }
 }

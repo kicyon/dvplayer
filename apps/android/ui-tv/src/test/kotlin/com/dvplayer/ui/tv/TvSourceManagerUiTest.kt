@@ -79,6 +79,23 @@ class TvSourceManagerUiTest : TvScreenTestBase() {
         compose.onNodeWithText("添加 Emby").assertExists()
     }
 
+    @Test
+    fun `kind picker routes custom to the dedicated import dialog`() {
+        manager.openAdd()
+        renderDialogs()
+        compose.onNodeWithText("自定义源").performClick()
+        settle()
+        assertFalse(manager.kindPicker)
+        assertNull("自定义源不能进普通服务器表单", manager.form)
+        assertEquals(null, manager.custom?.initial)
+        compose.onNodeWithText("添加 自定义源").assertExists()
+        compose.onNodeWithText("解析预览").assertDoesNotExist()
+        compose.onNodeWithText("识别来源").assertDoesNotExist()
+        compose.onNodeWithText("探测所选").assertDoesNotExist()
+        compose.onNodeWithText("导入密钥").assertDoesNotExist()
+        compose.onNodeWithText("记住导入密钥").assertDoesNotExist()
+    }
+
     // ------------------------------------------------------------ 表单：回填 / 提交
 
     @Test

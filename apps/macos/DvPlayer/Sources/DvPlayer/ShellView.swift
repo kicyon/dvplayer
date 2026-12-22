@@ -96,6 +96,9 @@ struct ShellView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             SyncAutoRunner.trigger(state: state)
         }
+        .task(id: sourceIconKey) {
+            await CustomSourceIconStore.shared.refresh(configs: state.settings.sources)
+        }
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
@@ -138,6 +141,12 @@ struct ShellView: View {
     /// 正文 / 标题保持满幅 40。
     private var topBarVisible: Bool {
         !state.detailOpen
+    }
+
+    private var sourceIconKey: String {
+        state.settings.sources.map {
+            "\($0.id)|\($0.kind)|\($0.base)|\($0.dataDir ?? "")"
+        }.joined(separator: ";")
     }
 
     @ViewBuilder
@@ -199,6 +208,7 @@ private struct RailView: View {
     @EnvironmentObject private var state: AppState
     /// Hero 轮播氛围状态（ShellView 注入）：侧栏镜像图读 `railArtwork`。
     @EnvironmentObject private var heroAmbient: HeroAmbientState
+    @ObservedObject private var customIcons = CustomSourceIconStore.shared
 
     private var open: Bool { state.railOpen }
 
@@ -419,6 +429,7 @@ private struct RailView: View {
                         : (connection.ok ? Theme.success
                            : (connection.offlineIndex ? Theme.accent : Theme.danger)),
                     sourceKind: connection.kind,
+                    iconPng: customIcons.iconPngs[connection.id],
                     size: 13.5,
                     highlighted: dropTargetId == connection.id
                 ) {
@@ -510,6 +521,7 @@ private struct SidebarItem: View {
     var badge: Bool = false
     /// 服务器项：名字左边放这个源自己的图标，连接状态点叠在图标右下角。
     var sourceKind: String?
+    var iconPng: String? = nil
     var size: CGFloat = 14
     /// 拖动时的落点高亮。
     var highlighted: Bool = false
@@ -522,7 +534,7 @@ private struct SidebarItem: View {
         HStack(spacing: 12) {
             if let sourceKind {
                 ZStack(alignment: .bottomTrailing) {
-                    SourceIcon(kind: sourceKind, size: 18)
+                    SourceIcon(kind: sourceKind, size: 18, iconPng: iconPng)
 
                     if let dot {
                         Circle()
@@ -586,6 +598,7 @@ private struct SidebarItem: View {
 /// 控件可读性靠各自的玻璃底。
 private struct TopBar: View {
     @EnvironmentObject private var state: AppState
+    @ObservedObject private var customIcons = CustomSourceIconStore.shared
     @State private var showSources = false
 
     var body: some View {
@@ -686,6 +699,7 @@ private struct TopBar: View {
             ForEach(state.connections) { connection in
                 scopeRow(id: connection.id, name: connection.name,
                          kind: connection.kind,
+                         iconPng: customIcons.iconPngs[connection.id],
                          ok: state.pendingConnections.contains(connection.id)
                              ? nil : connection.ok,
                          offlineIndex: connection.offlineIndex)
@@ -726,7 +740,7 @@ private struct TopBar: View {
         .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
     }
 
-    private func scopeRow(id: String, name: String, kind: String?, ok: Bool?,
+    private func scopeRow(id: String, name: String, kind: String?, iconPng: String? = nil, ok: Bool?,
                           offlineIndex: Bool = false) -> some View {
         Button {
             showSources = false
@@ -734,7 +748,7 @@ private struct TopBar: View {
         } label: {
             HStack(spacing: 10) {
                 if let kind {
-                    SourceIcon(kind: kind, size: 16)
+                    SourceIcon(kind: kind, size: 16, iconPng: iconPng)
                         .frame(width: 18)
                 } else {
                     Image(systemName: "square.stack.3d.up")

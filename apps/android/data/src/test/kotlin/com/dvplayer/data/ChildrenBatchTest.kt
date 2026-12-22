@@ -109,6 +109,21 @@ class ChildrenBatchTest {
     }
 
     @Test
+    fun `explicit hasMore continues short cursor pages and stops when false`() = runBlocking {
+        val calls = mutableListOf<Int>()
+        val result = fetchAllChildren(pageSize = 3, maxPages = 10) { page, size ->
+            calls += page
+            when (page) {
+                1 -> Page(items = listOf(item("a"), item("b")), total = -1, page = 1, pageSize = size, hasMore = true)
+                2 -> Page(items = listOf(item("c")), total = 0, page = 2, pageSize = size, hasMore = false)
+                else -> Page(items = emptyList(), total = 0, page = page, pageSize = size, hasMore = false)
+            }
+        }
+        assertEquals(listOf("a", "b", "c"), result.map { it.id })
+        assertEquals(listOf(1, 2), calls)
+    }
+
+    @Test
     fun `page cap prevents runaway paging`() = runBlocking {
         // total 异常（0 = 未知）且每页都是满页：到翻页上限即停，不无限翻。
         val calls = mutableListOf<Int>()

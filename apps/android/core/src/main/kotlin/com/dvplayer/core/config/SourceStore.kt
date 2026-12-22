@@ -9,7 +9,7 @@ import kotlinx.serialization.json.Json
 /**
  * 源配置的本地存储。
  *
- * 只存「连哪、用哪个适配器、用户名」这类非机密字段；SMB / WebDAV 的密码在
+ * 只存「连哪、用哪个适配器、用户名」这类非机密字段；网盘凭据在
  * [com.dvplayer.core.credential.CredentialStore] 里用 Keystore 加密单独存。
  *
  * 现在是 SharedPreferences + JSON：源列表很短，改一个源要整表重写也没关系。
@@ -35,7 +35,7 @@ class SourceStore(context: Context) {
     }
 
     fun save(sources: List<SourceConfig>) {
-        val stored = sources.map(::storeCredential)
+        val stored = sources.map(::sanitize)
         prefs.edit()
             .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), stored))
             .apply()
@@ -49,8 +49,8 @@ class SourceStore(context: Context) {
      * 一起拖失败。
      */
     fun saveInPlace(sources: List<SourceConfig>) {
-        val stored = sources.map {
-            if (isCloud(it.kind)) it.copy(credential = "") else it
+        val stored = sources.map { config ->
+            if (isCloud(config.kind)) config.copy(credential = "") else sanitize(config)
         }
         prefs.edit()
             .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), stored))
@@ -75,9 +75,9 @@ class SourceStore(context: Context) {
         prefs.edit().remove(KEY_SOURCES).apply()
     }
 
-    /// 网盘源的凭据从 Keystore 加密存储读回内存；普通配置里没有 Cookie。
+    /// 网盘凭据从 Keystore 加密存储读回内存；普通配置里没有 Cookie。
     private fun withCredential(config: SourceConfig): SourceConfig {
-        if (!isCloud(config.kind)) return config
+        if (!isCloud(config.kind)) return emptyCredential(config)
         val secret = credentials.loadSecret(cloudScope(config.id)) ?: return config
         return config.copy(credential = secret)
     }
@@ -88,7 +88,7 @@ class SourceStore(context: Context) {
     /// 由调用方提示用户。否则源落了盘、凭据丢了，用户看到一个「已保存」
     /// 却用不了的网盘源。
     private fun storeCredential(config: SourceConfig): SourceConfig {
-        if (!isCloud(config.kind)) return config
+        if (!isCloud(config.kind)) return emptyCredential(config)
         if (config.credential.isNotEmpty()) {
             if (!credentials.saveSecret(cloudScope(config.id), config.credential)) {
                 error("凭据写入安全存储失败，请检查系统权限后重试")
@@ -96,6 +96,13 @@ class SourceStore(context: Context) {
         }
         return config.copy(credential = "")
     }
+
+    /** 落盘的普通配置不携带明文凭据；自定义源不再保存导入密钥。 */
+    private fun sanitize(config: SourceConfig): SourceConfig =
+        if (isCloud(config.kind)) storeCredential(config) else emptyCredential(config)
+
+    private fun emptyCredential(config: SourceConfig): SourceConfig =
+        if (config.credential.isEmpty()) config else config.copy(credential = "")
 
     /** 读网盘凭据（安全存储）；用于同步导出 / 远程缺失时保留本机凭据。 */
     fun cloudCredential(id: String): String? = credentials.loadSecret(cloudScope(id))

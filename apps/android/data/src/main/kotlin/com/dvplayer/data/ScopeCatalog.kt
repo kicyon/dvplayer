@@ -19,7 +19,7 @@ fun buildScopeLibraries(
     sourceNames: Map<String, String>,
 ): List<ScopeLibraryItem> {
     val server = repo.libraries
-        .filter { it.category != "cloud" && it.sourceId in sourceIds }
+        .filter { it.category != "cloud" && it.category != "hidden" && it.sourceId in sourceIds }
         .map { lib ->
             ScopeLibraryItem(
                 sourceId = lib.sourceId,

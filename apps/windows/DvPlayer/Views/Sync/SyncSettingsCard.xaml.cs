@@ -348,8 +348,9 @@ public partial class SyncSettingsCard : UserControl
 
         if (selected.Contains("sources"))
         {
+            // 自定义源的资产、订阅原址与导入密钥只留本机，不进入普通同步包。
             sections["sources"] = ListSection(settings.Sources
-                .Where(source => source.Kind is not ("local" or "strm" or "p115" or "quark"))
+                .Where(source => source.Kind is not ("local" or "strm" or "p115" or "quark" or "custom"))
                 .Select(source => (source.Id, SourceNode(source))));
         }
         if (selected.Contains("strmLibraries"))
@@ -513,6 +514,12 @@ public partial class SyncSettingsCard : UserControl
         var node = JsonSerializer.SerializeToNode(source, Json)?.AsObject() ?? new JsonObject();
         node.Remove("dataDir");
         node.Remove("proxy");
+        if (source.Kind == "custom")
+        {
+            // 防御性剥离：即使以后误把自定义源放进普通 sections，密钥也不外发。
+            node.Remove("credential");
+            node.Remove("account");
+        }
         return node;
     }
 
@@ -554,14 +561,14 @@ public partial class SyncSettingsCard : UserControl
         if (selected.Contains("sources") && sections["sources"] is JsonObject section)
         {
             var remote = DecodeSources(section, settings.Sources)
-                .Where(source => source.Kind is not ("local" or "strm" or "p115" or "quark"))
+                .Where(source => source.Kind is not ("local" or "strm" or "p115" or "quark" or "custom"))
                 .GroupBy(source => source.Id, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => group.Last(), StringComparer.Ordinal);
             var existingIds = settings.Sources.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
             var next = new List<SourceConfig>();
             foreach (var local in settings.Sources)
             {
-                if (local.Kind is "local" or "strm" or "p115" or "quark")
+                if (local.Kind is "local" or "strm" or "p115" or "quark" or "custom")
                 {
                     next.Add(local);
                 }

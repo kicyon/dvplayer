@@ -93,7 +93,9 @@ enum PlaylistLoader {
             for item in result.items where seenIds.insert(item.id).inserted {
                 all.append(item)
             }
-            if result.items.count < pageSize || (result.total > 0 && all.count >= result.total) {
+            // 优先用核心的 hasMore（自定义源可能没有总数）；老核心没这个字段时
+            // 退回「短页 / 到 total」的旧判断。
+            if !result.more || (result.hasMore == nil && result.items.count < pageSize) {
                 break
             }
             if page == 30 {
@@ -386,7 +388,8 @@ final class PlayerLauncher {
                                   duration: 0,
                                   startSeconds: nil,
                                   headers: values,
-                                  proxy: proxy.isEmpty ? nil : proxy)
+                                  proxy: proxy.isEmpty ? nil : proxy,
+                                  isLive: true)
         guard let session = PlayerSession(itemId: local.itemId,
                                           startSeconds: nil,
                                           playlist: [],

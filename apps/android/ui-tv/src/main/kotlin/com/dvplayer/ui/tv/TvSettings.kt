@@ -106,6 +106,9 @@ fun TvSettingsScreen(
     /** 源入口跳本页时递增：变化即把焦点送进媒体源区块首行「当前源」。 */
     sourceFocusTick: Int = 0,
     onOpenDetail: (String) -> Unit = {},
+    onPlayItem: (String) -> Unit = {},
+    onPlayLive: (url: String, title: String, headersJson: String, proxy: String) -> Unit =
+        { _, _, _, _ -> },
 ) {
     val palette = DvTheme.palette
     val context = LocalContext.current
@@ -252,7 +255,7 @@ fun TvSettingsScreen(
                 TvSettingRow(
                     DvGlyph.Plus,
                     "添加源",
-                    hint = "Emby / Jellyfin / 飞牛 / Plex / 115 / 夸克 / 本地目录",
+                    hint = "Emby / Jellyfin / 飞牛 / Plex / 115 / 夸克 / 本地目录 / 自定义源",
                     onClick = { sourceManager.openAdd() },
                 )
                 val sources = remember(repo.configs) { repo.configs.sortedBy { it.name } }
@@ -547,7 +550,7 @@ fun TvSettingsScreen(
         )
     }
     // 源管理：类型弹层 / 添加编辑表单 / 动作菜单 / 删除确认。
-    TvSourceManagerDialogs(sourceManager, scope)
+    TvSourceManagerDialogs(sourceManager, scope, onPlayItem = onPlayItem, onPlayLive = onPlayLive)
     // 切源弹层：第一项「全部源」恢复跨源聚合，其余按名称选源；初始焦点落
     // 当前档（TvPickerDialog 自带），选中即落盘并关弹层，首页跟着重拉。
     if (switchingSource) {
@@ -856,7 +859,7 @@ private fun TvSourceRow(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SourceIcon(cfg.kind, 24.dp)
+        TvSourceIcon(cfg, 24.dp)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
             Text(

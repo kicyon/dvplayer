@@ -14,6 +14,9 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # 找不到安装目录）。改用 rustls + ring：纯 Rust，NDK 交叉编译不用额外 C 工具链。
 # 根证书走 webpki-roots（mozilla 打包的），内网自签 https 暂不支持。
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "gzip", "brotli", "deflate", "zstd", "rustls-tls-webpki-roots"] }
+# rquickjs-sys 没有 Android 预生成绑定；Android 侧用 bindgen 生成（build-native.sh
+# 会把 NDK 的 libclang / sysroot 传给 bindgen）。桌面/宿主仍走预生成绑定。
+rquickjs = { version = "0.15", default-features = false, features = ["std", "bindgen"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # TLS 用 native-tls：Windows 走 SChannel、macOS 走 Security.framework，
@@ -70,6 +73,19 @@ quick-xml = "0.42.0"
 unicode-normalization = "0.1.26"
 # 二维码矩阵（MIT OR Apache-2.0，零依赖）：扫码登录由核心给布尔矩阵，三端自己画。
 qrcodegen = "1.8"
+
+# —— 自定义媒体源（core/media/src/custom） ——
+# 受限 JS 运行时：QuickJS（rquickjs MIT，QuickJS MIT）。
+# 默认特性带 std，桌面用预生成绑定；Android 侧在目标表里额外启用 bindgen。
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+# DVPlayer JS 源的 AES-CBC / ECB / CTR 同步原语（参考宿主契约）。
+aes = "0.8"
+cbc = "0.1"
+ecb = "0.1"
+ctr = "0.9"
+# DVPlayer JS 源的 hash 原语（md-5 / sha2 已有）。
+sha1 = "0.10"
+sm3 = "0.4"
 
 # 连接测试的临时目录。
 [dev-dependencies]

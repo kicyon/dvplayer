@@ -143,7 +143,9 @@ impl SourceConfig {
 }
 
 /// 当前实现的适配器类型。界面的「添加源」下拉框直接用它。
-pub const SUPPORTED_KINDS: &[&str] = &["fnos", "emby", "jellyfin", "local", "strm", "plex", "p115", "quark"];
+pub const SUPPORTED_KINDS: &[&str] = &[
+    "fnos", "emby", "jellyfin", "local", "strm", "plex", "p115", "quark", "custom",
+];
 
 /// 媒体源的最小接口。
 ///
@@ -228,6 +230,11 @@ pub trait MediaSource: Send + Sync {
 
     /// 继续观看列表，按最近播放排序。
     fn records(&self) -> Result<Vec<PlayRecord>>;
+
+    /// 直播频道节目单。没有直播/节目单能力的来源返回错误。
+    fn live_programmes(&self, _channel_id: &str, _refresh: bool) -> Result<Vec<crate::models::LiveProgramme>> {
+        Err(MediaError::Other("这个来源不支持直播节目单".into()))
+    }
 
     /// 上报进度（秒）。
     fn report_progress(&self, item_id: &str, position: i64, duration: i64) -> Result<()>;
@@ -332,6 +339,7 @@ pub fn create(config: &SourceConfig) -> Option<Box<dyn MediaSource>> {
         ))),
         "plex" => Some(Box::new(plex::mapping::create(config))),
         "p115" | "quark" => crate::cloud::source::create(config),
+        "custom" => Some(Box::new(crate::custom::CustomSource::new(config))),
         "local" | "folder" => {
             let roots = if config.paths.is_empty() {
                 vec![config.base.clone()]

@@ -34,6 +34,7 @@ public static class SourceKindCatalog
         new SourceKindEntry("emby", "Emby", SourceKindGroup.Media),
         new SourceKindEntry("jellyfin", "Jellyfin", SourceKindGroup.Media),
         new SourceKindEntry("plex", "Plex", SourceKindGroup.Media),
+        new SourceKindEntry("custom", "自定义源", SourceKindGroup.Media),
         new SourceKindEntry("iptv", "IPTV", SourceKindGroup.Live),
     };
 

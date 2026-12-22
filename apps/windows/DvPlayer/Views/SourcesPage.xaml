@@ -23,7 +23,7 @@
         <StackPanel>
           <!-- 左上类型图标、右上在线点：绿 = 已连接，灰 = 未连接 / 未知。 -->
           <Grid>
-            <Image Width="42" Height="42" Source="{Binding IconPath}"
+            <Image Width="42" Height="42" Source="{Binding IconImage}"
                    RenderOptions.BitmapScalingMode="HighQuality"
                    Visibility="{Binding IconVisibility}"
                    HorizontalAlignment="Left" VerticalAlignment="Top" />
@@ -209,7 +209,7 @@
         <StackPanel x:Name="EmptyState" Margin="0,60,0,0" Visibility="Collapsed">
           <TextBlock Text="&#xE774;" Style="{StaticResource EmptyIcon}" />
           <TextBlock Text="还没有服务器" Style="{StaticResource EmptyText}" />
-          <TextBlock Text="支持飞牛影视、Emby、Jellyfin、Plex 与 SMB / NFS / WebDAV" Style="{StaticResource EmptyText}"
+          <TextBlock Text="支持飞牛影视、Emby、Jellyfin、Plex、自定义源与 SMB / NFS / WebDAV" Style="{StaticResource EmptyText}"
                      FontSize="12.5" Margin="0,6,0,0" Foreground="{DynamicResource FaintBrush}" />
         </StackPanel>
 

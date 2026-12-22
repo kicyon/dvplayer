@@ -215,7 +215,7 @@ private fun TvRecordCard(record: PlayRecord, onPlay: () -> Unit) {
                 .tvFocusRing(focused, shape),
         ) {
             TvImage(
-                path = record.backdropPath ?: record.posterPath,
+                path = record.backdropPath?.takeIf { it.isNotBlank() } ?: record.posterPath,
                 modifier = Modifier.fillMaxSize(),
                 shape = shape,
                 widthPx = 480,
@@ -329,12 +329,13 @@ private fun WatchSkeleton(poster: Boolean = false) {
 // recordTitle / recordSub）结构相似、文案各自独立——手机用 cleanTitle + 集文件名
 // 回退 + clockLabel（「还剩 24:15」），TV 用原标题 + remainingLabel（「剩 3 分钟」）。
 
-/** 继续观看卡的标题：「剧名 · 第 N 集」；季集号由副标题负责，不重复。 */
+/** 继续观看卡的标题：优先核心补齐的剧名「剧名 · 第 N 集」；季集号由副标题负责，不重复。 */
 internal fun recordTitle(record: PlayRecord): String {
     val series = record.seriesTitle?.trim().orEmpty()
     val episode = record.episodeNumber?.takeIf { it > 0 }
-    if (series.isNotEmpty() && episode != null) return "$series · 第 $episode 集"
-    if (series.isNotEmpty() && record.title.isBlank()) return series
+    if (series.isNotEmpty()) {
+        return if (episode != null) "$series · 第 $episode 集" else series
+    }
     return record.title
 }
 

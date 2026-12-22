@@ -13,6 +13,12 @@ pub enum MediaKind {
     Video,
 }
 
+impl Default for MediaKind {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+
 impl MediaKind {
     /// 从各服务器的原始字符串映射。
     pub fn from_raw(raw: &str) -> Self {
@@ -119,6 +125,41 @@ pub struct MediaItem {
     pub sources: Vec<ItemSource>,
 }
 
+impl Default for MediaItem {
+    fn default() -> Self {
+        Self {
+            tmdb_id: None,
+            imdb_id: None,
+            id: String::new(),
+            title: String::new(),
+            kind: MediaKind::Unknown,
+            source_id: String::new(),
+            poster_path: None,
+            parent_id: None,
+            parent_title: None,
+            year: None,
+            runtime_seconds: None,
+            progress: 0.0,
+            is_favorite: false,
+            is_watched: None,
+            overview: None,
+            resolution: None,
+            last_played: None,
+            season_number: None,
+            episode_number: None,
+            episode_count: None,
+            local_episode_count: None,
+            season_count: None,
+            rating: None,
+            release_date: None,
+            status: None,
+            backdrop_path: None,
+            single_child_id: None,
+            sources: Vec::new(),
+        }
+    }
+}
+
 /// 同一部片在某个源里的条目（搜索结果的多来源）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -193,6 +234,26 @@ pub struct PlayRecord {
     pub last_played: Option<i64>,
 }
 
+impl Default for PlayRecord {
+    fn default() -> Self {
+        Self {
+            item_id: String::new(),
+            title: String::new(),
+            source_id: String::new(),
+            series_title: None,
+            parent_id: None,
+            series_id: None,
+            season_number: None,
+            episode_number: None,
+            poster_path: None,
+            backdrop_path: None,
+            position_seconds: 0,
+            duration_seconds: 0,
+            last_played: None,
+        }
+    }
+}
+
 impl PlayRecord {
     pub fn progress(&self) -> f64 {
         if self.duration_seconds == 0 {
@@ -204,6 +265,27 @@ impl PlayRecord {
 }
 
 /// 播放时需要带上的 HTTP 头（飞牛的 Authorization 就走这里）。
+/// 直播/回看节目单条目。时间是 Unix 毫秒；`play_item_id` 为可播放条目的核心 ID。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveProgramme {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_path: Option<String>,
+    pub start_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
+    #[serde(default)]
+    pub can_catchup: bool,
+    #[serde(default)]
+    pub is_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_item_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HttpHeader {
@@ -305,6 +387,12 @@ pub struct PlaySource {
     /// 播放请求要走这个 HTTP 代理（服务器的代理设置）；空表示直连。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proxy: String,
+    /// 受保护媒体（ClearKey CENC）的外挂音轨地址；播放端交给 mpv 的 `--audio-file`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audio_url: String,
+    /// 受保护媒体的临时 ClearKey（hex）。只随本次播放源返回，不落盘、不写日志。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decryption_key: String,
 }
 
 /// 一张图片的地址与鉴权头（海报走 Authorization，不能直接塞给 <img>）。
@@ -320,6 +408,42 @@ pub struct ImageSource {
     /// P3 同步对象 ID：本机缓存未命中时由平台向核心懒加载后写入缓存再读本地文件。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_id: Option<String>,
+}
+
+impl Default for MediaDetail {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            kind: MediaKind::Unknown,
+            season_number: None,
+            episode_number: None,
+            original_title: None,
+            overview: None,
+            poster_path: None,
+            backdrop_path: None,
+            logo_path: None,
+            rating: None,
+            release_date: None,
+            runtime_seconds: None,
+            season_count: None,
+            local_season_count: None,
+            episode_count: None,
+            local_episode_count: None,
+            status: None,
+            resolution: None,
+            audio_type: None,
+            color_range: None,
+            play_item_id: None,
+            single_child_id: None,
+            parent_id: None,
+            is_favorite: None,
+            is_watched: None,
+            tmdb_id: None,
+            imdb_id: None,
+            genres: Vec::new(),
+        }
+    }
 }
 
 /// 条目详情：列表接口不带的信息（背景图、简介、季集数、播放入口）。
@@ -401,18 +525,26 @@ pub struct MediaDetail {
 #[serde(rename_all = "camelCase")]
 pub struct Paged<T> {
     pub items: Vec<T>,
+    /// 总数；没有服务端总数的源把它设为已知下界，并用 `has_more` 显式给下一页。
     pub total: i64,
     pub page: i32,
     pub page_size: i32,
+    /// 显式「还有下一页」。老源和旧配置不填（None）时沿用 total 口径；
+    /// 自定义源等拿不到总数的适配器用它，避免把首批条数当成总数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
 }
 
 impl<T> Paged<T> {
     pub fn empty(page: i32, page_size: i32) -> Self {
-        Self { items: Vec::new(), total: 0, page, page_size }
+        Self { items: Vec::new(), total: 0, page, page_size, has_more: None }
     }
 
     pub fn has_more(&self) -> bool {
-        (self.page as i64) * (self.page_size as i64) < self.total
+        match self.has_more {
+            Some(value) => value,
+            None => (self.page as i64) * (self.page_size as i64) < self.total,
+        }
     }
 }
 
@@ -597,14 +729,22 @@ pub struct Envelope<T> {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<i64>,
+    /// 自定义源的具名错误码（KEY_REQUIRED / CONFIRM_REQUIRED / INTERACTION_REQUIRED 等）。
+    /// 与数字 `code` 分开：老端忽略未知字段，新端可按错误码分支而不解析文案。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 impl<T> Envelope<T> {
     pub fn ok(data: T) -> Self {
-        Self { ok: true, data: Some(data), error: None, code: None }
+        Self { ok: true, data: Some(data), error: None, code: None, error_code: None }
     }
 
     pub fn err(message: impl Into<String>, code: Option<i64>) -> Self {
-        Self { ok: false, data: None, error: Some(message.into()), code }
+        Self { ok: false, data: None, error: Some(message.into()), code, error_code: None }
+    }
+
+    pub fn err_with_code(message: impl Into<String>, code: Option<i64>, error_code: Option<String>) -> Self {
+        Self { ok: false, data: None, error: Some(message.into()), code, error_code }
     }
 }

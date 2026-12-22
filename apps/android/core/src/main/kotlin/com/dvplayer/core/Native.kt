@@ -76,6 +76,13 @@ object Native {
     external fun progressSync(payload: String): String
     external fun syncCall(op: String, payload: String): String
 
+    // —— 自定义源 ——
+    //
+    // 统一入口：`op` 见 core/media/src/custom/api.rs。`key` 是单独的
+    // nullable 字符串（兼容旧接口）；加密源由核心内置密钥自动解封，客户端
+    // 固定传 null。绝不要把脚本正文 / 提交内容写进日志或拼进 payload。
+    external fun customCall(op: String, payload: String, key: String?): String
+
     // —— 单源 ——
     external fun sourceKinds(): String
     external fun sourceCreate(config: String): Long
@@ -162,6 +169,9 @@ object Native {
     ): String
 
     external fun hubGenres(handle: Long, scopeId: String): String
+
+    /// 自定义源直播频道的节目单；`refresh` 非 0 强制刷新。
+    external fun hubLiveProgrammes(handle: Long, channelId: String, refresh: Int): String
     external fun hubDetail(handle: Long, itemId: String): String
     external fun hubPersonWorks(handle: Long, personId: String): String
     external fun hubPeople(handle: Long, itemId: String): String

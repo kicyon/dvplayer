@@ -20,6 +20,8 @@ final class DetailCache {
         let episodes: [EpisodeRow]
         /// 这一季服务器说有多少集；首屏可能只拿了一页。
         let total: Int
+        /// 是否还有下一页（自定义源可能没有真实 total）。
+        let hasMore: Bool
         let at: Date
     }
 

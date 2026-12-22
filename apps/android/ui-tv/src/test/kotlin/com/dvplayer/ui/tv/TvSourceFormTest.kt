@@ -76,9 +76,14 @@ class TvSourceFormTest {
         // IPTV 没有 TV 屏仍不在集合里。
         // 这个集合变了要重新对齐交付说明。
         assertEquals(
-            listOf("fnos", "emby", "jellyfin", "plex", "p115", "quark", "local", "strm"),
+            listOf("fnos", "emby", "jellyfin", "plex", "p115", "quark", "local", "strm", "custom"),
             TvSourceKinds.ids,
         )
+        assertTrue(TvSourceKinds.isCustom("custom"))
+        assertTrue(!TvSourceKinds.isCustom("emby"))
+        assertTrue(!TvSourceKinds.isLocal("custom"))
+        assertTrue(!TvSourceKinds.isCloud("custom"))
+        assertTrue(!TvSourceKinds.usesServerName("custom"))
     }
 
     @Test

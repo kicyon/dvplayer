@@ -28,9 +28,12 @@ import java.util.UUID
 /** TV 可添加的源类型；id 与核心适配器 / [SourceConfig.kind] 一致。 */
 internal object TvSourceKinds {
     /** 弹层里的顺序：媒体服务器在前、网盘居中、本地文件夹在后。 */
-    val ids = listOf("fnos", "emby", "jellyfin", "plex", "p115", "quark", "local", "strm")
+    val ids = listOf("fnos", "emby", "jellyfin", "plex", "p115", "quark", "local", "strm", "custom")
 
     fun isLocal(kind: String): Boolean = kind == "local" || kind == "strm"
+
+    /** 自定义源走独立导入 / 管理弹层，不进普通服务器表单 / 网盘登录。 */
+    fun isCustom(kind: String?): Boolean = kind == "custom"
 
     /**
      * 网盘源：115 / 夸克。没有地址 / 账号字段，只有扫码登录；
@@ -146,39 +149,74 @@ internal fun submitSourceId(savedId: String?, initialId: String?): String =
 /** 表单弹层的目标：[initial] 为空是新增，[presetKind] 是类型弹层选中的类型。 */
 class TvSourceFormTarget(val initial: SourceConfig?, val presetKind: String?)
 
+/** 自定义源导入 / 管理弹层的目标：[initial] 为空是导入，非空是管理。 */
+class TvCustomTarget(val initial: SourceConfig?)
+
+/** TV 直播库页的目标：来源下 category == "live" 的媒体库。 */
+class TvLiveTarget(
+    val sourceId: String,
+    val libraryId: String,
+    val title: String,
+)
+
 /**
- * 源管理弹层组的持有状态：类型弹层 / 表单 / 动作菜单 / 删除确认四件事。
+ * 源管理弹层组的持有状态：类型弹层 / 表单 / 自定义源 / 动作菜单 / 删除确认。
  * 设置页 remember 一份，弹层本体由 [TvSourceManagerDialogs] 渲染。
  */
 class TvSourceManager {
     // 弹层开关由本文件的 TvSourceManagerDialogs 直接读写（同一套状态机）。
     var kindPicker by mutableStateOf(false)
     var form by mutableStateOf<TvSourceFormTarget?>(null)
+    var custom by mutableStateOf<TvCustomTarget?>(null)
+    var live by mutableStateOf<TvLiveTarget?>(null)
     var actionsFor by mutableStateOf<SourceConfig?>(null)
     var deleteTarget by mutableStateOf<SourceConfig?>(null)
     var cloudSource by mutableStateOf<SourceConfig?>(null)
 
     fun openAdd() {
+        live = null
         kindPicker = true
     }
 
     fun openEdit(cfg: SourceConfig) {
+        live = null
         actionsFor = null
-        form = TvSourceFormTarget(cfg, null)
+        if (TvSourceKinds.isCustom(cfg.kind)) {
+            form = null
+            custom = TvCustomTarget(cfg)
+        } else {
+            custom = null
+            form = TvSourceFormTarget(cfg, null)
+        }
     }
 
     fun openActions(cfg: SourceConfig) {
+        live = null
         actionsFor = cfg
     }
 
     fun openDelete(cfg: SourceConfig) {
+        live = null
         actionsFor = null
         deleteTarget = cfg
+    }
+
+    fun openLive(target: TvLiveTarget) {
+        live = null
+        actionsFor = null
+        kindPicker = false
+        form = null
+        custom = null
+        deleteTarget = null
+        cloudSource = null
+        live = target
     }
 
     fun closeAll() {
         kindPicker = false
         form = null
+        custom = null
+        live = null
         actionsFor = null
         deleteTarget = null
         cloudSource = null

@@ -12,7 +12,11 @@ namespace DvPlayer.Services;
 /// </summary>
 public static class PosterLoader
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private static readonly HttpClient Http = new(new HttpClientHandler
+    {
+        AutomaticDecompression = System.Net.DecompressionMethods.All,
+    })
+    { Timeout = TimeSpan.FromSeconds(30) };
     private static readonly Dictionary<string, HttpClient> Proxied = new();
 
     /// <summary>按服务器的代理设置挑 HttpClient：海报请求和播放请求走同一个代理。</summary>
@@ -38,6 +42,7 @@ public static class PosterLoader
                 {
                     Proxy = new System.Net.WebProxy(address),
                     UseProxy = true,
+                    AutomaticDecompression = System.Net.DecompressionMethods.All,
                 };
                 var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
                 Proxied[address] = client;
@@ -268,6 +273,15 @@ public static class PosterLoader
         }
     }
 
+    private static async Task WriteCacheAsync(string file, byte[] bytes)
+    {
+        // 原子写：半截文件会被下一次 File.Exists 当成有效图，
+        // 解码失败后这张海报就永久空白。
+        var temp = file + ".part";
+        await File.WriteAllBytesAsync(temp, bytes).ConfigureAwait(false);
+        File.Move(temp, file, overwrite: true);
+    }
+
     private static async Task<BitmapSource?> LoadCoreAsync(
         string posterPath, string key, int width, MediaCore? core, string? cacheScope)
     {
@@ -365,13 +379,44 @@ public static class PosterLoader
                 : LibraryCollagePolicy.PosterDiskKey(
                     cacheScope, source.Data.Url, source.Data.Headers, source.Data.Proxy);
             var file = Path.Combine(CacheDir, Hash(diskKey) + ".img");
-            byte[] bytes;
             var fileGate = GateFor(file);
+
+            async Task<byte[]?> DownloadAsync()
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, source.Data.Url);
+                foreach (var header in source.Data.Headers)
+                {
+                    request.Headers.TryAddWithoutValidation(header.Name, header.Value);
+                }
+
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                using var response = await ClientFor(source.Data.Proxy)
+                    .SendAsync(request, cacheScope is null ? HttpCompletionOption.ResponseContentRead
+                        : HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                {
+                    Trace.Write($"poster http {(int)response.StatusCode} {posterPath}");
+                    return null;
+                }
+
+                if (cacheScope is not null)
+                {
+                    if (response.Content.Headers.ContentLength > LibraryCollagePolicy.MaxImageBytes) return null;
+                    await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+                    return await LibraryCollagePolicy.ReadBoundedAsync(
+                        stream, LibraryCollagePolicy.MaxImageBytes, timeout.Token).ConfigureAwait(false);
+                }
+                return await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
+            }
+
+            byte[]? bytes;
+            var fromCache = false;
             await fileGate.WaitAsync().ConfigureAwait(false);
             try
             {
                 if (File.Exists(file))
                 {
+                    fromCache = true;
                     if (cacheScope is not null)
                     {
                         await using var cachedStream = File.OpenRead(file);
@@ -383,36 +428,9 @@ public static class PosterLoader
                 }
                 else
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Get, source.Data.Url);
-                    foreach (var header in source.Data.Headers)
-                    {
-                        request.Headers.TryAddWithoutValidation(header.Name, header.Value);
-                    }
-
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                    using var response = await ClientFor(source.Data.Proxy)
-                        .SendAsync(request, cacheScope is null ? HttpCompletionOption.ResponseContentRead
-                            : HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        Trace.Write($"poster http {(int)response.StatusCode} {posterPath}");
-                        return null;
-                    }
-
-                    if (cacheScope is not null)
-                    {
-                        if (response.Content.Headers.ContentLength > LibraryCollagePolicy.MaxImageBytes) return null;
-                        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
-                        bytes = await LibraryCollagePolicy.ReadBoundedAsync(
-                            stream, LibraryCollagePolicy.MaxImageBytes, timeout.Token).ConfigureAwait(false);
-                    }
-                    else bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token).ConfigureAwait(false);
-
-                    // 原子写：半截文件会被下一次 File.Exists 当成有效图，
-                    // 解码失败后这张海报就永久空白。
-                    var temp = file + ".part";
-                    await File.WriteAllBytesAsync(temp, bytes).ConfigureAwait(false);
-                    File.Move(temp, file, overwrite: true);
+                    bytes = await DownloadAsync().ConfigureAwait(false);
+                    if (bytes is null) return null;
+                    await WriteCacheAsync(file, bytes).ConfigureAwait(false);
                 }
             }
             finally
@@ -421,6 +439,27 @@ public static class PosterLoader
             }
 
             var bitmap = Decode(bytes, width, cacheScope is null ? 0 : 1440);
+            if (bitmap is null && fromCache)
+            {
+                // 旧版本缓存过的格式平台解不了（例如无 Accept 时下载的 WebP）：
+                // 删掉后按当前请求头重下一次，不要让这张图永久空白。
+                try { File.Delete(file); } catch (IOException) { }
+                await fileGate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    bytes = await DownloadAsync().ConfigureAwait(false);
+                    if (bytes is not null)
+                    {
+                        await WriteCacheAsync(file, bytes).ConfigureAwait(false);
+                        bitmap = Decode(bytes, width, cacheScope is null ? 0 : 1440);
+                    }
+                }
+                finally
+                {
+                    fileGate.Release();
+                }
+            }
+
             if (bitmap is null)
             {
                 // 坏缓存（半截 / 不支持的格式）删掉，下次重新下载。
@@ -476,6 +515,18 @@ public static class PosterLoader
     {
         try
         {
+            // 有些图床即使没协商编码也直接回 gzip（Content-Type 仍是 image/jpeg）。
+            // WIC 只认图片魔数，先在内存里解开再交给解码器。
+            if (bytes.Length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)
+            {
+                using var compressed = new MemoryStream(bytes);
+                using var gzip = new System.IO.Compression.GZipStream(
+                    compressed, System.IO.Compression.CompressionMode.Decompress);
+                using var inflated = new MemoryStream();
+                gzip.CopyTo(inflated);
+                bytes = inflated.ToArray();
+            }
+
             // 原图比要求的小时不要放大解码：先糊一次再缩回去只会更软。
             int natural;
             int naturalHeight;

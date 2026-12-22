@@ -18,6 +18,8 @@ struct BrowseView: View {
 
     @State private var items: [MediaItem] = []
     @State private var total = 0
+    /// 还能继续翻页：以核心的 hasMore 为准（自定义源可能没有总数）。
+    @State private var hasMore = false
     @State private var page = 1
     @State private var loading = false
     @State private var category = "全部"
@@ -98,7 +100,7 @@ struct BrowseView: View {
                 .padding(.top, 18)
                 .padding(.bottom, 20)
 
-                if items.count < total {
+                if hasMore {
                     Button(loading ? "加载中…" : "加载更多") { Task { await load(reset: false) } }
                         .buttonStyle(SecondaryButtonStyle())
                         .disabled(loading)
@@ -202,7 +204,7 @@ struct BrowseView: View {
                 .buttonStyle(.plain)
 
                 if !items.isEmpty {
-                    Caption(text: "共 \(total) 条")
+                    Caption(text: total > 0 ? "共 \(total) 条" : "已加载 \(items.count) 条")
                 }
             }
 
@@ -257,6 +259,7 @@ struct BrowseView: View {
             }
             firstPageCount = first.items.count
             total = first.total
+            hasMore = first.more
         } catch {
             // 后台刷新失败就保持原样：返回详情不该弹错。
         }
@@ -264,7 +267,7 @@ struct BrowseView: View {
 
     /// 滚到「剩 6 条」就自动续页，不用等真的滚到最后一条（飞牛一页要 1 秒多）。
     private func autoLoadMore(after item: MediaItem) {
-        guard !loading, items.count < total,
+        guard !loading, hasMore,
               let index = items.firstIndex(where: { $0.id == item.id }),
               index >= items.count - 6 else { return }
         Task { await load(reset: false) }
@@ -283,6 +286,7 @@ struct BrowseView: View {
         if reset {
             page = 1
             items = []
+            hasMore = false
         }
 
         let pageToLoad = page
@@ -313,6 +317,7 @@ struct BrowseView: View {
                 firstPageCount = result.items.count
             }
             total = result.total
+            hasMore = result.more
             page = pageToLoad + 1
         } catch {
             guard version == loadVersion else { return }

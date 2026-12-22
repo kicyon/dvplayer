@@ -113,7 +113,7 @@ struct PosterCard: View {
     /// 已恢复：v3 时期（afd26ff）曾撤掉，但 Windows 一直保留。
     private var badge: String? {
         guard state.settings.showResolution,
-              let resolution = item.resolution, !resolution.isEmpty,
+              let resolution = readableResolution(item.resolution),
               !(showsWatchedBadge && item.isWatched == true) else { return nil }
         return resolution
     }

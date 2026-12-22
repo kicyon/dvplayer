@@ -287,6 +287,8 @@ impl MediaSource for PlexSource {
             audio_streams: Vec::new(),
             subtitle_streams: Vec::new(),
             proxy: self.proxy.clone(),
+            audio_url: String::new(),
+            decryption_key: String::new(),
         })
     }
 
@@ -497,7 +499,7 @@ impl PlexSource {
         let size = size.clamp(1, 200);
         let offset = i64::from(page - 1) * i64::from(size);
         let window = fetch_page(&self.routes,&self.id,target,offset,size,query).map_err(ApiError::into_media)?;
-        Ok(Paged { items:window.items,total:window.total.unwrap_or(window.next.unwrap_or(offset)),page,page_size:size })
+        Ok(Paged { items:window.items,total:window.total.unwrap_or(window.next.unwrap_or(offset)),page,page_size:size,has_more:None })
     }
 
 }

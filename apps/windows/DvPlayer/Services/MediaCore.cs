@@ -426,6 +426,12 @@ public sealed partial class MediaCore : IDisposable
         return Read(ptr, root => root.Deserialize<PagedDto<MediaItemDto>>(Json)!);
     }
 
+    public ApiResult<List<LiveProgrammeDto>> LiveProgrammes(string channelId, bool refresh)
+    {
+        var ptr = dv_hub_live_programmes(_handle, channelId, refresh ? 1 : 0);
+        return Read(ptr, root => root.Deserialize<List<LiveProgrammeDto>>(Json) ?? new());
+    }
+
     /// <summary>这个库里可用的风格（飞牛是 TMDB genre，Emby 是 Genres 名）。</summary>
     public ApiResult<List<GenreDto>> Genres(string scopeId)
     {
@@ -755,6 +761,12 @@ public sealed partial class MediaCore : IDisposable
         int pageSize,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string query);
 
+    [DllImport(Lib, EntryPoint = "dv_hub_live_programmes", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_hub_live_programmes(
+        HubHandle handle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string channelId,
+        int refresh);
+
     [DllImport(Lib, EntryPoint = "dv_hub_genres", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_hub_genres(
         HubHandle handle,
@@ -961,6 +973,92 @@ public sealed partial class MediaCore : IDisposable
 
     public static string ProgressSync(string payload) => TakeString(dv_progress_sync(payload));
 
+    // —— 自定义源 ——
+    //
+    // dv_custom_call 返回 {ok, data|error, errorCode} 外壳；key 单独传参，不拼进
+    // payload、日志或响应。所有调用都是阻塞 P/Invoke，调用方必须放后台线程。
+
+    /// <summary>
+    /// 调用自定义源入口。payload 可以是匿名对象或已序列化的 JSON 字符串；
+    /// key 不进普通 JSON，只作为独立参数传给核心。
+    /// </summary>
+    public static CustomCallResponse CustomCall(string op, object? payload = null, string? key = null)
+    {
+        try
+        {
+            var json = payload switch
+            {
+                null => "{}",
+                string text => text,
+                _ => JsonSerializer.Serialize(payload, Json),
+            };
+            var cleanedKey = string.IsNullOrWhiteSpace(key) ? null : key.Trim();
+            return ReadCustom(dv_custom_call(op, json, cleanedKey));
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
+        {
+            return CustomCallResponse.Fail(ex.Message);
+        }
+    }
+
+    private static CustomCallResponse ReadCustom(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero)
+        {
+            return CustomCallResponse.Fail("native call returned null");
+        }
+
+        try
+        {
+            var text = Marshal.PtrToStringUTF8(ptr);
+            if (string.IsNullOrEmpty(text))
+            {
+                return CustomCallResponse.Fail("empty native response");
+            }
+
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            var ok = root.TryGetProperty("ok", out var okProp) && okProp.ValueKind == JsonValueKind.True;
+            if (!ok)
+            {
+                var error = root.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String
+                    ? e.GetString()
+                    : "unknown error";
+                var errorCode = root.TryGetProperty("errorCode", out var ec) && ec.ValueKind == JsonValueKind.String
+                    ? ec.GetString()
+                    : null;
+                var code = root.TryGetProperty("code", out var c)
+                    ? c.ValueKind switch
+                    {
+                        JsonValueKind.Number => c.GetRawText(),
+                        JsonValueKind.String => c.GetString(),
+                        _ => null,
+                    }
+                    : null;
+                return new CustomCallResponse(false, default, error ?? "unknown error", errorCode, code);
+            }
+
+            var data = root.TryGetProperty("data", out var d) && d.ValueKind != JsonValueKind.Null
+                ? d.Clone()
+                : default;
+            return new CustomCallResponse(true, data, null, null, null);
+        }
+        catch (JsonException ex)
+        {
+            return CustomCallResponse.Fail("bad json: " + ex.Message);
+        }
+        finally
+        {
+            dv_string_free(ptr);
+        }
+    }
+
+    [DllImport(Lib, EntryPoint = "dv_custom_call", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_custom_call(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string op,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string payload,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? key);
+
     private static string TakeString(IntPtr ptr)
     {
         if (ptr == IntPtr.Zero) return "{\"ok\":false,\"error\":\"null pointer from core\"}";
@@ -1055,7 +1153,28 @@ public sealed record MediaLibraryDto(
     string? PosterPath,
     string Category);
 
-public sealed record PagedDto<T>(List<T> Items, int Total, int Page, int PageSize);
+public sealed record LiveProgrammeDto(
+    string Id,
+    string Title,
+    string? Description,
+    string? PosterPath,
+    long StartMs,
+    long? EndMs,
+    bool CanCatchup,
+    bool IsLive,
+    string? PlayItemId);
+
+public sealed record PagedDto<T>(List<T> Items, int Total, int Page, int PageSize, bool? HasMore = null)
+{
+    /// <summary>
+    /// 是否还有下一页。新核心显式给 <see cref="HasMore"/>（自定义源拿不到总数，
+    /// 不能把首批条数当总数）；老源 / 旧核心省略时沿用 total 口径。
+    /// </summary>
+    public bool More => HasMore ?? (Page * PageSize < Total);
+
+    /// <summary>可展示的真实总数；负数、或条目存在但 total 为 0 的未知占位都当没有。</summary>
+    public int? KnownTotal => Total < 0 || (Total == 0 && Items.Count > 0) ? null : Total;
+}
 
 /// <summary>列表筛选与排序。字段名与核心的 ListQuery 对齐（camelCase）。</summary>
 public sealed record ListQuery
@@ -1276,7 +1395,11 @@ public sealed record PlaySourceDto(
     List<AudioTrackDto> AudioStreams,
     List<SubtitleTrackDto> SubtitleStreams,
     /// <summary>服务器设的 HTTP 代理；空 = 直连。播放请求也走它。</summary>
-    string? Proxy = null);
+    string? Proxy = null,
+    /// <summary>ClearKey CENC-DASH 的外挂音轨；播放端交给 mpv `--audio-file`。</summary>
+    string? AudioUrl = null,
+    /// <summary>ClearKey CENC 的临时解密密钥（hex）；只用于本次播放。</summary>
+    string? DecryptionKey = null);
 
 /// <summary>Plex 网页登录开始：会话 id + 要打开的官方登录页。</summary>
 public sealed record PlexLoginStartDto(string Session, string AuthUrl, int PollAfterMs = 2000);
@@ -1397,6 +1520,18 @@ public sealed record PlexLoginPollDto(string Phase, List<PlexServerDto> Servers,
 {
     public bool IsAuthorized => string.Equals(Phase, "authorized", StringComparison.Ordinal);
     public bool IsExpired => string.Equals(Phase, "expired", StringComparison.Ordinal);
+}
+
+/// <summary>dv_custom_call 的统一响应外壳：ok/data 或 error/errorCode/code。</summary>
+public sealed record CustomCallResponse(
+    bool Ok,
+    JsonElement Data,
+    string? Error,
+    string? ErrorCode,
+    string? Code)
+{
+    public static CustomCallResponse Fail(string error, string? errorCode = null, string? code = null) =>
+        new(false, default, error, errorCode, code);
 }
 
 public readonly record struct ApiResult<T>(bool Ok, T? Data, string? Error)

@@ -1,5 +1,6 @@
 package com.dvplayer.ui.phone.screens
 
+import com.dvplayer.core.readableResolution
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -55,7 +56,7 @@ fun VersionSheet(
         }
         rows.forEach { row ->
             val selected = row.itemId == pickedId || (pickedId == null && row.itemId == currentItemId)
-            val label = row.label?.takeIf { it.isNotBlank() } ?: row.resolution
+            val label = row.label?.takeIf { it.isNotBlank() } ?: readableResolution(row.resolution)
             val progress = if (row.progress > 0.01 && row.progress < 0.995) {
                 " · 看过 ${(row.progress * 100).toInt()}%"
             } else ""
