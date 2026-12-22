@@ -19,6 +19,8 @@ const IMAGE_ROOT: &str = "https://image.tmdb.org/t/p";
 mod catalog;
 mod store;
 pub(crate) use store::{Art, TmdbCache};
+#[cfg(test)]
+pub(crate) use catalog::test_seam;
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const MAX_POSTER_BYTES: u64 = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(8);

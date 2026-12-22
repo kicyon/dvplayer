@@ -1453,4 +1453,43 @@ mod scrape_pipeline_tests {
             .unwrap();
         assert!(has_job);
     }
+
+    /// 回归测试（由 diag_single_flight_gap_allows_duplicate_load 改造）：
+    /// `*_cached` 系列先查 `cache.get` 再进 `single_flight` 注册，两步并非原子。
+    /// 同键首个 flight 若恰在间隙内整体完成（put→publish→drop），受害线程缓存
+    /// 未命中、在途表也已清空，修复前会再次执行 load（生产语境即重复发一次
+    /// HTTP，CI flaky `full_scrape_deduplicates_...` 计数超标的根因）。修复后
+    /// load 闭包内复查缓存（double-check），重复请求被消除。
+    /// 生产里受害线程要在 ~100ns 的窗口内被抢占整段 flight 时长才会落入该交错，
+    /// 测试无法用 sleep 可靠复现；这里用 cfg(test) 测试缝把受害线程精确停在
+    /// 「外层未命中之后、flight 注册之前」（等价于生产中的长抢占），确定性构造：
+    /// 修前红（2 次请求）、修后绿（1 次请求）。
+    #[test]
+    fn straddle_double_check_prevents_duplicate_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::scrape::tmdb::TmdbCache::open(dir.path()));
+        let server = MockServer::start_handler(movie_handler(Duration::ZERO, None));
+        crate::scrape::tmdb::test_seam::reset();
+        // 受害线程：外层 cache.get 未命中后，在测试缝上暂停（模拟长抢占）。
+        let victim = {
+            let cache = cache.clone();
+            let victim_client = client(&server);
+            std::thread::spawn(move || {
+                crate::scrape::tmdb::test_seam::arm_on_this_thread();
+                victim_client.details_cached(&cache, "movie", 438631, false)
+            })
+        };
+        // 等受害线程暂停——此刻它的外层检查已发生且未命中（缓存为空）。
+        crate::scrape::tmdb::test_seam::wait_until_paused();
+        // 主线程跑完首飞：HTTP→put→publish→drop，在途记录已移除。
+        let first = client(&server)
+            .details_cached(&cache, "movie", 438631, false)
+            .unwrap();
+        // 放行受害线程：double-check 应命中首飞写入的缓存，不再发请求。
+        crate::scrape::tmdb::test_seam::release();
+        let second = victim.join().unwrap().unwrap();
+        assert_eq!(second, first);
+        // 全程仅首飞一次 HTTP：straddle 未造成重复请求。
+        assert_eq!(server.requests().len(), 1);
+    }
 }

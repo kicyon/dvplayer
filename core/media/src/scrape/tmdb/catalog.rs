@@ -134,13 +134,28 @@ impl TmdbClient {
                 return Ok(data);
             }
         }
-        let (data, joined) = cache.single_flight(&key, || match self.details(kind, id) {
-            Ok(data) => {
-                cache.put(&key, &data);
-                Ok(data)
+        #[cfg(test)]
+        self::test_seam::maybe_pause();
+        let (data, joined) = cache.single_flight(&key, || {
+            // double-check：「外层 cache.get 未命中 → 本 flight 注册」并非原子，
+            // 同键 flight 可能恰在间隙内整体完成（put 先于在途表移除）。复查
+            // 缓存避免重复请求；以 !fresh 镜像外层检查，不影响 Mode::Force。
+            if !fresh {
+                if let Some(data) = cache.get(&key, store::DETAIL_TTL) {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scrape_cache_hit();
+                    }
+                    return Ok(data);
+                }
             }
-            // 请求失败时用过期条目兜底，离线也能看已知资料。
-            Err(err) => cache.stale(&key).ok_or(err),
+            match self.details(kind, id) {
+                Ok(data) => {
+                    cache.put(&key, &data);
+                    Ok(data)
+                }
+                // 请求失败时用过期条目兜底，离线也能看已知资料。
+                Err(err) => cache.stale(&key).ok_or(err),
+            }
         })?;
         if joined {
             if let Some(metrics) = &self.metrics {
@@ -166,16 +181,28 @@ impl TmdbClient {
                 return Ok(rows);
             }
         }
-        let (value, joined) = cache.single_flight(&key, || match self.posters(kind, id) {
-            Ok(rows) => {
-                let value = Value::Array(rows);
-                cache.put(&key, &value);
-                Ok(value)
+        let (value, joined) = cache.single_flight(&key, || {
+            // double-check：同键 flight 可能恰在「外层未命中 → flight 注册」间隙内
+            // 整体完成（见 details_cached）；复查命中则不再发请求。
+            if !fresh {
+                if let Some(Value::Array(rows)) = cache.get(&key, store::DETAIL_TTL) {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scrape_cache_hit();
+                    }
+                    return Ok(Value::Array(rows));
+                }
             }
-            Err(err) => match cache.stale(&key) {
-                Some(Value::Array(rows)) => Ok(Value::Array(rows)),
-                _ => Err(err),
-            },
+            match self.posters(kind, id) {
+                Ok(rows) => {
+                    let value = Value::Array(rows);
+                    cache.put(&key, &value);
+                    Ok(value)
+                }
+                Err(err) => match cache.stale(&key) {
+                    Some(Value::Array(rows)) => Ok(Value::Array(rows)),
+                    _ => Err(err),
+                },
+            }
         })?;
         if joined {
             if let Some(metrics) = &self.metrics {
@@ -214,16 +241,29 @@ impl TmdbClient {
                 }
             }
         }
-        let (data, joined) = cache.single_flight(&key, || match self.episode_meta(id, season, episode) {
-            Ok((still, name)) => {
-                let data = json!({"stillPath": still, "name": name});
-                cache.put(&key, &data);
-                Ok(data)
+        let (data, joined) = cache.single_flight(&key, || {
+            // double-check：镜像外层检查——旧缓存里没有分集标题的条目仍当作未命中。
+            if !fresh {
+                if let Some(data) = cache.get(&key, store::DETAIL_TTL) {
+                    if data.get("name").is_some() {
+                        if let Some(metrics) = &self.metrics {
+                            metrics.scrape_cache_hit();
+                        }
+                        return Ok(data);
+                    }
+                }
             }
-            Err(err) => match cache.stale(&key) {
-                Some(data) => Ok(data),
-                None => Err(err),
-            },
+            match self.episode_meta(id, season, episode) {
+                Ok((still, name)) => {
+                    let data = json!({"stillPath": still, "name": name});
+                    cache.put(&key, &data);
+                    Ok(data)
+                }
+                Err(err) => match cache.stale(&key) {
+                    Some(data) => Ok(data),
+                    None => Err(err),
+                },
+            }
         })?;
         if joined {
             if let Some(metrics) = &self.metrics {
@@ -250,16 +290,28 @@ impl TmdbClient {
                 return Ok(rows);
             }
         }
-        let (value, joined) = cache.single_flight(&key, || match self.candidates(kind, title, year) {
-            Ok(rows) => {
-                let value = Value::Array(rows);
-                cache.put(&key, &value);
-                Ok(value)
+        let (value, joined) = cache.single_flight(&key, || {
+            // double-check：同键 flight 可能恰在「外层未命中 → flight 注册」间隙内
+            // 整体完成（见 details_cached）；复查命中则不再发请求。
+            if !fresh {
+                if let Some(Value::Array(rows)) = cache.get(&key, store::SEARCH_TTL) {
+                    if let Some(metrics) = &self.metrics {
+                        metrics.scrape_cache_hit();
+                    }
+                    return Ok(Value::Array(rows));
+                }
             }
-            Err(err) => match cache.stale(&key) {
-                Some(Value::Array(rows)) => Ok(Value::Array(rows)),
-                _ => Err(err),
-            },
+            match self.candidates(kind, title, year) {
+                Ok(rows) => {
+                    let value = Value::Array(rows);
+                    cache.put(&key, &value);
+                    Ok(value)
+                }
+                Err(err) => match cache.stale(&key) {
+                    Some(Value::Array(rows)) => Ok(Value::Array(rows)),
+                    _ => Err(err),
+                },
+            }
         })?;
         if joined {
             if let Some(metrics) = &self.metrics {
@@ -292,16 +344,29 @@ impl TmdbClient {
                 }
             }
         }
-        let (data, joined) = cache.single_flight(&key, || match self.image(files, path, art.size) {
-            Ok(file) => {
-                let data = json!({"file": file});
-                cache.put(&key, &data);
-                Ok(data)
+        let (data, joined) = cache.single_flight(&key, || {
+            // double-check：镜像外层检查——复查命中且文件仍在磁盘上则直接复用。
+            if !fresh {
+                if let Some(data) = cache.get(&key, store::IMAGE_TTL) {
+                    if let Some(existing) = find_existing(&data) {
+                        if let Some(metrics) = &self.metrics {
+                            metrics.scrape_cache_hit();
+                        }
+                        return Ok(json!({"file": existing}));
+                    }
+                }
             }
-            Err(err) => match cache.stale(&key).as_ref().and_then(find_existing) {
-                Some(existing) => Ok(json!({"file": existing})),
-                None => Err(err),
-            },
+            match self.image(files, path, art.size) {
+                Ok(file) => {
+                    let data = json!({"file": file});
+                    cache.put(&key, &data);
+                    Ok(data)
+                }
+                Err(err) => match cache.stale(&key).as_ref().and_then(find_existing) {
+                    Some(existing) => Ok(json!({"file": existing})),
+                    None => Err(err),
+                },
+            }
         })?;
         if joined {
             if let Some(metrics) = &self.metrics {
@@ -330,6 +395,86 @@ impl TmdbClient {
         Ok(target.to_string_lossy().into_owned())
     }
 }
+
+/// cfg(test) 测试缝：让回归测试能确定性地构造「外层 cache.get 未命中 → 同键
+/// flight 整体完成（put→publish→drop）→ 本 flight 才注册」的 straddle 交错
+/// （生产里靠长时间抢占才会发生，测试无法用 sleep 可靠复现）。仅测试构建
+/// 编译，对生产行为零影响。
+///
+/// 暂停开关用 thread_local 而非全局开关：测试套件并行运行，其它测试线程也会
+/// 调用 details_cached，全局开关会误暂停它们；thread_local 保证只暂停被测线程。
+///
+/// 代码库中同类的测试注入缝：`catalog::scraping::batch::run_with_client`（scrape
+/// 管线测试所用注入缝）、tmdb.rs 的 `rate_per_sec`/`reset_rate_test`。
+/// 用法见 `catalog::tests::scrape_pipeline_tests` 的回归测试。
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use std::cell::Cell;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        /// 本线程下一次进入 details_cached 时，在缝上暂停一次。
+        static PAUSE_ME: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// (受害线程已暂停, 已放行)
+    static STATE: Mutex<(bool, bool)> = Mutex::new((false, false));
+    static WAKE: Condvar = Condvar::new();
+
+    /// 复位缝状态（每个回归测试开头调用一次）。
+    pub(crate) fn reset() {
+        *STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = (false, false);
+    }
+
+    /// 在即将调用 details_cached 的线程上启用一次性暂停。
+    pub(crate) fn arm_on_this_thread() {
+        PAUSE_ME.with(|flag| flag.set(true));
+    }
+
+    /// details_cached 进入 single_flight 前调用：被 arm 的线程在此阻塞，
+    /// 直到 [`release`] 放行；未 arm 的线程直接返回。
+    pub(crate) fn maybe_pause() {
+        let armed = PAUSE_ME.with(|flag| {
+            let value = flag.get();
+            flag.set(false);
+            value
+        });
+        if !armed {
+            return;
+        }
+        let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.0 = true;
+        WAKE.notify_all();
+        while !state.1 {
+            state = WAKE.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// 阻塞直到受害线程已在缝上暂停（其外层 cache.get 已发生且未命中）。
+    pub(crate) fn wait_until_paused() {
+        let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !state.0 {
+            let now = Instant::now();
+            if now >= deadline {
+                panic!("test seam 超时：受害线程未到达暂停点");
+            }
+            let (next, _) = WAKE
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+
+    /// 放行受害线程。
+    pub(crate) fn release() {
+        let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.1 = true;
+        WAKE.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
