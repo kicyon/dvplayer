@@ -54,6 +54,7 @@ import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastHost
 import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
 import kotlinx.coroutines.Dispatchers
@@ -183,39 +184,49 @@ fun CloudSheet(
         containerColor = p.surface,
         contentColor = p.text,
     ) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    title,
-                    style = DvType.SectionTitle,
-                    color = p.text,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    "关闭",
-                    style = DvType.Caption,
-                    color = p.muted,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(DvRadius.Badge))
-                        .clickableNoRipple(onDismiss)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
-            Spacer(Modifier.height(10.dp))
+        Box {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 560.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
             ) {
-                content()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        title,
+                        style = DvType.SectionTitle,
+                        color = p.text,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        "关闭",
+                        style = DvType.Caption,
+                        color = p.muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(DvRadius.Badge))
+                            .clickableNoRipple(onDismiss)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 560.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    content()
+                }
             }
+            // 统一暗色应用内通知的宿主：sheet 是独立窗口，主窗口的根宿主会被
+            // 它遮住，这里再挂一个——多宿主独立渲染、只有最上层可见。失败类
+            // 提示（解绑 / 绑定失败）发生在 sheet 打开期间，靠它才看得见。
+            DvToastHost(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp),
+            )
         }
     }
 }

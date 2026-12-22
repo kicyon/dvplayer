@@ -3,7 +3,6 @@ package com.dvplayer.ui.phone.screens
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
-import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -80,6 +79,7 @@ import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvSafeTop
 import com.dvplayer.design.DvSkeleton
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
 import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
@@ -815,7 +815,7 @@ private fun DetailBody(
                                                 scope.launch {
                                                     runCatchingNoCancellation { repo.setFavorite(effectiveId, next) }.onFailure { err ->
                                                         favorite = !next
-                                                        Toast.makeText(context, err.message ?: "收藏失败", Toast.LENGTH_SHORT).show()
+                                                        DvToasts.show(err.message ?: "收藏失败")
                                                     }
                                                 }
                                             },
@@ -852,7 +852,7 @@ private fun DetailBody(
                                                         }
                                                         .onFailure { err ->
                                                             watched = !next
-                                                            Toast.makeText(context, err.message ?: "操作失败", Toast.LENGTH_SHORT).show()
+                                                            DvToasts.show(err.message ?: "操作失败")
                                                         }
                                                 }
                                             },

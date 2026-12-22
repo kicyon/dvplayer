@@ -1,6 +1,5 @@
 package com.dvplayer.ui.phone.screens.cloud
 
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -60,6 +59,7 @@ import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
 import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
@@ -634,7 +634,7 @@ fun CloudLibraryScreen(
                                         state.contentRevision++
                                         state.listRevision++
                                     }
-                                    .onFailure { Toast.makeText(context, it.message ?: "解绑失败", Toast.LENGTH_SHORT).show() }
+                                    .onFailure { DvToasts.show(it.message ?: "解绑失败") }
                             }
                         })
                     }
@@ -710,7 +710,7 @@ fun CloudLibraryScreen(
                     scope.launch {
                         runCatchingNoCancellation { repo.catalog.remove(libraryId) }
                             .onSuccess { onBack() }
-                            .onFailure { Toast.makeText(context, it.message ?: "移除失败", Toast.LENGTH_SHORT).show() }
+                            .onFailure { DvToasts.show(it.message ?: "移除失败") }
                     }
                 }) { Text("移除", color = p.danger) }
             },
@@ -731,7 +731,7 @@ fun CloudLibraryScreen(
                         reloadMeta()
                         state.contentRevision++
                         state.listRevision++
-                    }.onFailure { Toast.makeText(context, it.message ?: "绑定失败", Toast.LENGTH_SHORT).show() }
+                    }.onFailure { DvToasts.show(it.message ?: "绑定失败") }
                 }
             },
             onDismiss = { addRootPicker = false },

@@ -1,6 +1,5 @@
 package com.dvplayer.ui.phone.screens.cloud
 
-import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,7 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,6 +55,7 @@ import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
 import kotlinx.coroutines.launch
@@ -204,7 +203,6 @@ fun CloudCreateLibraryDialog(
     onCreated: (Long) -> Unit,
 ) {
     val p = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var name by remember(initialRoots) { mutableStateOf(initialRoots.firstOrNull()?.name.orEmpty()) }
     var mode by remember { mutableStateOf("auto") }
@@ -466,7 +464,7 @@ fun CloudCreateLibraryDialog(
                         if (scrapeAfter && allow && first > 0) {
                             runCatching { repo.catalog.scrape(first, "missing") }
                         }
-                        Toast.makeText(context, "已创建并开始扫描", Toast.LENGTH_SHORT).show()
+                        DvToasts.show("已创建并开始扫描")
                         onCreated(first)
                     }
                 },
@@ -628,7 +626,6 @@ fun CloudScrapeModeDialog(
     onStarted: () -> Unit,
 ) {
     val p = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
     var confirmForce by remember { mutableStateOf(false) }
@@ -644,7 +641,7 @@ fun CloudScrapeModeDialog(
         scope.launch {
             runCatchingNoCancellation { repo.catalog.scrape(libraryId, mode, node) }
                 .onSuccess {
-                    Toast.makeText(context, "已开始刮削", Toast.LENGTH_SHORT).show()
+                    DvToasts.show("已开始刮削")
                     onStarted()
                 }
                 .onFailure { error = it.message }
@@ -764,7 +761,6 @@ fun CloudScrapePreferencesEditor(
     onSaved: () -> Unit,
 ) {
     val p = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val initial = if (libraryId == null) repo.scrapePrefs.prefs else (data?.prefs ?: JsonObject(emptyMap()))
     fun flag(key: String) = (initial[key] as? JsonPrimitive)?.booleanOrNull ?: true
@@ -881,7 +877,7 @@ fun CloudScrapePreferencesEditor(
                             }
                         }.onSuccess {
                             busy = false
-                            Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show()
+                            DvToasts.show("已保存")
                             onSaved()
                         }.onFailure {
                             busy = false
@@ -937,7 +933,6 @@ fun CloudMatchDialog(
     onDone: () -> Unit,
 ) {
     val p = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val multiple = row.count > 1
     var kindTv by remember { mutableStateOf(row.kind == "tv") }
@@ -1051,7 +1046,7 @@ fun CloudMatchDialog(
                 }
             }.onSuccess {
                 busy = false
-                Toast.makeText(context, if (postersOnly) "海报已更新" else "匹配已保存", Toast.LENGTH_SHORT).show()
+                DvToasts.show(if (postersOnly) "海报已更新" else "匹配已保存")
                 onDone()
             }.onFailure {
                 busy = false

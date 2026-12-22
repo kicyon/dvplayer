@@ -14,7 +14,6 @@ import android.util.Rational
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
-import android.widget.Toast
 import org.json.JSONArray
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -24,6 +23,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -37,8 +37,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -55,6 +57,9 @@ import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.core.PlaySource
 import com.dvplayer.core.config.SourceStore
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastDuration
+import com.dvplayer.design.DvToastHost
+import com.dvplayer.design.DvToasts
 import com.dvplayer.player.DolbyVisionProbe
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.EngineRouter
@@ -244,47 +249,57 @@ class PlaybackActivity : ComponentActivity() {
                 CompositionLocalProvider(
                     LocalStillLoader provides { path -> DvRepoHolder.repo?.bitmap(path) },
                 ) {
-                    if (liveUrl != null) {
-                        LivePlayback(
-                            url = liveUrl,
-                            title = liveTitle,
-                            headers = liveHeaders(intent.getStringExtra("live_headers")),
-                            proxy = liveProxy,
-                            panel = panel,
-                            menuOpen = menuOpen,
-                            autoHide = !noHide,
-                            onBack = { finish() },
-                            onRotate = ::rotateScreen,
-                            onPip = ::enterPip,
-                        )
-                    } else if (itemId == null) {
-                        // 演示 / 截图：读本地弹幕设置，总开关的文案与面板状态跟真实入口一致。
-                        val demoDanmaku = remember {
-                            com.dvplayer.ui.phone.danmaku.DanmakuPrefs(this@PlaybackActivity)
+                    Box(Modifier.fillMaxSize()) {
+                        if (liveUrl != null) {
+                            LivePlayback(
+                                url = liveUrl,
+                                title = liveTitle,
+                                headers = liveHeaders(intent.getStringExtra("live_headers")),
+                                proxy = liveProxy,
+                                panel = panel,
+                                menuOpen = menuOpen,
+                                autoHide = !noHide,
+                                onBack = { finish() },
+                                onRotate = ::rotateScreen,
+                                onPip = ::enterPip,
+                            )
+                        } else if (itemId == null) {
+                            // 演示 / 截图：读本地弹幕设置，总开关的文案与面板状态跟真实入口一致。
+                            val demoDanmaku = remember {
+                                com.dvplayer.ui.phone.danmaku.DanmakuPrefs(this@PlaybackActivity)
+                            }
+                            PlayerScreen(
+                                model = when (demo) {
+                                    "episode" -> PlayerDemo.episode
+                                    "film" -> PlayerDemo.film
+                                    else -> if (landscape) PlayerDemo.film else PlayerDemo.episode
+                                },
+                                onBack = { finish() },
+                                onRotate = ::rotateScreen,
+                                danmakuSettings = demoDanmaku.settings,
+                                initialPanel = panel,
+                                initialMenuOpen = menuOpen,
+                                autoHide = !noHide,
+                            )
+                        } else {
+                            RealPlayback(
+                                itemId = itemId,
+                                fromStart = fromStart,
+                                initialTitle = playTitle,
+                                panel = panel,
+                                menuOpen = menuOpen,
+                                autoHide = !noHide,
+                                onBack = { finish() },
+                                onRotate = ::rotateScreen,
+                            )
                         }
-                        PlayerScreen(
-                            model = when (demo) {
-                                "episode" -> PlayerDemo.episode
-                                "film" -> PlayerDemo.film
-                                else -> if (landscape) PlayerDemo.film else PlayerDemo.episode
-                            },
-                            onBack = { finish() },
-                            onRotate = ::rotateScreen,
-                            danmakuSettings = demoDanmaku.settings,
-                            initialPanel = panel,
-                            initialMenuOpen = menuOpen,
-                            autoHide = !noHide,
-                        )
-                    } else {
-                        RealPlayback(
-                            itemId = itemId,
-                            fromStart = fromStart,
-                            initialTitle = playTitle,
-                            panel = panel,
-                            menuOpen = menuOpen,
-                            autoHide = !noHide,
-                            onBack = { finish() },
-                            onRotate = ::rotateScreen,
+                        // 统一暗色应用内通知的宿主：播放页里的弹幕导入 / 投屏失败等
+                        // 提示经 DvToasts.show 在此显示（替代系统 Toast 的白底卡片）；
+                        // 底部居中、最顶层、不参与焦点、不拦截播放控制条按键。
+                        DvToastHost(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 56.dp),
                         )
                     }
                 }
@@ -895,11 +910,7 @@ class PlaybackActivity : ComponentActivity() {
                     }.getOrNull()
                 }
                 if (loaded == null) {
-                    android.widget.Toast.makeText(
-                        context,
-                        "读不到这个文件（超过 20 MB 或没有权限）",
-                        android.widget.Toast.LENGTH_LONG,
-                    ).show()
+                    DvToasts.show("读不到这个文件（超过 20 MB 或没有权限）", DvToastDuration.LONG_MS)
                     return@launch
                 }
                 session.importDanmaku(loaded.first, loaded.second)
@@ -1078,7 +1089,7 @@ class PlaybackActivity : ComponentActivity() {
         LaunchedEffect(castState) {
             val failed = castState as? CastUiState.Failed ?: return@LaunchedEffect
             if (resumeLocalAfterCast) session.play()
-            if (!castSheet) Toast.makeText(context, failed.message, Toast.LENGTH_SHORT).show()
+            if (!castSheet) DvToasts.show(failed.message)
         }
 
         if (casting != null) {

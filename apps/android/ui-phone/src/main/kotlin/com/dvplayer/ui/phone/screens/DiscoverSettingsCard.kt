@@ -16,14 +16,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import android.widget.Toast
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
 import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.discover.DiscoverApi
@@ -36,7 +35,6 @@ import kotlinx.coroutines.launch
 @Composable
 fun DiscoverSettingsCard(prefs: DiscoverPrefs, onLocalChange: () -> Unit = {}) {
     val p = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var key by remember(prefs.tmdbApiKey) { mutableStateOf(prefs.tmdbApiKey) }
     var proxy by remember(prefs.tmdbProxy) { mutableStateOf(prefs.tmdbProxy) }
@@ -66,11 +64,9 @@ fun DiscoverSettingsCard(prefs: DiscoverPrefs, onLocalChange: () -> Unit = {}) {
                     val savedTmdb = prefs.saveTmdb(key, proxy)
                     val savedPilot = prefs.savePilot(url, token)
                     onLocalChange()
-                    Toast.makeText(
-                        context,
+                    DvToasts.show(
                         if (savedTmdb && savedPilot) "已保存" else "部分设置保存失败，请检查系统安全存储",
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                 },
             )
             SoftButton(
@@ -79,11 +75,7 @@ fun DiscoverSettingsCard(prefs: DiscoverPrefs, onLocalChange: () -> Unit = {}) {
                 onClick = {
                     scope.launch {
                         val error = DiscoverApi.checkPilot(prefs)
-                        Toast.makeText(
-                            context,
-                            error ?: "连接正常",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        DvToasts.show(error ?: "连接正常")
                     }
                 },
             )

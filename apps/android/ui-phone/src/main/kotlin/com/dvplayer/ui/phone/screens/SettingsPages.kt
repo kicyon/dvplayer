@@ -3,7 +3,6 @@ package com.dvplayer.ui.phone.screens
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -64,6 +63,8 @@ import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvSlider
 import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastDuration
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
 import com.dvplayer.design.SourceIcon
 import com.dvplayer.design.TabReserve
@@ -695,7 +696,7 @@ internal fun SettingsAboutPage(
         if (updateState is UpdateUiState.Downloading) return
         // Android 8+ 装 APK 要用户单独授权；没授权先跳授权页，回来再点一次。
         if (!ApkUpdater.canInstall(context)) {
-            Toast.makeText(context, "请先允许 DVPlayer 安装未知应用", Toast.LENGTH_LONG).show()
+            DvToasts.show("请先允许 DVPlayer 安装未知应用", DvToastDuration.LONG_MS)
             ApkUpdater.openInstallPermission(context)
             return
         }
@@ -716,7 +717,7 @@ internal fun SettingsAboutPage(
                 throw err
             } catch (err: Exception) {
                 updateState = UpdateUiState.Available(release)
-                Toast.makeText(context, err.message ?: "下载失败", Toast.LENGTH_LONG).show()
+                DvToasts.show(err.message ?: "下载失败", DvToastDuration.LONG_MS)
             }
         }
     }
@@ -753,7 +754,7 @@ internal fun SettingsAboutPage(
                 runCatching {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.pageUrl)))
                 }.onFailure {
-                    Toast.makeText(context, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
+                    DvToasts.show("没有可用的浏览器")
                 }
             },
             onDownload = { downloadAndInstall(release) },

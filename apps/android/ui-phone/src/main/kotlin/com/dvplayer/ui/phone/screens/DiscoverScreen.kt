@@ -2,7 +2,6 @@ package com.dvplayer.ui.phone.screens
 
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.RepeatMode
@@ -59,6 +58,8 @@ import com.dvplayer.design.DvOnImage
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastDuration
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
 import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
@@ -94,7 +95,6 @@ fun DiscoverScreen(
     onDetailOpenChange: (Boolean) -> Unit,
 ) {
     val p = DvTheme.palette
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // 转动只在拉取中显示：热门榜单一天内常常没变化，给个明确的「在干活」反馈。
     val spin by rememberInfiniteTransition(label = "discover-refresh").animateFloat(
@@ -161,7 +161,7 @@ fun DiscoverScreen(
                             scope.launch {
                                 store.refresh(prefs, force = true)
                                 val count = store.feed.items.values.sumOf { it.size }
-                                Toast.makeText(context, "已刷新，共 $count 条", Toast.LENGTH_SHORT).show()
+                                DvToasts.show("已刷新，共 $count 条")
                             }
                         },
                         modifier = Modifier.graphicsLayer { rotationZ = if (store.loading) spin else 0f },
@@ -389,7 +389,7 @@ private fun DiscoverDetailScreen(
         if (url.isNullOrBlank()) return
         runCatching {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }.onFailure { Toast.makeText(context, "打不开链接", Toast.LENGTH_SHORT).show() }
+        }.onFailure { DvToasts.show("打不开链接") }
     }
 
     // 外部资料页与库详情页共用同一套背景机制（所有媒体详情统一
@@ -542,10 +542,10 @@ private fun DiscoverDetailScreen(
                                     val error = store.subscribe(detail, prefs)
                                     subscribing = false
                                     if (error != null) {
-                                        Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+                                        DvToasts.show(error, DvToastDuration.LONG_MS)
                                     } else {
                                         detail = detail.copy(subscribed = true)
-                                        Toast.makeText(context, "已推送到 MoviePilot", Toast.LENGTH_SHORT).show()
+                                        DvToasts.show("已推送到 MoviePilot")
                                     }
                                 }
                             },

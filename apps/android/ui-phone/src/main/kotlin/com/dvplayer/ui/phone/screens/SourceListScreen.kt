@@ -76,7 +76,6 @@ import androidx.compose.ui.unit.sp
 import com.dvplayer.core.DvCore
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.SourceConnection
-import android.widget.Toast
 import com.dvplayer.core.Native
 import com.dvplayer.core.CatalogProfile
 import com.dvplayer.core.SourceCounts
@@ -85,6 +84,8 @@ import com.dvplayer.design.DvPageInset
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastDuration
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
 import com.dvplayer.design.LocalDvWindow
 import com.dvplayer.design.TabReserve
@@ -206,11 +207,8 @@ fun SourceListScreen(
     }
 
     fun scrape(config: SourceConfig) {
-        // 源级刮削按批跑完整个库；同一 Toast 更新进度，不排队刷屏。
-        val progressToast = Toast.makeText(
-            context, "正在刮削「${config.name}」…", Toast.LENGTH_SHORT,
-        )
-        progressToast.show()
+        // 源级刮削按批跑完整个库；同一条应用内通知刷新进度，不排队刷屏。
+        DvToasts.show("正在刮削「${config.name}」…")
         scope.launch {
             var offset = 0
             var total = 0
@@ -234,7 +232,7 @@ fun SourceListScreen(
                 }.getOrNull()
                 if (root?.get("ok")?.jsonPrimitive?.booleanOrNull != true) {
                     val error = root?.get("error")?.jsonPrimitive?.content ?: "刮削失败"
-                    Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+                    DvToasts.show(error, DvToastDuration.LONG_MS)
                     return@launch
                 }
                 val data = root["data"]?.jsonObject
@@ -245,13 +243,12 @@ fun SourceListScreen(
                 if (data?.get("done")?.jsonPrimitive?.booleanOrNull ?: true) {
                     val text = "已刮削 $scraped 条" +
                         if (skipped > 0) "，跳过 $skipped 条" else ""
-                    Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
+                    DvToasts.show(text)
                     return@launch
                 }
-                progressToast.setText("刮削中 $next/$total…")
-                progressToast.show()
+                DvToasts.show("刮削中 $next/$total…")
                 if (next <= offset) {
-                    Toast.makeText(context, "刮削失败：批次进度没有前进", Toast.LENGTH_LONG).show()
+                    DvToasts.show("刮削失败：批次进度没有前进", DvToastDuration.LONG_MS)
                     return@launch
                 }
                 offset = next

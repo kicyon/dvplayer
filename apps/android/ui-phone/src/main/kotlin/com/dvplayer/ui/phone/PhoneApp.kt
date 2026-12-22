@@ -1,7 +1,6 @@
 package com.dvplayer.ui.phone
 
 import android.app.Activity
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -20,6 +19,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -31,11 +31,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import com.dvplayer.core.CatalogNode
 import com.dvplayer.core.SourceConfig
@@ -43,7 +45,11 @@ import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvScaffold
 import com.dvplayer.design.DvTab
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastDuration
+import com.dvplayer.design.DvToastHost
+import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
+import com.dvplayer.design.TabReserve
 import com.dvplayer.data.AppearanceMode
 import com.dvplayer.data.AppearancePrefs
 import com.dvplayer.data.DiscoverPrefs
@@ -487,11 +493,7 @@ fun PhoneApp(
                             val failure = runCatching { repo.addSource(config, collage) }
                                 .exceptionOrNull()
                             if (failure != null) {
-                                Toast.makeText(
-                                    context,
-                                    failure.message ?: "保存源失败",
-                                    Toast.LENGTH_LONG,
-                                ).show()
+                                DvToasts.show(failure.message ?: "保存源失败", DvToastDuration.LONG_MS)
                                 return@AddSourceSheet
                             }
                             addingSource = false
@@ -535,6 +537,17 @@ fun PhoneApp(
                         },
                     )
                 }
+
+                // 统一暗色应用内通知的宿主：页面与弹层里经 DvToasts.show 触发的
+                // 全部通知在此显示（替代系统 Toast 的白底卡片）；底部居中、浮在
+                // 浮动 tab 栏上方，最顶层、不参与焦点、不拦截按键。独立窗口的
+                // 弹层（CloudSheet / AlertDialog / UpdateDialog）与播放页各挂
+                // 自己的宿主，多宿主独立渲染、只有最上层可见。
+                DvToastHost(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = TabReserve + 12.dp),
+                )
             }
         }
     }

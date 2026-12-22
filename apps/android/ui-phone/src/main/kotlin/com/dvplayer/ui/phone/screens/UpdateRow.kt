@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -37,6 +38,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
+import com.dvplayer.design.DvToastHost
 import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.data.UpdateChecker
@@ -192,183 +194,193 @@ internal fun UpdateDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = 24.dp)
-                // 平板上别铺满整行；和设置页其它 sheet 的 620dp 不同，对话框窄一些更稳。
-                .widthIn(max = 420.dp)
-                .fillMaxWidth()
-                .clip(shape)
-                .background(p.surface)
-                .border(
-                    1.dp,
-                    if (p.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f),
-                    shape,
-                )
-                .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 8.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(DvRadius.Control))
-                        .background(p.accentSoft),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    DvGlyph(DvGlyph.Refresh, tint = p.accentInk, sizeDp = 17)
-                }
-                Spacer(Modifier.width(11.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("发现新版本", style = DvType.Micro, color = p.faint)
-                    Text(
-                        "v${release.version}",
-                        fontSize = 20.sp,
-                        lineHeight = 24.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.3).sp,
-                        color = p.text,
+        Box(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 24.dp)
+                    // 平板上别铺满整行；和设置页其它 sheet 的 620dp 不同，对话框窄一些更稳。
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(p.surface)
+                    .border(
+                        1.dp,
+                        if (p.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f),
+                        shape,
                     )
-                }
-            }
-
-            Spacer(Modifier.height(9.dp))
-            Text(
-                buildString {
-                    append("当前 $currentVersion")
-                    if (size.isNotEmpty()) append(" · 安装包 $size")
-                },
-                style = DvType.Micro,
-                color = p.faint,
-            )
-
-            if (lines.isNotEmpty()) {
-                Spacer(Modifier.height(14.dp))
-                val scroll = rememberScrollState()
-                // 说明比容器高时，底部叠一层同色渐隐，别让最后一行被硬生生切一半。
-                val canScroll by remember {
-                    derivedStateOf { scroll.value < scroll.maxValue }
-                }
-                Box(
-                    modifier = Modifier
-                        // 竖屏最多 252dp；窗口不够高时（分屏 / 自由窗口）收缩，保证底部按钮总在屏内。
-                        .weight(1f, fill = false)
-                        .fillMaxWidth()
-                        .heightIn(max = 252.dp)
-                        .clip(RoundedCornerShape(DvRadius.Poster))
-                        .background(p.surfaceAlt),
-                ) {
-                    Column(
+                    .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(scroll)
-                            .padding(horizontal = 12.dp, vertical = 11.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(DvRadius.Control))
+                            .background(p.accentSoft),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        lines.forEach { line ->
-                            if (line.heading) {
-                                Text(
-                                    line.text,
-                                    style = DvType.Micro,
-                                    color = p.accentInk,
-                                    modifier = Modifier.padding(top = 3.dp),
-                                )
-                            } else {
-                                Row {
-                                    Text(
-                                        "·",
-                                        style = DvType.Caption,
-                                        color = p.faint,
-                                        modifier = Modifier.padding(end = 7.dp),
-                                    )
+                        DvGlyph(DvGlyph.Refresh, tint = p.accentInk, sizeDp = 17)
+                    }
+                    Spacer(Modifier.width(11.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("发现新版本", style = DvType.Micro, color = p.faint)
+                        Text(
+                            "v${release.version}",
+                            fontSize = 20.sp,
+                            lineHeight = 24.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.3).sp,
+                            color = p.text,
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(9.dp))
+                Text(
+                    buildString {
+                        append("当前 $currentVersion")
+                        if (size.isNotEmpty()) append(" · 安装包 $size")
+                    },
+                    style = DvType.Micro,
+                    color = p.faint,
+                )
+
+                if (lines.isNotEmpty()) {
+                    Spacer(Modifier.height(14.dp))
+                    val scroll = rememberScrollState()
+                    // 说明比容器高时，底部叠一层同色渐隐，别让最后一行被硬生生切一半。
+                    val canScroll by remember {
+                        derivedStateOf { scroll.value < scroll.maxValue }
+                    }
+                    Box(
+                        modifier = Modifier
+                            // 竖屏最多 252dp；窗口不够高时（分屏 / 自由窗口）收缩，保证底部按钮总在屏内。
+                            .weight(1f, fill = false)
+                            .fillMaxWidth()
+                            .heightIn(max = 252.dp)
+                            .clip(RoundedCornerShape(DvRadius.Poster))
+                            .background(p.surfaceAlt),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(scroll)
+                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            lines.forEach { line ->
+                                if (line.heading) {
                                     Text(
                                         line.text,
-                                        style = DvType.Caption,
-                                        color = p.subtle,
-                                        modifier = Modifier.weight(1f),
+                                        style = DvType.Micro,
+                                        color = p.accentInk,
+                                        modifier = Modifier.padding(top = 3.dp),
                                     )
+                                } else {
+                                    Row {
+                                        Text(
+                                            "·",
+                                            style = DvType.Caption,
+                                            color = p.faint,
+                                            modifier = Modifier.padding(end = 7.dp),
+                                        )
+                                        Text(
+                                            line.text,
+                                            style = DvType.Caption,
+                                            color = p.subtle,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (canScroll) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .height(22.dp)
-                                .background(
-                                    Brush.verticalGradient(
-                                        listOf(Color.Transparent, p.surfaceAlt),
+                        if (canScroll) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(22.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color.Transparent, p.surfaceAlt),
+                                        ),
                                     ),
-                                ),
-                        )
+                            )
+                        }
                     }
                 }
-            }
 
-            if (downloading != null) {
-                Spacer(Modifier.height(14.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(DvRadius.Capsule))
-                            .background(p.surfaceAlt),
-                    ) {
+                if (downloading != null) {
+                    Spacer(Modifier.height(14.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Box(
                             Modifier
-                                .fillMaxWidth(downloading.fraction)
-                                .fillMaxHeight()
-                                .background(p.accent),
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(statusText(downloading), style = DvType.Micro, color = p.faint)
-                        Text(
-                            "${(downloading.fraction * 100).roundToInt()}%",
-                            style = DvType.Micro,
-                            color = p.accentInk,
-                        )
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(DvRadius.Capsule))
+                                .background(p.surfaceAlt),
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(downloading.fraction)
+                                    .fillMaxHeight()
+                                    .background(p.accent),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(statusText(downloading), style = DvType.Micro, color = p.faint)
+                            Text(
+                                "${(downloading.fraction * 100).roundToInt()}%",
+                                style = DvType.Micro,
+                                color = p.accentInk,
+                            )
+                        }
                     }
                 }
-            }
 
-            Spacer(Modifier.height(16.dp))
-            Box(
+                Spacer(Modifier.height(16.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(DvRadius.Control))
+                        .background(if (busy) p.surfaceAlt else p.accent)
+                        .then(if (busy) Modifier else Modifier.clickableNoRipple(onDownload)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (busy) "下载中…" else "下载并安装",
+                        fontSize = DvType.CardTitle.fontSize,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (busy) p.faint else p.onAccent,
+                    )
+                }
+
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    DialogTextAction(
+                        label = "下载页",
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        onClick = onOpenPage,
+                    )
+                    DialogTextAction(
+                        label = "稍后",
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        onClick = onDismiss,
+                    )
+                }
+            }
+            // 统一暗色应用内通知的宿主：UpdateDialog 是独立窗口，主窗口的根宿主
+            // 会被它遮住，这里再挂一个——多宿主独立渲染、只有最上层可见。
+            // 「没有可用的浏览器」「下载失败」这类提示发生在对话框打开期间，靠它才看得见。
+            DvToastHost(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(46.dp)
-                    .clip(RoundedCornerShape(DvRadius.Control))
-                    .background(if (busy) p.surfaceAlt else p.accent)
-                    .then(if (busy) Modifier else Modifier.clickableNoRipple(onDownload)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    if (busy) "下载中…" else "下载并安装",
-                    fontSize = DvType.CardTitle.fontSize,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (busy) p.faint else p.onAccent,
-                )
-            }
-
-            Row(modifier = Modifier.fillMaxWidth()) {
-                DialogTextAction(
-                    label = "下载页",
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f),
-                    onClick = onOpenPage,
-                )
-                DialogTextAction(
-                    label = "稍后",
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f),
-                    onClick = onDismiss,
-                )
-            }
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 24.dp),
+            )
         }
     }
 }

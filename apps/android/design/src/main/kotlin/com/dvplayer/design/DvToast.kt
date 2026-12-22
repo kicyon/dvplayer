@@ -21,7 +21,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -76,13 +75,13 @@ fun DvToast(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(999.dp))
+                .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(DvRadius.Capsule))
                 .padding(horizontal = 28.dp, vertical = 14.dp),
         ) {
             Text(
                 text,
                 color = Color.White,
-                fontSize = 15.sp,
+                fontSize = DvType.Body.fontSize,
                 fontWeight = FontWeight.Medium,
             )
         }
