@@ -23,7 +23,11 @@ public sealed record MpvLaunch(
     /// <summary>原盘额外参数，例如 <c>--bluray-device=D:\disc.iso</c>。</summary>
     IReadOnlyList<string>? ExtraArgs = null,
     /// <summary>服务器设的 HTTP 代理；空 = 直连。</summary>
-    string? Proxy = null);
+    string? Proxy = null,
+    /// <summary>ClearKey CENC-DASH 的外挂音轨；交给 mpv `--audio-file`。</summary>
+    string? AudioFileUrl = null,
+    /// <summary>ClearKey CENC 的临时解密密钥（hex）；交给 lavf demuxer 解密 MOV。</summary>
+    string? DecryptionKey = null);
 
 /// <summary>
 /// 字幕外观的取值与格式化：设置页、播放页、两个后端共用同一套夹取范围，
@@ -342,6 +346,17 @@ public sealed class MpvProcess : IMpvEngine
             return colon > 0 ? arg[..(colon + 1)] + " ***" : arg + "=***";
         }
 
+        if (arg.StartsWith("--demuxer-lavf-o", StringComparison.Ordinal))
+        {
+            return "--demuxer-lavf-o=***";
+        }
+
+        if (arg.StartsWith("--audio-file=", StringComparison.Ordinal))
+        {
+            var fileUrl = arg["--audio-file=".Length..];
+            return "--audio-file=" + RedactArg(fileUrl);
+        }
+
         // GetComponents(SchemeAndServer|Path) 只要 scheme/host/port/path，
         // 天然不带 userinfo 和 query，比 UriBuilder 逐个清字段更稳。
         if (arg.StartsWith("http", StringComparison.OrdinalIgnoreCase) &&
@@ -446,6 +461,16 @@ public sealed class MpvProcess : IMpvEngine
         if (!string.IsNullOrWhiteSpace(launch.Title))
         {
             yield return "--force-media-title=" + launch.Title;
+        }
+
+        if (!string.IsNullOrWhiteSpace(launch.DecryptionKey))
+        {
+            yield return $"--demuxer-lavf-o=decryption_key={launch.DecryptionKey}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(launch.AudioFileUrl))
+        {
+            yield return "--audio-file=" + launch.AudioFileUrl;
         }
 
         if (launch.IsNetwork)

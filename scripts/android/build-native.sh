@@ -35,10 +35,31 @@ fi
 
 echo "==> cargo ndk ${ndk_targets[*]} build -p $CRATE ($PROFILE)"
 cd "$ROOT/core"
+# rquickjs-sys 没给 Android 预生成绑定，Android 侧走 bindgen：让 clang 找到 NDK 的
+# libclang 与 sysroot。变量名含目标三元组里的连字符，不能直接 export，调用时用 env。
+NDK_PREBUILT=$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/* 2>/dev/null | head -1 || true)
+if [ -n "$NDK_PREBUILT" ]; then
+    for _libdir in "$NDK_PREBUILT/lib64" "$NDK_PREBUILT/lib"; do
+        if [ -e "$_libdir/libclang.so" ] || [ -e "$_libdir/libclang.dylib" ]; then
+            export LIBCLANG_PATH="$_libdir"
+            break
+        fi
+    done
+    unset _libdir
+fi
+BINDGEN_ENV=()
+if [ -n "${NDK_PREBUILT:-}" ]; then
+    _sysroot="$NDK_PREBUILT/sysroot"
+    BINDGEN_ENV+=(
+        "BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android=--sysroot=$_sysroot"
+        "BINDGEN_EXTRA_CLANG_ARGS_armv7-linux-androideabi=--target=armv7a-linux-androideabi --sysroot=$_sysroot"
+        "BINDGEN_EXTRA_CLANG_ARGS_x86_64-linux-android=--sysroot=$_sysroot"
+    )
+fi
 # 平台 21 ≤ TV 装机底线（23）：native 库链的符号不能比底线新，否则低版本
 # 设备上 dlopen 缺符号直接死；21 已构建过，跟底线同步改反而全量重建。
 # 手机端底线更高，不受影响。
-cargo ndk --platform 21 "${ndk_targets[@]}" -o "$OUT" build -p "$CRATE" "${cargo_flags[@]}"
+env "${BINDGEN_ENV[@]}" cargo ndk --platform 21 "${ndk_targets[@]}" -o "$OUT" build -p "$CRATE" "${cargo_flags[@]}"
 
 # dvplayer-media 自己是 cdylib（桌面端 C ABI 需要），cargo ndk 会把它一起复制出来。
 # Android 侧只通过 _jni.so 用核心（静态链接进去了），再打一份 libdvplayer_media.so

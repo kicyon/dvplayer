@@ -451,14 +451,18 @@ enum SyncCatalog {
         let dir = AppSettings.directory.path
 
         if categories.contains("sources") {
+            // 自定义源是私有资产 + 本机引用，不进普通同步包（脚本 / 密钥 /
+            // 私有存储都不外发）。
             let servers = settings.sources.filter {
                 !$0.isFolderKind && $0.kind != "p115" && $0.kind != "quark"
+                    && $0.kind != "custom"
             }
             var items: [[String: Any]] = []
             for source in servers {
                 guard var data = SyncBridge.object(source) as? [String: Any] else { return nil }
                 data.removeValue(forKey: "dataDir")
                 data.removeValue(forKey: "proxy")
+                data.removeValue(forKey: "credential")
                 items.append(["id": source.id, "data": data])
             }
             sections["sources"] = ["kind": "list", "items": items]
@@ -479,10 +483,13 @@ enum SyncCatalog {
         if categories.contains("libraries") {
             // 只导出本机源会把「对方源的条目」变成删除。上次应用过的包里
             // 可能还有本机没有的源（两端源集合不同），把它们原样带回去。
-            var ids = settings.sources.map(\.id)
+            // 自定义源的库配置不外发，避免把私有来源的库名 / 封面偏好带进同步包。
+            let customIds = Set(settings.sources.filter { $0.kind == "custom" }.map(\.id))
+            var ids = settings.sources.filter { $0.kind != "custom" }.map(\.id)
             let extras = Set(settings.homeLibraries.keys)
                 .union(settings.libraryCollages.keys)
                 .subtracting(ids)
+                .subtracting(customIds)
             ids.append(contentsOf: extras.sorted())
             var items: [[String: Any]] = []
             for id in ids {
@@ -602,7 +609,10 @@ enum SyncCatalog {
 
         if categories.contains("sources"), let section = sections["sources"] {
             let decoded = decodeSourceList(section, local: settings.sources)
-                .filter { !$0.isFolderKind && $0.kind != "p115" && $0.kind != "quark" }
+                .filter {
+                    !$0.isFolderKind && $0.kind != "p115" && $0.kind != "quark"
+                        && $0.kind != "custom"
+                }
             var remoteById: [String: SourceConfig] = [:]
             for var source in decoded {
                 if let old = settings.sources.first(where: { $0.id == source.id }) {
@@ -616,7 +626,8 @@ enum SyncCatalog {
             let existingIds = Set(settings.sources.map(\.id))
             var next: [SourceConfig] = []
             for local in settings.sources {
-                if local.isFolderKind || local.kind == "p115" || local.kind == "quark" {
+                if local.isFolderKind || local.kind == "p115" || local.kind == "quark"
+                    || local.kind == "custom" {
                     next.append(local)
                 } else if let updated = remoteById[local.id] {
                     next.append(updated)
@@ -639,8 +650,11 @@ enum SyncCatalog {
             var seen = Set<String>()
             for item in items {
                 guard let id = item["id"] as? String else { continue }
+                // 自定义源及其密钥不参与云端凭据同步：旧包里万一出现也跳过。
                 if item["deleted"] as? Bool == true {
-                    CloudCredentialStore.delete(sourceId: id)
+                    if !settings.sources.contains(where: { $0.id == id && $0.kind == "custom" }) {
+                        CloudCredentialStore.delete(sourceId: id)
+                    }
                     continue
                 }
                 if seen.insert(id).inserted { order.append(id) }
@@ -725,10 +739,15 @@ enum SyncCatalog {
         if categories.contains("libraries") {
             if let section = sections["libraries"] as? [String: Any],
                let items = section["items"] as? [[String: Any]] {
-                settings.homeLibraries = [:]
-                settings.libraryCollages = [:]
+                // 自定义源是本机私有来源：远端包不应用它的库配置，本地已有配置原样保留。
+                let customIds = Set(settings.sources.filter { $0.kind == "custom" }.map(\.id))
+                let localCustomHome = settings.homeLibraries.filter { customIds.contains($0.key) }
+                let localCustomCollage = settings.libraryCollages.filter { customIds.contains($0.key) }
+                settings.homeLibraries = localCustomHome
+                settings.libraryCollages = localCustomCollage
                 for item in items {
                     guard let id = item["id"] as? String,
+                          !customIds.contains(id),
                           let data = item["data"] as? [String: Any] else { continue }
                     if let home = data["home"],
                        let entries = SyncBridge.decodeObject([HomeLibraryEntry].self, from: home) {

@@ -153,7 +153,8 @@ final class HomeDataCache {
         self.sections = sections
 
         let all = scope == AppState.scopeAll
-        let raw = all ? libraries : libraries.filter { $0.sourceId == scope }
+        let raw = (all ? libraries : libraries.filter { $0.sourceId == scope })
+            .filter(HomeLibraries.isHomeCategory)
         let resolved = HomeLibraries.resolveGrouped(raw, config: homeLibraries)
         let visible = resolved.filter { !$0.hidden }
         let byId = Dictionary(sections.map { ($0.library.id, $0) },
@@ -274,6 +275,12 @@ struct LibrariesPage: View {
         return source
     }
 
+    /// 当前范围若是直播源（存在 category=live 的媒体库），直接进直播视图，不套剧集首页。
+    private var liveScopeLibrary: MediaLibrary? {
+        guard !isAll else { return nil }
+        return state.liveLibrary(for: state.scope)
+    }
+
     // 下面几个都是缓存值（输入变化才重算，见 HomeDataCache）：以前是计算
     // 属性，滚动期 LazyVStack 每物化一行就把整条链重跑一遍。
 
@@ -332,7 +339,10 @@ struct LibrariesPage: View {
                                  homeLibraries: state.settings.homeLibraries,
                                  sections: sections)
         ZStack {
-            if let cloud = cloudScopeConfig {
+            if let liveLibrary = liveScopeLibrary {
+                CustomLiveView(sourceId: state.scope, library: liveLibrary)
+                    .transition(.opacity)
+            } else if let cloud = cloudScopeConfig {
                 cloudAccountHome(cloud)
                     .transition(.opacity)
             } else if let target = browseTarget {
@@ -763,31 +773,36 @@ struct LibrariesPage: View {
 
     // MARK: - 聚焦横幅
 
-    /// 版式（2026-12-01 用户给的参考图）：**左竖版海报卡 + 右侧文字**，
-    /// 整块横幅用横版图虚化铺底。
-    ///
-    /// 以前是「整张横版图铺满 + 文字压左下角」：横幅 2.87:1、横版图 16:9，
-    /// 横图铺满要上下裁一截；没有横版图时只有竖海报，被裁成一条竖直窄图，
-    /// 每帧都显得怪。海报卡露出来之后，竖图有地方好好显示，横图只管氛围。
+    /// 横幅版式：有横版图时原横图铺满；只有竖海报时左侧文字 / 按钮、
+    /// 右侧完整清晰竖海报，背景收窄压暗，箭头留在左右边距内。
     private func heroBanner(_ item: HeroItem, height: CGFloat, art: HeroArtwork) -> some View {
-        // 参考图的版式：没有左侧竖版海报卡，全宽大图 + 左下角文字块。
-        // 标题字号只跟横幅高度走（一个显示层级，不随字数变化）。
         let titleSize = min(64, max(40, height * 0.125))
         let englishSize = (titleSize * 0.34).rounded()
+        let hasBackdrop = !(item.backdrop ?? "").isEmpty
 
         return GeometryReader { geo in
+            let posterHeight = max(140, height - 24)
+            let posterWidth = hasBackdrop
+                ? 0
+                : min(max(posterHeight * 2 / 3, 160), geo.size.width * 0.30)
+            let textTrailing = hasBackdrop ? 64 : posterWidth + 96
+
             ZStack(alignment: .bottomLeading) {
-                bannerBackdrop(item, backdrop: art.backdrop, poster: art.poster)
+                bannerBackdrop(item, backdrop: art.backdrop, hasBackdrop: hasBackdrop)
                     // 换片 / 同片换了横版图路径时重建取图层：取图失败（override 为 nil）
                     // 宁可显示渐变，也不要回退到上一部片留在 @State 里的图。
                     .id("\(item.id)|\(item.backdrop ?? "")|\(item.poster ?? "")")
+
+                if !hasBackdrop, let poster = art.poster {
+                    heroPoster(poster, width: posterWidth, height: posterHeight)
+                }
 
                 ScrollFade(scroll: heroScroll, span: max(height, 1)) {
                     heroCopy(item, titleSize: titleSize, englishSize: englishSize)
                 }
                     // 和区块标题同一条左缘：导航展开时文字不能钻到侧栏底下。
                     .padding(.leading, state.contentLeading)
-                    .padding(.trailing, 64)
+                    .padding(.trailing, textTrailing)
                     .padding(.bottom, 56)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                     // 文字区不抢横幅的点击：整块横幅可点进详情，按钮子视图优先。
@@ -984,31 +999,37 @@ struct LibrariesPage: View {
         }
     }
 
-    /// 横幅底：有横版图就整张清晰铺满（用户 2026-12-02：有大图不能糊）；
-    /// 只有竖海报时才虚化当氛围——竖图铺满会被裁成一条窄图，
-    /// 完整海报已经在左侧卡片里露出来了。
-    private func bannerBackdrop(_ item: HeroItem, backdrop: NSImage?, poster: NSImage?) -> some View {
+    /// 横幅底：有横版图就整张清晰铺满；只有竖海报时不再模糊海报，
+    /// 用收窄的深色底承接左侧文字，右侧留给完整清晰竖海报。
+    private func bannerBackdrop(_ item: HeroItem, backdrop: NSImage?,
+                                hasBackdrop: Bool) -> some View {
         ZStack {
-            if let backdropPath = item.backdrop, !backdropPath.isEmpty {
+            if hasBackdrop, let backdropPath = item.backdrop, !backdropPath.isEmpty {
                 // Hero 铺满整窗宽：上限提到 1600，别被网格缩略图的 640 夹糊。
                 PosterImage(path: backdropPath, title: item.title, maxWidth: 1600,
                             overrideImage: backdrop)
             } else {
-                // 没有横版图时拿竖海报虚化铺底：这里必须用**这一帧**的海报，
-                // 否则视图会先留着上一帧的 @State 图，看起来又是图慢半拍。
-                AmbientArtwork(url: item.poster,
-                               corner: 0,
-                               fallbackText: item.title,
-                               blurOnly: true,
-                               overrideImage: poster)
+                Color(hex: 0x0A0A0E)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            // 左侧压暗：文字区从 82% 降到中间 42%，右半边留出画面（参考图）。
-            LinearGradient(stops: [
-                .init(color: Color(hex: 0x0A0A0E, alpha: 0.82), location: 0),
-                .init(color: Color(hex: 0x0A0A0E, alpha: 0.52), location: 0.40),
-                .init(color: Color(hex: 0x0A0A0E, alpha: 0.10), location: 0.78),
-            ], startPoint: .leading, endPoint: .trailing)
+            if hasBackdrop {
+                // 左侧压暗：文字区从 82% 降到中间 42%，右半边留出画面（参考图）。
+                LinearGradient(stops: [
+                    .init(color: Color(hex: 0x0A0A0E, alpha: 0.82), location: 0),
+                    .init(color: Color(hex: 0x0A0A0E, alpha: 0.52), location: 0.40),
+                    .init(color: Color(hex: 0x0A0A0E, alpha: 0.10), location: 0.78),
+                ], startPoint: .leading, endPoint: .trailing)
+            } else {
+                // 只有竖图：较窄的深色区域压暗，右侧留给完整竖海报。
+                LinearGradient(stops: [
+                    .init(color: Color(hex: 0x0A0A0E, alpha: 0.96), location: 0),
+                    .init(color: Color(hex: 0x0A0A0E, alpha: 0.88), location: 0.42),
+                    .init(color: Color(hex: 0x0A0A0E, alpha: 0.62), location: 0.60),
+                    .init(color: Color(hex: 0x0A0A0E, alpha: 0.30), location: 0.78),
+                    .init(color: Theme.bg.opacity(0.55), location: 1),
+                ], startPoint: .leading, endPoint: .trailing)
+            }
 
             // 向下渐隐到页面底色：横幅底和下面的内容之间不要一条硬边。
             LinearGradient(stops: [
@@ -1021,6 +1042,19 @@ struct LibrariesPage: View {
             LinearGradient(colors: [Color.black.opacity(0.42), .clear],
                            startPoint: .bottomLeading, endPoint: .center)
         }
+    }
+
+    /// 仅竖图时的右侧完整海报：不裁切、不模糊，右侧留出箭头边距。
+    private func heroPoster(_ image: NSImage, width: CGFloat, height: CGFloat) -> some View {
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .scaledToFit()
+            .frame(width: width, height: height)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .shadow(color: .black.opacity(0.45), radius: 22, y: 10)
+            .padding(.trailing, 64)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
     }
 
     private func bannerChip(_ text: String) -> some View {
@@ -1384,8 +1418,9 @@ struct LibrariesPage: View {
     private func sectionBlock(_ section: LibrarySection) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             // 右侧显示库里总数，点它进库内网格（和 Windows 的「57 ›」一样）。
+            // 自定义源可能没有真实总数（total <= 0）：显示「查看全部」而不是假数量。
             SectionTitle(text: section.title,
-                         trailing: "\(section.total)") {
+                         trailing: section.total > 0 ? "\(section.total)" : "查看全部") {
                 openBrowse(BrowseTarget(id: section.library.id,
                                         title: section.title,
                                         isLibrary: true))
@@ -1465,6 +1500,30 @@ struct LibrariesPage: View {
         let scope = state.scope
         let scopeKey = all ? "all" : scope
         let generation = state.connectionSerial
+
+        if let liveLibrary = liveScopeLibrary {
+            let key = "live:\(liveLibrary.id)"
+            if loadedScopeKey != key {
+                loadedScopeKey = key
+                loadedGeneration = generation
+                setDetail(nil)
+                browseParents = []
+                browseTarget = nil
+                sections = []
+                heroes = []
+                heroIndex = 0
+                heroTarget = 0
+                heroArt = HeroArtwork()
+                heroLoadToken += 1
+                heroPoolToken += 1
+                heroStepped = false
+                heroPending = false
+                heroUpgradeTask?.cancel()
+                heroUpgradeTask = nil
+            }
+            loading = false
+            return
+        }
 
         if let cloud = cloudScopeConfig {
             let key = "cloud:\(cloud.id)"
@@ -1587,7 +1646,7 @@ struct LibrariesPage: View {
             LibrarySection(library: item.library,
                            title: item.title,
                            items: page?.items ?? restoredById[item.library.id]?.items ?? [],
-                           total: page?.total ?? restoredById[item.library.id]?.total ?? 0)
+                           total: max(0, page?.total ?? restoredById[item.library.id]?.total ?? 0))
         }
 
         // 首屏不等 hero 图：库行立刻铺出来（以前要等当前帧 hero 图落地，
@@ -1828,7 +1887,7 @@ struct LibrariesPage: View {
             title: MediaText.clean(detail.title),
             meta: "",
             overview: detail.overview,
-            chips: [detail.resolution].compactMap { $0 }.filter { !$0.isEmpty },
+            chips: [readableResolution(detail.resolution)].compactMap { $0 },
             backdrop: detail.backdropPath,
             poster: detail.posterPath,
             kind: detail.kind,
@@ -1845,7 +1904,7 @@ struct LibrariesPage: View {
             title: MediaText.clean(item.title),
             meta: heroMeta(item),
             overview: item.overview,
-            chips: [item.resolution].compactMap { $0 }.filter { !$0.isEmpty },
+            chips: [readableResolution(item.resolution)].compactMap { $0 },
             backdrop: item.backdropPath,
             poster: item.posterPath,
             kind: item.kind,
@@ -1869,7 +1928,7 @@ struct LibrariesPage: View {
             : detail.episodeCount
         if let episodes, episodes > 1 { meta.append("\(episodes) 集") }
 
-        let chips = [detail.resolution, detail.colorRange, detail.audioType]
+        let chips = [readableResolution(detail.resolution), detail.colorRange, detail.audioType]
             .compactMap { $0?.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
 
@@ -2020,6 +2079,7 @@ struct LibrariesPage: View {
 
     /// 库内随机页号（1 起）；条目数未知时就在第一页取。
     private func randomPage(of total: Int) -> Int {
+        guard total > 0 else { return 1 }
         let pages = max(1, (total + heroSamplePageSize - 1) / heroSamplePageSize)
         return pages > 1 ? Int.random(in: 1...pages) : 1
     }

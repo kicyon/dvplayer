@@ -190,7 +190,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
     /// <summary>「继续观看」露出的 id（记录 + 季 / 剧集父级）：Hero 候选排除这些。</summary>
     private HashSet<string> _heroExcluded = new();
 
-    private int _total;
+    private int? _knownTotal;
     private bool _loadingPage;
     private bool _hasMore;
     private DateTime _retryAfter = DateTime.MinValue;
@@ -676,11 +676,58 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         // nas 的飞牛库会跟飞牛源显示不一样。
         var addedQuery = new ListQuery { Sort = "added", Descending = true };
         var recordsTask = Task.Run(core.Records);
-        var pages = await Task.WhenAll(_visibleLibraries.Where(l => l.Category != "cloud").Select(library => Task.Run(() =>
+        // hidden 分类只用于分类筛选，不是首页栏目；放首页会多打
+        // 一整批慢请求，还在「我的媒体」里占位。仍保留在库菜单里按需进入。
+        var homeLibraries = _visibleLibraries
+            .Where(l => l.Category is not ("cloud" or "hidden"))
+            .ToList();
+        var pendingPages = homeLibraries
+            .Select(library => (
+                Library: library,
+                Task: Task.Run(() =>
+                {
+                    var page = core.Items(library.Id, 1, PreviewPerLibrary, addedQuery);
+                    return (Library: library, Page: page);
+                })))
+            .ToList();
+        var pages = new List<(MediaLibraryDto Library, ApiResult<PagedDto<MediaItemDto>> Page)>(pendingPages.Count);
+        while (pendingPages.Count > 0)
         {
-            var page = core.Items(library.Id, 1, PreviewPerLibrary, addedQuery);
-            return (Library: library, Page: page);
-        }))).ConfigureAwait(true);
+            var completed = await Task.WhenAny(pendingPages.Select(p => p.Task)).ConfigureAwait(true);
+            if (version != _loadVersion || !IsVisible)
+            {
+                Services.Trace.Write(
+                    $"home core stale v={version} cur={_loadVersion} visible={IsVisible}");
+                return;
+            }
+
+            pendingPages.RemoveAll(p => ReferenceEquals(p.Task, completed));
+            pages.Add(await completed.ConfigureAwait(true));
+
+            // 自定义源每库要等一次脚本请求：来一库就先画一行，别让最慢的源
+            // 把整个首屏拖到十几秒之后才出现任何内容。
+            var partial = pages
+                .Where(p => p.Page.Ok && p.Page.Data is not null)
+                .Select(p => new LibrarySnapshot
+                {
+                    Library = p.Library,
+                    Items = p.Page.Data!.Items,
+                    Total = p.Page.Data.KnownTotal,
+                })
+                .ToList();
+            if (partial.Count > 0)
+            {
+                var partialSections = BuildSections(partial, _resolvedLibraries);
+                ApplySections(partialSections);
+                foreach (var card in partialSections.SelectMany(s2 => s2.Items))
+                {
+                    if (!string.IsNullOrWhiteSpace(card.PosterPath))
+                    {
+                        _ = card.ApplyPosterAsync(card.PosterPath);
+                    }
+                }
+            }
+        }
 
         if (version != _loadVersion || !IsVisible)
         {
@@ -691,7 +738,8 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
 
         Trace("items 全部回来");
 
-        _serverLibraryCards = BuildLibraryCards(_resolvedLibraries.Where(r => !r.Hidden));
+        _serverLibraryCards = BuildLibraryCards(_resolvedLibraries.Where(r =>
+            !r.Hidden && r.Library.Category != "hidden"));
         RebuildHomeLibraryCards();
 
         var snapshots = pages
@@ -700,7 +748,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
             {
                 Library = p.Library,
                 Items = p.Page.Data!.Items,
-                Total = p.Page.Data.Total,
+                Total = p.Page.Data.KnownTotal,
             })
             .ToList();
 
@@ -723,7 +771,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         StatusText.Text = failed.Count switch
         {
             0 => "",
-            _ when failed.Count == pages.Length =>
+            _ when failed.Count == pages.Count =>
                 "读取库内容失败：" + (failed[0].Page.Error ?? "未知错误"),
             _ => "部分库读取失败：" + string.Join("、", failed.Select(p => p.Library.Title)),
         };
@@ -737,11 +785,12 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
             await ShowHeroAsync(_heroPool.Count > 1 ? _heroIndex : 0).ConfigureAwait(true);
             Trace("hero 首帧（列表海报）");
         }
-        else if (_visibleLibraries.Count > 0)
+        else if (homeLibraries.Count > 0)
         {
-            // 兜底标题也走解析后的显示名：_visibleLibraries 存的是 DTO，
+            // 兜底标题也走解析后的显示名：homeLibraries 存的是 DTO，
             // 直接拿 .Title 会绕过用户别名。
-            HeroTitle.Text = _resolvedLibraries.First(r => !r.Hidden).Title;
+            HeroTitle.Text = _resolvedLibraries.First(r =>
+                !r.Hidden && r.Library.Category != "hidden").Title;
             HeroMeta.Text = "";
             HeroOverview.Text = "这个库里还没有条目。";
             HideHeroExtras();
@@ -1080,7 +1129,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
                 Id = page.Library.Id,
                 Title = titles.GetValueOrDefault(page.Library.Id)
                         ?? MediaText.Clean(page.Library.Title),
-                CountLabel = $"{page.Total}",
+                CountLabel = page.Total?.ToString() ?? "",
                 Items = page.Items.Select(i => ToCard(i, showWatchedBadge: true)).ToList(),
             });
 
@@ -1316,7 +1365,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
     {
         var allSource = string.IsNullOrEmpty(expectedSource) || expectedSource == MainWindow.ScopeAll;
         var pages = snapshot.Pages
-            .Where(p => p.Library.Category != "cloud" &&
+            .Where(p => p.Library.Category is not ("cloud" or "hidden") &&
                         (allSource || p.Library.SourceId == expectedSource))
             .ToList();
         var heroes = snapshot.Heroes
@@ -1328,7 +1377,8 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
             _lastSnapshots.Clear();
             _artworkPages.Clear();
             RefreshResolvedLibraries();
-            _serverLibraryCards = BuildLibraryCards(_resolvedLibraries.Where(r => !r.Hidden));
+            _serverLibraryCards = BuildLibraryCards(_resolvedLibraries.Where(r =>
+                !r.Hidden && r.Library.Category != "hidden"));
             RebuildHomeLibraryCards();
             ApplySections(new List<LibrarySection>());
             ApplyHeroPool(null, pages);
@@ -1352,7 +1402,8 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         _libraries = merged;
         _lastSnapshots = pages;
         RefreshResolvedLibraries();
-        _serverLibraryCards = BuildLibraryCards(_resolvedLibraries.Where(r => !r.Hidden));
+        _serverLibraryCards = BuildLibraryCards(_resolvedLibraries.Where(r =>
+            !r.Hidden && r.Library.Category != "hidden"));
         RebuildHomeLibraryCards();
         _artworkPages = pages;
         _ = ApplyLibraryArtworkAsync(_artworkPages);
@@ -1713,7 +1764,10 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
 
             // 在过滤范围内随机翻页；随机页是第 1 页时直接复用探页结果。
             // 随机页请求失败就回退探页结果，不为它放弃这个库。
-            var pageNumber = RandomPageOf(first.Data.Total);
+            var knownTotal = first.Data.KnownTotal;
+            var pageNumber = knownTotal.HasValue && knownTotal.Value > 0
+                ? RandomPageOf(knownTotal.Value)
+                : 1;
             var paged = first.Data;
             if (pageNumber != 1)
             {
@@ -1826,7 +1880,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         OriginalTitle = OriginalTitleOf(item),
         Meta = BuildMeta(item),
         Overview = Collapse(item.Overview),
-        Chips = new[] { item.Resolution, item.ColorRange, item.AudioType }
+        Chips = new[] { DisplayResolution.Readable(item.Resolution), item.ColorRange, item.AudioType }
             .Where(v => !string.IsNullOrWhiteSpace(v))
             .Select(v => v!.Trim())
             .Distinct()
@@ -1930,21 +1984,29 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         HeroPrev.IsEnabled = count > 1;
         HeroNext.IsEnabled = count > 1;
 
-        // 底图用横版图；没有横版图时才退回海报并虚化。
-        // 有横版图就给清晰大图（用户 2026-12-02：有大图不能糊）；竖图铺满
-        // 会被裁成一条窄图，所以只当氛围，不裁成一条窄图硬撑。
-        var artPath = hero.BackdropPath ?? hero.PosterPath;
+        // 有横版图时铺满清晰横图；只有竖海报时不再模糊整张背景，
+        // 而是左侧文案、右侧完整清晰海报。
         var hasBackdrop = !string.IsNullOrWhiteSpace(hero.BackdropPath);
+        var artPath = hasBackdrop ? hero.BackdropPath : hero.PosterPath;
+        ApplyHeroLayout(hasBackdrop);
 
-        // 同一张图已经在背景上了，就不必再淡入一次（实时数据回来时会走这里）。
-        // 也要看当前落在哪一层：图换了角色（海报 → 横版图）时必须重画。
+        if (string.IsNullOrWhiteSpace(artPath))
+        {
+            HeroFit.Visibility = Visibility.Collapsed;
+            HeroBlur.Visibility = Visibility.Collapsed;
+            HeroPoster.Visibility = Visibility.Collapsed;
+            return;
+        }
+
         var shownOnFit = HeroFit.Visibility == Visibility.Visible;
+        var shownOnPoster = HeroPoster.Visibility == Visibility.Visible && HeroPosterBrush.ImageSource is not null;
         if (hero.Id == _shownHeroId && artPath == _shownHeroPath &&
-            HeroBlur.Background is ImageBrush && shownOnFit == hasBackdrop)
+            ((hasBackdrop && shownOnFit) || (!hasBackdrop && shownOnPoster)))
         {
             return;
         }
-        var bitmap = await PosterLoader.LoadAsync(artPath, 1280).ConfigureAwait(true);
+
+        var bitmap = await PosterLoader.LoadAsync(artPath, hasBackdrop ? 1280 : 640).ConfigureAwait(true);
         if (version != _heroVersion)
         {
             return;
@@ -1952,46 +2014,73 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
 
         if (bitmap is null)
         {
-            // 图没下来就留着上一张，别把横幅刷成空的。
             return;
         }
 
-        var blur = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
-        blur.Freeze();
-        var fit = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
-        fit.Freeze();
-
-        HeroFadeBlur.Background = blur;
-        HeroFadeBlur.Visibility = hasBackdrop ? Visibility.Collapsed : Visibility.Visible;
-        HeroFadeFit.Background = fit;
-        HeroFadeFit.Visibility = hasBackdrop ? Visibility.Visible : Visibility.Collapsed;
-        HeroFade.Visibility = Visibility.Visible;
-        HeroFade.BeginAnimation(OpacityProperty,
-            new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320))
-            {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-            });
-
-        await Task.Delay(340).ConfigureAwait(true);
-        if (version != _heroVersion)
+        if (hasBackdrop)
         {
-            return;
+            var fit = new ImageBrush(bitmap) { Stretch = Stretch.UniformToFill };
+            fit.Freeze();
+            HeroFadeBlur.Visibility = Visibility.Collapsed;
+            HeroFadeFit.Background = fit;
+            HeroFadeFit.Visibility = Visibility.Visible;
+            HeroFade.Visibility = Visibility.Visible;
+            HeroFade.BeginAnimation(OpacityProperty,
+                new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                });
+            await Task.Delay(340).ConfigureAwait(true);
+            if (version != _heroVersion)
+            {
+                return;
+            }
+
+            HeroFit.Background = fit;
+            HeroFit.Visibility = Visibility.Visible;
+            HeroBlur.Visibility = Visibility.Collapsed;
+            HeroPoster.Visibility = Visibility.Collapsed;
+            HeroNeutral.Visibility = Visibility.Collapsed;
+            HeroFade.BeginAnimation(OpacityProperty, null);
+            HeroFade.Opacity = 0;
+            HeroFade.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            HeroPosterBrush.ImageSource = bitmap;
+            HeroPoster.Visibility = Visibility.Visible;
+            HeroPoster.Opacity = 0;
+            HeroPoster.BeginAnimation(OpacityProperty,
+                new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                });
+            HeroFit.Visibility = Visibility.Collapsed;
+            HeroBlur.Visibility = Visibility.Collapsed;
+            HeroFade.Visibility = Visibility.Collapsed;
+            HeroNeutral.Visibility = Visibility.Visible;
         }
 
-        // 动画结束把图落到下层，下一次还能从 0 淡入。
-        HeroBlur.Background = blur;
-        HeroBlur.Visibility = hasBackdrop ? Visibility.Collapsed : Visibility.Visible;
-        HeroFit.Background = fit;
-        HeroFit.Visibility = hasBackdrop ? Visibility.Visible : Visibility.Collapsed;
         _shownHeroId = hero.Id;
         _shownHeroPath = artPath;
-        HeroFade.BeginAnimation(OpacityProperty, null);
-        HeroFade.Opacity = 0;
-        HeroFade.Visibility = Visibility.Collapsed;
-
-        // rail 镜像玻璃跟同一帧。
         CurrentHeroBackdrop = bitmap;
         HeroBackdropChanged?.Invoke(bitmap);
+    }
+
+    private void ApplyHeroLayout(bool hasBackdrop)
+    {
+        HeroNeutral.Visibility = hasBackdrop ? Visibility.Collapsed : Visibility.Visible;
+        if (hasBackdrop)
+        {
+            HeroPoster.Visibility = Visibility.Collapsed;
+        }
+        HeroCopy.Margin = hasBackdrop ? new Thickness(64, 0, 40, 56) : new Thickness(84, 0, 336, 56);
+        HeroCopy.MaxWidth = hasBackdrop ? 900 : 640;
+        HeroTitle.MaxWidth = hasBackdrop ? 760 : 540;
+        HeroOriginal.MaxWidth = hasBackdrop ? 640 : 440;
+        HeroMeta.MaxWidth = hasBackdrop ? 760 : 520;
+        HeroOverview.MaxWidth = hasBackdrop ? 620 : 500;
+        HeroBottomFade.Visibility = hasBackdrop ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>
@@ -3345,7 +3434,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         _firstPageCount = 0;
         _allCards = new List<ItemCard>();
         _visible.Clear();
-        _total = 0;
+        _knownTotal = null;
         BrowseStatus.Text = "正在加载…";
         BrowseFooter.Text = "";
         ItemGrid.ItemsSource = _visible;
@@ -3408,12 +3497,15 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
             _firstPageCount = first.Count;
 
             _allCards = fresh;
-            _total = result.Data.Total;
-            _hasMore = fresh.Count < _total && fresh.Count < MaxBrowseCards;
+            _knownTotal = result.Data.KnownTotal;
+            var known = _knownTotal;
+            _hasMore = fresh.Count > 0 && result.Data.More &&
+                       (!known.HasValue || fresh.Count < known.Value) &&
+                       fresh.Count < MaxBrowseCards;
             _visible.Clear();
             AppendVisible(fresh);
             UpdateBrowseStatus();
-            BrowseFooter.Text = _hasMore ? "" : "已全部加载";
+            BrowseFooter.Text = _hasMore ? "" : _allCards.Count > 0 ? "已全部加载" : "";
 
             // 列表重建后先让 ScrollViewer 量出新高度，再把位置放回去。
             await Dispatcher.InvokeAsync(() =>
@@ -3500,7 +3592,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
                 {
                     Library = old.Library,
                     Items = fresh.Page.Data!.Items,
-                    Total = fresh.Page.Data.Total,
+                    Total = fresh.Page.Data.KnownTotal,
                 }
                 : old)
             .ToList();
@@ -3514,7 +3606,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
                 {
                     Library = fresh.Library,
                     Items = fresh.Page.Data!.Items,
-                    Total = fresh.Page.Data.Total,
+                    Total = fresh.Page.Data.KnownTotal,
                 });
             }
         }
@@ -3577,29 +3669,29 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
             _pageRetries = 0;
 
             var cards = result.Data.Items.Select(i => ToCard(i, showWatchedBadge: true)).ToList();
-            Trace($"page {page} ok n={cards.Count} total={result.Data.Total}");
+            Trace($"page {page} ok n={cards.Count} total={result.Data.KnownTotal?.ToString() ?? "?"} more={result.Data.More}");
             if (page == 1)
             {
                 _firstPageCount = cards.Count;
             }
             _page = page + 1;
-            _total = result.Data.Total;
+            _knownTotal = result.Data.KnownTotal;
             _allCards.AddRange(cards);
 
             // 卡片布局已虚拟化（VirtualizingPosterPanel 只排视口内行），
             // 但容器仍全量生成、可视化树节点数不降。到上限就停，
             // 剩下的让用户用顶栏搜索找。
-            _hasMore = cards.Count > 0 &&
-                       _allCards.Count < _total &&
-                       _allCards.Count < MaxBrowseCards;
+            _hasMore = cards.Count > 0 && result.Data.More && _allCards.Count < MaxBrowseCards;
+            var hitCap = _allCards.Count >= MaxBrowseCards &&
+                         (_knownTotal is null || _knownTotal > MaxBrowseCards);
 
             AppendVisible(cards);
             UpdateBrowseStatus();
             BrowseFooter.Text = _hasMore
                 ? ""
-                : _total > MaxBrowseCards && _allCards.Count >= MaxBrowseCards
+                : hitCap
                     ? $"已显示前 {MaxBrowseCards} 条，其余内容用顶栏搜索查找"
-                    : _total > 0 ? "已全部加载" : "";
+                    : _allCards.Count > 0 ? "已全部加载" : "";
 
             await FillMissingPostersAsync(cards).ConfigureAwait(true);
             BrowseContentChanged?.Invoke();
@@ -3754,8 +3846,16 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
 
     private void UpdateBrowseStatus()
     {
-        BrowseStatus.Text = $"{_libraryTitle} · 共 {_total} 条" +
-                            (_allCards.Count < _total ? $" · 已加载 {_allCards.Count}" : "");
+        if (_knownTotal is int total)
+        {
+            BrowseStatus.Text = $"{_libraryTitle} · 共 {total} 条" +
+                                (_allCards.Count < total ? $" · 已加载 {_allCards.Count}" : "");
+        }
+        else
+        {
+            BrowseStatus.Text = $"{_libraryTitle} · 已加载 {_allCards.Count} 条" +
+                                (_hasMore ? " · 还有更多" : "");
+        }
     }
 
     // —— 类别 / 排序 / 风格 ——
@@ -4008,8 +4108,9 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
     /// </summary>
     private static ItemCard ToCard(MediaItemDto item, bool showWatchedBadge = false)
     {
+        var resolution = DisplayResolution.Readable(item.Resolution);
         var showBadge = AppServices.Instance.Settings.ShowResolution &&
-                        !string.IsNullOrEmpty(item.Resolution);
+                        !string.IsNullOrEmpty(resolution);
 
         var card = new ItemCard
         {
@@ -4017,7 +4118,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
             Kind = item.Kind,
             Title = MediaText.Clean(item.Title),
             Sub = MediaText.Describe(item),
-            Badge = showBadge ? item.Resolution! : "",
+            Badge = showBadge ? resolution! : "",
             ResolutionVisibility = showBadge ? Visibility.Visible : Visibility.Collapsed,
             // 只认 Some(true)：源不支持 / 未看都是 null 或 false，一律不显示。
             IsWatched = showWatchedBadge && item.IsWatched == true,
@@ -4275,7 +4376,8 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
     {
         public MediaLibraryDto Library { get; set; } = null!;
         public List<MediaItemDto> Items { get; set; } = new();
-        public int Total { get; set; }
+        /// <summary>核心给的可展示总数；未知（负数 / 占位）为 null，不画成 0。</summary>
+        public int? Total { get; set; }
     }
 
     private sealed class LibrarySection

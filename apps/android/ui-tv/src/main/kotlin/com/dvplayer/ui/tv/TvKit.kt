@@ -33,6 +33,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
+import com.dvplayer.core.SourceConfig
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -109,6 +112,21 @@ fun Modifier.tvFocusScale(focused: Boolean, scale: Float = 1.08f): Modifier {
     }
 }
 
+/** 源图标：自定义源优先使用 ENC 内嵌图标，其余沿用内置种类图标。 */
+@Composable
+fun TvSourceIcon(cfg: SourceConfig?, size: Dp, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val iconPng = remember(cfg?.id, cfg?.base) {
+        if (cfg?.kind != "custom") null
+        else runCatching {
+            val dir = cfg.dataDir.ifBlank { context.filesDir.absolutePath }
+            val file = java.io.File(dir, "custom-sources/assets/${cfg.base}/manifest.json")
+            org.json.JSONObject(file.readText()).optString("iconPng").takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+    SourceIcon(kind = cfg?.kind.orEmpty(), size = size, modifier = modifier, iconPng = iconPng)
+}
+
 /** 源徽标：品牌图标 + 源名称（同手机侧 SourceIcon），聚合卡片用它标出处。 */
 @Composable
 fun SourceBadge(sourceId: String, modifier: Modifier = Modifier) {
@@ -120,7 +138,7 @@ fun SourceBadge(sourceId: String, modifier: Modifier = Modifier) {
             .padding(horizontal = 5.dp, vertical = 2.5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SourceIcon(cfg?.kind.orEmpty(), 14.dp)
+        TvSourceIcon(cfg, 14.dp)
         Spacer(Modifier.width(4.dp))
         Text(
             cfg?.name?.takeIf { it.isNotBlank() } ?: "源",

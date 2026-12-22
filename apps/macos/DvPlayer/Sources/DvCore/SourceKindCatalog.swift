@@ -51,6 +51,7 @@ public enum SourceKindCatalog {
         SourceKindEntry(id: "emby", label: "Emby", group: .media),
         SourceKindEntry(id: "jellyfin", label: "Jellyfin", group: .media),
         SourceKindEntry(id: "plex", label: "Plex", group: .media),
+        SourceKindEntry(id: "custom", label: "自定义源", group: .media),
         SourceKindEntry(id: "iptv", label: "IPTV", group: .live),
     ]
 

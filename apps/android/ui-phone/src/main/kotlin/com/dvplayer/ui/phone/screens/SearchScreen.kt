@@ -128,7 +128,7 @@ fun SearchScreen(
     suspend fun loadLibrariesIfNeeded() {
         if (librariesLoaded) return
         val server = repo.libraries
-            .filter { it.category != "cloud" }
+            .filter { it.category != "cloud" && it.category != "hidden" }
             .map { lib ->
                 ScopeLibraryItem(
                     sourceId = lib.sourceId,

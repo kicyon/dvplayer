@@ -55,6 +55,7 @@ class CloudAuthSyncTest {
                 config("q1", "quark", "夸克", credential = ""),
                 config("s1", "plex", "Plex 服务器", credential = "token"),
                 config("l1", "local", "本地目录"),
+                config("c1", "custom", "自定义源", dataDir = "/local/data"),
             ),
         )
         assertEquals("map", section["kind"]?.jsonPrimitive?.content)

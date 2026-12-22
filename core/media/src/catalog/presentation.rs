@@ -350,6 +350,7 @@ impl Catalog {
             total,
             page: (page / page_size + 1) as i32,
             page_size: page_size as i32,
+            has_more: None,
         }))
     }
 
@@ -392,6 +393,7 @@ impl Catalog {
             total,
             page: (page / limit.max(1) + 1) as i32,
             page_size: limit as i32,
+            has_more: None,
         }
     }
 

@@ -1,5 +1,6 @@
 package com.dvplayer.ui.phone.ui
 
+import com.dvplayer.core.readableResolution
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -34,12 +36,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dvplayer.core.MediaItem
 import com.dvplayer.core.PlayRecord
+import com.dvplayer.core.SourceConfig
 import com.dvplayer.design.DvColors
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
+import com.dvplayer.design.SourceIcon
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.pressScale
 import com.dvplayer.design.DvOnImage
@@ -512,7 +516,7 @@ fun PosterCard(
     val watched = showsWatchedBadge && isItemWatched(item)
     // 「已看」与集数 / 分辨率共用右上角同一角标位，已看时顶掉原角标。
     val badge = if (watched) null
-    else item.episodeCount?.takeIf { it > 1 }?.toString() ?: item.resolution
+    else item.episodeCount?.takeIf { it > 1 }?.toString() ?: readableResolution(item.resolution)
     PosterCard(
         title = cleanTitle(item.title),
         posterPath = item.posterPath,
@@ -738,7 +742,7 @@ fun WideCard(
     WideCard(
         title = recordTitle(record),
         // 横版剧照优先：继续观看卡是 16:9，横图不用裁切；源没给才退回海报。
-        posterPath = record.backdropPath ?: record.posterPath,
+        posterPath = record.backdropPath?.takeIf { it.isNotBlank() } ?: record.posterPath,
         onClick = onClick,
         modifier = modifier,
         subtitle = recordSub(record),
@@ -757,10 +761,9 @@ private fun recordTitle(record: PlayRecord): String {
     val series = record.seriesTitle?.trim().orEmpty()
     val episode = record.episodeNumber?.takeIf { it > 0 }
 
-    if (series.isNotEmpty() && episode != null) {
-        return "${cleanTitle(series)} · 第 $episode 集"
+    if (series.isNotEmpty()) {
+        return if (episode != null) "${cleanTitle(series)} · 第 $episode 集" else cleanTitle(series)
     }
-    if (series.isNotEmpty() && record.title.isBlank()) return cleanTitle(series)
     if (episode != null && looksLikeEpisodeFile(record.title)) {
         return "${seriesTitleFromFile(record.title)} · 第 $episode 集"
     }
@@ -816,6 +819,26 @@ private fun looksLikeEpisodeFile(title: String): Boolean = listOf(
     Regex("^第\\s*\\d{1,4}\\s*集$"),
     Regex("^\\[\\d{1,4}\\]"),
 ).any { it.containsMatchIn(title) }
+
+// ------------------------------------------------------------------ 源图标
+
+/**
+ * 源入口图标：自定义源优先读取 ENC 清单内嵌 `iconPng`，其余沿用内置种类图标。
+ * 清单读取按源 id / base / kind 缓存，列表滚动时不重复读文件。
+ */
+@Composable
+fun SourceConfigIcon(config: SourceConfig, size: Dp, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val iconPng = remember(config.id, config.base, config.kind) {
+        if (config.kind != "custom") null
+        else runCatching {
+            val dir = config.dataDir.ifBlank { context.filesDir.absolutePath }
+            val file = java.io.File(dir, "custom-sources/assets/${config.base}/manifest.json")
+            org.json.JSONObject(file.readText()).optString("iconPng").takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+    SourceIcon(kind = config.kind, size = size, modifier = modifier, iconPng = iconPng)
+}
 
 // ------------------------------------------------------------------ 空态
 

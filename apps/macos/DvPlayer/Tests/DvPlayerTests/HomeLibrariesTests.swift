@@ -10,13 +10,29 @@ import DvCore
 /// 以及 `settings.json` 里 `homeLibraries` 的 JSON round-trip 与损坏兜底。
 final class HomeLibrariesTests: XCTestCase {
 
-    private func lib(_ id: String, _ title: String = "", sourceId: String = "src") -> MediaLibrary {
+    private func lib(_ id: String, _ title: String = "", sourceId: String = "src",
+                     category: String = "movie") -> MediaLibrary {
         // memberwise init 是 internal 的，测试模块里走 JSON 解码构造。
         let json = """
         {"id":"\(id)","title":"\(title.isEmpty ? id : title)",\
-        "sourceId":"\(sourceId)","category":"movie"}
+        "sourceId":"\(sourceId)","category":"\(category)"}
         """
         return try! JSONDecoder().decode(MediaLibrary.self, from: Data(json.utf8))
+    }
+
+    func testHomeCategoryExcludesHiddenLiveAndCloud() {
+        let libs = [
+            lib("movie", category: "movie"),
+            lib("hidden", category: "hidden"),
+            lib("live", category: "live"),
+            lib("cloud", category: "cloud"),
+            lib("custom", category: "dvplayer"),
+        ]
+        let resolved = resolve(libs, [])
+        XCTAssertEqual(resolved.map(\.id), ["movie", "custom"])
+
+        let grouped = HomeLibraries.resolveGrouped(libs, config: [:])
+        XCTAssertEqual(grouped.map(\.id), ["movie", "custom"])
     }
 
     private func resolve(

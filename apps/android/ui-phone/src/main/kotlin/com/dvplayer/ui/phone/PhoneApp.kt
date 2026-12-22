@@ -67,6 +67,8 @@ import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
 import com.dvplayer.ui.phone.data.SourceKindGroup
 import com.dvplayer.ui.phone.screens.AddSourceKindDialog
 import com.dvplayer.ui.phone.screens.AddSourceSheet
+import com.dvplayer.ui.phone.screens.CustomSourceImportSheet
+import com.dvplayer.ui.phone.screens.CustomSourceManageSheet
 import com.dvplayer.ui.phone.screens.SourceSwitchSheet
 import com.dvplayer.ui.phone.screens.busyOf
 import com.dvplayer.ui.phone.screens.CategoryScreen
@@ -77,6 +79,7 @@ import com.dvplayer.ui.phone.screens.IptvScreen
 import com.dvplayer.ui.phone.screens.SearchScreen
 import com.dvplayer.ui.phone.screens.SettingsScreen
 import com.dvplayer.ui.phone.screens.SourceHomeScreen
+import com.dvplayer.ui.phone.screens.SourceLiveScreen
 import com.dvplayer.ui.phone.screens.cloud.CloudAccountHomeScreen
 import com.dvplayer.ui.phone.screens.cloud.CloudFolderScreen
 import com.dvplayer.ui.phone.screens.cloud.CloudLibraryScreen
@@ -243,6 +246,8 @@ fun PhoneApp(
     var tab by remember { mutableStateOf(0) }
     val stack = remember { MediaStack(PhoneRoute.Sources) }
     var addingSource by remember { mutableStateOf(false) }
+    // 自定义源走独立导入 / 管理面板，不进普通服务器表单。
+    var customImportOpen by remember { mutableStateOf(false) }
     // 统一「添加」弹框选中的类型；新增表单不再自己切类型。
     var addingKind by remember { mutableStateOf<String?>(null) }
     var addPickerOpen by remember { mutableStateOf(false) }
@@ -333,6 +338,7 @@ fun PhoneApp(
                                     tab = 2
                                 },
                                 onPlay = onPlay,
+                                onPlayLive = onPlayLive,
                                 onAddSource = { openAddPicker(serverKindGroups) },
                                 onEditSource = { editingSource = it },
                                 onDeleteSource = { deletingSource = it },
@@ -474,7 +480,8 @@ fun PhoneApp(
                     )
                 }
 
-                if (addingSource || editingSource != null) {
+                val editingCustom = editingSource?.takeIf { SourceKindCatalog.isCustom(it.kind) }
+                if (editingCustom == null && (addingSource || editingSource != null)) {
                     val initial = editingSource
                     AddSourceSheet(
                         initial = initial,
@@ -509,14 +516,53 @@ fun PhoneApp(
                     )
                 }
 
+                if (customImportOpen) {
+                    CustomSourceImportSheet(
+                        dataDir = context.filesDir.absolutePath,
+                        onDismiss = { customImportOpen = false },
+                        onImported = { config ->
+                            val failure = runCatching { repo.addSource(config) }.exceptionOrNull()
+                            if (failure != null) {
+                                failure.message ?: "保存源失败"
+                            } else {
+                                customImportOpen = false
+                                syncLocalChange()
+                                scope.launch { repo.reconnect(config.id) }
+                                null
+                            }
+                        },
+                    )
+                }
+
+                editingCustom?.let { config ->
+                    CustomSourceManageSheet(
+                        config = config,
+                        dataDir = config.dataDir.ifBlank { context.filesDir.absolutePath },
+                        onDismiss = { editingSource = null },
+                        onReconnect = { id -> scope.launch { repo.reconnect(id) } },
+                        onRequestDelete = {
+                            editingSource = null
+                            deletingSource = config
+                        },
+                    )
+                }
+
                 if (addPickerOpen) {
                     AddSourceKindDialog(
                         onDismiss = { addPickerOpen = false },
                         allowedGroups = addPickerGroups,
                         onPick = { kind ->
                             addPickerOpen = false
-                            addingKind = SourceKindCatalog.normalize(kind)
-                            addingSource = true
+                            val normalized = SourceKindCatalog.normalize(kind)
+                            if (SourceKindCatalog.isCustom(normalized)) {
+                                // 自定义源：专用导入面板，不进普通服务器 / 网盘表单。
+                                addingSource = false
+                                addingKind = null
+                                customImportOpen = true
+                            } else {
+                                addingKind = normalized
+                                addingSource = true
+                            }
                             tab = 0
                         },
                     )
@@ -532,8 +578,16 @@ fun PhoneApp(
                             // 首页库配置（别名 / 排序 / 隐藏）一起清掉，
                             // 不然下次加回同一个 id 会带着旧配置回来。
                             homePrefs.forget(config.id)
-                            repo.removeSource(config.id)
-                            scope.launch { repo.connect() }
+                            if (SourceKindCatalog.isCustom(config.kind)) {
+                                // 自定义源先清核心侧实例 / 私有资产，再删配置与安全存储密钥。
+                                scope.launch {
+                                    repo.removeCustomSource(config)
+                                    repo.connect()
+                                }
+                            } else {
+                                repo.removeSource(config.id)
+                                scope.launch { repo.connect() }
+                            }
                         },
                     )
                 }
@@ -583,6 +637,7 @@ private fun MediaHost(
     stack: MediaStack,
     onOpenWatch: () -> Unit,
     onPlay: (String, String?, Boolean, String?) -> Unit,
+    onPlayLive: (String, String, String, String) -> Unit,
     onAddSource: () -> Unit,
     onEditSource: (SourceConfig) -> Unit,
     onDeleteSource: (SourceConfig) -> Unit,
@@ -671,14 +726,30 @@ private fun MediaHost(
                 onOpenCategory = { libId, title -> stack.push(PhoneRoute.Category(current.sourceId, libId, title)) },
             )
 
-            is PhoneRoute.Category -> CategoryScreen(
-                repo = repo,
-                sourceId = current.sourceId,
-                libraryId = current.libraryId,
-                title = current.title,
-                onBack = { stack.pop() },
-                onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
-            )
+            is PhoneRoute.Category -> {
+                val liveLibrary = repo.libraryOf(current.sourceId)
+                    .firstOrNull { it.id == current.libraryId && it.category == "live" }
+                if (liveLibrary != null) {
+                    SourceLiveScreen(
+                        repo = repo,
+                        sourceId = current.sourceId,
+                        libraryId = current.libraryId,
+                        title = current.title.ifBlank { liveLibrary.title },
+                        onBack = { stack.pop() },
+                        onPlayLive = onPlayLive,
+                        onPlayItem = { itemId, name -> onPlay(itemId, null, false, name) },
+                    )
+                } else {
+                    CategoryScreen(
+                        repo = repo,
+                        sourceId = current.sourceId,
+                        libraryId = current.libraryId,
+                        title = current.title,
+                        onBack = { stack.pop() },
+                        onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
+                    )
+                }
+            }
 
             is PhoneRoute.CloudFolder -> {
                 val cfg = repo.configs.firstOrNull { it.id == current.sourceId }
@@ -756,7 +827,11 @@ private fun RemoveSourceDialog(
                 // 弹窗有自己的 window，不处理的话删源确认一出来系统栏就冒回去了。
                 DialogFullscreen()
                 Text(
-                    "会从这台设备移除这个源，服务器本身的数据和账号不受影响。之后想用可以重新添加。",
+                    if (SourceKindCatalog.isCustom(config.kind)) {
+                        "会从这台设备移除这个自定义源及其私有资产；订阅原站和已导入的直播不受影响。之后想用可以重新添加。"
+                    } else {
+                        "会从这台设备移除这个源，服务器本身的数据和账号不受影响。之后想用可以重新添加。"
+                    },
                     style = DvType.Caption,
                     color = p.muted,
                 )

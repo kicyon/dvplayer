@@ -3926,9 +3926,9 @@ public partial class PlayWindow : Window
             // 原盘没有服务端媒体信息，分辨率直接取 mpv 解出来的画面。
             chips.Add($"{_videoHeight}p");
         }
-        else if (!string.IsNullOrWhiteSpace(_current.Resolution))
+        else if (!string.IsNullOrWhiteSpace(DisplayResolution.Readable(_current.Resolution)))
         {
-            chips.Add(_current.Resolution);
+            chips.Add(DisplayResolution.Readable(_current.Resolution)!);
         }
 
         if (video?.FrameRate is { } fps && fps > 0)

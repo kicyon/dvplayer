@@ -59,8 +59,12 @@ public partial class SeriesPage : Page, ITopBarScrollAware
     /// <summary>集列表属于谁（季 id，未刮削目录就是条目自己）；切季时靠它停掉补页。</summary>
     private string? _episodesParentId;
 
-    /// <summary>这一季服务器说有多少集（首屏可能只拿到一页）。</summary>
+    /// <summary>这一季已加载 / 已知总集数（未知总数时是已加载数的下界，仅用于分段和停止条件）。</summary>
     private int _episodeTotal;
+    /// <summary>核心是否明确给了下一集页（自定义源拿不到总数时靠它续页）。</summary>
+    private bool _episodesMore;
+    /// <summary>当前 _episodeTotal 是否是真实总数；未知时界面显示“已加载 N 集”。</summary>
+    private bool _episodeTotalKnown = true;
 
     /// <summary>当前视口 / 续播所在的季与集号，用来同步季选择器和区间高亮。</summary>
     private int _activeSeason;
@@ -621,7 +625,9 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             ? listed.Data?.Items ?? new List<MediaItemDto>()
             : new List<MediaItemDto>();
         _episodesError = hasChildren && !listed.Ok ? listed.Error ?? "未知错误" : null;
-        var childTotal = hasChildren && listed.Ok ? listed.Data?.Total ?? kids.Count : kids.Count;
+        var childData = hasChildren && listed.Ok ? listed.Data : null;
+        var childTotal = childData?.KnownTotal ?? kids.Count;
+        var childMore = childData?.More == true;
 
         Trace.Write($"detail id={_itemId} ok={detail.Ok} title={_detail?.Title} " +
                     $"backdrop={_detail?.BackdropPath is not null} poster={_detail?.PosterPath is not null} " +
@@ -683,20 +689,22 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             var allItems = all.Ok
                 ? all.Data?.Items ?? new List<MediaItemDto>()
                 : new List<MediaItemDto>();
-            var allTotal = all.Ok ? all.Data?.Total ?? allItems.Count : allItems.Count;
+            var allData = all.Ok ? all.Data : null;
+            var allTotal = allData?.KnownTotal ?? allItems.Count;
+            var allMore = allData?.More == true;
 
             if (all.Ok && allItems.Any(k => k.Kind == "episode"))
             {
                 Trace.Write($"cross season id={_itemId} ok={all.Ok} " +
-                            $"seasons={seasons.Count} eps={allItems.Count}/{allTotal} " +
-                            $"maxProgress={allItems.Select(i => i.Progress).DefaultIfEmpty(0).Max():P0}");
+                            $"seasons={seasons.Count} eps={allItems.Count} total={allData?.KnownTotal?.ToString() ?? "?"} " +
+                            $"more={allMore} maxProgress={allItems.Select(i => i.Progress).DefaultIfEmpty(0).Max():P0}");
                 _crossSeason = true;
                 _episodesAreFlat = false;
                 _episodesError = null;
                 _episodesParentId = _itemId;
-                await RenderEpisodesAsync(allItems, allTotal).ConfigureAwait(true);
+                await RenderEpisodesAsync(allItems, allTotal, allData?.KnownTotal is not null, allMore).ConfigureAwait(true);
 
-                if (allItems.Count < allTotal)
+                if (allMore && allItems.Count > 0)
                 {
                     _ = FillEpisodesAsync(_itemId, 2);
                 }
@@ -721,9 +729,9 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         // 这一分支也要记归属：点「1-30 / 31-60」靠它判断，漏了就会高亮变了但不滚；
         // 后台补页的循环条件也用它。缓存恢复那条路径一直是设的，所以以前只在这条路径上坏。
         _episodesParentId = _itemId;
-        await RenderEpisodesAsync(kids, childTotal).ConfigureAwait(true);
+        await RenderEpisodesAsync(kids, childTotal, childData?.KnownTotal is not null, childMore).ConfigureAwait(true);
 
-        if (kids.Count < childTotal)
+        if (childMore && kids.Count > 0)
         {
             _ = FillEpisodesAsync(_itemId, 2);
         }
@@ -829,10 +837,12 @@ public partial class SeriesPage : Page, ITopBarScrollAware
 
         RenderHeader();
         ApplyPeople(snapshot.People);
-        await RenderEpisodesAsync(snapshot.Episodes, snapshot.EpisodesTotal).ConfigureAwait(true);
+        await RenderEpisodesAsync(snapshot.Episodes, snapshot.EpisodesTotal,
+            snapshot.EpisodesTotalKnown, snapshot.EpisodesMore).ConfigureAwait(true);
 
         // 上次可能只补到一半（用户提前离开），接着往下补。
-        if (snapshot.Episodes.Count < snapshot.EpisodesTotal)
+        if (snapshot.EpisodesMore ||
+            (snapshot.EpisodesTotalKnown && snapshot.Episodes.Count < snapshot.EpisodesTotal))
         {
             _ = FillEpisodesAsync(_episodesParentId ?? _itemId,
                 Math.Max(2, snapshot.Episodes.Count / EpisodePageSize + 1));
@@ -894,14 +904,18 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             ? result.Data?.Items ?? new List<MediaItemDto>()
             : new List<MediaItemDto>();
         _episodesError = result.Ok ? null : result.Error ?? "未知错误";
-        var total = result.Ok ? result.Data?.Total ?? items.Count : items.Count;
+        var firstData = result.Ok ? result.Data : null;
+        var total = firstData?.KnownTotal ?? items.Count;
+        var totalKnown = firstData?.KnownTotal is not null;
+        var more = firstData?.More == true;
 
-        Trace.Write($"episodes first parent={parentId} ok={result.Ok} n={items.Count}/{total} " +
+        Trace.Write($"episodes first parent={parentId} ok={result.Ok} n={items.Count} " +
+                    $"total={firstData?.KnownTotal?.ToString() ?? "?"} more={more} " +
                     $"ms={clock.ElapsedMilliseconds}");
 
-        await RenderEpisodesAsync(items, total).ConfigureAwait(true);
+        await RenderEpisodesAsync(items, total, totalKnown, more).ConfigureAwait(true);
 
-        if (result.Ok && items.Count < total)
+        if (result.Ok && more && items.Count > 0)
         {
             _ = FillEpisodesAsync(parentId, 2);
         }
@@ -962,9 +976,15 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             return false;
         }
 
-        if (result.Ok && result.Data is { } data && data.Total > _episodeTotal)
+        if (result.Ok && result.Data is { } data)
         {
-            _episodeTotal = data.Total;
+            if (data.KnownTotal is int knownTotal)
+            {
+                _episodeTotalKnown = true;
+                _episodeTotal = Math.Max(_episodeTotal, knownTotal);
+            }
+
+            _episodesMore = data.More;
         }
 
         var added = await AppendEpisodesAsync(items).ConfigureAwait(true);
@@ -978,7 +998,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             return false;
         }
 
-        return items.Count >= EpisodePageSize && _episodeItems.Count < _episodeTotal;
+        return result.Ok && result.Data?.More == true;
     }
 
     /// <summary>跳段时把目标段拉出来（后台补页跑着就先等它，别重复请求同一页）。</summary>
@@ -1004,11 +1024,12 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         }
     }
 
-    private async Task RenderEpisodesAsync(List<MediaItemDto> items, int total)
+    private async Task RenderEpisodesAsync(
+        List<MediaItemDto> items, int total, bool totalKnown = true, bool more = false)
     {
         try
         {
-            await RenderEpisodesCoreAsync(items, total).ConfigureAwait(true);
+            await RenderEpisodesCoreAsync(items, total, totalKnown, more).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
@@ -1018,7 +1039,8 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         }
     }
 
-    private async Task RenderEpisodesCoreAsync(List<MediaItemDto> items, int total)
+    private async Task RenderEpisodesCoreAsync(
+        List<MediaItemDto> items, int total, bool totalKnown, bool more)
     {
         // 任何整页重渲染（首载 / 缓存命中 / 切季 / 播放回来刷新）
         // 都回到「未完成」——段按钮等补页收尾（OnEpisodesLoadComplete）再建。
@@ -1027,6 +1049,8 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         // 集列表一到，剧集区的「正在读取…」就该让位给内容。
         LoadingText.Visibility = Visibility.Collapsed;
         _episodeItems = items.ToList();
+        _episodeTotalKnown = totalKnown;
+        _episodesMore = more;
         _episodeTotal = Math.Max(total, _episodeItems.Count);
         _episodeTiles.Clear();
         _episodeNumbers.Clear();
@@ -1079,9 +1103,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             }
 
             EpisodeSection.Visibility = Visibility.Visible;
-            EpisodeCountText.Text = _crossSeason
-                ? $"共 {_episodeTotal} 集"
-                : $"{_episodeTotal} 集";
+            UpdateEpisodeCountText();
 
             // 整页渲染不建段——加载期间段按钮不出现（先把上一季 /
             // 上一次的旧段收掉，免得切季时残留），补页收尾时一次性建全量段。
@@ -1278,9 +1300,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         _episodeTotal = Math.Max(_episodeTotal, _episodeItems.Count);
 
         var fresh = AddEpisodeTiles(freshItems);
-        EpisodeCountText.Text = _crossSeason
-            ? $"共 {_episodeTotal} 集"
-            : $"{_episodeTotal} 集";
+        UpdateEpisodeCountText();
         // 加载期间不重建段按钮（补页收尾时一次性建全量）；
         // 完成后的补充取数（EnsureEpisodesAsync）照旧随批重建。
         if (_episodesLoadComplete)
@@ -1354,6 +1374,20 @@ public partial class SeriesPage : Page, ITopBarScrollAware
     }
 
     // —— 快捷选集：不足 20 集不分段；够长时每季按集数动态切 3–10 段，不跨季累加 ——
+
+    /// <summary>集数行：未知总数时只报已加载数量，不把下界画成“共 N 集”。</summary>
+    private void UpdateEpisodeCountText()
+    {
+        if (!_episodeTotalKnown)
+        {
+            EpisodeCountText.Text = $"已加载 {_episodeItems.Count} 集";
+            return;
+        }
+
+        EpisodeCountText.Text = _crossSeason
+            ? $"共 {_episodeTotal} 集"
+            : $"{_episodeTotal} 集";
+    }
 
     /// <summary>
     /// 本季不足 20 集不铺区间；够长时按集数决定段数：约 100 集一段，
@@ -1654,11 +1688,13 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             t.SeasonNumber == season && matches(t.EpisodeNumber));
 
         while (target is null && _episodesParentId == parentId &&
-               _episodeTiles.Count < _episodeTotal)
+               (_episodesMore || _episodeTiles.Count < _episodeTotal))
         {
             var before = _episodeTiles.Count;
             StatusText.Text = $"正在加载 S{season}E{episode:00}…";
-            var need = Math.Min(_episodeTotal, _episodeTiles.Count + EpisodePageSize);
+            var need = _episodeTotalKnown
+                ? Math.Min(_episodeTotal, _episodeTiles.Count + EpisodePageSize)
+                : _episodeTiles.Count + EpisodePageSize;
             await EnsureEpisodesAsync(parentId, need).ConfigureAwait(true);
             if (_episodesParentId != parentId)
             {
@@ -1827,7 +1863,9 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             _crossSeason,
             _localSeasonCount,
             _localEpisodeCount,
-            DateTime.UtcNow));
+            DateTime.UtcNow,
+            _episodesMore,
+            _episodeTotalKnown));
     }
 
     private void RenderHeader()
@@ -2116,9 +2154,9 @@ public partial class SeriesPage : Page, ITopBarScrollAware
     {
         var tags = new List<string>();
 
-        if (!string.IsNullOrWhiteSpace(_detail?.Resolution))
+        if (!string.IsNullOrWhiteSpace(DisplayResolution.Readable(_detail?.Resolution)))
         {
-            tags.Add(_detail.Resolution!);
+            tags.Add(DisplayResolution.Readable(_detail?.Resolution)!);
         }
 
         if (!string.IsNullOrWhiteSpace(_detail?.ColorRange))
@@ -2373,7 +2411,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         var current = PlayItemId;
         foreach (var row in _versionRows)
         {
-            var label = string.IsNullOrWhiteSpace(row.Label) ? row.Resolution : row.Label;
+            var label = string.IsNullOrWhiteSpace(row.Label) ? DisplayResolution.Readable(row.Resolution) : row.Label;
             var progress = row.Progress is > 0.01 and < 0.995 ? $"  {row.Progress:P0}" : "";
             var header = string.IsNullOrWhiteSpace(label)
                 ? row.SourceName + progress
@@ -3358,10 +3396,12 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         if (ordinal <= 0 && _crossSeason)
         {
             StatusText.Text = $"正在加载{chip.Title}…";
-            while (ordinal <= 0 && _episodeTiles.Count < _episodeTotal)
+            while (ordinal <= 0 && (_episodesMore || _episodeTiles.Count < _episodeTotal))
             {
                 var before = _episodeTiles.Count;
-                var need = Math.Min(_episodeTotal, _episodeTiles.Count + EpisodePageSize);
+                var need = _episodeTotalKnown
+                    ? Math.Min(_episodeTotal, _episodeTiles.Count + EpisodePageSize)
+                    : _episodeTiles.Count + EpisodePageSize;
                 await EnsureEpisodesAsync(_itemId, need).ConfigureAwait(true);
                 ordinal = FirstOrdinalOfSeason(chip.SeasonNumber);
                 if (_episodesParentId != _itemId)
@@ -3554,6 +3594,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
                     ? "当前"
                     : row.ItemId == bestId ? "推荐" : "";
             var label = row.Label ?? "";
+            var resolution = DisplayResolution.Readable(row.Resolution) ?? "";
 
             return new SourceCardView
             {
@@ -3563,8 +3604,8 @@ public partial class SeriesPage : Page, ITopBarScrollAware
                 LabelVisibility = string.IsNullOrWhiteSpace(label)
                     ? Visibility.Collapsed
                     : Visibility.Visible,
-                Resolution = row.Resolution ?? "",
-                ResolutionVisibility = string.IsNullOrWhiteSpace(row.Resolution)
+                Resolution = resolution,
+                ResolutionVisibility = string.IsNullOrWhiteSpace(resolution)
                     ? Visibility.Collapsed
                     : Visibility.Visible,
                 Progress = row.Progress is > 0.01 and < 0.995

@@ -461,6 +461,7 @@ impl EmbySource {
             items: dto.items.iter().map(|d| self.map_item(d)).collect(),
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -567,6 +568,7 @@ impl EmbySource {
             items: dto.items.iter().map(|d| self.map_item(d)).collect(),
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -1053,6 +1055,8 @@ impl EmbySource {
             audio_streams,
             subtitle_streams,
             proxy: self.proxy.clone(),
+            audio_url: String::new(),
+            decryption_key: String::new(),
         })
     }
 
@@ -1125,6 +1129,7 @@ impl EmbySource {
             total: dto.total_record_count,
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -1584,6 +1589,7 @@ impl EmbySource {
             items: dto.items.iter().map(|d| self.map_item(d)).collect(),
             page,
             page_size,
+            has_more: None,
         })
     }
 

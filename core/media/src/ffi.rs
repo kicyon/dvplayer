@@ -58,6 +58,9 @@ fn reply<T: Serialize>(result: Result<T, MediaError>) -> *mut c_char {
         // （Android JNI 只转发）。code 原样保留：外壳的重试 / 登录失效判断靠它，
         // 不靠文本；核心内部匹配也只看 code，清洗不影响。
         Err(MediaError::Api { code, msg }) => Envelope::err(sanitize_error_text(&msg), Some(code)),
+        Err(MediaError::Custom { code, message, .. }) => {
+            Envelope::err_with_code(sanitize_error_text(&message), None, Some(code))
+        }
         Err(err) => Envelope::err(sanitize_error_text(&err.to_string()), None),
     };
     write_json(&envelope)
@@ -79,7 +82,7 @@ where
 {
     let started = std::time::Instant::now();
     let out = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        let envelope: Envelope<()> = Envelope::err("rust panic", None);
+        let envelope: Envelope<()> = Envelope::err_with_code("rust panic", None, Some("PANIC".into()));
         write_json(&envelope)
     });
     if timing_enabled() {
@@ -251,6 +254,30 @@ pub extern "C" fn dv_hub_source_counts(
             }
             Err(error) => reply::<stats::SourceCounts>(Err(error)),
         }
+    })
+}
+
+/// 自定义源入口（导入预览、确认、探测、解锁、更新、刷新、删除、设置等）。
+///
+/// `op` 是操作名，`payload` 是 JSON；`key` 是导入密钥（可为空），单独传参，
+/// 不进入普通 JSON、日志或响应。返回统一 `{ok,data|error}`。
+#[no_mangle]
+pub extern "C" fn dv_custom_call(
+    op: *const c_char,
+    payload: *const c_char,
+    key: *const c_char,
+) -> *mut c_char {
+    guard("dv_custom_call", || {
+        let Some(op) = read_cstr(op) else {
+            return reply::<serde_json::Value>(Err(MediaError::Custom {
+                code: "INVALID_ARGUMENT".into(),
+                message: "缺少操作名".into(),
+                retryable: false,
+            }));
+        };
+        let payload = read_cstr(payload).unwrap_or_default();
+        let key = read_cstr(key).map(zeroize::Zeroizing::new);
+        reply(crate::custom::api::call(&op, &payload, key.as_deref().map(|s| s.as_str())))
     })
 }
 
@@ -1156,6 +1183,24 @@ pub extern "C" fn dv_hub_children(
         let opts = read_query(query);
         let _gate = h.lists.enter();
         reply(h.read().children(&id, page, page_size, &opts))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn dv_hub_live_programmes(
+    handle: *const HubHandle,
+    channel_id: *const c_char,
+    refresh: i32,
+) -> *mut c_char {
+    guard("dv_hub_live_programmes", || {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return reply::<Vec<crate::models::LiveProgramme>>(Err(MediaError::Other("null handle".into())));
+        };
+        let Some(id) = read_cstr(channel_id) else {
+            return reply::<Vec<crate::models::LiveProgramme>>(Err(MediaError::Other("null channel id".into())));
+        };
+        let _gate = h.queries.enter();
+        reply(h.read().live_programmes(&id, refresh != 0))
     })
 }
 

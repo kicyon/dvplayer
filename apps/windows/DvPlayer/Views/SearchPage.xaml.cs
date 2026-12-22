@@ -587,7 +587,10 @@ public partial class SearchPage : Page
 
     private void SetResultStatus(bool browsing, List<string> errors)
     {
-        var count = _more ? $"{_cards.Count} / {_total}" : _cards.Count.ToString();
+        // 未知总数（负数 / 0 占位）不画成真实计数；只有明确大于已加载条数才显示分母。
+        var count = _more && _total > _cards.Count
+            ? $"{_cards.Count} / {_total}"
+            : _cards.Count.ToString();
         var text = browsing ? $"浏览 · {count} 个结果" : $"{count} 个结果";
         if (errors.Count > 0)
         {
@@ -833,8 +836,9 @@ public partial class SearchPage : Page
     private static SearchCard CreateCard(MediaItemDto item)
     {
         var title = item.Title;
+        var resolution = DisplayResolution.Readable(item.Resolution);
         var showResolution = AppServices.Instance.Settings.ShowResolution;
-        var badge = showResolution && !string.IsNullOrEmpty(item.Resolution) ? item.Resolution! : "";
+        var badge = showResolution && !string.IsNullOrEmpty(resolution) ? resolution! : "";
         var card = new SearchCard
         {
             Id = item.Id,

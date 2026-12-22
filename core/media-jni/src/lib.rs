@@ -87,6 +87,23 @@ pub extern "system" fn Java_com_dvplayer_core_Native_setClientInfo<'l>(
 
 // —— 单源 ——
 
+/// `com.dvplayer.core.Native.customCall(op, payload, key)`
+///
+/// 自定义源入口：`key` 可空（导入密钥单独传，不进入普通 JSON）。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_customCall<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    op: JString<'l>,
+    payload: JString<'l>,
+    key: JString<'l>,
+) -> jstring {
+    let op = read(&mut env, &op);
+    let payload = read(&mut env, &payload);
+    let key = read(&mut env, &key);
+    unsafe { take(&mut env, core::dv_custom_call(cstr(&op), cstr(&payload), cstr(&key))) }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_dvplayer_core_Native_sourceKinds<'l>(
     mut env: JNIEnv<'l>,
@@ -652,6 +669,23 @@ pub extern "system" fn Java_com_dvplayer_core_Native_hubChildren<'l>(
                 page_size,
                 cstr(&q),
             ),
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_hubLiveProgrammes<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    channel_id: JString<'l>,
+    refresh: jint,
+) -> jstring {
+    let id = read(&mut env, &channel_id);
+    unsafe {
+        take(
+            &mut env,
+            core::dv_hub_live_programmes(handle as *const core::HubHandle, cstr(&id), refresh),
         )
     }
 }

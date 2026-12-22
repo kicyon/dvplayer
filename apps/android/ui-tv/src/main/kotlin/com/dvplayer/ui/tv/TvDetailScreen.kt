@@ -1,5 +1,6 @@
 package com.dvplayer.ui.tv
 
+import com.dvplayer.core.readableResolution
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -968,7 +969,7 @@ private fun TvSourceCard(
             Modifier.padding(top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val res = source.resolution?.takeIf { it.isNotBlank() }
+            val res = readableResolution(source.resolution)
             if (res != null) {
                 // 分辨率 chip：同手机 SourceCard 形态（小圆角 + 淡白底），靠左。
                 Text(
@@ -1106,7 +1107,7 @@ internal fun detailMeta(d: MediaDetail): String = listOfNotNull(
     d.rating?.takeIf { it > 0 }?.let { "★ ${"%.1f".format(it)}" },
     d.releaseDate?.take(4)?.takeIf { it.isNotBlank() },
     d.runtimeSeconds?.takeIf { it > 0 }?.let(::runtimeLabel),
-    d.resolution?.takeIf { it.isNotBlank() },
+    readableResolution(d.resolution),
     d.colorRange?.takeIf { it.isNotBlank() },
     d.seasonCount?.takeIf { it > 0 }?.let { "$it 季" },
     d.episodeCount?.takeIf { it > 0 }?.let { "$it 集" },

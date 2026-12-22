@@ -17,6 +17,8 @@ data class CoreEnvelope<T>(
     val data: T? = null,
     val error: String? = null,
     val code: Long? = null,
+    /** 自定义源等结构化错误的机器可读码（HTTP_CONFIRM_REQUIRED / CONFIRM_REQUIRED 等）。 */
+    val errorCode: String? = null,
 )
 
 /** `dv_source_create` / `dv_hub_add` 的入参。 */
@@ -286,11 +288,16 @@ data class SourceFailure(
 @Serializable
 data class Page<T>(
     val items: List<T> = emptyList(),
+    /** 总数；自定义游标源可能为 0 / -1（未知），界面不能当成真实数量显示。 */
     val total: Long = 0,
     val page: Int = 1,
     val pageSize: Int = 0,
+    /** 核心显式给出的「还有下一页」（游标源不依赖 total）；旧源省略为 null。 */
+    val hasMore: Boolean? = null,
 ) {
-    val hasMore: Boolean get() = page.toLong() * pageSize.toLong() < total
+    /** 有显式 hasMore 用它；否则按传统总分页口径计算。 */
+    val more: Boolean
+        get() = hasMore ?: (page.toLong() * pageSize.toLong() < total)
 }
 
 /** 列表筛选 / 排序；字段都是可选的。 */
@@ -325,6 +332,20 @@ data class PlayRecord(
         get() = if (durationSeconds == 0L) 0.0
         else (positionSeconds.toDouble() / durationSeconds).coerceIn(0.0, 1.0)
 }
+
+/** 直播 / 回看节目单条目。时间是 Unix 毫秒；`playItemId` 为可播放条目的核心 ID。 */
+@Serializable
+data class LiveProgramme(
+    val id: String,
+    val title: String,
+    val description: String? = null,
+    val posterPath: String? = null,
+    val startMs: Long = 0,
+    val endMs: Long? = null,
+    val canCatchup: Boolean = false,
+    val isLive: Boolean = false,
+    val playItemId: String? = null,
+)
 
 @Serializable
 data class HttpHeader(val name: String, val value: String)
@@ -385,6 +406,10 @@ data class PlaySource(
     val audioStreams: List<AudioTrack> = emptyList(),
     val subtitleStreams: List<SubtitleTrack> = emptyList(),
     val proxy: String = "",
+    /** ClearKey CENC-DASH 的外挂音轨；交给 mpv `audio-files`。 */
+    val audioUrl: String? = null,
+    /** ClearKey CENC 的临时解密密钥（hex）；只用于本次播放。 */
+    val decryptionKey: String? = null,
 )
 
 @Serializable
@@ -505,3 +530,15 @@ data class DoviInfo(
     /** RPU 里的原始标志：`false` = FEL。 */
     val disableResidual: Boolean,
 )
+
+/** 展示用分辨率：`high_code`→高清、`standard_code`→标清，其它含下划线的技术码隐藏。 */
+fun readableResolution(raw: String?): String? {
+    val value = raw?.trim().orEmpty()
+    if (value.isEmpty()) return null
+    return when {
+        value.equals("high_code", ignoreCase = true) -> "高清"
+        value.equals("standard_code", ignoreCase = true) -> "标清"
+        value.contains('_') -> null
+        else -> value
+    }
+}

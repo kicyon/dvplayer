@@ -388,6 +388,12 @@ class PlaybackSession(
                 val fields = source.headers.joinToString(",") { "${it.name}: ${it.value}" }
                 engine.setProperty("http-header-fields", fields)
             }
+            // ClearKey CENC：临时密钥和独立音轨都必须在 load 前设。
+            engine.setProperty(
+                "demuxer-lavf-o",
+                source.decryptionKey?.takeIf { it.isNotBlank() }?.let { "decryption_key=$it" } ?: "",
+            )
+            engine.setProperty("audio-files", source.audioUrl?.takeIf { it.isNotBlank() } ?: "")
             // 代理必须赶在 load 之前设：mpv 打开流时才读 http-proxy。
             // 只写 127.0.0.1:7890 也认，补成 http://；空串就是直连（新会话默认如此）。
             val address = proxy.trim()

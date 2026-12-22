@@ -45,15 +45,15 @@ class TvWatchTest {
     }
 
     @Test
-    fun `只有剧名但标题非空时仍用标题`() {
-        // 不拼剧名：季集号由副标题负责，标题已有信息就不重复。
-        assertEquals("片名", recordTitle(record("片名", seriesTitle = "剧名")))
+    fun `只有剧名时优先剧名`() {
+        // 核心已补齐 seriesTitle：有剧名就优先用它，不退回单集文件名。
+        assertEquals("剧名", recordTitle(record("片名", seriesTitle = "剧名")))
     }
 
     @Test
     fun `集号非正数当没有集号`() {
-        assertEquals("片名", recordTitle(record("片名", seriesTitle = "剧名", episodeNumber = 0)))
-        assertEquals("片名", recordTitle(record("片名", seriesTitle = "剧名", episodeNumber = -2)))
+        assertEquals("剧名", recordTitle(record("片名", seriesTitle = "剧名", episodeNumber = 0)))
+        assertEquals("剧名", recordTitle(record("片名", seriesTitle = "剧名", episodeNumber = -2)))
     }
 
     @Test

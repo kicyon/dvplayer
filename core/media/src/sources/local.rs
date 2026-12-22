@@ -1108,6 +1108,8 @@ impl LocalSource {
                 audio_streams: Vec::new(),
                 subtitle_streams: Vec::new(),
                 proxy: String::new(),
+                audio_url: String::new(),
+                decryption_key: String::new(),
             });
         }
 
@@ -1137,6 +1139,8 @@ impl LocalSource {
             audio_streams: Vec::new(),
             subtitle_streams: Vec::new(),
             proxy: String::new(),
+            audio_url: String::new(),
+            decryption_key: String::new(),
         })
     }
 
@@ -1331,6 +1335,7 @@ impl MediaSource for LocalSource {
             total,
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -1375,6 +1380,7 @@ impl MediaSource for LocalSource {
             total,
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -1411,7 +1417,7 @@ impl MediaSource for LocalSource {
         let total = hits.len() as i64;
         let offset = (page - 1).max(0) as usize * page_size as usize;
         let items = hits.into_iter().skip(offset).take(page_size as usize).collect();
-        Ok(Paged { items, total, page, page_size })
+        Ok(Paged { items, total, page, page_size, has_more: None })
     }
 
     fn search(&self, query: &str) -> Result<Vec<MediaItem>> {

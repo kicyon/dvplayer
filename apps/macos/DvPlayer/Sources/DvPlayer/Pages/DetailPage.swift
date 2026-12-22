@@ -39,7 +39,7 @@ private struct SourceCard: View {
                 }
 
                 HStack(spacing: 10) {
-                    if let resolution = source.resolution, !resolution.isEmpty {
+                    if let resolution = readableResolution(source.resolution) {
                         Text(resolution)
                             .font(.system(size: 11.5))
                             .foregroundStyle(Theme.muted)
@@ -1132,7 +1132,7 @@ struct DetailPage: View {
         if let label = row.label?.trimmingCharacters(in: .whitespaces), !label.isEmpty {
             return label
         }
-        if let resolution = row.resolution, !resolution.isEmpty { return resolution }
+        if let resolution = readableResolution(row.resolution) { return resolution }
         return row.sourceName
     }
 
@@ -1596,7 +1596,7 @@ struct DetailPage: View {
 
         // 补页没完成就起播：播放窗拿到的只是部分列表，记下待补全，
         // 补页结束（fillEpisodes 收尾）时把全量补进去。
-        playerPlaylistPending = episodes.count < episodeTotal
+        playerPlaylistPending = episodes.count < episodeTotal || episodesHaveMore
     }
 
     /// 播放窗的选集列表：和 Windows 的 `BuildPlaylist()` 同一口径。
@@ -1726,7 +1726,7 @@ struct DetailPage: View {
     private var chips: [String] {
         guard let detail else { return [] }
         var parts: [String] = [MediaText.kindLabel(detail.kind)]
-        if let resolution = detail.resolution, !resolution.isEmpty { parts.append(resolution) }
+        if let resolution = readableResolution(detail.resolution) { parts.append(resolution) }
         if let audio = detail.audioType, !audio.isEmpty { parts.append(audio) }
         if let range = detail.colorRange, !range.isEmpty { parts.append(range) }
         if let episodes = detail.localEpisodeCount ?? detail.episodeCount, episodes > 0 {
@@ -1989,6 +1989,8 @@ struct DetailPage: View {
 
     /// 当前季服务器说的总集数（首屏可能只有一页）。
     @State private var episodeTotal = 0
+    /// 还有下一页可补（核心 hasMore；自定义源可能没有真实 total）。
+    @State private var episodesHaveMore = false
 
     /// 快捷选集：一段多少集（「1-30」「31-60」），以及当前高亮段的起点。
     private let episodeRangeSize = 30
@@ -2055,6 +2057,7 @@ struct DetailPage: View {
             seasonId = nil
             episodes = []
             episodeTotal = 0
+            episodesHaveMore = false
             people = []
             mediaInfo = nil
             selectedEpisodeId = nil
@@ -2108,13 +2111,14 @@ struct DetailPage: View {
                 seasons = cached.seasons
                 seasonId = cached.seasonId
                 episodes = cached.episodes
-                episodeTotal = cached.total
+                episodeTotal = max(cached.total, cached.episodes.count)
+                episodesHaveMore = cached.hasMore
                 pendingSeasonId = nil
                 loading = false
 
                 // 上次可能只补到一半（用户提前离开），接着往下补。
                 let next = max(2, cached.episodes.count / episodePageSize + 1)
-                if let season = cached.seasonId, cached.episodes.count < cached.total {
+                if let season = cached.seasonId, cached.hasMore {
                     Task { await fillEpisodes(season, from: next) }
                 }
 
@@ -2200,10 +2204,11 @@ struct DetailPage: View {
         } else {
             episodes = makeRows(children)
             episodeTotal = max(flat?.total ?? 0, episodes.count)
+            episodesHaveMore = flat?.more ?? false
 
             // 无季的长剧（目录里直接几百集）：第一页之后继续后台补，
             // 以前只显示前 100 集，total 再大也翻不到。
-            if episodes.count < episodeTotal {
+            if episodesHaveMore {
                 seasonId = requestedId
                 Task { await fillEpisodes(requestedId, from: 2) }
             }
@@ -2282,9 +2287,10 @@ struct DetailPage: View {
         let paged = try? await core.children(season, page: 1, pageSize: episodePageSize)
         guard version == loadVersion, seasonId == season else { return }
         episodes = makeRows(paged?.items ?? [])
-        episodeTotal = paged?.total ?? episodes.count
+        episodeTotal = max(paged?.total ?? 0, episodes.count)
+        episodesHaveMore = paged?.more ?? false
 
-        if episodes.count < episodeTotal {
+        if episodesHaveMore {
             Task { await fillEpisodes(season, from: 2) }
         }
     }
@@ -2337,18 +2343,17 @@ struct DetailPage: View {
             let rows = makeRows(fresh, used: Set(episodes.map(\.number)))
             episodes.append(contentsOf: rows)
             episodes.sort { $0.number < $1.number }
-            episodeTotal = max(episodeTotal, paged.total)
+            episodeTotal = max(episodes.count, max(episodeTotal, paged.total))
+            episodesHaveMore = paged.more
             saveCache()
 
-            if paged.items.count < episodePageSize {
+            // 以核心 hasMore 为准（自定义源可能没有总数）；老核心缺字段时
+            // 用短页兜底。hasMore=true 时即使 total<=0 也继续翻页。
+            if !paged.more || (paged.hasMore == nil && paged.items.count < episodePageSize) {
                 return
             }
 
-            if let need {
-                if episodes.count >= need {
-                    return
-                }
-            } else if episodes.count >= episodeTotal {
+            if let need, episodes.count >= need {
                 return
             }
 
@@ -2426,6 +2431,7 @@ struct DetailPage: View {
         let snapshot = DetailCache.Snapshot(detail: detail, people: people,
                                             seasons: seasons, seasonId: seasonId,
                                             episodes: episodes, total: episodeTotal,
+                                            hasMore: episodesHaveMore,
                                             at: Date())
         // 入口 id 也要一份：「继续观看」进来时入口是季 id，上溯后 effectiveId
         // 是剧 id，只按剧 id 写的话重进永远不命中，又走一遍网络 + 上溯。

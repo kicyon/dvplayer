@@ -29,7 +29,7 @@ struct PlayerEpisode: Identifiable, Hashable {
         let badge = season.map { String(format: "S%02dE%02d", $0, number) }
             ?? String(format: "E%02d", number)
         let runtime = MediaText.runtime(item.runtimeSeconds)
-        let meta = [item.resolution, runtime]
+        let meta = [readableResolution(item.resolution), runtime]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
@@ -97,6 +97,8 @@ struct LocalPlayback {
     /// 直播 / 直链的请求头与代理（IPTV 订阅头、UA、Referer）。
     var headers: [String: String] = [:]
     var proxy: String?
+    /// 直播流：不读 / 不写续播点，也不上报任何观看进度。
+    var isLive: Bool = false
 }
 
 /// 一张挂载中的原盘：播放器右侧「标题」面板靠它切标题。
@@ -784,7 +786,7 @@ final class PlayerSession: ObservableObject {
         title = local.title
         duration = local.duration
 
-        let start = local.startSeconds ?? LocalProgressStore.get(local.itemId)
+        let start = local.isLive ? 0 : (local.startSeconds ?? LocalProgressStore.get(local.itemId))
         // 上报地板：本地播放以起播点为基线（本地进度文件就是它的「服务端位置」）。
         reportFloor.reset(serverPositionSeconds: Int(start))
         launchStart = start
@@ -807,7 +809,7 @@ final class PlayerSession: ObservableObject {
 
         ignoringStalePositions = true
         mpv.loadURL(local.url, headers: local.headers, start: start, proxy: local.proxy)
-        startReporting()
+        if !local.isLive { startReporting() }
         startLoadTimeout(token: token)
     }
 
@@ -931,7 +933,8 @@ final class PlayerSession: ObservableObject {
             surfaceChromeSleeping = false
             enterLoadingChrome()
             ignoringStalePositions = true
-            mpv.loadURL(source.url, headers: headers, start: start, proxy: source.proxy)
+            mpv.loadURL(source.url, headers: headers, start: start, proxy: source.proxy,
+                        audioUrl: source.audioUrl, decryptionKey: source.decryptionKey)
             prepareServerSubtitles(source, token: token)
             startReporting()
             startLoadTimeout(token: token)
@@ -2853,7 +2856,8 @@ final class PlayerSession: ObservableObject {
 
     /// 真正出画 5 秒后才算开始看：加载慢、拖进度都不该报 scrobble。
     private func traktStartIfNeeded() {
-        guard traktEnabled, traktState == "idle", !paused, !eof,
+        guard traktEnabled, localSource?.isLive != true,
+              traktState == "idle", !paused, !eof,
               position > 5, duration > 1 else { return }
         traktState = "playing"
         traktScrobble("start")
@@ -3091,6 +3095,8 @@ final class PlayerSession: ObservableObject {
     @discardableResult
     private func report(_ seconds: Double, stopped: Bool = false,
                         wait: Bool = false) -> Task<Void, Never>? {
+        // 直播不写进度：既不回写核心，也不落本地续播文件。
+        guard localSource?.isLive != true else { return nil }
         guard seconds > 0 else { return nil }
         let item = itemId
         let total = Int(duration > 0
@@ -3298,7 +3304,7 @@ final class PlayerSession: ObservableObject {
             chips.append(label)
         } else if videoHeight > 0 {
             chips.append("\(videoHeight)p")
-        } else if let resolution = source?.resolution, !resolution.isEmpty {
+        } else if let resolution = readableResolution(source?.resolution) {
             chips.append(resolution)
         }
 

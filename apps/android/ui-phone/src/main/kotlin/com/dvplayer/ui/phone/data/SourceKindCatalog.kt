@@ -30,6 +30,7 @@ object SourceKindCatalog {
         SourceKindEntry(id = "emby", label = "Emby", group = SourceKindGroup.Media),
         SourceKindEntry(id = "jellyfin", label = "Jellyfin", group = SourceKindGroup.Media),
         SourceKindEntry(id = "plex", label = "Plex", group = SourceKindGroup.Media),
+        SourceKindEntry(id = "custom", label = "自定义源", group = SourceKindGroup.Media),
         SourceKindEntry(id = "iptv", label = "IPTV", group = SourceKindGroup.Live),
     )
 
@@ -58,4 +59,7 @@ object SourceKindCatalog {
 
     /** 内部别名归一到注册表 id（`feiniu` → `fnos`）；未知类型兜底到飞牛影视。 */
     fun normalize(kind: String): String = entry(kind)?.id ?: "fnos"
+
+    /** 自定义源走专用导入页，不进普通服务器表单 / 网盘登录。 */
+    fun isCustom(kind: String?): Boolean = entry(kind.orEmpty())?.id == "custom"
 }

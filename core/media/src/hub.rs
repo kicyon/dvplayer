@@ -17,8 +17,8 @@ use crate::error::{MediaError, Result};
 use crate::models::{
     Person,
     MediaInfo,
-    Genre, ImageSource, ItemSource, ListQuery, MediaDetail, MediaItem, MediaKind, MediaLibrary,
-    Paged, PlayRecord, PlaySource, SearchResult, SourceFailure,
+    Genre, ImageSource, ItemSource, ListQuery, LiveProgramme, MediaDetail, MediaItem, MediaKind,
+    MediaLibrary, Paged, PlayRecord, PlaySource, SearchResult, SourceFailure,
 };
 use crate::sources::{create, MediaSource, SourceConfig};
 
@@ -53,7 +53,7 @@ pub struct ContentIdentity {
 /// 只有本地/STRM/网盘这类「本机文件」的进度由客户端负责；
 /// Emby/Jellyfin/Plex/飞牛的服务端进度始终以服务器为准，不用统一记录覆盖起点。
 pub fn local_progress_kind(kind: &str) -> bool {
-    matches!(kind, "local" | "strm" | "p115" | "quark")
+    matches!(kind, "local" | "strm" | "p115" | "quark" | "custom")
 }
 
 const IDENTITY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -767,6 +767,17 @@ impl MediaHub {
         Ok(paged)
     }
 
+    pub fn live_programmes(&self, channel_id: &str, refresh: bool) -> Result<Vec<LiveProgramme>> {
+        let (entry, raw) = self.route(channel_id)?;
+        let mut list = entry.source.live_programmes(raw, refresh)?;
+        for programme in &mut list {
+            programme.id = qualify(&entry.id, &programme.id);
+            programme.play_item_id = qualify_opt(&entry.id, programme.play_item_id.take());
+            programme.poster_path = qualify_opt(&entry.id, programme.poster_path.take());
+        }
+        Ok(list)
+    }
+
     pub fn detail(&self, item_id: &str) -> Result<MediaDetail> {
         let (entry, raw) = self.route(item_id)?;
         if !entry.cloud() {
@@ -956,6 +967,7 @@ impl MediaHub {
             total,
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -1233,6 +1245,7 @@ fn is_transient(err: &MediaError) -> bool {
             retryable: false,
             ..
         } => false,
+        MediaError::Custom { retryable, .. } => *retryable,
         MediaError::Api { code, msg } => {
             matches!(code, 429 | 502 | 503 | 504)
                 || *code == -8
@@ -1613,7 +1626,7 @@ mod tests {
                     hit("s", &n.to_string(), "T", kind, None, 0.0)
                 })
                 .collect();
-            Paged { items, total: self.total, page, page_size }
+            Paged { items, total: self.total, page, page_size, has_more: None }
         }
     }
 
@@ -1800,7 +1813,7 @@ mod tests {
             self.peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(100));
             self.inflight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Paged { items: self.items.clone(), total: self.total, page, page_size })
+            Ok(Paged { items: self.items.clone(), total: self.total, page, page_size, has_more: None })
         }
     }
 
@@ -2213,6 +2226,7 @@ mod tests {
                 total: 1,
                 page,
                 page_size,
+                has_more: None,
             })
         }
 
@@ -2228,6 +2242,7 @@ mod tests {
                 total: 1,
                 page,
                 page_size,
+                has_more: None,
             })
         }
 
@@ -2352,6 +2367,8 @@ mod tests {
                 audio_streams: Vec::new(),
                 subtitle_streams: Vec::new(),
                 proxy: String::new(),
+                audio_url: String::new(),
+                decryption_key: String::new(),
             })
         }
 

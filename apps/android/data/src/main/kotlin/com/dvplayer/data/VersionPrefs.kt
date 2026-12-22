@@ -251,7 +251,7 @@ class VersionCache {
     ) {
         if (tmdbId.isNullOrBlank() && imdbId.isNullOrBlank()) return
         val now = System.currentTimeMillis()
-        val serverKinds = setOf("plex", "emby", "jellyfin", "fnos", "feiniu", "p115", "quark")
+        val serverKinds = setOf("plex", "emby", "jellyfin", "fnos", "feiniu", "p115", "quark", "custom")
         synchronized(lock) {
             configured.clear()
             configured.addAll(configs.filter { it.kind in serverKinds }.map { it.id })

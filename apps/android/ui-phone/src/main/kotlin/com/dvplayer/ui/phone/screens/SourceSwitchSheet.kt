@@ -64,7 +64,7 @@ import com.dvplayer.data.SourceState
 import com.dvplayer.data.sourceBrandColor
 import com.dvplayer.data.sourceState
 import com.dvplayer.data.sourceSubtitle
-import com.dvplayer.design.SourceIcon
+import com.dvplayer.ui.phone.ui.SourceConfigIcon
 import kotlinx.coroutines.launch
 
 /**
@@ -360,7 +360,7 @@ private fun SwitchRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box {
-            SourceIcon(config.kind, 36.dp)
+            SourceConfigIcon(config, 36.dp)
             StateDot(
                 state = state,
                 size = 10.dp,

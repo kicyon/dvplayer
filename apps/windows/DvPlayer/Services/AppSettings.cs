@@ -395,6 +395,7 @@ public sealed class AppSettings
                 // 先把地址里内联的凭据拆进账号密码字段再密封：
                 // 落盘的地址不带密码，口令走既有 DPAPI 路径。
                 var stripped = StripInlineCredentials(source);
+                // 自定义源不再保存导入密钥；Credential 只保留既有通用凭据的密封路径。
                 return stripped with
                 {
                     Password = Seal(stripped.Password),

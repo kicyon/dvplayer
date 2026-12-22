@@ -2502,6 +2502,8 @@ public partial class MainWindow : FluentWindow
     }
 
     private bool _syncingSources;
+    private bool _loadingSourceNavIcons;
+    private readonly Dictionary<string, ImageSource> _sourceNavIcons = new(StringComparer.Ordinal);
 
     private static string? ScreenshotDir() => ArgumentAfter("--screenshot");
 
@@ -3867,12 +3869,15 @@ public partial class MainWindow : FluentWindow
             .Select(source =>
             {
                 var connection = services.Connections.FirstOrDefault(c => c.Id == source.Id);
+                var icon = source.Kind == "custom" && _sourceNavIcons.TryGetValue(source.Base, out var custom)
+                    ? custom
+                    : SourceIcons.PackImage(source.Kind);
                 return new SourceNavItem(
                     source.Id,
                     source.Name,
                     connection?.Ok == true,
                     connection?.Connecting == true,
-                    SourceIcons.Pack(source.Kind));
+                    icon);
             })
             .ToList();
 
@@ -3899,6 +3904,60 @@ public partial class MainWindow : FluentWindow
         _syncingSources = false;
 
         UpdateSourcePill();
+        _ = LoadSourceNavCustomIconsAsync();
+    }
+
+    private async Task LoadSourceNavCustomIconsAsync()
+    {
+        if (_loadingSourceNavIcons) return;
+        _loadingSourceNavIcons = true;
+        try
+        {
+            var sources = AppServices.Instance.Settings.Sources;
+            if (!sources.Any(source => source.Kind == "custom")) return;
+            var dirs = sources
+                .Where(source => source.Kind == "custom")
+                .Select(source => string.IsNullOrWhiteSpace(source.DataDir) ? CustomSourceClient.DataDir : source.DataDir)
+                .Where(dir => !string.IsNullOrWhiteSpace(dir))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var icons = new Dictionary<string, ImageSource>(StringComparer.Ordinal);
+            foreach (var dir in dirs)
+            {
+                var result = await CustomSourceClient.ListAssetsAsync(dir);
+                if (!result.Ok || result.Data is null) continue;
+                foreach (var asset in result.Data)
+                {
+                    if (SourceIcons.FromPngBase64(asset.IconPng, 36) is { } image)
+                    {
+                        icons[asset.AssetId] = image;
+                    }
+                }
+            }
+            _sourceNavIcons.Clear();
+            foreach (var pair in icons) _sourceNavIcons[pair.Key] = pair.Value;
+            if (icons.Count == 0) return;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (SourceNav.ItemsSource is not List<SourceNavItem> items) return;
+                foreach (var item in items)
+                {
+                    var source = sources.FirstOrDefault(source => source.Id == item.Id);
+                    if (source?.Kind == "custom" && _sourceNavIcons.TryGetValue(source.Base, out var icon))
+                    {
+                        item.IconImage = icon;
+                    }
+                }
+            });
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Net.Http.HttpRequestException)
+        {
+            // 图标读取失败时保留通用来源图标。
+        }
+        finally
+        {
+            _loadingSourceNavIcons = false;
+        }
     }
 
     /// <summary>
@@ -4428,6 +4487,18 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
+        var selectedSource = settings.Sources.FirstOrDefault(source => source.Id == id);
+        if (selectedSource?.Kind == "custom")
+        {
+            settings.LastSourceId = id;
+            settings.Save();
+            Trace.Write("open custom live id=" + id);
+            SelectHomeNav();
+            ContentFrame.Navigate(new Views.CustomLivePage(id));
+            RefreshSourceNav(id);
+            return;
+        }
+
         // 已经在看这个源了：也许停在「收藏」或库内网格，回到媒体首页就行。
         if (settings.LastSourceId == id && ContentFrame.Content is LibrariesPage page)
         {
@@ -4448,6 +4519,17 @@ public partial class MainWindow : FluentWindow
         SelectHomeNav();
         ContentFrame.Navigate(CreateLibrariesPage());
         // 导航是异步落地的：这里直接点名要高亮哪个源，别等 Content 更新。
+        RefreshSourceNav(id);
+    }
+
+    /// <summary>自定义源没有直播频道时，回到该源的普通媒体首页。</summary>
+    public void OpenLibrariesSource(string id)
+    {
+        var settings = AppServices.Instance.Settings;
+        settings.LastSourceId = id;
+        settings.Save();
+        SelectHomeNav();
+        ContentFrame.Navigate(CreateLibrariesPage());
         RefreshSourceNav(id);
     }
 
@@ -4476,13 +4558,15 @@ public partial class MainWindow : FluentWindow
         private bool _ok;
         private bool _pending;
 
-        public SourceNavItem(string id, string name, bool ok, bool pending, string iconPath)
+        private ImageSource _iconImage;
+
+        public SourceNavItem(string id, string name, bool ok, bool pending, ImageSource iconImage)
         {
             Id = id;
             Name = name;
             _ok = ok;
             _pending = pending;
-            IconPath = iconPath;
+            _iconImage = iconImage;
         }
 
         public string Id { get; }
@@ -4521,8 +4605,17 @@ public partial class MainWindow : FluentWindow
             }
         }
 
-        /// <summary>侧栏名字左边的服务器图标（pack URI）。</summary>
-        public string IconPath { get; }
+        /// <summary>侧栏名字左边的服务器图标。</summary>
+        public ImageSource IconImage
+        {
+            get => _iconImage;
+            set
+            {
+                if (ReferenceEquals(_iconImage, value)) return;
+                _iconImage = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IconImage)));
+            }
+        }
 
         public event PropertyChangedEventHandler? PropertyChanged;
     }

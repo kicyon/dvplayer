@@ -5,6 +5,7 @@
 
 mod catalog;
 pub mod cloud;
+pub mod custom;
 pub mod dovi;
 pub mod error;
 pub mod ffi;

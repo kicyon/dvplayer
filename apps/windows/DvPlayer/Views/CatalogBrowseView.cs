@@ -227,15 +227,16 @@ internal sealed class CatalogBrowseView : DockPanel
     private FrameworkElement BuildCard(MediaItemDto item)
     {
         var title = MediaText.Clean(item.Title);
+        var resolution = DisplayResolution.Readable(item.Resolution);
         var showBadge = AppServices.Instance.Settings.ShowResolution &&
-                        !string.IsNullOrWhiteSpace(item.Resolution);
+                        !string.IsNullOrWhiteSpace(resolution);
         var card = new CatalogPosterCard
         {
             Id = item.Id,
             Title = string.IsNullOrWhiteSpace(title) ? "未命名" : title,
             Sub = MediaText.Describe(item),
             Initial = Palette.InitialOf(item.Title),
-            Badge = showBadge ? item.Resolution! : "",
+            Badge = showBadge ? resolution! : "",
             BadgeVisibility = showBadge ? Visibility.Visible : Visibility.Collapsed,
             WatchedVisibility = item.IsWatched == true ? Visibility.Visible : Visibility.Collapsed,
             PosterPath = item.PosterPath,

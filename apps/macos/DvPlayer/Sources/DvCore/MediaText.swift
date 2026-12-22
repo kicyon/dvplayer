@@ -114,6 +114,7 @@ extension MediaText {
         case "smb", "cifs": return "SMB"
         case "nfs": return "NFS"
         case "webdav": return "WebDAV"
+        case "custom": return "自定义源"
         case "directory": return "本地目录"
         default: return kind
         }

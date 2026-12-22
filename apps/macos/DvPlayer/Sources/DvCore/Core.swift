@@ -290,6 +290,16 @@ public final class Core: @unchecked Sendable {
         try await perform { hub in itemId.withCString { dv_hub_play_source(hub, $0) } }
     }
 
+    /// 直播节目单：`channelId` 是直播库条目 id，`refresh` 为 true 时让核心重拉。
+    public func liveProgrammes(_ channelId: String,
+                               refresh: Bool = false) async throws -> [LiveProgramme] {
+        try await perform { hub in
+            channelId.withCString {
+                dv_hub_live_programmes(hub, $0, refresh ? Int32(1) : Int32(0))
+            }
+        }
+    }
+
     /// 详情页一次取全：媒体信息 + 播放源。飞牛在核心里合并成一轮请求，
     /// Emby / Jellyfin 并行各取一次。
     public func mediaBundle(_ itemId: String) async throws -> MediaBundle {

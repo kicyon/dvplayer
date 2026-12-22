@@ -1342,8 +1342,8 @@ class PlaybackActivity : ComponentActivity() {
                 val engineId = when {
                     engineHint == "mpv" -> EngineId.MPV
                     engineHint == "Media3" -> EngineId.MEDIA3
-                    // 原盘只有 mpv 认识；其余走路由（HDR10+ → Media3）。
-                    play.disc -> EngineId.MPV
+                    // 原盘 / 受保护媒体只有 mpv 认识；其余走路由（HDR10+ → Media3）。
+                    play.disc || !play.decryptionKey.isNullOrEmpty() || !play.audioUrl.isNullOrEmpty() -> EngineId.MPV
                     else -> runCatching {
                         EngineRouter(this@PlaybackActivity)
                             .choose(play.url, hdr10PlusToMedia3 = hdr10PlusToMedia3).engine

@@ -1,5 +1,6 @@
 package com.dvplayer.ui.tv
 
+import com.dvplayer.core.readableResolution
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -101,7 +102,7 @@ private fun TvVersionRow(
     val shape = RoundedCornerShape(10.dp)
     val available = source.available
     val label = source.label?.takeIf { it.isNotBlank() }
-        ?: source.resolution?.takeIf { it.isNotBlank() }
+        ?: readableResolution(source.resolution)
         ?: source.sourceName
     Column(
         Modifier

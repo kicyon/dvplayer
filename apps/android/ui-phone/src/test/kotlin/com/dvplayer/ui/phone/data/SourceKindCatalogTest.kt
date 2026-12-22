@@ -10,11 +10,11 @@ class SourceKindCatalogTest {
     @Test
     fun addableKindsKeepThreeEndOrder() {
         assertEquals(
-            listOf("local", "p115", "quark", "strm", "fnos", "emby", "jellyfin", "plex", "iptv"),
+            listOf("local", "p115", "quark", "strm", "fnos", "emby", "jellyfin", "plex", "custom", "iptv"),
             SourceKindCatalog.entries.map { it.id },
         )
         assertEquals(
-            listOf("本地文件夹", "115 网盘", "夸克网盘", "STRM 文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV"),
+            listOf("本地文件夹", "115 网盘", "夸克网盘", "STRM 文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "自定义源", "IPTV"),
             SourceKindCatalog.entries.map { it.label },
         )
     }
@@ -30,7 +30,7 @@ class SourceKindCatalogTest {
             SourceKindCatalog.entries(SourceKindGroup.Storage).map { it.id },
         )
         assertEquals(
-            listOf("fnos", "emby", "jellyfin", "plex"),
+            listOf("fnos", "emby", "jellyfin", "plex", "custom"),
             SourceKindCatalog.entries(SourceKindGroup.Media).map { it.id },
         )
         assertEquals(listOf("iptv"), SourceKindCatalog.entries(SourceKindGroup.Live).map { it.id })
@@ -49,6 +49,17 @@ class SourceKindCatalogTest {
         assertEquals("fnos", SourceKindCatalog.normalize("FNOS"))
         assertEquals("fnos", SourceKindCatalog.normalize("future"))
         assertNull(SourceKindCatalog.entry("future"))
+        assertEquals("custom", SourceKindCatalog.normalize("CUSTOM"))
+        assertEquals("自定义源", SourceKindCatalog.entry("custom")?.label)
+    }
+
+    @Test
+    fun customKindRoutesToDedicatedImport() {
+        assertEquals(true, SourceKindCatalog.isCustom("custom"))
+        assertEquals(true, SourceKindCatalog.isCustom("CUSTOM"))
+        assertEquals(false, SourceKindCatalog.isCustom("emby"))
+        assertEquals(false, SourceKindCatalog.isCustom("p115"))
+        assertEquals(false, SourceKindCatalog.isCustom(null))
     }
 
     @Test

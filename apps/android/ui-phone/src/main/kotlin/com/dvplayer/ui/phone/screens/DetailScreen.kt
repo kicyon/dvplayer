@@ -1,5 +1,6 @@
 package com.dvplayer.ui.phone.screens
 
+import com.dvplayer.core.readableResolution
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
@@ -1888,7 +1889,7 @@ private fun SourceCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val label = source.label?.takeIf { it.isNotBlank() }
-                ?: source.resolution?.takeIf { it.isNotBlank() }
+                ?: readableResolution(source.resolution)
             if (label != null) {
                 Text(
                     label,
@@ -2063,7 +2064,7 @@ private fun bitRateText(value: Long?): String? {
  * 音频类型取第一个非空。技术 chip 排去掉后这些字段在底部媒体信息里仍有。
  */
 private fun qualityBadgeOf(d: MediaDetail): String? =
-    d.resolution?.takeIf { it.isNotBlank() }
+    readableResolution(d.resolution)
         ?: d.colorRange?.takeIf { it.isNotBlank() }
         ?: d.audioType?.takeIf { it.isNotBlank() }
 
@@ -2080,7 +2081,7 @@ private fun infoCards(
     val cards = mutableListOf<Pair<String, List<Pair<String, String>>>>()
 
     val video = listOfNotNull(
-        d.resolution?.takeIf { it.isNotBlank() }?.let { "分辨率" to it },
+        readableResolution(d.resolution)?.let { "分辨率" to it },
         d.colorRange?.takeIf { it.isNotBlank() }?.let { "动态范围" to it },
     )
     if (video.isNotEmpty()) cards += "视频" to video

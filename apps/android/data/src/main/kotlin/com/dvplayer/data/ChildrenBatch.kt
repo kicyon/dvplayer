@@ -37,7 +37,11 @@ suspend fun fetchAllChildren(
         for (item in result.items) {
             if (seen.add(item.id)) all.add(item)
         }
-        if (result.items.size < pageSize || (result.total > 0 && all.size >= result.total)) break
+        // 显式 hasMore=false 立即停；=true 时即使短页（游标源）也继续翻。
+        // 旧源省略 hasMore：保留「短页即取完」与「total 为 0 = 未知仍按满页翻」口径。
+        if (result.hasMore == false) break
+        if (result.total > 0 && all.size >= result.total) break
+        if (result.hasMore == null && result.items.size < pageSize) break
     }
 
     return all

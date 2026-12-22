@@ -68,6 +68,11 @@ struct SourcesPage: View {
     /// 先按「加载中」的短内容定尺寸、之后不再扩展导致内容被裁。
     @State private var linePickerLines: [LineInfo] = []
 
+    /// 自定义源专用弹层：nil = 未打开，config = nil 表示新增导入，否则管理已有来源。
+    @State private var customSheet: CustomSheetRequest?
+    /// 自定义源的非敏感摘要（格式 / 版本 / TVBox 摘要），卡片副标题用。
+    @State private var customManifests: [String: CustomManifest] = [:]
+
     private var isEditing: Bool { editing != nil }
 
     /// 线路选择器的唯一入口：先把线路取回来，再呈现 popover。
@@ -140,7 +145,8 @@ struct SourcesPage: View {
 
     /// 源卡片分组的标题：媒体服务器 / 本地与网络存储。
     private static func groupTitle(for kind: String) -> String {
-        Self.httpKinds.contains(kind) ? "媒体服务器" : "本地与网络存储"
+        (Self.httpKinds.contains(kind) || kind == "custom")
+            ? "媒体服务器" : "本地与网络存储"
     }
 
     private var groupedSources: [SourceGroup] {
@@ -185,6 +191,9 @@ struct SourcesPage: View {
         if config.kind == "p115" || config.kind == "quark" {
             let account = config.account?.trimmingCharacters(in: .whitespaces) ?? ""
             return account.isEmpty ? "网盘 · 未登录" : "网盘 · \(account)"
+        }
+        if config.kind == "custom" {
+            return "自定义源"
         }
         if config.allLines.count > 1 {
             return "\(config.base) · \(config.allLines.count) 条线路"
@@ -359,7 +368,25 @@ struct SourcesPage: View {
                     .transition(.opacity)
             }
         }
+        .overlay {
+            if let request = customSheet {
+                Group {
+                    if let config = request.config {
+                        CustomSourceManageSheet(config: config) {
+                            customSheet = nil
+                        }
+                    } else {
+                        CustomSourceImportSheet {
+                            customSheet = nil
+                        }
+                    }
+                }
+                .environmentObject(state)
+                .transition(.opacity)
+            }
+        }
         .animation(.easeOut(duration: 0.18), value: formOpen)
+        .animation(.easeOut(duration: 0.18), value: customSheet?.id)
         // 截图巡检：直接把确认卡片弹出来看样式。
         .task {
             // 截图巡检：`DVPLAYER_ADD=1` 启动就展开添加表单，`DVPLAYER_ADD_KIND=local` 切到本地文件夹。
@@ -428,6 +455,27 @@ struct SourcesPage: View {
         lineNames = lineNames.filter { live.contains($0.key) }
         sourceCounts = sourceCounts.filter { live.contains($0.key) }
         profiles = profiles.filter { live.contains($0.key) }
+
+        // 自定义源摘要：卡片副标题显示格式 / 版本，不显示 cs-xxx 资产引用。
+        if configs.contains(where: { $0.kind == "custom" }) {
+            var map: [String: CustomManifest] = [:]
+            if let assets = try? await CustomSourceClient.listAssets(dataDir: AppSettings.directory.path) {
+                for asset in assets { map[asset.assetId] = asset }
+            }
+            for config in configs where config.kind == "custom" {
+                let dir = (config.dataDir?.isEmpty == false)
+                    ? config.dataDir! : AppSettings.directory.path
+                if let info = try? await CustomSourceClient.instanceInfo(
+                    dataDir: dir, instanceId: config.id, assetId: config.base) {
+                    map[config.base] = info.mergedManifest
+                } else if let stored = CustomLocalStore.loadManifest(dataDir: dir,
+                                                                     assetId: config.base) {
+                    map[config.base] = stored
+                }
+            }
+            if Task.isCancelled { return }
+            customManifests = map
+        }
 
         for config in configs {
             if Self.httpKinds.contains(config.kind) {
@@ -529,7 +577,7 @@ struct SourcesPage: View {
             Text("还没有服务器")
                 .font(.system(size: 14))
                 .foregroundStyle(Theme.muted)
-            Text("支持飞牛影视、Emby、Jellyfin、Plex、115 / 夸克网盘与 SMB / NFS / WebDAV")
+            Text("支持飞牛影视、Emby、Jellyfin、Plex、115 / 夸克网盘、SMB / NFS / WebDAV 与自定义源")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Theme.faint)
             Button("添加") { state.openAddPicker([.storage, .media]) }
@@ -555,7 +603,8 @@ struct SourcesPage: View {
                 if cloud {
                     CatalogProfileAvatar(profile: profile, kind: config.kind, size: 42)
                 } else {
-                    SourceIcon(kind: config.kind, size: 42)
+                    SourceIcon(kind: config.kind, size: 42,
+                               iconPng: config.kind == "custom" ? customManifests[config.base]?.iconPng : nil)
                 }
                 Spacer(minLength: 8)
                 Circle()
@@ -634,24 +683,42 @@ struct SourcesPage: View {
                     .buttonStyle(.plain)
                     .help("刮削并缓存：只读已扫描的文件名与同目录 NFO/海报")
                 }
-                Button {
-                    beginEdit(config)
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Theme.muted)
-                        .frame(width: 26, height: 26)
-                        .background(Theme.surfaceHover,
-                                    in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+                if config.kind == "custom" {
+                    Button {
+                        beginEdit(config)
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 26, height: 26)
+                            .background(Theme.surfaceHover,
+                                        in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+                    }
+                    .buttonStyle(.plain)
+                    .help("管理自定义源（设置 / 刷新 / 替换 / 删除）")
+                } else {
+                    Button {
+                        beginEdit(config)
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.muted)
+                            .frame(width: 26, height: 26)
+                            .background(Theme.surfaceHover,
+                                        in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+                    }
+                    .buttonStyle(.plain)
+                    .help("编辑这个源")
                 }
-                .buttonStyle(.plain)
-                .help("编辑这个源")
 
                 Button {
                     // 删除会重连整库，误触代价不小，先弹确认卡片。
+                    let custom = config.kind == "custom"
                     state.askConfirm(
-                        title: "删除服务器",
-                        message: "删除服务器「\(config.name)」？\n播放记录与已收藏的进度都还在，\n重新添加这个源就能接上。",
+                        title: custom ? "删除自定义源" : "删除服务器",
+                        message: custom
+                            ? "删除「\(config.name)」？\n将清除本机私有文件、实例设置、观看记录与收藏；已导入 IPTV 的直播订阅会保留。"
+                            : "删除服务器「\(config.name)」？\n播放记录与已收藏的进度都还在，\n重新添加这个源就能接上。",
                         confirmTitle: "删除"
                     ) {
                         Task { await state.removeSource(config.id) }
@@ -681,7 +748,9 @@ struct SourcesPage: View {
         // 整张卡片都能点：进这个源的媒体首页。编辑 / 删除是 Button，
         // 子视图自己吃掉点击，不会连带打开。
         .contentShape(RoundedRectangle(cornerRadius: Theme.radiusCard))
-        .onTapGesture { state.openSource(config.id) }
+        .onTapGesture {
+            state.openSource(config.id)
+        }
         .onHover { inside in
             if inside {
                 hoveredId = config.id
@@ -779,10 +848,35 @@ struct SourcesPage: View {
     private static let httpKinds: Set<String> = ["fnos", "feiniu", "emby", "jellyfin", "plex"]
 
     /// 卡片副标题：HTTP 源显示当前线路别名；本地 / 挂载源仍显示目录或地址。
+    /// 自定义源卡片副标题：格式 / 版本；不显示 cs-xxx 本机资产引用。
+    private func customSubtitle(_ manifest: CustomManifest?) -> String {
+        guard let manifest else { return "自定义源" }
+        var text = manifest.formatLabel
+        switch manifest.format.lowercased() {
+        case "dvplayer":
+            if !manifest.version.isEmpty { text += " · v\(manifest.version)" }
+        case "tvbox":
+            if let counts = manifest.tvbox?.sites {
+                let supported = counts.filter { $0.status == "supported" }.count
+                text += " · \(supported) 个可用站点"
+            }
+        default:
+            break
+        }
+        return text
+    }
+
     @ViewBuilder
     private func cardSubtitle(_ config: SourceConfig) -> some View {
         let lineName = lineNames[config.id] ?? shortAddress(config.base)
-        if config.kind == "p115" || config.kind == "quark" {
+        if config.kind == "custom" {
+            let text = customSubtitle(customManifests[config.base])
+            Text(text)
+                .font(.system(size: 12.5))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .help(text)
+        } else if config.kind == "p115" || config.kind == "quark" {
             let account = profiles[config.id]?.accountText ?? ""
             Text(account.isEmpty ? addressSummary(config) : account)
                 .font(.system(size: 12.5))
@@ -1314,6 +1408,13 @@ struct SourcesPage: View {
     /// 类型由「添加」弹框选定；表单里不再放类型切换，编辑也沿用原类型。
     private func beginAdd(kind requested: String) {
         let selected = SourceKindCatalog.normalize(requested)
+        // 自定义源走专用导入弹层，不进入服务器地址 / 账号密码 / 测速表单。
+        if selected == "custom" {
+            formOpen = false
+            editing = nil
+            customSheet = CustomSheetRequest(config: nil)
+            return
+        }
         formFlip = 90
         formOpen = true
         DispatchQueue.main.async {
@@ -1378,6 +1479,12 @@ struct SourcesPage: View {
     }
 
     private func beginEdit(_ config: SourceConfig) {
+        // 已有自定义源走专用管理弹层，不改用普通服务器编辑表单。
+        if config.kind == "custom" {
+            formOpen = false
+            customSheet = CustomSheetRequest(config: config)
+            return
+        }
         formFlip = 0
         formOpen = true
         editing = config
@@ -1629,13 +1736,7 @@ extension SourcesPage {
     }
 }
 
-/// 拖动经过某个源时就让它让位，带动画；松手后高亮消失。
 /// 源卡片按类型分组：媒体服务器在前，本地与网络存储在後。
-private struct CloudBrowserRequest: Identifiable {
-    let id = UUID()
-    let node: CatalogNode
-}
-
 private struct SourceGroup: Identifiable {
     let title: String
     let sources: [SourceConfig]
@@ -1649,6 +1750,18 @@ private struct LineDraft: Identifiable {
     var url: String
 }
 
+/// 自定义源弹层请求：`config == nil` 为新增导入，否则管理已有来源。
+private struct CustomSheetRequest: Identifiable {
+    let id = UUID()
+    let config: SourceConfig?
+}
+
+private struct CloudBrowserRequest: Identifiable {
+    let id = UUID()
+    let node: CatalogNode
+}
+
+/// 拖动经过某个源时就让它让位，带动画；松手后高亮消失。
 struct SourceDropDelegate: DropDelegate {
     let targetId: String
     @Binding var draggingId: String?

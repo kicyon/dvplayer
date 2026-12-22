@@ -14,7 +14,9 @@ public sealed record DetailSnapshot(
     bool CrossSeason,
     int LocalSeasonCount,
     int LocalEpisodeCount,
-    DateTime At);
+    DateTime At,
+    bool EpisodesMore = false,
+    bool EpisodesTotalKnown = true);
 
 /// <summary>
 /// 详情页的短期缓存。

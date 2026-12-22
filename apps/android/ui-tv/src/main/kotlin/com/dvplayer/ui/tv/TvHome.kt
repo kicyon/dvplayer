@@ -122,8 +122,8 @@ fun HomeScreen(
             heroes
         } else {
             feed.rows.firstOrNull { it.key == "resume" }?.cards.orEmpty().take(4).map {
-                // 续播回退帧：meta 承载集信息（剧名 · S01E07），kicker「继续观看」
-                // 是 UI 唯一显示的小标签（常规帧的类型信息由 chips 承担）。
+                // 续播回退帧：标题优先核心补齐的剧名，meta 承载集号（S01E07），
+                // kicker「继续观看」是 UI 唯一显示的小标签（常规帧的类型信息由 chips 承担）。
                 HomeHero(it.itemId, "继续观看", it.title, meta = it.subtitle.orEmpty(), image = it.posterPath)
             }
         }

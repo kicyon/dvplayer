@@ -365,6 +365,20 @@ public struct Paged<T: Codable & Sendable>: Codable, Sendable {
     public let total: Int
     public let page: Int
     public let pageSize: Int
+    /// 分页扩展：自定义源用游标分页时可能没有真实总数（total 可能 <= 0）。
+    /// 新核心给 `hasMore`；老核心缺这个键时用 `page * pageSize < total` 推断。
+    public let hasMore: Bool?
+
+    /// 还能不能继续翻页。优先用核心明确给的 `hasMore`，缺省回退旧的 total 推断。
+    public var more: Bool {
+        if let hasMore { return hasMore }
+        return total > 0 && page * pageSize < total
+    }
+
+    /// 已知总数：负数是未知 / 未统计，界面不能当成真实数量显示。
+    public var knownTotal: Int? {
+        total >= 0 ? total : nil
+    }
 }
 
 public struct Genre: Codable, Identifiable, Hashable, Sendable {
@@ -406,6 +420,52 @@ public struct PlayRecord: Codable, Identifiable, Hashable, Sendable {
 
     public var progress: Double {
         durationSeconds <= 0 ? 0 : min(1, max(0, Double(positionSeconds) / Double(durationSeconds)))
+    }
+}
+
+/// 直播 / 回看节目单条目（核心 `LiveProgramme`，serde camelCase）。
+/// 时间是 Unix 毫秒；`playItemId` 是可直接交给 `playSource` 的条目 ID。
+public struct LiveProgramme: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let description: String?
+    public let posterPath: String?
+    public let startMs: Int64
+    public let endMs: Int64?
+    public let canCatchup: Bool
+    public let isLive: Bool
+    public let playItemId: String?
+
+    public init(id: String, title: String, description: String? = nil,
+                posterPath: String? = nil, startMs: Int64, endMs: Int64? = nil,
+                canCatchup: Bool = false, isLive: Bool = false,
+                playItemId: String? = nil) {
+        self.id = id
+        self.title = title
+        self.description = description
+        self.posterPath = posterPath
+        self.startMs = startMs
+        self.endMs = endMs
+        self.canCatchup = canCatchup
+        self.isLive = isLive
+        self.playItemId = playItemId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, description, posterPath, startMs, endMs, canCatchup, isLive, playItemId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        posterPath = try c.decodeIfPresent(String.self, forKey: .posterPath)
+        startMs = try c.decodeIfPresent(Int64.self, forKey: .startMs) ?? 0
+        endMs = try c.decodeIfPresent(Int64.self, forKey: .endMs)
+        canCatchup = try c.decodeIfPresent(Bool.self, forKey: .canCatchup) ?? false
+        isLive = try c.decodeIfPresent(Bool.self, forKey: .isLive) ?? false
+        playItemId = try c.decodeIfPresent(String.self, forKey: .playItemId)
     }
 }
 
@@ -483,6 +543,10 @@ public struct PlaySource: Codable, Sendable {
     public let audioCodec: String?
     /// 服务器设的 HTTP 代理；空 = 直连。播放请求也走它。
     public let proxy: String?
+    /// ClearKey CENC-DASH 的外挂音轨；交给 mpv `audio-files`。
+    public let audioUrl: String?
+    /// ClearKey CENC 的临时解密密钥（hex）；只用于本次播放。
+    public let decryptionKey: String?
     /// 播放源的轨道表；外挂字幕的 `url` 用来下载。
     public let subtitleStreams: [SubtitleTrack]?
 }
@@ -573,4 +637,12 @@ public struct ListQuery: Codable, Sendable {
         self.descending = descending
         self.recursive = recursive
     }
+}
+
+/// 展示用分辨率：`high_code`→高清、`standard_code`→标清，其它含下划线的技术码隐藏。
+public func readableResolution(_ raw: String?) -> String? {
+    guard let value = raw?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
+    if value.caseInsensitiveCompare("high_code") == .orderedSame { return "高清" }
+    if value.caseInsensitiveCompare("standard_code") == .orderedSame { return "标清" }
+    return value.contains("_") ? nil : value
 }

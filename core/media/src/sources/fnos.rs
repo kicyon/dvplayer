@@ -367,6 +367,7 @@ impl FnOsSource {
             items: list.into_iter().map(|d| self.map_item(d)).collect(),
             page: 1,
             page_size: 0,
+            has_more: None,
         }))
     }
 
@@ -581,6 +582,7 @@ impl FnOsSource {
                 .collect(),
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -727,6 +729,7 @@ impl FnOsSource {
                 .collect(),
             page,
             page_size,
+            has_more: None,
         })
     }
 
@@ -1414,6 +1417,8 @@ impl FnOsSource {
             audio_streams,
             subtitle_streams,
             proxy: self.proxy.clone(),
+            audio_url: String::new(),
+            decryption_key: String::new(),
         })
     }
 

@@ -108,7 +108,7 @@ class HomeFeed(
             coroutineScope {
                 sources.forEach { sid ->
                     launch {
-                        val lib = repo.libraryOf(sid).firstOrNull() ?: return@launch
+                        val lib = repo.libraryOf(sid).firstOrNull { it.category != "hidden" } ?: return@launch
                         val page = runCatchingNoCancellation { repo.items(lib.id, 1, 12) }.getOrNull()
                             ?: return@launch
                         synchronized(bySource) { bySource[sid] = page.items.map(::recentCard) }
@@ -138,9 +138,10 @@ class HomeFeed(
             .map { r ->
                 HomeCard(
                     itemId = r.itemId,
-                    title = r.title,
-                    subtitle = r.seriesLabel(),
-                    posterPath = r.posterPath,
+                    title = r.resumeTitle(),
+                    subtitle = r.resumeEpisodeLabel(),
+                    posterPath = r.backdropPath?.takeIf { it.isNotBlank() }
+                        ?: r.posterPath?.takeIf { it.isNotBlank() },
                     sourceId = r.sourceId,
                     progress = if (r.durationSeconds > 0) {
                         r.positionSeconds.toDouble() / r.durationSeconds
@@ -202,7 +203,7 @@ class HomeFeed(
         coroutineScope {
             sources.forEach { sid ->
                 launch {
-                    val lib = repo.libraryOf(sid).firstOrNull() ?: return@launch
+                    val lib = repo.libraryOf(sid).firstOrNull { it.category != "hidden" } ?: return@launch
                     val page = runCatchingNoCancellation {
                         repo.items(
                             lib.id,
@@ -290,7 +291,7 @@ class HomeFeed(
         if (backdrops() < 4) {
             outer@ for (sid in sources) {
                 if (generation != heroGeneration) return
-                val lib = repo.libraryOf(sid).firstOrNull() ?: continue
+                val lib = repo.libraryOf(sid).firstOrNull { it.category != "hidden" } ?: continue
                 for (kind in listOf("movie", "tv")) {
                     val page = runCatchingNoCancellation {
                         repo.items(
@@ -390,10 +391,17 @@ private fun kindLabel(kind: String): String = when (kind.lowercase()) {
     else -> ""
 }
 
-/** 「剧名 · S01E07」；电影没有剧集标签，返回 null。 */
-private fun PlayRecord.seriesLabel(): String? {
-    val series = seriesTitle?.takeIf { it.isNotBlank() } ?: return null
-    val season = seasonNumber?.let { "S%02d".format(it) }.orEmpty()
-    val episode = episodeNumber?.let { "E%02d".format(it) }.orEmpty()
-    return "$series · $season$episode".trimEnd('·', ' ').ifBlank { series }
+/** 续播卡标题：优先核心补齐的剧名；有集号时拼「第 N 集」。 */
+private fun PlayRecord.resumeTitle(): String {
+    val series = seriesTitle?.trim().orEmpty()
+    if (series.isEmpty()) return title
+    val episode = episodeNumber?.takeIf { it > 0 } ?: return series
+    return "$series · 第 $episode 集"
+}
+
+/** 续播卡副标题的集号：`S01E07` / `E07`；无集号返回 null。 */
+private fun PlayRecord.resumeEpisodeLabel(): String? {
+    val episode = episodeNumber?.takeIf { it > 0 } ?: return null
+    val season = seasonNumber?.takeIf { it >= 0 }
+    return if (season != null) "S%02dE%02d".format(season, episode) else "E%02d".format(episode)
 }

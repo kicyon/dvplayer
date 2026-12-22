@@ -1,9 +1,13 @@
 package com.dvplayer.design
 
+import android.graphics.BitmapFactory
+import android.util.Base64
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -22,12 +26,29 @@ fun SourceIcon(
     kind: String,
     size: Dp,
     modifier: Modifier = Modifier,
+    iconPng: String? = null,
 ) {
-    Image(
-        painter = painterResource(sourceIconRes(kind)),
-        contentDescription = null,
-        modifier = modifier.size(size),
-    )
+    val custom = remember(iconPng) {
+        iconPng?.takeIf { it.isNotBlank() }?.let { encoded ->
+            runCatching {
+                val bytes = Base64.decode(encoded, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull()
+        }
+    }
+    if (custom != null) {
+        Image(
+            bitmap = custom.asImageBitmap(),
+            contentDescription = null,
+            modifier = modifier.size(size),
+        )
+    } else {
+        Image(
+            painter = painterResource(sourceIconRes(kind)),
+            contentDescription = null,
+            modifier = modifier.size(size),
+        )
+    }
 }
 
 private fun sourceIconRes(kind: String): Int = when (kind.lowercase()) {

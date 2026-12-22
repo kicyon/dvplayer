@@ -21,6 +21,16 @@ pub enum MediaError {
         retryable: bool,
     },
 
+    /// 自定义源脚本 / 配置报告的动态错误码（DVPlayer / TVBox / 本地封装的
+    /// AUTH_REQUIRED、INTERACTION_REQUIRED、UNSUPPORTED 等）。message 是给
+    /// 用户看的原文，code 供内部与测试判断，不读写系统状态。
+    #[error("{message}")]
+    Custom {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+
     #[error("{0}")]
     Other(String),
 }

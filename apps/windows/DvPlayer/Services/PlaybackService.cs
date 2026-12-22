@@ -46,7 +46,9 @@ public static class Playback
             start,
             string.IsNullOrWhiteSpace(source.Title) ? null : source.Title,
             IsNetwork: source.Url.StartsWith("http", StringComparison.OrdinalIgnoreCase),
-            Proxy: string.IsNullOrWhiteSpace(source.Proxy) ? null : source.Proxy.Trim());
+            Proxy: string.IsNullOrWhiteSpace(source.Proxy) ? null : source.Proxy.Trim(),
+            AudioFileUrl: string.IsNullOrWhiteSpace(source.AudioUrl) ? null : source.AudioUrl.Trim(),
+            DecryptionKey: string.IsNullOrWhiteSpace(source.DecryptionKey) ? null : source.DecryptionKey.Trim());
     }
 
     /// <summary>

@@ -77,21 +77,28 @@ public partial class AddSourceDialog : Window
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        if (entry.Id == "iptv")
+        if (entry.Id is "iptv" or "custom")
         {
-            // 直播固定琥珀，和直播页 / 订阅表单同一套。
+            // 直播固定琥珀；自定义源用主题色浅底 + 代码标记，和暗色弹框同一套。
+            var amber = entry.Id == "iptv";
+            var background = amber
+                ? (Brush)new SolidColorBrush(Color.FromArgb(0x26, 0xFF, 0xB0, 0x20))
+                : (Brush)FindResource("AccentSoftBrush");
+            var foreground = amber
+                ? (Brush)new SolidColorBrush(Color.FromRgb(0xFF, 0xB0, 0x20))
+                : (Brush)FindResource("AccentInkBrush");
             content.Children.Add(new Border
             {
                 Width = 40,
                 Height = 40,
                 CornerRadius = new CornerRadius(9),
-                Background = new SolidColorBrush(Color.FromArgb(0x26, 0xFF, 0xB0, 0x20)),
+                Background = background,
                 Child = new TextBlock
                 {
-                    Text = "\uE7F4",
+                    Text = amber ? "\uE7F4" : "\uE943",
                     FontFamily = (FontFamily)FindResource("IconFont"),
                     FontSize = 24,
-                    Foreground = new SolidColorBrush(Color.FromRgb(0xFF, 0xB0, 0x20)),
+                    Foreground = foreground,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
                 },

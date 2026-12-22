@@ -48,6 +48,8 @@ char *dv_hub_person_works(const DVHub handle, const char *person_id);
 char *dv_hub_media_info(const DVHub handle, const char *item_id);
 char *dv_hub_media_bundle(const DVHub handle, const char *item_id);
 char *dv_hub_play_source(const DVHub handle, const char *item_id);
+char *dv_hub_live_programmes(const DVHub handle, const char *channel_id,
+                             int32_t refresh);
 
 char *dv_hub_records(const DVHub handle);
 char *dv_hub_report_progress(const DVHub handle, const char *item_id,
@@ -113,6 +115,15 @@ char *dv_hub_source_counts(const DVHub handle, const char *config,
 
 /// 注入客户端标识（设备名 / 应用版本），各端启动时调一次；空串用编译期兜底。
 void dv_set_client_info(const char *device, const char *version);
+
+/* 自定义源统一入口：op 是操作名（preview / selectWarehouse / probe / confirm /
+   unlock / lock / updateSettings / refresh / updateAsset / removeInstance /
+   allowHost / importLives / cancel / listAssets / diagnostics / generateKey），
+   payload 是 JSON。key 是导入密钥（可为空），单独传参，不进入普通 JSON、日志
+   或响应。返回统一 JSON 外壳；失败时可能带具名 errorCode（KEY_REQUIRED /
+   DECRYPT_FAILED / CONFIRM_REQUIRED / HTTP_CONFIRM_REQUIRED / INTERACTION_REQUIRED /
+   UNSUPPORTED / NO_SUPPORTED_SITE 等）。调用方负责 dv_string_free。 */
+char *dv_custom_call(const char *op, const char *payload, const char *key);
 
 void dv_string_free(char *text);
 

@@ -346,13 +346,13 @@ var tests = new (string Name, Action Run)[]
             .SequenceEqual(new[]
             {
                 "local", "p115", "quark", "smb", "nfs", "webdav", "strm",
-                "fnos", "emby", "jellyfin", "plex", "iptv",
+                "fnos", "emby", "jellyfin", "plex", "custom", "iptv",
             }));
         Require(SourceKindCatalog.Entries.Select(entry => entry.Label)
             .SequenceEqual(new[]
             {
                 "本地文件夹", "115 网盘", "夸克网盘", "SMB", "NFS", "WebDAV",
-                "STRM 文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "IPTV",
+                "STRM 文件夹", "飞牛影视", "Emby", "Jellyfin", "Plex", "自定义源", "IPTV",
             }));
     }),
     ("add source groups hide unimplemented kinds", () =>
@@ -362,7 +362,7 @@ var tests = new (string Name, Action Run)[]
         Require(SourceKindCatalog.Groups()[0].Entries.Select(entry => entry.Id)
             .SequenceEqual(new[] { "local", "p115", "quark", "smb", "nfs", "webdav", "strm" }));
         Require(SourceKindCatalog.Groups()[1].Entries.Select(entry => entry.Id)
-            .SequenceEqual(new[] { "fnos", "emby", "jellyfin", "plex" }));
+            .SequenceEqual(new[] { "fnos", "emby", "jellyfin", "plex", "custom" }));
         Require(SourceKindCatalog.Groups()[2].Entries.Select(entry => entry.Id)
             .SequenceEqual(new[] { "iptv" }));
         foreach (var kind in new[] { "115", "sftp" })
