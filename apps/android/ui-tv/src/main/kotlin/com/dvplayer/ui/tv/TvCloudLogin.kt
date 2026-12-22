@@ -2,6 +2,9 @@ package com.dvplayer.ui.tv
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,9 +30,11 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dvplayer.core.CloudAccount
@@ -226,43 +230,36 @@ fun TvCloudLogin(
         }
     }
 
+    // 左二维码、右信息栈：说明 → 核心 hint → 扫码端 → 动作 → 状态行。
+    // hint 放右栏说明之后而非二维码下方：左栏只有 260dp 的码，表单滚动视口
+    // 放不下「码 + 折行 hint」，hint 会被裁在视口下缘；右栏整行宽可完整折行。
     Column(modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            // 左：二维码。白底黑块 260dp（手机 188dp），TV 远距离也可扫。
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(
-                    Modifier
-                        .size(260.dp)
-                        .background(Color.White, RoundedCornerShape(10.dp))
-                        .padding(12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val matrix = qr
-                    if (matrix != null) {
-                        QrCanvas(matrix)
-                    } else {
-                        Text(
-                            when {
-                                credential.isNotBlank() -> "已登录"
-                                busy -> "正在获取二维码…"
-                                else -> "等待登录"
-                            },
-                            color = Color(0xFF666666),
-                            fontSize = 13.sp,
-                        )
-                    }
-                }
-                if (hint.isNotBlank() && qr != null) {
+            // 二维码。白底黑块 260dp（手机 188dp），TV 远距离也可扫。
+            Box(
+                Modifier
+                    .size(260.dp)
+                    .background(Color.White, RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                val matrix = qr
+                if (matrix != null) {
+                    QrCanvas(matrix)
+                } else {
                     Text(
-                        hint,
-                        color = palette.faint,
-                        fontSize = 11.5.sp,
-                        modifier = Modifier.padding(top = 6.dp).widthIn(max = 260.dp),
+                        when {
+                            credential.isNotBlank() -> "已登录"
+                            busy -> "正在获取二维码…"
+                            else -> "等待登录"
+                        },
+                        color = Color(0xFF666666),
+                        fontSize = 13.sp,
                     )
                 }
             }
             Spacer(Modifier.width(18.dp))
-            // 右：说明 + 扫码端胶囊（仅 115）+ 动作按钮 + 状态行。
+            // 右：说明 + 核心 hint + 扫码端胶囊（仅 115）+ 动作按钮 + 状态行。
             Column(Modifier.weight(1f)) {
                 Text(
                     if (credential.isNotBlank()) {
@@ -275,20 +272,30 @@ fun TvCloudLogin(
                     color = palette.text,
                     fontSize = 13.5.sp,
                 )
+                if (hint.isNotBlank() && qr != null) {
+                    Text(
+                        hint,
+                        color = palette.faint,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
                 if (isP115 && apps.isNotEmpty()) {
                     Text(
                         "扫码端",
-                        color = palette.faint,
+                        color = palette.muted,
                         fontSize = 11.5.sp,
-                        modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
+                        modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         apps.forEach { item ->
-                            TvPill(
-                                text = item.label.removeSuffix("（推荐）"),
+                            TvLoginAppChip(
+                                // 胶囊只留首段名：括号注记（推荐 / 网页端互踢）
+                                // 不进胶囊，选中网页端时核心 hint 会给出互踢提醒。
+                                text = item.label.substringBefore("（"),
                                 selected = item.id == app,
                                 onClick = {
                                     if (app != item.id) {
@@ -300,24 +307,30 @@ fun TvCloudLogin(
                         }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-                if (session != null) {
-                    TvFormButton(
-                        text = "取消登录",
-                        onClick = {
+                Spacer(Modifier.height(12.dp))
+                // 动作钮走弹层标准次按钮（玻璃胶囊 + 焦点环），与弹层按钮体系
+                // 同语言；不再用表单大按钮悬在内容区中间。单一节点按状态换文案：
+                // if/else 分支切换会销毁重建节点、焦点弹回名称字段。
+                TvDialogButton(
+                    text = when {
+                        session != null -> "取消登录"
+                        credential.isNotBlank() -> "重新登录"
+                        else -> "获取二维码"
+                    },
+                    // 「取消登录」恒可点；busy（获取二维码在飞）期间禁用「获取/
+                    // 重新登录」的视觉反馈，与旧 TvFormButton 分支语义一致。
+                    enabled = session != null || !busy,
+                    onClick = {
+                        if (session != null) {
                             cancelSession()
                             qr = null
                             status = "已取消登录"
                             statusIsError = false
-                        },
-                    )
-                } else {
-                    TvFormButton(
-                        text = if (credential.isNotBlank()) "重新登录" else "获取二维码",
-                        enabled = !busy,
-                        onClick = { begin() },
-                    )
-                }
+                        } else {
+                            begin()
+                        }
+                    },
+                )
                 status?.let { text ->
                     Text(
                         text,
@@ -328,6 +341,57 @@ fun TvCloudLogin(
                 }
             }
         }
+    }
+}
+
+/**
+ * 扫码端选择胶囊（登录区专用）：容器恒可见——选中 accentSoft 底 + accent
+ * 描边 + 主色字，未选玻璃底 + 发丝描边 + muted 字，焦点环 2dp 主色（与
+ * [TvPill] 同语言，但暗底上未选项不再是散字）。单行不折行，长标签在调用方
+ * 取首段名。
+ */
+@Composable
+private fun TvLoginAppChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = DvTheme.palette
+    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        Modifier
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .background(
+                when {
+                    selected -> palette.accentSoft
+                    focused -> palette.glassPill
+                    else -> palette.glass
+                },
+                shape,
+            )
+            .border(
+                1.dp,
+                if (selected) palette.accent.copy(alpha = 0.55f) else palette.divider,
+                shape,
+            )
+            .tvFocusRing(focused, shape)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            color = when {
+                selected -> palette.accentInk
+                focused -> palette.text
+                else -> palette.muted
+            },
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+        )
     }
 }
 
