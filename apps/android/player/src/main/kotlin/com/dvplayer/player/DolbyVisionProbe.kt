@@ -36,6 +36,21 @@ object DolbyVisionProbe {
     private val TAGS = arrayOf("dvcC", "dvvC")
 
     /**
+     * 起播前是否值得做远端探测（[probeRemote]）：网络源 + 核心没给出 profile +
+     * 条目级标记说它是 DV。
+     *
+     * 只在「有 DV 嫌疑但 profile 未知」时才探：探测要 Range 读头尾几 MB，对普通
+     * 源是白付的起播延迟；条目级 DV 标记（核心交叉兜底带出来的）就是那个嫌疑
+     * 信号。探出 profile 起播前定软解 / 硬解；探不出（流不是 DV、不支持 Range、
+     * 超时）返回 null，落回起播后的补判，不产生副作用。
+     */
+    fun needsRemoteProbe(
+        url: String,
+        dvProfile: Int?,
+        dolbyVisionFlag: Boolean,
+    ): Boolean = url.contains("://") && dvProfile == null && dolbyVisionFlag
+
+    /**
      * 探测本地文件的 DV 配置记录。找到返回 profile/level；不是 DV 返回 null。
      *
      * 扫文件头 1MB（MKV 的 CodecPrivate 与 faststart 的 MP4 都在这里），

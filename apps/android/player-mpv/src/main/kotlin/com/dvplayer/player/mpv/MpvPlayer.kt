@@ -7,6 +7,7 @@ import com.dvplayer.player.AudioPassthrough
 import com.dvplayer.player.CacheBudget
 import com.dvplayer.player.ChapterInfo
 import com.dvplayer.player.DisplayHdr
+import com.dvplayer.player.DvProfileWindow
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.HdrOutputPolicy
 import com.dvplayer.player.HdrType
@@ -331,6 +332,14 @@ class MpvPlayer(
     /** 打开文件后只查一次 mpv 报的 DV profile。 */
     private var dvChecked = false
 
+    /**
+     * mpv 真正打开当前文件的时刻（elapsedRealtime）；0 = 还没打开。
+     * DV 补判窗的锚：loadfile 要等 GL 就绪 / 暂存释放 / HTTP open，从 load()
+     * 起算 5 秒余量太少（实测 0.47s）；FILE_LOADED 事件起算才贴着容器头解析。
+     */
+    @Volatile
+    private var fileOpenAtMs = 0L
+
     /** HDR 直出 / SDR 的判定只做一次（片源色彩属性起播后才就绪）。 */
     private var hdrOutputDecided = false
 
@@ -516,6 +525,7 @@ class MpvPlayer(
         // 留下的 DV 状态，这里记下来在重置后重新应用（重试同片也一样）。
         val pendingDvProfile = dvProfile
         dvChecked = false
+        fileOpenAtMs = 0L
         rebuildVideoPending = false
         hdrOutputDecided = false
         // 换片源要清掉上一部片的 DV 标志：否则上一部 DV 片留下的 BL-only 补偿
@@ -573,13 +583,39 @@ class MpvPlayer(
      *
      * 运行时改 `hwdec` 时 mpv 会原地 reinit 解码器，但 filter / VO 还是硬解
      * 那套，实测整屏发绿；所以要连视频链一起重建（见下面 `vid` 关掉再打开）。
+     *
+     * 放弃窗的锚是「mpv 真正打开文件」（[fileOpenAtMs]，native 的 FILE_LOADED
+     * 事件置位），不是 load()：loadfile 本身要等 GL 就绪 / 暂存释放 / HTTP
+     * open，从 load() 起算 5 秒实测只剩 0.47s 余量，慢机必越窗。并且放弃不
+     * 得早于首帧——切软解只有首帧前才来得及；具体规则见 [DvProfileWindow]。
      */
-    private fun checkDolbyVisionProfile() {
+    private fun checkDolbyVisionProfile(tracks: List<TrackInfo>) {
         if (dvChecked) return
+        if (fileOpenAtMs == 0L && MpvNative.fileLoaded(handle)) {
+            fileOpenAtMs = SystemClock.elapsedRealtime()
+            Log.i(
+                TAG,
+                "DV 补判：文件已打开（+${fileOpenAtMs - loadAtMs}ms），5s 判定窗从此起算",
+            )
+        }
         val profile = getProperty("current-tracks/video/dolby-vision-profile")?.toIntOrNull()
         if (profile == null) {
-            // 容器没给 / 还没解析出来：5 秒后放弃，免得一直读属性。
-            if (SystemClock.elapsedRealtime() - loadAtMs > 5_000) dvChecked = true
+            // 容器没给 / 还没解析出来：按窗口规则决定要不要放弃（首帧前不放弃）。
+            val giveUp = DvProfileWindow.decideGiveUp(
+                nowMs = SystemClock.elapsedRealtime(),
+                loadAtMs = loadAtMs,
+                fileOpenAtMs = fileOpenAtMs,
+                firstFrameCount = MpvNative.videoFrameCount(handle),
+                tracksKnown = tracks.isNotEmpty(),
+                hasVideoTrack = tracks.any { it.kind == TrackKind.VIDEO },
+            )
+            if (giveUp != null) {
+                dvChecked = true
+                Log.i(
+                    TAG,
+                    "DV 补判放弃：${giveUp.label}（容器没给 DV 标记，保持当前解码方式）",
+                )
+            }
             return
         }
         dvChecked = true
@@ -902,7 +938,7 @@ class MpvPlayer(
             maybeRefineCacheBudget()
             // 网络源的 DV profile 只有打开文件后才报得出来（本地文件起播前已探）。
             // 这段以前漏了调用：P5 的软解兜底和 DV 的 SDR 呈现对网络源都没生效。
-            checkDolbyVisionProfile()
+            checkDolbyVisionProfile(tracks)
             // 非 DV 的 HDR10 / HLG：起播后按片源属性决定直出还是 SDR tone map。
             maybeDecideHdrOutput()
             try {
@@ -934,6 +970,12 @@ internal object MpvNative {
 
     /** loadfile 是否已经真正交给 mpv（GL 就绪前会暂存，此时是 false）。 */
     external fun fileIssued(handle: Long): Boolean
+
+    /** mpv 是否真的打开了当前文件（FILE_LOADED 事件）；play() 复位。DV 补判窗的锚。 */
+    external fun fileLoaded(handle: Long): Boolean
+
+    /** 实际渲染出的视频帧数（不含重画旧缓冲区）；play() 清零。补判的首帧闸门用。 */
+    external fun videoFrameCount(handle: Long): Long
 
     /** 取走最近一次打开 / 播放失败的原因；没有就返回 null。 */
     external fun takeLastError(handle: Long): String?

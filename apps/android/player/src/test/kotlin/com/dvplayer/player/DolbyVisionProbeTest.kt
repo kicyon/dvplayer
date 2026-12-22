@@ -1,7 +1,9 @@
 package com.dvplayer.player
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DolbyVisionProbeTest {
@@ -76,5 +78,35 @@ class DolbyVisionProbeTest {
     @Test
     fun `空文件返回 null`() {
         assertNull(DolbyVisionProbe.probe({ _, _, _ -> 0 }, 0))
+    }
+
+    // —— 起播前远端探测的候选判定（needsRemoteProbe）——
+
+    @Test
+    fun `网络源且核心没给 profile 但条目级标记是 DV 时才远端探测`() {
+        assertTrue(
+            DolbyVisionProbe.needsRemoteProbe("https://nas/media/range/abc", null, true),
+        )
+    }
+
+    @Test
+    fun `核心已给出 profile 时不再探测`() {
+        assertFalse(
+            DolbyVisionProbe.needsRemoteProbe("https://nas/media/range/abc", 5, true),
+        )
+    }
+
+    @Test
+    fun `没有 DV 嫌疑的网络源不付探测延迟`() {
+        assertFalse(
+            DolbyVisionProbe.needsRemoteProbe("https://nas/media/range/abc", null, false),
+        )
+    }
+
+    @Test
+    fun `本地文件不走远端探测`() {
+        assertFalse(
+            DolbyVisionProbe.needsRemoteProbe("/storage/emulated/0/Movies/dv.mkv", null, true),
+        )
     }
 }

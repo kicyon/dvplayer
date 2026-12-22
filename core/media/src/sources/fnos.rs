@@ -1293,6 +1293,10 @@ impl FnOsSource {
         // 详情页同时要「媒体信息」和「播放源」：两者是同一对 /play/info + /stream，
         // 走 play_payload 的短缓存，第二条请求不再打服务器。
         let (info_value, stream_value) = self.play_payload(item_id)?;
+        // 条目级 DV 标志要在 /stream 解析之前从原始 JSON 里取：media_stream 的字段
+        // 形状不稳定（数组 / 字符串 / null），统一走 Value 版判定，别依赖下面
+        // StreamMetaDto 的强类型解析（形状一变整条解析失败，兜底就静默丢了）。
+        let meta_dolby_vision = item_level_dolby_vision(&info_value);
         let info: InfoDto = serde_json::from_value(info_value).unwrap_or_default();
         let stream: StreamDto = serde_json::from_value(stream_value).unwrap_or_default();
 
@@ -1393,7 +1397,12 @@ impl FnOsSource {
             poster_path: poster,
             resolution,
             color_range,
-            dolby_vision: video.dv_profile > 0,
+            // /stream 的 dv_profile 可能是 0（字段缺失，或多版本选择给了别的版本）：
+            // 服务端探测库在条目级 media_stream 里有 DV 标记时以它兜底，把 DV 标志
+            // 带进 PlaySource——播放端起播前就能定软解 / 发起远端探测，不再赌起播后
+            // 的补判窗。profile 号仍以 /stream 为准（条目级标记给不出 P5 / P7 / P8），
+            // 所以这里只置标志、dv_profile 保持 None，由播放端补判 / 探测定案。
+            dolby_vision: video.dv_profile > 0 || meta_dolby_vision,
             // 飞牛的 /stream 给得出 profile：起播前就能定 P5 软解 / P7·P8 的 SDR 呈现。
             dv_profile: (video.dv_profile > 0).then_some(video.dv_profile),
             video_codec: if video.codec_name.is_empty() {
@@ -1414,15 +1423,22 @@ impl FnOsSource {
     pub fn media_info(&self, item_id: &str) -> Result<MediaInfo> {
         // 和播放源共用一次 /play/info + /stream（10 秒缓存）：详情页两条调用
         // 只打一轮服务器，也不再单独问 /stream/list（实测该端点返回 null）。
-        let (_, data) = self.play_payload(item_id)?;
+        let (info_value, data) = self.play_payload(item_id)?;
         if data.is_null() {
             return Err(MediaError::Other("服务器没有返回媒体信息".into()));
         }
+        // 条目级 DV 标记（play/info 的 media_stream）：/stream 缺 DV 字段时面板的
+        // 「Dolby Vision」靠它，和 play_source 的交叉兜底同一口径。
+        let meta_dolby_vision = item_level_dolby_vision(&info_value);
 
         let video = data.get("video_stream").map(|v| {
             let resolution = pick_str(v, &["resolution_type"]);
-            let color = pick_str(v, &["color_range_type", "color_range"])
-                .or_else(|| Some("SDR".into()));
+            // color_range_type 缺失时不静默默填 "SDR"：/stream 的字段状态不稳定
+            // （探测库 / 多版本选择），默填会让面板的「SDR」看起来是确定结论，
+            // 把条目级 DV 标记和「未提供」警告行都堵死（DV 片显示成 SDR 的指纹
+            // 就是这么来的）。留 None：面板按「播放源标记 → DV 标志 → 未提供 +
+            // 警告行」的顺序回退，动态范围如实说不知道。
+            let color = pick_str(v, &["color_range_type", "color_range"]);
 
             // 卡片标题：`1080p SDR`，和服务器自己的「文件媒体信息」一致。
             let title = [resolution.clone(), color.clone()]
@@ -1448,7 +1464,9 @@ impl FnOsSource {
                 }),
                 bit_depth: pick_i32(v, &["bit_depth", "bits_per_raw_sample"]),
                 pixel_format: pick_str(v, &["pix_fmt", "pixel_format"]),
-                dolby_vision: pick_i32(v, &["dv_profile"]).unwrap_or(0) > 0,
+                // /stream 的 dv_profile 缺省 / 为 0 时用条目级标记兜底（同
+                // play_source 口径）：面板的 DV 呈现不能只赌 /stream 一个字段。
+                dolby_vision: pick_i32(v, &["dv_profile"]).unwrap_or(0) > 0 || meta_dolby_vision,
             }
         });
 
@@ -2049,6 +2067,32 @@ fn list_of(data: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
         .or_else(|| data.get("data").and_then(|v| v.as_array()).cloned())
 }
 
+/// `/play/info` 条目级 `media_stream.color_range_type` 里有没有 Dolby Vision 标记。
+///
+/// 飞牛这几个字段的形状不稳定（数组 / 字符串 / null 都见过，见 [`MediaStreamDto`]），
+/// 所以直接吃原始 JSON：数组是多版本条目的标记集合（如 `["DolbyVision", "HDR10"]`），
+/// 任一项带 DV 标记就算。`/stream` 的 `dv_profile` 缺失或为 0 时，播放源与面板的
+/// DV 标志靠它兜底（R2 实证：同一片条目级给 DV+HDR10、/stream 给 0/HDR10）。
+/// 它只是「候选」信号：具体 profile 仍由 /stream、起播补判或远端探测定案，
+/// 不凭它单独决定软解。
+fn item_level_dolby_vision(info: &serde_json::Value) -> bool {
+    let Some(colors) = info
+        .get("item")
+        .and_then(|item| item.get("media_stream"))
+        .and_then(|m| m.get("color_range_type"))
+    else {
+        return false;
+    };
+    let marked = |v: &serde_json::Value| {
+        v.as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("dolbyvision"))
+    };
+    match colors {
+        serde_json::Value::Array(list) => list.iter().any(marked),
+        other => marked(other),
+    }
+}
+
 /// 从「字符串或字符串数组」里取第一个非空值。
 pub(crate) fn first_string(value: Option<&serde_json::Value>) -> Option<String> {
     let value = value?;
@@ -2195,6 +2239,21 @@ mod tests {
         cache.at = Some(Instant::now());
     }
 
+    /// 用指定的 /play/info 与 /stream 应答播种 play_payload 的短缓存。
+    fn seed_payload(
+        source: &FnOsSource,
+        item: &str,
+        info: serde_json::Value,
+        stream: serde_json::Value,
+    ) {
+        let mut cache = source.play_cache.lock().unwrap();
+        cache.item = item.to_string();
+        cache.ready = true;
+        cache.info = Some(info);
+        cache.stream = Some(stream);
+        cache.at = Some(Instant::now());
+    }
+
     /// item 详情的 genres：字符串名字数组直接用，空串丢弃；
     /// 字段缺失或不是数组就是空——不造假数据。
     #[test]
@@ -2261,6 +2320,149 @@ mod tests {
         assert_eq!(pick_duration(Some(7519), Some(166)), 7519);
         assert_eq!(pick_duration(Some(0), None), 0);
         assert_eq!(pick_duration(Some(-5), Some(-1)), 0);
+    }
+
+    // —— DV 字段交叉兜底与面板口径 ——
+    //
+    // 实证（「清除帮派」）：条目级 media_stream 给 ["DolbyVision","HDR10"]，
+    // /stream 的 video_stream 却给 dv_profile=0 + color_range_type="HDR10"；
+    // 字段整体缺失时旧逻辑还把色彩范围默填成 "SDR"，DV 片在面板上成了 SDR。
+
+    /// /stream 的 dv_profile 缺失 / 为 0 时用条目级 DV 标记兜底：DV 标志进
+    /// PlaySource（播放端起播前定软解 / 远端探测），profile 号仍以 /stream 为准。
+    #[test]
+    fn play_source_cross_checks_item_level_dv_flag() {
+        let source = source();
+        seed_payload(
+            &source,
+            "item1",
+            serde_json::json!({
+                "media_guid": "m1",
+                "item": { "media_stream": { "color_range_type": ["DolbyVision", "HDR10"] } },
+            }),
+            serde_json::json!({
+                "video_stream": {
+                    "codec_name": "hevc",
+                    "dv_profile": 0,
+                    "color_range_type": "HDR10",
+                    "resolution_type": "4k",
+                },
+            }),
+        );
+        let play = source.play_source("item1").unwrap();
+        assert!(play.dolby_vision, "条目级 DV 标记要兜进播放源");
+        assert_eq!(play.dv_profile, None, "profile 以 /stream 为准，0 保持 None");
+
+        // /stream 正常给 dv_profile=5：标志与 profile 都走 /stream，不受条目级影响。
+        seed_payload(
+            &source,
+            "item2",
+            serde_json::json!({ "media_guid": "m2" }),
+            serde_json::json!({
+                "video_stream": { "dv_profile": 5, "color_range_type": "DolbyVision" },
+            }),
+        );
+        let play = source.play_source("item2").unwrap();
+        assert!(play.dolby_vision);
+        assert_eq!(play.dv_profile, Some(5));
+
+        // 两级都没有 DV 标记：不造假。
+        seed_payload(
+            &source,
+            "item3",
+            serde_json::json!({
+                "media_guid": "m3",
+                "item": { "media_stream": { "color_range_type": ["HDR10"] } },
+            }),
+            serde_json::json!({
+                "video_stream": { "dv_profile": 0, "color_range_type": "HDR10" },
+            }),
+        );
+        let play = source.play_source("item3").unwrap();
+        assert!(!play.dolby_vision);
+        assert_eq!(play.dv_profile, None);
+    }
+
+    /// 面板口径：/stream 的 color_range_type 缺失时不静默默填 "SDR"（留 None，
+    /// 面板按「播放源标记 → DV 标志 → 未提供 + 警告行」回退）；条目级 DV 标记
+    /// 为真时 VideoInfo.dolby_vision 置上，「Dolby Vision」呈现不再被默认值堵死。
+    #[test]
+    fn media_info_does_not_default_missing_color_range_to_sdr() {
+        let source = source();
+        // /stream 缺 color_range_type / dv_profile，条目级是 DV。
+        seed_payload(
+            &source,
+            "item1",
+            serde_json::json!({
+                "item": { "media_stream": { "color_range_type": ["DolbyVision", "HDR10"] } },
+            }),
+            serde_json::json!({
+                "video_stream": {
+                    "codec_name": "hevc",
+                    "width": 3840,
+                    "height": 2160,
+                    "resolution_type": "4k",
+                },
+            }),
+        );
+        let info = source.media_info("item1").unwrap();
+        let video = info.video.unwrap();
+        assert_eq!(video.color_range, None, "字段缺失不许默填 SDR");
+        assert!(video.dolby_vision, "条目级 DV 标记要进面板数据");
+        assert_eq!(video.title.as_deref(), Some("4k"), "色彩缺失时标题只剩分辨率");
+
+        // /stream 照常给色彩：照用，DV 标志也不凭空置上。
+        seed_payload(
+            &source,
+            "item2",
+            serde_json::json!({}),
+            serde_json::json!({
+                "video_stream": {
+                    "dv_profile": 0,
+                    "color_range_type": "HDR10",
+                    "resolution_type": "4k",
+                },
+            }),
+        );
+        let info = source.media_info("item2").unwrap();
+        let video = info.video.unwrap();
+        assert_eq!(video.color_range.as_deref(), Some("HDR10"));
+        assert!(!video.dolby_vision);
+
+        // 两级都没有：色彩与 DV 标志都空——面板显示「未提供」+ 警告行，不造假。
+        seed_payload(
+            &source,
+            "item3",
+            serde_json::json!({}),
+            serde_json::json!({ "video_stream": { "codec_name": "hevc" } }),
+        );
+        let info = source.media_info("item3").unwrap();
+        let video = info.video.unwrap();
+        assert_eq!(video.color_range, None);
+        assert!(!video.dolby_vision);
+    }
+
+    /// item_level_dolby_vision：飞牛字段形状不稳定（数组 / 字符串 / null），
+    /// 大小写不敏感；缺字段一律 false。
+    #[test]
+    fn item_level_dolby_vision_handles_unstable_shapes() {
+        assert!(item_level_dolby_vision(&serde_json::json!({
+            "item": { "media_stream": { "color_range_type": ["DolbyVision", "HDR10"] } }
+        })));
+        assert!(item_level_dolby_vision(&serde_json::json!({
+            "item": { "media_stream": { "color_range_type": "dolbyvision" } }
+        })));
+        assert!(!item_level_dolby_vision(&serde_json::json!({
+            "item": { "media_stream": { "color_range_type": ["HDR10", "SDR"] } }
+        })));
+        assert!(!item_level_dolby_vision(&serde_json::json!({
+            "item": { "media_stream": { "color_range_type": null } }
+        })));
+        assert!(!item_level_dolby_vision(&serde_json::json!({
+            "item": { "media_stream": {} }
+        })));
+        assert!(!item_level_dolby_vision(&serde_json::json!({})));
+        assert!(!item_level_dolby_vision(&serde_json::Value::Null));
     }
 
     /// 飞牛列表的 `watched` 透传到 `is_watched`（选集「已看」角标靠它）；

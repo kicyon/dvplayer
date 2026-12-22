@@ -153,6 +153,13 @@ struct Player {
     // loadfile 是否真的交给 mpv 了（GL 就绪前会一直攒着）。Kotlin 侧的起播
     // 看门狗靠它区分「还没开始打开」和「打开失败退回 idle」。
     std::atomic<bool> file_issued{false};
+    // mpv 是否真的打开了当前文件（MPV_EVENT_FILE_LOADED 置位）。Kotlin 侧的 DV
+    // 补判窗从这里起算：loadfile 要等 GL 就绪 / 暂存释放 / HTTP open，从 load()
+    // 起算 5 秒余量太少（实测 0.47s，慢机必越过）。play() 复位，换片不串。
+    std::atomic<bool> file_loaded{false};
+    // 实际渲染出的视频帧数：只计带 MPV_RENDER_UPDATE_FRAME 的帧（force_render
+    // 重画旧缓冲区不算）。补判的「首帧前不放弃」闸门用它；play() 清零。
+    std::atomic<uint64_t> video_frames{0};
 
     // 最近一次打开 / 播放失败的原因：错误级日志，或 end-file 的 error。
     // 事件线程写，JNI 读走即清空，给界面显示「为什么播不了」。
@@ -187,6 +194,9 @@ struct Player {
     // 换 surface / 换 colorspace 后即使没有新帧也要重画一次，否则 PiP 缩放
     // 或 HDR 切换后画面会停在黑的缓冲区上。只在渲染线程读写。
     bool force_render = false;
+    // 「渲染第 N 帧」日志已经打到第几帧（只打前 3 帧）。原来用进程级 static，
+    // 多实例会互相吃掉日志配额；改成每播放器各记各的。只在渲染线程读写。
+    uint64_t logged_frames = 0;
     std::atomic<bool> gl_ready{false};
     bool has_pq_colorspace = false;
     bool has_hlg_colorspace = false;
@@ -609,10 +619,15 @@ void draw_frame(Player *p) {
     // advanced control 打开时必须报告 swap，否则 mpv 的帧调度会停摆。
     mpv_render_context_report_swap(p->render);
 
-    static int frames = 0;
-    if (frames < 3) {
-        ++frames;
-        LOGI("渲染第 %d 帧 flags=0x%llx dataspace=0x%x", frames,
+    // 计数放在 swap 之后：带 MPV_RENDER_UPDATE_FRAME 的才是真出来的新帧
+    // （force_render 只是重画旧缓冲区）。DV 补判的「首帧前不放弃」闸门读它。
+    if (flags & MPV_RENDER_UPDATE_FRAME) {
+        p->video_frames.fetch_add(1, std::memory_order_release);
+    }
+    if (p->logged_frames < 3) {
+        ++p->logged_frames;
+        LOGI("渲染第 %llu 帧 flags=0x%llx dataspace=0x%x",
+             static_cast<unsigned long long>(p->logged_frames),
              static_cast<unsigned long long>(flags), p->applied_dataspace);
     }
 }
@@ -935,6 +950,8 @@ void event_loop(Player *p) {
             break;
         }
         case MPV_EVENT_FILE_LOADED: {
+            // DV 补判窗的锚点：文件真的打开了（demuxer 解析完容器头）。
+            p->file_loaded.store(true, std::memory_order_release);
             char *vo = mpv_get_property_string(p->mpv, "current-vo");
             char *hwdec = mpv_get_property_string(p->mpv, "hwdec-current");
             char *pixfmt = mpv_get_property_string(p->mpv, "video-params/pixelformat");
@@ -1179,6 +1196,10 @@ Java_com_dvplayer_player_mpv_MpvNative_play(JNIEnv *env, jobject, jlong handle, 
         std::lock_guard<std::mutex> lock(p->err_mu);
         p->last_error.clear();
     }
+    // DV 补判的两个锚点也按文件复位：文件打开事件与首帧计数（否则上一部的
+    // 状态会串到这部——比如上一部已出过首帧，新片还没打开就被当成「首帧已出」）。
+    p->file_loaded.store(false, std::memory_order_release);
+    p->video_frames.store(0, std::memory_order_release);
 
     if (p->embed.load(std::memory_order_acquire)) {
         // embed 模式：等 attach 设好 wid/vo 之后由渲染线程加载，这里只是暂存。
@@ -1308,6 +1329,26 @@ Java_com_dvplayer_player_mpv_MpvNative_fileIssued(JNIEnv *, jobject, jlong handl
         return JNI_FALSE;
     }
     return p->file_issued.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
+}
+
+/** mpv 是否真的打开了当前文件（FILE_LOADED 事件）。DV 补判窗的锚点；play() 复位。 */
+JNIEXPORT jboolean JNICALL
+Java_com_dvplayer_player_mpv_MpvNative_fileLoaded(JNIEnv *, jobject, jlong handle) {
+    auto *p = reinterpret_cast<Player *>(handle);
+    if (!p) {
+        return JNI_FALSE;
+    }
+    return p->file_loaded.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
+}
+
+/** 实际渲染出的视频帧数（不含重画旧缓冲区）。补判的「首帧前不放弃」闸门用；play() 清零。 */
+JNIEXPORT jlong JNICALL
+Java_com_dvplayer_player_mpv_MpvNative_videoFrameCount(JNIEnv *, jobject, jlong handle) {
+    auto *p = reinterpret_cast<Player *>(handle);
+    if (!p) {
+        return 0;
+    }
+    return static_cast<jlong>(p->video_frames.load(std::memory_order_acquire));
 }
 
 /**
