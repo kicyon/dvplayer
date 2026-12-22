@@ -6,13 +6,17 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,6 +24,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,6 +46,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +67,7 @@ import com.dvplayer.data.DvRepository
 import com.dvplayer.data.friendlyError
 import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.data.sourceKindLabel
+import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -744,6 +757,11 @@ internal fun TvCloudLibrary(
     var searchDialog by remember(libraryId) { mutableStateOf(false) }
     var matchTarget by remember(libraryId) { mutableStateOf<Pair<CatalogListRow, Boolean>?>(null) }
     var polling by remember(libraryId) { mutableStateOf(false) }
+    // 宫格焦点：请求器页级持有（按行 key 索引）、节点重组合后重新挂上；
+    // 操作弹层关闭重进组合 / 从详情页返回时落回原聚焦卡（ATV 惯例）。
+    val gridState = rememberLazyGridState()
+    val cardFocus = remember { HashMap<String, FocusRequester>() }
+    var lastFocusedKey by remember { mutableStateOf<String?>(null) }
 
     val lib = home?.libraries?.firstOrNull { it.id == libraryId }
     val title = lib?.name ?: initialTitle
@@ -778,6 +796,15 @@ internal fun TvCloudLibrary(
             error = it.message
         }
         loading = false
+    }
+    // 首轮条目到达落焦点：进页落第一张卡（ATV 惯例）；弹层关闭重进组合
+    // / 从详情页返回落回原聚焦卡（key 已不在结果集就落第一张）。
+    LaunchedEffect(items.isNotEmpty()) {
+        if (items.isEmpty()) return@LaunchedEffect
+        val keys = items.map(::catalogRowKey).toSet()
+        val restore = lastFocusedKey?.takeIf { it in keys }
+        val target = cardFocus[restore ?: catalogRowKey(items.first())]
+        runCatching { target?.requestFocus() }
     }
     LaunchedEffect(libraryId, polling) {
         if (!polling) return@LaunchedEffect
@@ -1013,10 +1040,11 @@ internal fun TvCloudLibrary(
         return
     }
 
+    // 固定头部（标题 / 状态 / 操作钮 / 筛选）+ 宫格占剩余高度内部滚动：
+    // 头部不再随条目滚走，长列表滚动时筛选与扫描入口恒可达。
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
             .padding(horizontal = 30.dp, vertical = 22.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1115,60 +1143,155 @@ internal fun TvCloudLibrary(
             }
         }
         Spacer(Modifier.height(8.dp))
-        if (loading && items.isEmpty()) {
-            Text("正在读取媒体库条目…", color = palette.faint, fontSize = 14.sp)
-        }
-        if (error != null) {
-            Text("读取失败：$error", color = palette.danger, fontSize = 13.sp)
-            Spacer(Modifier.height(4.dp))
-            TvDialogButton("重试", onClick = { refreshTick++ })
-        }
-        if (!loading && error == null && items.isEmpty()) {
-            Text("没有符合条件的条目", color = palette.faint, fontSize = 14.sp)
-        }
-        items.forEach { row ->
-            val meta = mutableListOf<String>()
-            row.year?.let { meta.add(it.toString()) }
-            libraryKindLabel(row.kind).takeIf { it.isNotBlank() }?.let { meta.add(it) }
-            row.season?.let { meta.add("第 $it 季") }
-            row.episode?.let { meta.add("第 $it 集") }
-            if (row.group != null && row.count > 1) meta.add("共 ${row.count} 个版本")
-            meta.add(libraryStateLabel(row.state))
-            row.message.takeIf { it.isNotBlank() }?.let { meta.add(it) }
-            if (row.locked) meta.add("已锁定")
-            if (row.missing) meta.add("文件缺失")
-            TvCloudRow(
-                title = row.title.ifBlank { row.node.name },
-                subtitle = meta.joinToString(" · "),
-                trailing = if (row.missing) "缺失" else null,
-                onClick = { actionRow = row },
+        when {
+            loading && items.isEmpty() -> Text(
+                "正在读取媒体库条目…",
+                color = palette.faint,
+                fontSize = 14.sp,
             )
-        }
-        if (more) {
-            Spacer(Modifier.height(6.dp))
-            TvDialogButton(if (loading) "加载中…" else "加载更多", onClick = {
-                if (!loading) {
-                    scope.launch {
-                        loading = true
-                        runCatchingNoCancellation {
-                            repo.catalog.list(
-                                id = libraryId,
-                                kind = kind,
-                                status = statusFilter,
-                                search = search,
-                                offset = items.size,
-                                limit = 100,
+            error != null && items.isEmpty() -> Column {
+                Text("读取失败：$error", color = palette.danger, fontSize = 13.sp)
+                Spacer(Modifier.height(4.dp))
+                TvDialogButton("重试", onClick = { refreshTick++ })
+            }
+            items.isEmpty() -> Text("没有符合条件的条目", color = palette.faint, fontSize = 14.sp)
+            else -> LazyVerticalGrid(
+                // 2:3 海报卡按最小 140dp 铺（略大于搜索页 124dp：媒体库卡
+                // 带年 / 季集 meta 行，窄了挤不下）；同 TvDiscover / TvSearch 惯例。
+                columns = GridCells.Adaptive(minSize = 140.dp),
+                state = gridState,
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                // 纵向给聚焦放大留溢出位；横向同给（左右列卡贴视口边，
+                // 放大溢出不留位会被裁）。
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+            ) {
+                items(items, key = { catalogRowKey(it) }) { row ->
+                    val key = catalogRowKey(row)
+                    TvCatalogGridCard(
+                        row = row,
+                        focusRequester = cardFocus.getOrPut(key) { FocusRequester() },
+                        onFocused = { focused -> if (focused) lastFocusedKey = key },
+                        onClick = { actionRow = row },
+                    )
+                }
+                if (more) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            TvDialogButton(
+                                if (loading) "加载中…" else "加载更多",
+                                onClick = {
+                                    if (!loading) {
+                                        scope.launch {
+                                            loading = true
+                                            runCatchingNoCancellation {
+                                                repo.catalog.list(
+                                                    id = libraryId,
+                                                    kind = kind,
+                                                    status = statusFilter,
+                                                    search = search,
+                                                    offset = items.size,
+                                                    limit = 100,
+                                                )
+                                            }.onSuccess {
+                                                items = items + it.items
+                                                more = it.more
+                                            }.onFailure { error = it.message }
+                                            loading = false
+                                        }
+                                    }
+                                },
                             )
-                        }.onSuccess {
-                            items = items + it.items
-                            more = it.more
-                        }.onFailure { error = it.message }
-                        loading = false
+                        }
                     }
                 }
-            })
+            }
         }
         Spacer(Modifier.height(20.dp))
+    }
+}
+
+/** 宫格卡 key：itemId（源前缀、可直达详情）优先；没有条目的文件夹节点落 source:raw。 */
+private fun catalogRowKey(row: CatalogListRow): String =
+    row.node.itemId.ifBlank { row.node.key }
+
+/**
+ * 媒体库宫格卡：2:3 海报 + 标题 + meta 行（年 · 类型 · 季集 · 版本数 ·
+ * 缺失 / 已锁定）。OK 开操作弹层（打开详情 / 匹配 / 换海报，语义同列表版）。
+ *
+ * 海报取刮削 poster，缺省退节点缩略图，再缺由 [TvImage] 画占位底。meta 不含
+ * 刮削状态 / 消息（状态筛选钮 + 操作弹层已覆盖这两类信息，卡面只留用户要看的）。
+ * 焦点环画在海报上（2dp 主色）+ 聚焦放大走 tvFocusScale 惯例；标题并入可点击
+ * 节点的合并语义（DPAD OK 与指针点击同一落点）。
+ */
+@Composable
+private fun TvCatalogGridCard(
+    row: CatalogListRow,
+    focusRequester: FocusRequester,
+    onFocused: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    val palette = DvTheme.palette
+    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(DvRadius.Poster)
+    val meta = mutableListOf<String>()
+    row.year?.let { meta.add(it.toString()) }
+    libraryKindLabel(row.kind).takeIf { it.isNotBlank() }?.let { meta.add(it) }
+    row.season?.let { meta.add("第 $it 季") }
+    row.episode?.let { meta.add("第 $it 集") }
+    if (row.group != null && row.count > 1) meta.add("共 ${row.count} 个版本")
+    if (row.locked) meta.add("已锁定")
+    if (row.missing) meta.add("文件缺失")
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            .tvFocusScale(focused),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .focusRequester(focusRequester)
+                .onFocusChanged {
+                    focused = it.isFocused
+                    onFocused(it.isFocused)
+                }
+                .tvFocusRing(focused, shape),
+        ) {
+            TvImage(
+                path = row.poster.ifBlank { row.node.thumb },
+                modifier = Modifier.fillMaxSize(),
+                shape = shape,
+                widthPx = 224,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            row.title.ifBlank { row.node.name },
+            color = if (focused) palette.text else palette.subtle,
+            fontSize = 13.sp,
+            fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (meta.isNotEmpty()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                meta.joinToString(" · "),
+                color = palette.faint,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1179,12 +1302,4 @@ private fun libraryKindLabel(kind: String): String = when (kind) {
     "home" -> "家庭视频"
     "unknown" -> ""
     else -> ""
-}
-
-private fun libraryStateLabel(state: String): String = when (state) {
-    "matched", "done", "manual" -> "已匹配"
-    "failed" -> "失败"
-    "skipped" -> "已跳过"
-    "pending" -> "待刮削"
-    else -> "待处理"
 }

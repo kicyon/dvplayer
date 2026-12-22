@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
+import com.dvplayer.core.CatalogLibrary
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaItem
 import com.dvplayer.core.MediaLibrary
@@ -80,7 +81,7 @@ class TvHomeUiTest : TvScreenTestBase() {
         onPlayItem: (String) -> Unit = {},
         onAddSource: () -> Unit = {},
         sourceLabel: String = "全部源",
-        onOpenLibrary: () -> Unit = {},
+        onOpenLibrary: (Long, String) -> Unit = { _, _ -> },
     ) {
         compose.setContent {
             CompositionLocalProvider(LocalDvRepo provides repo) {
@@ -95,18 +96,148 @@ class TvHomeUiTest : TvScreenTestBase() {
         settle()
     }
 
+    /** 假核心转发：按 op 回信封；[librariesJson] 是 home 的库数组。 */
+    private fun catalogGateway(librariesJson: String): (String) -> String = { payload ->
+        when {
+            payload.contains("\"op\":\"home\"") ->
+                """{"ok":true,"data":{"shortcuts":[],"libraries":$librariesJson}}"""
+            payload.contains("\"op\":\"status\"") ->
+                """{"ok":true,"data":{"running":false,"message":"","files":0,"dirs":0,"scraped":0}}"""
+            payload.contains("\"op\":\"list\"") ->
+                """{"ok":true,"data":{"items":[],"more":false}}"""
+            else -> """{"ok":true,"data":{}}"""
+        }
+    }
+
+    /** 两个测试库（id 7 剧集 42 条 / id 8 电影 120 条）的 home 信封。 */
+    private val twoLibrariesJson =
+        """
+        [
+          {"id":7,"name":"琅琊榜馆","count":42,"mode":"tv"},
+          {"id":8,"name":"电影库","count":120,"mode":"movie"}
+        ]
+        """.trimIndent()
+
+    private fun readyRepo(librariesJson: String = twoLibrariesJson): FakeDvRepo =
+        FakeDvRepo(context).apply {
+            seedSource("s1", "源一")
+            makeReady()
+            catalog.gateway = catalogGateway(librariesJson)
+        }
+
     @Test
-    fun `library entry card shows in the row area and fires the callback`() {
-        // 有源态行区首行渲染媒体库入口卡；OK 走 onOpenLibrary（宿主开列表页）。
+    fun `library cover cards render and open the target library`() {
+        // 有源态行区首行渲染封面卡（标题 + 数量 meta）；OK 带库 id / 显示名
+        // 走 onOpenLibrary（宿主开该库宫格页）。
+        val repo = readyRepo()
+        var openedId = 0L
+        var openedTitle = ""
+        render(
+            repo,
+            HomeFeed(repo),
+            onOpenLibrary = { id, title ->
+                openedId = id
+                openedTitle = title
+            },
+        )
+        awaitUi { hasNode("琅琊榜馆") }
+        compose.onNodeWithText("2 个库").assertExists()
+        compose.onNodeWithText("琅琊榜馆").assertExists()
+        compose.onNodeWithText("42 个视频 · 剧集").assertExists()
+        compose.onNodeWithText("电影库").assertExists()
+        compose.onNodeWithText("120 个视频 · 电影").assertExists()
+        compose.onNode(hasText("琅琊榜馆") and hasClickAction()).performClick()
+        assertEquals(7L, openedId)
+        assertEquals("琅琊榜馆", openedTitle)
+    }
+
+    @Test
+    fun `library row shows skeleton until catalog lands`() {
+        // feed 已发布（行区骨架退场）但 catalog 还挂着：封面卡行自身出骨架
+        // （与真卡行同版式）；数据到达整块换真卡片。
         val repo = FakeDvRepo(context).apply {
             seedSource("s1", "源一")
             makeReady()
         }
-        var opened = false
-        render(repo, HomeFeed(repo), onOpenLibrary = { opened = true })
-        compose.onNodeWithText("媒体库").assertExists()
-        compose.onNode(hasText("媒体库") and hasClickAction()).performClick()
-        assertTrue(opened)
+        val feed = HomeFeed(repo)
+        runBlocking { feed.load() }
+        val gate = CompletableDeferred<Unit>()
+        repo.catalog.gateway = { payload ->
+            if (payload.contains("\"op\":\"home\"")) {
+                // 挂起在假核心里，钉住封面卡行的加载态（home 在 IO 线程跑）。
+                runBlocking { gate.await() }
+                """{"ok":true,"data":{"shortcuts":[],"libraries":[{"id":7,"name":"琅琊榜馆","count":42,"mode":"tv"}]}}"""
+            } else {
+                """{"ok":true,"data":{}}"""
+            }
+        }
+        render(repo, feed)
+        compose.onNodeWithTag("tvLibraryCoverRowSkeleton").assertExists()
+        compose.onNodeWithText("琅琊榜馆").assertDoesNotExist()
+        gate.complete(Unit)
+        awaitUi { hasNode("琅琊榜馆") }
+        compose.onNodeWithTag("tvLibraryCoverRowSkeleton").assertDoesNotExist()
+        compose.onNodeWithText("42 个视频 · 剧集").assertExists()
+    }
+
+    @Test
+    fun `hidden libraries stay off the home row`() {
+        // 本机偏好隐藏一个库：首页行只剩另一个（偏好只改本机显示）。
+        TvHomeLibraryPrefs(context).setHidden(
+            listOf(
+                CatalogLibrary(id = 7, name = "琅琊榜馆"),
+                CatalogLibrary(id = 8, name = "电影库"),
+            ),
+            7,
+            true,
+        )
+        val repo = readyRepo()
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("电影库") }
+        compose.onNodeWithText("琅琊榜馆").assertDoesNotExist()
+        compose.onNodeWithText("1 个库").assertExists()
+    }
+
+    @Test
+    fun `manager dialog hides a library and the home row follows`() {
+        // 管理弹层：第一行「隐藏」→ 弹层内落「已隐藏」组；关弹层后首页行
+        // 只剩未隐藏的库。两库各有一枚「隐藏」钮，点第一行那枚（取首个）。
+        val repo = readyRepo()
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("琅琊榜馆") }
+        compose.onNode(hasText("管理") and hasClickAction()).performClick()
+        compose.onNodeWithText("管理媒体库").assertExists()
+        compose.onAllNodesWithText("隐藏")[0].performClick()
+        // 弹层即时反映：落「已隐藏」组、给「显示」钮（恢复入口）。
+        compose.onNodeWithText("已隐藏（1）").assertExists()
+        compose.onNodeWithText("显示").assertExists()
+        compose.onNodeWithText("关闭").performClick()
+        // 回首页：被隐藏的库退场，另一个还在，计数收一。
+        compose.onNodeWithText("琅琊榜馆").assertDoesNotExist()
+        compose.onNodeWithText("电影库").assertExists()
+        compose.onNodeWithText("1 个库").assertExists()
+    }
+
+    @Test
+    fun `manager dialog renames a library through the keyboard`() {
+        // 改名链路：管理 → 第一行「改名」（两库各一枚，取首个 = 琅琊榜馆）
+        // → 屏幕键盘点字母（初始英文态，字母键小写）→ 「完成」→ 关弹层后
+        // 首页卡题变别名（原名退场）。
+        val repo = readyRepo()
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("琅琊榜馆") }
+        compose.onNode(hasText("管理") and hasClickAction()).performClick()
+        compose.onAllNodesWithText("改名")[0].performClick()
+        compose.onNodeWithText("重命名「琅琊榜馆」").assertExists()
+        compose.onNodeWithText("q").performClick()
+        compose.onNodeWithText("w").performClick()
+        compose.onNodeWithText("完成").performClick()
+        // 输入弹层收起、回管理弹层（改名后留在管理列表，同手机侧口径）：
+        // 别名已同步。关弹层后首页卡题变别名（原名退场）。
+        compose.onNodeWithText("管理媒体库").assertExists()
+        compose.onNodeWithText("关闭").performClick()
+        compose.onNodeWithText("qw").assertExists()
+        compose.onNodeWithText("琅琊榜馆").assertDoesNotExist()
     }
 
     @Test
@@ -329,4 +460,9 @@ class TvHomeUiTest : TvScreenTestBase() {
         // 有源（未连上）不显示无源引导。
         compose.onNodeWithText("还没有源").assertDoesNotExist()
     }
+
+    /** awaitUi 的轮询条件用：文案节点在屏（组合还在跑时 fetch 可能抛，吞掉）。 */
+    private fun hasNode(text: String): Boolean = runCatching {
+        compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+    }.getOrDefault(false)
 }

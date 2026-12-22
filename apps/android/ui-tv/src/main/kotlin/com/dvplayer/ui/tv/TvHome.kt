@@ -58,9 +58,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.Text
+import com.dvplayer.core.CatalogLibrary
 import com.dvplayer.data.HomeFeed
 import com.dvplayer.data.HomeHero
 import com.dvplayer.data.runCatchingNoCancellation
@@ -105,11 +107,12 @@ fun HomeScreen(
     sourceLabel: String = "全部源",
     /** 源胶囊左侧设置按钮入口：打开侧边抽屉（与遥控器菜单键同一套抽屉）。 */
     onOpenDrawer: () -> Unit = {},
-    /** 行区首行「媒体库」入口卡 OK：进媒体库列表页（路由在宿主 TvRoot）。 */
-    onOpenLibrary: () -> Unit = {},
+    /** 封面卡行库卡 OK：直达该库宫格页（库 id + 显示名；路由在宿主 TvRoot）。 */
+    onOpenLibrary: (libraryId: Long, title: String) -> Unit = { _, _ -> },
 ) {
     val palette = DvTheme.palette
     val repo = LocalDvRepo.current
+    val context = LocalContext.current
     // 滚动自持（顶栏撤掉后 TvRoot 不再有焦点桥，顶栏 DOWN/UP 桥连同
     // 「焦点回 Hero 复位滚动」的特判一起退役）。
     val scrollState = rememberScrollState()
@@ -156,17 +159,31 @@ fun HomeScreen(
     // 下部 wash 色源 = 当前帧展示图（同手机「媒体首页下部 wash」机制）；
     // 无 hero / 无图返回 null，回退页面纯色。
     val ambient = rememberAmbientTint(repo, slides.getOrNull(safeIndex)?.image)
-    // 媒体库入口卡的库数量摘要：异步拉（与网盘工作台同一条 catalog.home 管线），
-    // 不挡首屏；未就绪 / 失败时入口卡只显示「媒体库」不带计数。
-    var libraryCount by remember { mutableStateOf<Int?>(null) }
+    // 媒体库封面卡行数据：异步拉（与网盘工作台同一条 catalog.home 管线），不挡首屏；
+    // 未就绪 / 失败时封面卡行按状态显示骨架 / 失败提示。本机显示偏好（顺序 / 别名 /
+    // 隐藏）套在服务器库列表上（与手机侧首页库卡同口径），管理弹层改动即时重渲染。
+    val libraryPrefs = remember(context) { TvHomeLibraryPrefs(context) }
+    var catalogLibraries by remember { mutableStateOf<List<CatalogLibrary>?>(null) }
+    var catalogLoading by remember { mutableStateOf(false) }
+    var catalogError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(repo.ready, repo.catalogRevision, repo.configs.size) {
         if (!repo.ready) {
-            libraryCount = null
+            catalogLibraries = null
             return@LaunchedEffect
         }
-        libraryCount = runCatchingNoCancellation { repo.catalog.home() }
-            .getOrNull()?.libraries?.size
+        catalogLoading = true
+        runCatchingNoCancellation { repo.catalog.home() }
+            .onSuccess {
+                catalogLibraries = it.libraries
+                catalogError = null
+            }
+            .onFailure { catalogError = it.message }
+        catalogLoading = false
     }
+    val libraryItems = remember(catalogLibraries, libraryPrefs.revision) {
+        libraryPrefs.resolve(catalogLibraries.orEmpty())
+    }
+    var manageLibraries by remember { mutableStateOf(false) }
     // 初始焦点：数据就绪后落播放按钮。TvRoot 的窗口焦点监听太早——那时 Hero
     // 还没组合，requestFocus 静默失败，TV 焦点系统把初始环给了当时唯一可聚焦
     // 的顶部胶囊（环干等胶囊）。这里在 Hero 组合出来后补要一次；
@@ -329,13 +346,20 @@ fun HomeScreen(
                         .padding(horizontal = TvSafeEdge, vertical = 14.dp),
                 ) {
                 if (rowsSkeleton) {
-                    // 加载占位：入口条 + 聚合行骨架（替代旧的「正在连接媒体源…」
-                    // 文字）；feed 首轮发布到达后整块换真实入口卡与行卡。
+                    // 加载占位：封面卡行 + 聚合行骨架（替代旧的「正在连接媒体源…」
+                    // 文字）；feed 首轮发布到达后整块换真实封面卡行与行卡。
                     TvHomeRowSkeleton()
                 } else {
-                    // 媒体库入口卡：行区第一行、首屏可见（行区本就留了露出带）；
-                    // OK 进媒体库列表页。无源引导态不渲染行区，入口卡随之一并不出现。
-                    TvHomeLibraryEntry(libraryCount = libraryCount, onClick = onOpenLibrary)
+                    // 媒体库封面卡行：行区第一行、首屏可见（行区本就留了露出带）；
+                    // 封面卡 OK 直达该库宫格页，「管理」开排序 / 改名 / 隐藏弹层。
+                    // 无源引导态不渲染行区，封面卡行随之一并不出现。
+                    TvLibraryHomeRow(
+                        items = libraryItems,
+                        loading = catalogLoading,
+                        error = catalogError,
+                        onOpenLibrary = { item -> onOpenLibrary(item.lib.id, item.title) },
+                        onManage = { manageLibraries = true },
+                    )
                     Spacer(Modifier.height(12.dp))
                 }
                 // 跨行焦点导航：navRows = 有卡片的行（空行不参与导航）；逐卡焦点
@@ -413,6 +437,19 @@ fun HomeScreen(
                 }
             }
         }
+        // 媒体库管理弹层：封面卡行「管理」打开，盖在首页内容之上（自带
+        // BackHandler 组合更晚先命中，BACK 先收弹层）。
+        if (manageLibraries) {
+            val libs = catalogLibraries.orEmpty()
+            TvLibraryManagerDialog(
+                items = libraryItems,
+                onMove = { from, to -> libraryPrefs.move(libs, from, to) },
+                onRename = { id, alias -> libraryPrefs.rename(libs, id, alias) },
+                onHide = { id, hidden -> libraryPrefs.setHidden(libs, id, hidden) },
+                onReset = { libraryPrefs.reset() },
+                onClose = { manageLibraries = false },
+            )
+        }
     }
 }
 
@@ -431,9 +468,9 @@ private fun TvHomeHeroSkeleton(modifier: Modifier = Modifier) {
 }
 
 /**
- * 行区加载骨架：媒体库入口条 + 两行聚合行占位（行标题条 + 16:9 卡 + 文字行），
- * 版式跟真实视图一致（[TvHomeLibraryEntry] 单行条 / [TvCardRow] 续播卡 160×90
- * + 标题行，卡形参考 [WatchSkeleton]）；feed 首轮发布到达后整块换真实内容。
+ * 行区加载骨架：媒体库封面卡行 + 两行聚合行占位（行标题条 + 16:9 卡 + 文字行），
+ * 版式跟真实视图一致（[TvLibraryCoverRowSkeleton] 封面卡行 / [TvCardRow] 续播卡
+ * 160×90 + 标题行，卡形参考 [WatchSkeleton]）；feed 首轮发布到达后整块换真实内容。
  * 两行是 [HomeFeed] 的固定行数（继续观看 / 最近添加，见 HomeFeed.publish）；
  * 占位行不滚动（真实行是 LazyRow），每行 5 张卡铺满首屏宽度即可。
  * 纯视觉占位：不挂可聚焦 / 可点击节点，不参与 DPAD 焦点导航。
@@ -441,13 +478,8 @@ private fun TvHomeHeroSkeleton(modifier: Modifier = Modifier) {
 @Composable
 private fun TvHomeRowSkeleton() {
     Column(Modifier.testTag("tvHomeSkeleton")) {
-        // 入口条占位：与单行条入口卡同高。
-        DvSkeleton(
-            Modifier
-                .fillMaxWidth()
-                .height(42.dp),
-            corner = 12.dp,
-        )
+        // 封面卡行占位：与真实封面卡行同版式（标题条 + 2:1 封面块）。
+        TvLibraryCoverRowSkeleton()
         Spacer(Modifier.height(12.dp))
         repeat(2) { rowIndex ->
             if (rowIndex > 0) Spacer(Modifier.height(10.dp))
@@ -549,62 +581,6 @@ private fun TvHomeAddSourceButton(
         DvGlyph(DvGlyph.Plus, tint = if (focused) palette.text else palette.muted, sizeDp = 13)
         Spacer(Modifier.width(7.dp))
         Text("添加源", color = if (focused) palette.text else palette.muted, fontSize = 14.sp)
-    }
-}
-
-/**
- * 首页「媒体库」入口卡：行区第一行的整行玻璃条——图标 + 标题 + 库数量摘要
- * + 右箭头；OK 进媒体库列表页（路由在宿主 TvRoot）。玻璃底 + 发丝边 + 焦点环
- * 2dp 主色（同源胶囊 / 添加源按钮的全局口径），聚焦放大走 tvFocusScale 惯例。
- * 高度克制（单行条），不挤占现有卡片行的首屏露出。
- */
-@Composable
-private fun TvHomeLibraryEntry(
-    libraryCount: Int?,
-    onClick: () -> Unit,
-) {
-    val palette = DvTheme.palette
-    var focused by remember { mutableStateOf(false) }
-    val interactionSource = remember { MutableInteractionSource() }
-    val shape = RoundedCornerShape(12.dp)
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .tvFocusScale(focused)
-            .onFocusChanged { focused = it.isFocused }
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            .background(if (focused) palette.glassPill else palette.glass, shape)
-            .border(1.dp, Color.White.copy(alpha = 0.06f), shape)
-            .tvFocusRing(focused, shape)
-            .padding(horizontal = 16.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        DvGlyph(
-            DvGlyph.Folder,
-            tint = if (focused) palette.text else palette.muted,
-            sizeDp = 17,
-        )
-        Spacer(Modifier.width(10.dp))
-        Text(
-            "媒体库",
-            color = if (focused) palette.text else palette.muted,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-        if (libraryCount != null && libraryCount > 0) {
-            Spacer(Modifier.width(8.dp))
-            Text(
-                "$libraryCount 个库",
-                color = palette.faint,
-                fontSize = 12.sp,
-            )
-        }
-        Spacer(Modifier.weight(1f))
-        DvGlyph(
-            DvGlyph.ChevronRight,
-            tint = if (focused) palette.text else palette.faint,
-            sizeDp = 14,
-        )
     }
 }
 

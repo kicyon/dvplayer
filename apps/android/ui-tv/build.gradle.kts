@@ -1,6 +1,8 @@
 plugins {
     id("dvplayer.android.library")
     id("dvplayer.android.compose")
+    // 首页媒体库显示偏好的本机 JSON 编解码（:data / :ui-phone 同款插件）。
+    alias(libs.plugins.kotlin.serialization)
 }
 
 android {

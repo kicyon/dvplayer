@@ -30,6 +30,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -206,9 +207,13 @@ internal fun TvRoot(
     var drawerOpen by rememberSaveable { mutableStateOf(false) }
     // 设置页入口计数：递增即触发设置页把焦点送进媒体源区块。
     var sourceFocusTick by rememberSaveable { mutableIntStateOf(0) }
-    // 媒体库列表页覆盖层：首页入口卡 OK 打开，BACK / 返回关回首页。
+    // 媒体库宫格页覆盖层：首页封面卡 OK 打开（记住目标库），BACK / 返回关回首页。
     // 不做第七个 tab（导航结构不动），与设置页网盘工作台同款覆盖层接法。
+    // 变量名 / 类型与未合并批次的 TvApp 改动兼容（libraryOpen Boolean）。
     var libraryOpen by rememberSaveable { mutableStateOf(false) }
+    // 覆盖层目标库（封面卡点击时写入）：宫格页按它拉条目，标题先亮后补。
+    var libraryId by rememberSaveable { mutableLongStateOf(0L) }
+    var libraryTitle by rememberSaveable { mutableStateOf("") }
     // 播放按钮焦点请求器：进首页初始焦点落它（信息区第一个可交互元素；
     // 环不能干等顶部胶囊）。
     val heroPlayFocus = remember { FocusRequester() }
@@ -262,8 +267,12 @@ internal fun TvRoot(
                     sourceLabel = repo.configs.firstOrNull { it.id == activeId }?.name ?: "全部源",
                     // 源胶囊左侧设置按钮：开侧边抽屉（与菜单键同一套 TvNavDrawer）。
                     onOpenDrawer = { drawerOpen = true },
-                    // 行区首行媒体库入口卡：开媒体库列表页覆盖层。
-                    onOpenLibrary = { libraryOpen = true },
+                    // 行区首行封面卡：写目标库并开宫格页覆盖层。
+                    onOpenLibrary = { id, title ->
+                        libraryId = id
+                        libraryTitle = title
+                        libraryOpen = true
+                    },
                 )
             } else {
                 Box(
@@ -290,18 +299,22 @@ internal fun TvRoot(
                 }
             }
         }
-        // 媒体库列表页覆盖层：首页入口卡打开，盖在页面内容上、抽屉之下；
-        // 页内路由栈（列表 ↔ 库浏览）与 BACK 逐层语义由 TvLibraryScreen 自带。
+        // 媒体库宫格页覆盖层：首页封面卡打开，盖在页面内容上、抽屉之下。
+        // 页内操作弹层（搜索 / 匹配 / 刮削等）的 BackHandler 组合更晚先命中，
+        // BACK 先收弹层；再按一次关整层回首页。
         if (libraryOpen) {
             Box(
                 Modifier
                     .fillMaxSize()
                     .background(palette.background),
             ) {
-                TvLibraryScreen(
+                BackHandler(enabled = true) { libraryOpen = false }
+                TvCloudLibrary(
                     repo = repo,
+                    libraryId = libraryId,
+                    initialTitle = libraryTitle,
                     onOpenDetail = onOpenDetail,
-                    onClose = { libraryOpen = false },
+                    onBack = { libraryOpen = false },
                 )
             }
         }

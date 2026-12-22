@@ -66,7 +66,7 @@ fun seedDiscoverCache(
 /** 清掉发现页缓存与全部 TV 相关 SharedPreferences（用例间互不污染）。 */
 fun clearTvTestState(context: Context) {
     File(context.applicationContext.filesDir, "discover_daily.json").delete()
-    listOf("dv_sources", "dv_search", "dv_tv_source", "dv_discover", "dv_tv_keyboard").forEach { name ->
+    listOf("dv_sources", "dv_search", "dv_tv_source", "dv_discover", "dv_tv_keyboard", "dv_tv_home").forEach { name ->
         context.applicationContext
             .getSharedPreferences(name, Context.MODE_PRIVATE)
             .edit().clear().commit()

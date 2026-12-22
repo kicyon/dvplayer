@@ -5,6 +5,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -18,6 +19,7 @@ import com.dvplayer.data.TvKeyboardPrefs
 import com.dvplayer.data.TvSourcePrefs
 import com.dvplayer.data.discover.DiscoverStore
 import com.dvplayer.design.DvTheme
+import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -208,6 +210,54 @@ class TvRootUiTest : TvScreenTestBase() {
         compose.onNodeWithText("媒体源").assertExists()
         compose.onNodeWithText("DVPlayer").assertDoesNotExist()
     }
+
+    @Test
+    fun `cover card opens the library grid and back returns home without refetch`() {
+        // 首页封面卡 OK → 宫格页覆盖层（「重新扫描」是宫格页特有文案；首页
+        // 仍在组合中，断言须用它）；BACK 关覆盖层回首页。首页数据在覆盖层
+        // 开合间不重拉（catalog LaunchedEffect 键未变）——613「返回不重拉」
+        // 语义迁移到根路由层。
+        val homeCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        renderRoot(seed = { repo, _ ->
+            repo.seedSource("s1", "源一")
+            repo.makeReady()
+            repo.catalog.gateway = { payload ->
+                when {
+                    payload.contains("\"op\":\"home\"") -> {
+                        homeCalls.incrementAndGet()
+                        """{"ok":true,"data":{"shortcuts":[],"libraries":[{"id":7,"name":"琅琊榜馆","count":42,"mode":"tv"}]}}"""
+                    }
+                    payload.contains("\"op\":\"status\"") ->
+                        """{"ok":true,"data":{"running":false,"message":"","files":0,"dirs":0,"scraped":0}}"""
+                    payload.contains("\"op\":\"list\"") ->
+                        """{"ok":true,"data":{"items":[],"more":false}}"""
+                    else -> """{"ok":true,"data":{}}"""
+                }
+            }
+        })
+        awaitUi { hasNode("琅琊榜馆") }
+        assertEquals("首页首拉一次 home", 1, homeCalls.get())
+        compose.onNode(hasText("琅琊榜馆") and hasClickAction()).performClick()
+        settle()
+        awaitUi { hasNode("重新扫描") }
+        awaitUi { homeCalls.get() >= 2 }
+        // BACK：覆盖层关、宫格页退场，首页回屏。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        awaitUi { !hasNode("重新扫描") }
+        compose.onNodeWithText("媒体库").assertExists()
+        compose.onNodeWithText("管理").assertExists()
+        // 回首页不得重拉（首页 catalog 键未变；宫格页的取数不回填首页）。
+        compose.waitForIdle()
+        Thread.sleep(150)
+        compose.waitForIdle()
+        assertEquals("BACK 回首页不得重拉 home", 2, homeCalls.get())
+    }
+
+    /** awaitUi 的轮询条件用：文案节点在屏（组合还在跑时 fetch 可能抛，吞掉）。 */
+    private fun hasNode(text: String): Boolean = runCatching {
+        compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+    }.getOrDefault(false)
 
     @Test
     fun `tv app smoke renders the home skeleton`() {
