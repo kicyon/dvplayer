@@ -5,6 +5,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
 import com.dvplayer.core.MediaDetail
@@ -110,11 +111,14 @@ class TvHomeUiTest : TvScreenTestBase() {
 
     @Test
     fun `no source guide hides the library entry card`() {
-        // 无源引导态不渲染行区，入口卡也不出现（引导占满视口）。
+        // 无源引导态不渲染行区，入口卡也不出现（引导占满视口）；
+        // 引导不是加载态，骨架也不出现。
         val repo = FakeDvRepo(context).apply { makeReady() }
         render(repo, HomeFeed(repo))
         compose.onNodeWithText("还没有源").assertExists()
         compose.onNodeWithText("媒体库").assertDoesNotExist()
+        compose.onNodeWithTag("tvHomeSkeleton").assertDoesNotExist()
+        compose.onNodeWithTag("tvHomeHeroSkeleton").assertDoesNotExist()
     }
 
     @Test
@@ -282,15 +286,28 @@ class TvHomeUiTest : TvScreenTestBase() {
         render(repo, feed)
         awaitUi { feed.loading }
         compose.waitForIdle()
-        // 加载态：连接中文案在，行卡还不在。
-        compose.onNodeWithText("正在连接媒体源…").assertExists()
+        // 加载态：首页骨架占位（hero 大图区 + 行区），真卡还不在。
+        compose.onNodeWithTag("tvHomeHeroSkeleton").assertExists()
+        compose.onNodeWithTag("tvHomeSkeleton").assertExists()
         compose.onNodeWithText("追到一半").assertDoesNotExist()
-        // 放行：行填充、加载态退场。
+        // 放行：行填充、hero 基础卡上屏，骨架逐块退场。
         repo.gate!!.complete(Unit)
         loader.join(8_000)
         compose.waitForIdle()
-        compose.onNodeWithText("正在连接媒体源…").assertDoesNotExist()
+        compose.onNodeWithTag("tvHomeSkeleton").assertDoesNotExist()
+        compose.onNodeWithTag("tvHomeHeroSkeleton").assertDoesNotExist()
         compose.onNodeWithText("追到一半").assertExists()
+    }
+
+    @Test
+    fun `skeleton covers the pre-ready connect window`() {
+        // 仓库未就绪（connect 进行中）：首屏是骨架占位，不是无源引导也不是空版式。
+        val repo = FakeDvRepo(context)
+        render(repo, HomeFeed(repo))
+        compose.onNodeWithTag("tvHomeHeroSkeleton").assertExists()
+        compose.onNodeWithTag("tvHomeSkeleton").assertExists()
+        compose.onNodeWithText("还没有源").assertDoesNotExist()
+        compose.onNodeWithText("媒体库").assertDoesNotExist()
     }
 
     @Test
@@ -304,7 +321,9 @@ class TvHomeUiTest : TvScreenTestBase() {
         val feed = HomeFeed(repo)
         runBlocking { feed.load() }
         render(repo, feed)
-        compose.onNodeWithText("正在连接媒体源…").assertDoesNotExist()
+        // 加载结束（行已发布、hero 无数据）：骨架退场，两行各一条空文案。
+        compose.onNodeWithTag("tvHomeSkeleton").assertDoesNotExist()
+        compose.onNodeWithTag("tvHomeHeroSkeleton").assertDoesNotExist()
         // 继续观看 / 最近添加两行各一条空文案。
         assertEquals(2, compose.onAllNodesWithText("暂无内容").fetchSemanticsNodes().size)
         // 有源（未连上）不显示无源引导。

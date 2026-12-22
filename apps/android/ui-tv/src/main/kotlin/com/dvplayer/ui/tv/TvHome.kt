@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -58,11 +59,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.Text
 import com.dvplayer.data.HomeFeed
 import com.dvplayer.data.HomeHero
 import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
+import com.dvplayer.design.DvSkeleton
 import com.dvplayer.design.DvTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -122,6 +125,18 @@ fun HomeScreen(
             }
         }
     }
+    // 加载骨架态（占位块见 TvHomeHeroSkeleton / TvHomeRowSkeleton）：
+    // - 无源引导态（ready 且无源）不是加载态，不参与；
+    // - feed 加载中，或仓库未就绪且首轮数据未发布（connect 进行中）算加载中；
+    //   加载管线失败 / 数据到达时骨架随之退场（rows 一非空即退，不看 ready
+    // 标志），回退到既有空版式，不会卡占位；
+    // - 两块各自按数据退场：hero 块等轮播数据（含续播回退帧）到达，行区块等
+    //   feed 首轮发布（rows 非空）到达，节奏跟数据走、不整屏硬切。
+    val noSourceGuide = repo.ready && repo.configs.isEmpty()
+    val skeletonActive =
+        !noSourceGuide && (feed.loading || (!repo.ready && feed.rows.isEmpty()))
+    val heroSkeleton = skeletonActive && slides.isEmpty()
+    val rowsSkeleton = skeletonActive && feed.rows.isEmpty()
     // 轮播状态放在这一层：下部 wash 要按当前帧的图取氛围色。
     // 不以 slides 为键：hero 会渐进替换（基础卡 → 补全卡），索引要留住，
     // 别每次数据更新都跳回第一屏；列表变短时 safeIndex 兜回有效位。
@@ -261,8 +276,23 @@ fun HomeScreen(
                         },
                     )
                 }
-            }
-            if (slides.isEmpty() && repo.ready && repo.configs.isEmpty()) {
+            } else if (heroSkeleton) {
+                // 加载占位：Hero 大图区骨架，与真 Hero 同位同高（heroHeight）；
+                // 胶囊同真实态口径悬浮左上。轮播数据到达整块换真 Hero，版式不跳。
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(heroHeight),
+                ) {
+                    TvHomeHeroSkeleton(Modifier.fillMaxSize())
+                    TvHomeSourceChipRow(
+                        modifier = Modifier.align(Alignment.TopStart),
+                        label = sourceLabel,
+                        onClick = onAddSource,
+                        onOpenDrawer = onOpenDrawer,
+                    )
+                }
+            } else if (noSourceGuide) {
                 // 没有源：显示添加源引导（不留空白首页），
                 // 按钮跳设置页媒体源区块；连上源后 feed 重拉、引导自动退场。
                 // 引导占满视口高度、内容居中；胶囊同 Hero 态口径悬浮在顶部。
@@ -279,10 +309,9 @@ fun HomeScreen(
                         onOpenDrawer = onOpenDrawer,
                     )
                 }
-            }
-            if (slides.isEmpty() && !(repo.ready && repo.configs.isEmpty())) {
-                // 有源但无 Hero（空库 / 连接中）：没有 Hero 图可悬浮，胶囊
-                // 单独占顶部一条（仍随内容滚动）。
+            } else {
+                // 有源但无 Hero（空库 / 加载结束仍无数据）：没有 Hero 图可悬浮，
+                // 胶囊单独占顶部一条（仍随内容滚动）。
                 TvHomeSourceChipRow(
                     modifier = Modifier,
                     label = sourceLabel,
@@ -293,18 +322,21 @@ fun HomeScreen(
             // 卡片行区域：背景由视口锚定的氛围 wash 层接管（见 washBrush，垫在
             // 内容底下）；无图回退页面纯色，不留整屏空白。无源引导态不渲染行
             // （引导已占满，空行是噪音）。
-            if (!(repo.ready && repo.configs.isEmpty())) {
+            if (!noSourceGuide) {
                 Column(
                     Modifier
                         .fillMaxWidth()
                         .padding(horizontal = TvSafeEdge, vertical = 14.dp),
                 ) {
-                // 媒体库入口卡：行区第一行、首屏可见（行区本就留了露出带）；
-                // OK 进媒体库列表页。无源引导态不渲染行区，入口卡随之一并不出现。
-                TvHomeLibraryEntry(libraryCount = libraryCount, onClick = onOpenLibrary)
-                Spacer(Modifier.height(12.dp))
-                if (feed.loading && feed.rows.all { it.cards.isEmpty() }) {
-                    Text(text = "正在连接媒体源…", color = palette.faint, fontSize = 13.sp)
+                if (rowsSkeleton) {
+                    // 加载占位：入口条 + 聚合行骨架（替代旧的「正在连接媒体源…」
+                    // 文字）；feed 首轮发布到达后整块换真实入口卡与行卡。
+                    TvHomeRowSkeleton()
+                } else {
+                    // 媒体库入口卡：行区第一行、首屏可见（行区本就留了露出带）；
+                    // OK 进媒体库列表页。无源引导态不渲染行区，入口卡随之一并不出现。
+                    TvHomeLibraryEntry(libraryCount = libraryCount, onClick = onOpenLibrary)
+                    Spacer(Modifier.height(12.dp))
                 }
                 // 跨行焦点导航：navRows = 有卡片的行（空行不参与导航）；逐卡焦点
                 // 请求器按下标创建 / 复用——feed 流式填充、卡数会增长，按下标复用
@@ -378,6 +410,85 @@ fun HomeScreen(
                     // 各占 8dp（共 16dp），行间隔距收窄到 10dp 补齐。
                     Spacer(Modifier.height(10.dp))
                 }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Hero 大图区加载骨架：与真 Hero 同位同高（heroHeight 由 [HomeScreen] 给）的
+ * 大圆角矩形占位；轮播数据（含续播回退帧）到达后整块换真 Hero，版式不跳。
+ * 纯视觉占位：不挂可聚焦 / 可点击节点，不参与 DPAD 焦点导航（同
+ * [WatchSkeleton] 的 userScrollEnabled=false 纪律）。
+ */
+@Composable
+private fun TvHomeHeroSkeleton(modifier: Modifier = Modifier) {
+    DvSkeleton(
+        modifier.testTag("tvHomeHeroSkeleton"),
+        corner = 16.dp,
+    )
+}
+
+/**
+ * 行区加载骨架：媒体库入口条 + 两行聚合行占位（行标题条 + 16:9 卡 + 文字行），
+ * 版式跟真实视图一致（[TvHomeLibraryEntry] 单行条 / [TvCardRow] 续播卡 160×90
+ * + 标题行，卡形参考 [WatchSkeleton]）；feed 首轮发布到达后整块换真实内容。
+ * 两行是 [HomeFeed] 的固定行数（继续观看 / 最近添加，见 HomeFeed.publish）；
+ * 占位行不滚动（真实行是 LazyRow），每行 5 张卡铺满首屏宽度即可。
+ * 纯视觉占位：不挂可聚焦 / 可点击节点，不参与 DPAD 焦点导航。
+ */
+@Composable
+private fun TvHomeRowSkeleton() {
+    Column(Modifier.testTag("tvHomeSkeleton")) {
+        // 入口条占位：与单行条入口卡同高。
+        DvSkeleton(
+            Modifier
+                .fillMaxWidth()
+                .height(42.dp),
+            corner = 12.dp,
+        )
+        Spacer(Modifier.height(12.dp))
+        repeat(2) { rowIndex ->
+            if (rowIndex > 0) Spacer(Modifier.height(10.dp))
+            // 行标题占位（真实行标题 16sp 单行）。
+            DvSkeleton(
+                Modifier
+                    .width(100.dp)
+                    .height(16.dp),
+                corner = 5.dp,
+            )
+            Spacer(Modifier.height(2.dp))
+            // 卡片占位行：16:9 卡 + 标题 / 副标题文字行，间距同 LazyRow 口径。
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                repeat(5) {
+                    Column(Modifier.width(160.dp)) {
+                        DvSkeleton(
+                            Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f),
+                            corner = 10.dp,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        DvSkeleton(
+                            Modifier
+                                .fillMaxWidth(0.82f)
+                                .height(12.dp),
+                            corner = 4.dp,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        DvSkeleton(
+                            Modifier
+                                .width(64.dp)
+                                .height(10.dp),
+                            corner = 4.dp,
+                        )
+                    }
                 }
             }
         }
