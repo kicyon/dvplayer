@@ -58,8 +58,16 @@ class FakeDvRepo(context: Context) : DvRepository(context) {
     /** [libraryOf] 的返回（按 sourceId 过滤）。 */
     var libraryResult: List<MediaLibrary> = emptyList()
 
-    /** [items] 的返回（首页「最近添加」/ hero 候选的取数口）。 */
+    /** [items] 的返回（首页「最近添加」/ hero 候选的取数口）；
+     * [itemsError] 非空时优先抛出（模拟服务器库条目读取失败）。 */
     var itemsResult: Page<MediaItem> = Page()
+    var itemsError: Throwable? = null
+
+    /**
+     * [items] 的按页返回：非空时按 page 取（服务器库内容页「加载更多」的
+     * 分页测试用）；页不在表里或表为空时回 [itemsResult]（既有口径不变）。
+     */
+    var itemsByPage: Map<Int, Page<MediaItem>> = emptyMap()
 
     /** [detail] 的返回；未设置时抛错（hero 补全管线按失败跳过）。 */
     var detailResult: MediaDetail? = null
@@ -116,7 +124,10 @@ class FakeDvRepo(context: Context) : DvRepository(context) {
         page: Int,
         pageSize: Int,
         query: ListQuery?,
-    ): Page<MediaItem> = itemsResult
+    ): Page<MediaItem> {
+        itemsError?.let { throw it }
+        return itemsByPage[page] ?: itemsResult
+    }
 
     override suspend fun detail(itemId: String): MediaDetail {
         detailGate?.await()

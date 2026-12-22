@@ -109,6 +109,10 @@ fun HomeScreen(
     onOpenDrawer: () -> Unit = {},
     /** 封面卡行库卡 OK：直达该库宫格页（库 id + 显示名；路由在宿主 TvRoot）。 */
     onOpenLibrary: (libraryId: Long, title: String) -> Unit = { _, _ -> },
+    /** 当前激活源 id（手动切源）；null = 全部源。媒体库行的服务器库按它收范围。 */
+    activeSourceId: String? = null,
+    /** 服务器库卡 OK：进该库内容页（库 id + 显示名；路由在宿主 TvRoot）。 */
+    onOpenHubLibrary: (libraryId: String, title: String) -> Unit = { _, _ -> },
 ) {
     val palette = DvTheme.palette
     val repo = LocalDvRepo.current
@@ -182,6 +186,25 @@ fun HomeScreen(
     }
     val libraryItems = remember(catalogLibraries, libraryPrefs.revision) {
         libraryPrefs.resolve(catalogLibraries.orEmpty())
+    }
+    // 媒体库行 · 服务器库（hub 管线）：与 HomeFeed 同一取数口——每个已连接
+    // 源取 libraryOf（飞牛 / Emby / Plex 等源的库，如飞牛 GET /mediadb/list）；
+    // 手动切到单源时只收该源（Windows LibrariesPage 的 sourceOk 过滤同口径）。
+    // 排除 cloud 类：那是网盘源的根伪库，由 catalog 管线承载（Windows / 手机
+    // 搜索范围 / macOS scope catalog 同口径），不与网盘库重复出现。
+    // 无本机显示偏好（TvHomeLibraryPrefs 只覆盖 catalog 库），恒显示。
+    // 组合期内联算（不做 remember）：connections / libraries 都是快照状态，
+    // 读取即跟踪，connect 完成 / 源增删后自动重算；源数量个位数，代价可忽略。
+    val hubItems = run {
+        val connected = repo.connections.filterValues { it.ok }.keys.toList()
+        val scope = if (activeSourceId != null) {
+            connected.filter { it == activeSourceId }
+        } else {
+            connected
+        }
+        scope.flatMap { repo.libraryOf(it) }
+            .filter { it.category != "cloud" }
+            .map { TvHubLibraryItem(it) }
     }
     var manageLibraries by remember { mutableStateOf(false) }
     // 初始焦点：数据就绪后落播放按钮。TvRoot 的窗口焦点监听太早——那时 Hero
@@ -351,7 +374,8 @@ fun HomeScreen(
                     TvHomeRowSkeleton()
                 } else {
                     // 媒体库封面卡行：行区第一行、首屏可见（行区本就留了露出带）；
-                    // 封面卡 OK 直达该库宫格页，「管理」开排序 / 改名 / 隐藏弹层。
+                    // 服务器库卡 OK 进内容页（TvHubLibrary）、网盘库卡直达宫格页，
+                    // 「管理」开排序 / 改名 / 隐藏弹层（只管网盘库）。
                     // 无源引导态不渲染行区，封面卡行随之一并不出现。
                     TvLibraryHomeRow(
                         items = libraryItems,
@@ -359,6 +383,10 @@ fun HomeScreen(
                         error = catalogError,
                         onOpenLibrary = { item -> onOpenLibrary(item.lib.id, item.title) },
                         onManage = { manageLibraries = true },
+                        hubItems = hubItems,
+                        onOpenHubLibrary = { item ->
+                            onOpenHubLibrary(item.lib.id, item.lib.title)
+                        },
                     )
                     Spacer(Modifier.height(12.dp))
                 }

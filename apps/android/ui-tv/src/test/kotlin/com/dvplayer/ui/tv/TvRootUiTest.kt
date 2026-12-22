@@ -10,6 +10,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import com.dvplayer.core.MediaItem
+import com.dvplayer.core.MediaLibrary
+import com.dvplayer.core.Page
 import com.dvplayer.data.AppearancePrefs
 import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.HomeFeed
@@ -311,6 +314,51 @@ class TvRootUiTest : TvScreenTestBase() {
         Thread.sleep(150)
         compose.waitForIdle()
         assertEquals("BACK 回首页不得重拉 home", 2, homeCalls.get())
+    }
+
+    @Test
+    fun `hub library card opens the hub library page and back returns home`() {
+        // 飞牛源场景：hub 管线有库（libraryOf 回飞牛 /mediadb/list 形状）、
+        // catalog 管线空——首页媒体库行显示服务器库卡（空态不得出现）；卡 OK
+        // 开内容页覆盖层（「刷新」是内容页头部特有控件；首页仍在组合中）；
+        // BACK 关覆盖层回首页。
+        renderRoot(seed = { repo, _ ->
+            repo.seedSource("s1", "飞牛")
+            repo.makeReady()
+            repo.markConnected("s1")
+            repo.libraryResult = listOf(
+                MediaLibrary(id = "fnos-guid-1", title = "飞牛电影库", sourceId = "s1"),
+            )
+            repo.catalog.gateway = { payload ->
+                if (payload.contains("\"op\":\"home\"")) {
+                    """{"ok":true,"data":{"shortcuts":[],"libraries":[]}}"""
+                } else {
+                    """{"ok":true,"data":{}}"""
+                }
+            }
+            repo.itemsResult = Page(
+                items = listOf(
+                    MediaItem(id = "m1", title = "沙丘", kind = "movie", sourceId = "s1"),
+                ),
+                total = 1,
+                page = 1,
+                pageSize = 60,
+            )
+        })
+        awaitUi { hasNode("飞牛电影库") }
+        // 接口真返回了库：空态引导不得出现。
+        compose.onNodeWithText("还没有媒体库。").assertDoesNotExist()
+        compose.onNode(hasText("飞牛电影库") and hasClickAction()).performClick()
+        settle()
+        // 内容页：头部条目数 + 条目卡上屏。
+        awaitUi { hasNode("1 个条目") }
+        awaitUi { hasNode("刷新") }
+        // BACK：覆盖层关、内容页退场，首页媒体库行回屏。
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        settle()
+        awaitUi { !hasNode("刷新") }
+        compose.onNodeWithText("飞牛电影库").assertExists()
+        compose.onNodeWithText("媒体库").assertExists()
     }
 
     /** awaitUi 的轮询条件用：文案节点在屏（组合还在跑时 fetch 可能抛，吞掉）。 */

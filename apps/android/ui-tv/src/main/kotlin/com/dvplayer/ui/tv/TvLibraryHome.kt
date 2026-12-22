@@ -55,9 +55,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dvplayer.core.CatalogLibrary
+import com.dvplayer.core.ListQuery
+import com.dvplayer.core.MediaItem
 import com.dvplayer.core.MediaLibrary
 import com.dvplayer.data.DvRepository
 import com.dvplayer.data.libraryFallbackArts
+import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvSkeleton
@@ -88,6 +91,18 @@ data class TvLibraryHomeItem(
     /** 当前本机别名（空 = 未改过名）；改名弹层的初始草稿用。 */
     val alias: String,
     val hidden: Boolean,
+)
+
+/**
+ * 媒体库行 · 服务器库条目（hub 管线：飞牛 / Emby / Plex 等媒体服务器源的
+ * [com.dvplayer.core.MediaLibrary]，如飞牛 `GET /mediadb/list` 的返回）。
+ *
+ * 与网盘自建库（[TvLibraryHomeItem]，catalog 管线）不同：服务器库没有本机
+ * 显示偏好（[TvHomeLibraryPrefs] 只覆盖 catalog 库），恒显示、不参与排序 /
+ * 改名 / 隐藏；内容页走 hub 条目管线（[TvHubLibrary]），不是 catalog 宫格页。
+ */
+data class TvHubLibraryItem(
+    val lib: MediaLibrary,
 )
 
 /**
@@ -292,11 +307,17 @@ private val TvLibraryCoverWidth = 260.dp
 /**
  * 首页「媒体库」封面卡行（行区首行）：标题行 + 管理钮 + 2:1 拼贴封面卡行。
  *
- * 原「媒体库入口单行条」按新 IA 换成这一行：封面卡 OK 直达该库的宫格页
+ * 原「媒体库入口单行条」按新 IA 换成这一行：封面卡 OK 直达该库的内容页
  * （路由在宿主 TvRoot），管理钮开排序 / 改名 / 隐藏弹层（[TvLibraryManagerDialog]，
- * 管理入口留首页）。数据与网盘工作台同一条 [com.dvplayer.data.CloudCatalogRepository.home]
- * 管线；封面走数据层 LibraryCollage 合成器（allowOffline），回退链
- * 拼贴 → 三格海报 → 渐变 + Folder 图标（手机 SourceHomeScreen 库卡同款口径）。
+ * 管理入口留首页）。数据是两条管线的合并（Windows LibrariesPage 同款接法）：
+ * - 服务器库（[hubItems]，hub 管线 [com.dvplayer.data.DvRepository.libraryOf]：
+ *   飞牛 / Emby / Plex 等源的库，如飞牛 `GET /mediadb/list`）排在前，内容页
+ *   走 [TvHubLibrary]；不参与本机显示偏好，恒显示。
+ * - 网盘自建库（[items]，与网盘工作台同一条
+ *   [com.dvplayer.data.CloudCatalogRepository.home] 管线）排在后，内容页走
+ *   [TvCloudLibrary]；本机显示偏好（顺序 / 别名 / 隐藏）只覆盖它们。
+ * 封面走数据层 LibraryCollage 合成器，回退链拼贴 → 海报 → 渐变 + Folder 图标
+ * （手机 SourceHomeScreen 库卡同款口径）。空态只在两条管线都真空时显示。
  *
  * 焦点纪律：封面卡与管理钮都可聚焦；跨行 UP/DOWN 交给默认焦点搜索
  * （与原入口单行条一致，不像 feed 行那样显式接管键）。例外一处兜底：
@@ -312,46 +333,61 @@ fun TvLibraryHomeRow(
     error: String?,
     onOpenLibrary: (TvLibraryHomeItem) -> Unit,
     onManage: () -> Unit,
+    /** 服务器库（hub 管线）：排网盘自建库之前，恒显示（无本机偏好）。 */
+    hubItems: List<TvHubLibraryItem> = emptyList(),
+    /** 服务器库卡 OK：进该库内容页（[TvHubLibrary]，路由在宿主 TvRoot）。 */
+    onOpenHubLibrary: (TvHubLibraryItem) -> Unit = {},
 ) {
     val palette = DvTheme.palette
     val repo = LocalDvRepo.current
     val visible = items.filterNot { it.hidden }
     val hiddenCount = items.size - visible.size
+    // 「N 个库」计数 = 可见网盘库 + 服务器库（两条管线合并后的总数）。
+    val totalCount = visible.size + hubItems.size
     // 拼贴封面缓存：行组合期间持有，重拉 / 进出宫格页不重复合成。
+    // 两条管线分开存：网盘库按 Long id、服务器库按字符串 id。
     val covers = remember { mutableStateMapOf<Long, Bitmap?>() }
+    val hubCovers = remember { mutableStateMapOf<String, Bitmap?>() }
     // 封面卡 UP / 管理钮 DOWN 的显式落点（见 doc 的焦点兜底说明）。
     val manageFocus = remember { FocusRequester() }
     val cardFocus = remember { HashMap<Long, FocusRequester>() }
+    val hubCardFocus = remember { HashMap<String, FocusRequester>() }
+    // 管理钮 DOWN 的第一张卡：服务器库在前（与卡行顺序一致）。
+    val firstCardFocus: () -> FocusRequester? = {
+        hubItems.firstOrNull()?.let { hubCardFocus[it.lib.id] }
+            ?: visible.firstOrNull()?.let { cardFocus[it.lib.id] }
+    }
 
     Column(Modifier.fillMaxWidth()) {
         // 标题行：「媒体库」+ 可见库数 + 管理钮（管理入口恒在首页封面卡区）。
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("媒体库", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            if (visible.isNotEmpty()) {
+            if (totalCount > 0) {
                 Spacer(Modifier.width(8.dp))
-                Text("${visible.size} 个库", color = palette.faint, fontSize = 12.sp)
+                Text("$totalCount 个库", color = palette.faint, fontSize = 12.sp)
             }
             Spacer(Modifier.weight(1f))
             TvHomeLibraryManageButton(
                 onClick = onManage,
                 focusRequester = manageFocus,
-                onDescend = {
-                    val target = visible.firstOrNull()?.let { cardFocus[it.lib.id] }
-                    runCatching { target?.requestFocus() }
-                },
+                onDescend = { runCatching { firstCardFocus()?.requestFocus() } },
             )
         }
         Spacer(Modifier.height(2.dp))
+        // 空态 / 失败 / 全隐藏判定都看「整行是否真空」：服务器库在就不算空
+        // （接口真返回空才显示空态引导，网盘管线空不代表整行空）。
+        val rowEmpty = visible.isEmpty() && hubItems.isEmpty()
         when {
-            error != null && items.isEmpty() -> Text(
+            error != null && rowEmpty -> Text(
                 "媒体库读取失败",
                 color = palette.faint,
                 fontSize = 13.sp,
                 modifier = Modifier.padding(vertical = 8.dp),
             )
-            loading && items.isEmpty() -> TvLibraryCoverRowSkeleton()
-            visible.isEmpty() && hiddenCount > 0 -> TvLibraryHiddenHint(hiddenCount, onManage)
-            visible.isEmpty() -> Column(Modifier.padding(vertical = 8.dp)) {
+            loading && rowEmpty -> TvLibraryCoverRowSkeleton()
+            visible.isEmpty() && hubItems.isEmpty() && hiddenCount > 0 ->
+                TvLibraryHiddenHint(hiddenCount, onManage)
+            rowEmpty -> Column(Modifier.padding(vertical = 8.dp)) {
                 // 空态引导口径沿用原媒体库列表页（不留空白行区）。
                 Text("还没有媒体库。", color = palette.text, fontSize = 14.sp)
                 Spacer(Modifier.height(4.dp))
@@ -365,6 +401,18 @@ fun TvLibraryHomeRow(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             ) {
+                // 服务器库在前（Windows 库卡合并顺序：服务器库 + 网盘库）。
+                items(hubItems, key = { "hub:${it.lib.id}" }) { item ->
+                    TvHubLibraryCoverCard(
+                        repo = repo,
+                        item = item,
+                        cover = hubCovers[item.lib.id],
+                        onCover = { hubCovers[item.lib.id] = it },
+                        focusRequester = hubCardFocus.getOrPut(item.lib.id) { FocusRequester() },
+                        onAscend = { runCatching { manageFocus.requestFocus() } },
+                        onClick = { onOpenHubLibrary(item) },
+                    )
+                }
                 items(visible, key = { it.lib.id }) { item ->
                     TvLibraryCoverCard(
                         repo = repo,
@@ -651,6 +699,161 @@ private fun TvLibraryCoverCard(
             fontSize = 12.5.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** 封面素材取数页大小：与桌面端同取 12（手机侧 SourceHomeScreen 同口径）。 */
+private const val TvHubLibraryCoverArtsPageSize = 12
+
+/** 拼贴 / 回退素材口径同手机侧 posterArtsOf / backdropArtsOf：去空、去重、至多 24 张。 */
+private fun List<MediaItem>.artPosters(): List<String> =
+    mapNotNull { it.posterPath?.takeIf(String::isNotBlank) }.distinct().take(24)
+
+private fun List<MediaItem>.artBackdrops(): List<String> =
+    mapNotNull { it.backdropPath?.takeIf(String::isNotBlank) }.distinct().take(24)
+
+/**
+ * 媒体库行 · 服务器库封面卡（hub 管线的库：飞牛 / Emby / Plex 等）：2:1 拼贴
+ * 封面 + 下方标题，版式与焦点纪律同网盘库卡 [TvLibraryCoverCard]。
+ *
+ * 封面回退链同手机侧源首页库卡（SourceHomeScreen.LibraryCard）：拼贴
+ * （[DvRepository.libraryCoverKey]，素材取库首页 12 条条目的海报 / 背景，
+ * pageSize 与桌面端同取 12）→ 库自带单张海报 [MediaLibrary.posterPath] →
+ * 三格补位（海报先、背景补）→ 渐变色块 + 文件夹图标。服务器库没有
+ * 「N 个视频 · 模式」meta（那是网盘库的扫描统计），不渲染 meta 行；无本机
+ * 显示偏好，恒显示。拼贴依赖源连接（allowOffline = false），源未连上时
+ * key 为空、自然落回退链。
+ */
+@Composable
+private fun TvHubLibraryCoverCard(
+    repo: DvRepository,
+    item: TvHubLibraryItem,
+    cover: Bitmap?,
+    onCover: (Bitmap?) -> Unit,
+    focusRequester: FocusRequester,
+    onAscend: () -> Unit,
+    onClick: () -> Unit,
+) {
+    val palette = DvTheme.palette
+    val lib = item.lib
+    var focused by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(DvRadius.Poster)
+
+    // 拼贴 / 回退素材，与手机侧源首页库卡同口径：取库首页 12 条条目
+    // （pageSize 与桌面端同取 12）的海报 / 背景；库自带海报只作拼贴缺席时
+    // 的单图回退（见渲染链）。取数失败（源未连 / 离线）素材为空、落回退链。
+    var arts by remember(lib.id) { mutableStateOf(emptyList<String>() to emptyList<String>()) }
+    val fallbackArts = remember(arts) { libraryFallbackArts(arts.first, arts.second) }
+    // 拼贴封面合成：结果写回行级缓存，重拉时不重复合成。revision 由
+    // libraryCoverKey 内部按源内容修订号带入（源保存 / 删除 / 切线会失效）。
+    LaunchedEffect(repo.catalogRevision, lib.id) {
+        val page = runCatchingNoCancellation {
+            repo.items(
+                lib.id,
+                page = 1,
+                pageSize = TvHubLibraryCoverArtsPageSize,
+                query = ListQuery(sort = "added", descending = true),
+            )
+        }.getOrNull()
+        val nextArts = page?.let { p ->
+            p.items.artPosters() to p.items.artBackdrops()
+        } ?: (emptyList<String>() to emptyList<String>())
+        arts = nextArts
+        val key = repo.libraryCoverKey(
+            library = lib,
+            posters = nextArts.first,
+            backdrops = nextArts.second,
+            refreshGeneration = repo.catalogRevision,
+            displayTitle = lib.title,
+            allowOffline = false,
+        )
+        onCover(key?.let { repo.libraryCover(it) })
+    }
+
+    Column(
+        Modifier
+            .width(TvLibraryCoverWidth)
+            .focusRequester(focusRequester)
+            // UP 显式落管理钮（同网盘库卡的焦点兜底，见 [TvLibraryHomeRow]）。
+            .onPreviewKeyEvent { event ->
+                val key = event.nativeKeyEvent
+                if (key.action == android.view.KeyEvent.ACTION_DOWN &&
+                    key.keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP
+                ) {
+                    onAscend()
+                    true
+                } else {
+                    false
+                }
+            }
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+            // 放大倍率与网盘库卡一致（见 [TvLibraryCoverCard] 的裁切核算）。
+            .tvFocusScale(focused, scale = 1.06f),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f)
+                .clip(shape)
+                .tvFocusRing(focused, shape),
+        ) {
+            val bmp = cover
+            when {
+                bmp != null -> Image(
+                    bmp.asImageBitmap(),
+                    null,
+                    Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+                // 库自带单张海报（手机侧 LibraryCard 的 RemoteImage 同位）：
+                // 拼贴没生成 / 没启用但库有海报时先用它。
+                !lib.posterPath.isNullOrBlank() -> TvImage(
+                    path = lib.posterPath,
+                    modifier = Modifier.fillMaxSize(),
+                    shape = shape,
+                    widthPx = 320,
+                )
+                fallbackArts.isNotEmpty() -> Row(Modifier.fillMaxSize()) {
+                    fallbackArts.forEach { art ->
+                        TvImage(
+                            path = art,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                            shape = RoundedCornerShape(0.dp),
+                            widthPx = 240,
+                        )
+                    }
+                }
+                else -> Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.linearGradient(
+                                listOf(
+                                    palette.accent.copy(alpha = 0.20f),
+                                    palette.surfaceAlt,
+                                ),
+                            ),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    DvGlyph(DvGlyph.Folder, tint = palette.faint, sizeDp = 30)
+                }
+            }
+        }
+        Spacer(Modifier.height(7.dp))
+        Text(
+            lib.title,
+            color = if (focused) palette.text else palette.subtle,
+            fontSize = 15.sp,
+            fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            // 拼贴封面已把库名烙进图里：生成后隐藏文字标题、保留高度
+            // （网盘库卡同口径，卡片高度不随封面到达跳变）。
+            modifier = Modifier.alpha(if (cover == null) 1f else 0f),
         )
     }
 }

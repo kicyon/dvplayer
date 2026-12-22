@@ -215,6 +215,11 @@ internal fun TvRoot(
     // 覆盖层目标库（封面卡点击时写入）：宫格页按它拉条目，标题先亮后补。
     var libraryId by rememberSaveable { mutableLongStateOf(0L) }
     var libraryTitle by rememberSaveable { mutableStateOf("") }
+    // 服务器库内容页覆盖层：首页媒体库行的服务器库卡 OK 打开（飞牛等 hub 库
+    // 没有 catalog 宫格页，条目走 hub items 管线）；BACK / 返回关回首页。
+    var hubLibraryOpen by rememberSaveable { mutableStateOf(false) }
+    var hubLibraryId by rememberSaveable { mutableStateOf("") }
+    var hubLibraryTitle by rememberSaveable { mutableStateOf("") }
     // 播放按钮焦点请求器：进首页初始焦点落它（信息区第一个可交互元素；
     // 环不能干等顶部胶囊）。
     val heroPlayFocus = remember { FocusRequester() }
@@ -255,10 +260,12 @@ internal fun TvRoot(
     // Activity 引用在组合期取好（CompositionLocal 只能在 composable 上下文读），
     // 退出双击的回调里直接用。
     val activity = androidx.activity.compose.LocalActivity.current
-    androidx.compose.runtime.LaunchedEffect(drawerOpen, tab, libraryOpen) { exitGate.reset() }
+    androidx.compose.runtime.LaunchedEffect(drawerOpen, tab, libraryOpen, hubLibraryOpen) {
+        exitGate.reset()
+    }
     BackHandler(enabled = drawerOpen) { drawerOpen = false }
     BackHandler(enabled = !drawerOpen && tab != 0) { tab = 0 }
-    BackHandler(enabled = !drawerOpen && tab == 0 && !libraryOpen) {
+    BackHandler(enabled = !drawerOpen && tab == 0 && !libraryOpen && !hubLibraryOpen) {
         when (exitGate.onBack()) {
             TvBackExitGate.Decision.SHOW_HINT -> exitHintTick++
             TvBackExitGate.Decision.EXIT ->
@@ -293,6 +300,13 @@ internal fun TvRoot(
                         libraryTitle = title
                         libraryOpen = true
                     },
+                    // 服务器库卡：写目标库并开内容页覆盖层（hub 条目管线）。
+                    onOpenHubLibrary = { id, title ->
+                        hubLibraryId = id
+                        hubLibraryTitle = title
+                        hubLibraryOpen = true
+                    },
+                    activeSourceId = activeId,
                 )
             } else {
                 Box(
@@ -337,6 +351,24 @@ internal fun TvRoot(
                     initialTitle = libraryTitle,
                     onOpenDetail = onOpenDetail,
                     onBack = { libraryOpen = false },
+                )
+            }
+        }
+        // 服务器库内容页覆盖层：首页媒体库行的服务器库卡打开（飞牛等 hub 库），
+        // 盖在页面内容上、抽屉之下；BACK 先收本页回首页（与宫格页同语义）。
+        if (hubLibraryOpen) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(palette.background),
+            ) {
+                BackHandler(enabled = true) { hubLibraryOpen = false }
+                TvHubLibrary(
+                    repo = repo,
+                    libraryId = hubLibraryId,
+                    initialTitle = hubLibraryTitle,
+                    onOpenDetail = onOpenDetail,
+                    onBack = { hubLibraryOpen = false },
                 )
             }
         }

@@ -82,6 +82,8 @@ class TvHomeUiTest : TvScreenTestBase() {
         onAddSource: () -> Unit = {},
         sourceLabel: String = "全部源",
         onOpenLibrary: (Long, String) -> Unit = { _, _ -> },
+        activeSourceId: String? = null,
+        onOpenHubLibrary: (String, String) -> Unit = { _, _ -> },
     ) {
         compose.setContent {
             CompositionLocalProvider(LocalDvRepo provides repo) {
@@ -89,6 +91,8 @@ class TvHomeUiTest : TvScreenTestBase() {
                     HomeScreen(
                         feed, onOpenDetail, onPlayItem, onAddSource,
                         FocusRequester(), sourceLabel, onOpenLibrary = onOpenLibrary,
+                        activeSourceId = activeSourceId,
+                        onOpenHubLibrary = onOpenHubLibrary,
                     )
                 }
             }
@@ -178,6 +182,118 @@ class TvHomeUiTest : TvScreenTestBase() {
         awaitUi { hasNode("琅琊榜馆") }
         compose.onNodeWithTag("tvLibraryCoverRowSkeleton").assertDoesNotExist()
         compose.onNodeWithText("42 个视频 · 剧集").assertExists()
+    }
+
+    @Test
+    fun `hub libraries show on the media library row when catalog is empty`() {
+        // 飞牛源场景回归钉：hub 管线有库（libraryOf 返回飞牛
+        // /mediadb/list 形状的库——guid 字符串 id + 海报），catalog 管线回空
+        // （没有网盘源）——媒体库行显示服务器库，不再误显示「还没有媒体库」空态。
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "飞牛")
+            makeReady()
+            markConnected("s1")
+            libraryResult = listOf(
+                MediaLibrary(
+                    id = "fnos-guid-1",
+                    title = "飞牛电影库",
+                    sourceId = "s1",
+                    posterPath = "/p/f1.jpg",
+                ),
+                MediaLibrary(id = "fnos-guid-2", title = "飞牛剧集库", sourceId = "s1"),
+            )
+            catalog.gateway = catalogGateway("[]")
+        }
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("飞牛电影库") }
+        // 计数 = 服务器库数（catalog 空）。
+        compose.onNodeWithText("2 个库").assertExists()
+        compose.onNodeWithText("飞牛电影库").assertExists()
+        compose.onNodeWithText("飞牛剧集库").assertExists()
+        // 空态不得出现（接口真返回了库）。
+        compose.onNodeWithText("还没有媒体库。").assertDoesNotExist()
+    }
+
+    @Test
+    fun `empty state shows only when hub and catalog are both empty`() {
+        // 空态只在两条管线都真空时显示：hub 无库（飞牛接口回空）且 catalog 回空。
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "飞牛")
+            makeReady()
+            markConnected("s1")
+            catalog.gateway = catalogGateway("[]")
+        }
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("还没有媒体库。") }
+        compose.onNodeWithText("可在设置页的网盘工作台浏览网盘文件，并新建媒体库。")
+            .assertExists()
+    }
+
+    @Test
+    fun `cloud category hub libraries stay off the row`() {
+        // 网盘源的根伪库（category=cloud）由 catalog 管线承载，不在服务器库
+        // 卡里重复出现（Windows / 手机搜索范围 / macOS scope catalog 同口径）。
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "网盘")
+            makeReady()
+            markConnected("s1")
+            libraryResult = listOf(
+                MediaLibrary(id = "root", title = "云盘根目录", sourceId = "s1", category = "cloud"),
+            )
+            catalog.gateway = catalogGateway("[]")
+        }
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("还没有媒体库。") }
+        compose.onNodeWithText("云盘根目录").assertDoesNotExist()
+    }
+
+    @Test
+    fun `active source scopes hub libraries on the row`() {
+        // 手动切到单源：行只收当前源的服务器库（Windows sourceOk 过滤同口径）。
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "飞牛")
+            seedSource("s2", "Emby")
+            makeReady()
+            markConnected("s1")
+            markConnected("s2")
+            libraryResult = listOf(
+                MediaLibrary(id = "g1", title = "飞牛库", sourceId = "s1"),
+                MediaLibrary(id = "g2", title = "Emby库", sourceId = "s2"),
+            )
+            catalog.gateway = catalogGateway("[]")
+        }
+        render(repo, HomeFeed(repo), activeSourceId = "s1")
+        awaitUi { hasNode("飞牛库") }
+        compose.onNodeWithText("Emby库").assertDoesNotExist()
+        compose.onNodeWithText("1 个库").assertExists()
+    }
+
+    @Test
+    fun `hub library card click routes to the hub library page`() {
+        // 服务器库卡 OK：带库 id + 标题走 onOpenHubLibrary（宿主开内容页）。
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "飞牛")
+            makeReady()
+            markConnected("s1")
+            libraryResult = listOf(
+                MediaLibrary(id = "fnos-guid-1", title = "飞牛电影库", sourceId = "s1"),
+            )
+            catalog.gateway = catalogGateway("[]")
+        }
+        var openedId = ""
+        var openedTitle = ""
+        render(
+            repo,
+            HomeFeed(repo),
+            onOpenHubLibrary = { id, title ->
+                openedId = id
+                openedTitle = title
+            },
+        )
+        awaitUi { hasNode("飞牛电影库") }
+        compose.onNode(hasText("飞牛电影库") and hasClickAction()).performClick()
+        assertEquals("fnos-guid-1", openedId)
+        assertEquals("飞牛电影库", openedTitle)
     }
 
     @Test
