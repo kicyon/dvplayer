@@ -66,7 +66,7 @@ import androidx.compose.runtime.setValue
  *
  * 类与取数方法（[search] / [records] / [favorites] / [bitmap] / [libraryOf] /
  * [items] / [detail] / [itemSources] / [people] / [personWorks] /
- * [setFavorite] / [setWatched] / [reconnect]）标 `open`：UI 模块的
+ * [setFavorite] / [setWatched] / [refreshCounts] / [reconnect]）标 `open`：UI 模块的
  * Robolectric 测试用测试侧子类替换这些取数口（核心 JNI 在 JVM 上不可用），
  * 可见性之外零行为变化。连接状态 [connecting] / [reconnecting] 的 setter
  * 开为 `protected` 是同一注入口径：JVM 上 connect / reconnect 绑核心 hub
@@ -561,7 +561,7 @@ open class DvRepository(context: Context) {
      *
      * 只覆盖这个源的库，别的源保持原值；某个库请求失败就保留旧数字。
      */
-    suspend fun refreshCounts(sourceId: String) {
+    open suspend fun refreshCounts(sourceId: String) {
         val h = ensureHub() ?: return
         val libs = libraries.filter { it.sourceId == sourceId }
         if (libs.isEmpty()) return

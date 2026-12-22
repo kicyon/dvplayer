@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -87,8 +88,10 @@ fun MyMediaScreen(
     val visible = remember(resolved) { resolved.filterNot { it.hidden } }
     val hidden = remember(resolved) { resolved.filter { it.hidden } }
 
-    var editing by remember { mutableStateOf(false) }
-    var showHidden by remember { mutableStateOf(false) }
+    // 清单 / 编辑态按源寄存在组合外面：进分类页会把本页移出组合，`remember`
+    // 的东西全丢；返回时直接复用缓存，滚动位置与「已隐藏」展开态都保住
+    //（CategoryState 同一套约定，见 [MyMediaState]）。
+    val state = rememberMyMediaState(sourceId)
     var renameId by remember { mutableStateOf<String?>(null) }
     var resetConfirm by remember { mutableStateOf(false) }
     var dragId by remember { mutableStateOf<String?>(null) }
@@ -108,6 +111,8 @@ fun MyMediaScreen(
         repo.counts[item.library.id]?.let { "$it 个" } ?: "—"
 
     LazyColumn(
+        // 滚动状态寄存在组合外（state.listState）：进分类页返回不回到顶部。
+        state = state.listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = TabReserve),
     ) {
@@ -115,17 +120,17 @@ fun MyMediaScreen(
             ScreenHeader(
                 title = "管理我的媒体",
                 onBack = onBack,
-                subtitle = if (editing) "拖动 ≡ 排序 · 点名称改名" else null,
+                subtitle = if (state.editing) "拖动 ≡ 排序 · 点名称改名" else null,
             ) {
                 if (resolved.isNotEmpty()) {
                     Text(
-                        if (editing) "完成" else "编辑",
+                        if (state.editing) "完成" else "编辑",
                         style = DvType.Caption,
                         color = p.accent,
                         modifier = Modifier
                             .clip(RoundedCornerShape(DvRadius.Capsule))
                             .clickableNoRipple {
-                                editing = !editing
+                                state.editing = !state.editing
                                 dragId = null
                                 dragOffset = 0f
                             }
@@ -160,7 +165,7 @@ fun MyMediaScreen(
                     LibraryRow(
                         item = item,
                         countText = countOf(item),
-                        editing = editing,
+                        editing = state.editing,
                         dragging = dragging,
                         onOpen = { onOpenCategory(item.library.id, item.title) },
                         onRename = { renameId = item.library.id },
@@ -216,10 +221,10 @@ fun MyMediaScreen(
                             .padding(horizontal = DvSpace.Gutter)
                             .padding(top = 14.dp, bottom = 8.dp)
                             .then(
-                                if (editing) {
+                                if (state.editing) {
                                     Modifier
                                 } else {
-                                    Modifier.clickableNoRipple { showHidden = !showHidden }
+                                    Modifier.clickableNoRipple { state.showHidden = !state.showHidden }
                                 },
                             ),
                         verticalAlignment = Alignment.CenterVertically,
@@ -227,9 +232,9 @@ fun MyMediaScreen(
                         Text("已隐藏", style = DvType.CardTitle, color = p.muted)
                         Spacer(Modifier.weight(1f))
                         Text("${hidden.size} 个", style = DvType.Micro, color = p.faint)
-                        if (!editing) {
+                        if (!state.editing) {
                             DvGlyph(
-                                glyph = if (showHidden) DvGlyph.ChevronDown else DvGlyph.ChevronRight,
+                                glyph = if (state.showHidden) DvGlyph.ChevronDown else DvGlyph.ChevronRight,
                                 tint = p.faint,
                                 sizeDp = 12,
                                 modifier = Modifier.padding(start = 4.dp),
@@ -237,21 +242,21 @@ fun MyMediaScreen(
                         }
                     }
                 }
-                if (editing || showHidden) {
+                if (state.editing || state.showHidden) {
                     items(hidden, key = { "hidden-${it.library.id}" }) { item ->
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = DvSpace.Gutter)
                                 .padding(bottom = RowGap)
-                                .then(if (editing) Modifier else Modifier),
+                                .then(if (state.editing) Modifier else Modifier),
                         ) {
                             LibraryRow(
                                 item = item,
                                 countText = countOf(item),
-                                editing = editing,
+                                editing = state.editing,
                                 dragging = false,
-                                dimmed = !editing,
+                                dimmed = !state.editing,
                                 onOpen = { onOpenCategory(item.library.id, item.title) },
                                 onRename = { renameId = item.library.id },
                                 onToggleHidden = {
@@ -264,7 +269,7 @@ fun MyMediaScreen(
                 }
             }
 
-            if (editing) {
+            if (state.editing) {
                 item {
                     Text(
                         "恢复默认顺序与名称",
@@ -317,7 +322,7 @@ fun MyMediaScreen(
             confirmButton = {
                 TextButton(onClick = {
                     resetConfirm = false
-                    editing = false
+                    state.editing = false
                     prefs.reset(sourceId)
                 }) { Text("恢复默认", color = p.accent) }
             },
@@ -524,3 +529,39 @@ private fun RenameLibraryDialog(
         },
     )
 }
+
+/**
+ * 「管理我的媒体」页的界面状态：按源寄存在组合外面。
+ *
+ * 进分类页会把本页移出组合，`remember` 的东西全丢；照 [CategoryState] 的约定
+ * 寄存到这里，返回时滚动位置、「已隐藏」展开态、编辑态都保住。库清单与条目数
+ * 本来就在仓库层（[DvRepository.libraryOf] / [DvRepository.counts]），不重复寄存。
+ *
+ * 开 `internal` 供单测直接构造。
+ */
+internal class MyMediaState {
+    /** 清单滚动状态：跟列表一起寄存，返回不回到顶部。 */
+    val listState = LazyListState()
+    /** 编辑态（拖动排序 / 改名 / 显隐）。 */
+    var editing by mutableStateOf(false)
+    /** 「已隐藏」分组是否展开。 */
+    var showHidden by mutableStateOf(false)
+}
+
+/**
+ * 清单页状态缓存：最多留 8 个源（最近使用的优先），淘汰的源下次进入回默认态。
+ * 只在主线程组合里读写，无需加锁。
+ */
+private val myMediaStates = object : LinkedHashMap<String, MyMediaState>(8, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<String, MyMediaState>,
+    ): Boolean = size > MAX_CACHED_MY_MEDIA_STATES
+}
+
+private const val MAX_CACHED_MY_MEDIA_STATES = 8
+
+@Composable
+private fun rememberMyMediaState(sourceId: String): MyMediaState =
+    remember(sourceId) {
+        myMediaStates.getOrPut(sourceId) { MyMediaState() }
+    }

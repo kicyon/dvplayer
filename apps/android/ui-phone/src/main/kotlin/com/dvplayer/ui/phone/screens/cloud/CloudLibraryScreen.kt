@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -98,29 +100,36 @@ fun CloudLibraryScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val homePrefs = remember { HomeLibraryPrefs(context) }
-    var lib by remember(libraryId) { mutableStateOf<CatalogLibrary?>(null) }
-    var metaError by remember(libraryId) { mutableStateOf<String?>(null) }
-    var scanStatus by remember(libraryId) { mutableStateOf<CatalogScanStatus?>(null) }
-    var scanError by remember(libraryId) { mutableStateOf<String?>(null) }
-    var manager by remember(libraryId) { mutableStateOf(initialManager) }
-    var wallItems by remember(libraryId) { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var wallMore by remember(libraryId) { mutableStateOf(false) }
-    var wallErrors by remember(libraryId) { mutableStateOf<List<String>>(emptyList()) }
-    var wallLoading by remember(libraryId) { mutableStateOf(true) }
-    var wallError by remember(libraryId) { mutableStateOf<String?>(null) }
-    var wallOffset by remember(libraryId) { mutableIntStateOf(0) }
-    var wallRequest by remember(libraryId) { mutableIntStateOf(0) }
-    var listPage by remember(libraryId) { mutableStateOf(CatalogListPage()) }
-    var listLoading by remember(libraryId) { mutableStateOf(false) }
-    var listError by remember(libraryId) { mutableStateOf<String?>(null) }
-    var listRequest by remember(libraryId) { mutableIntStateOf(0) }
-    var statusFilter by remember(libraryId) { mutableStateOf("all") }
-    var typeFilter by remember(libraryId) { mutableStateOf("all") }
-    var search by remember(libraryId) { mutableStateOf("") }
-    var listOffset by remember(libraryId) { mutableIntStateOf(0) }
-    var group by remember(libraryId) { mutableStateOf<CatalogListRow?>(null) }
-    var contentRevision by remember(libraryId) { mutableIntStateOf(0) }
-    var listRevision by remember(libraryId) { mutableIntStateOf(0) }
+    // 库元信息 / 海报墙 / 管理工作台 / 筛选 / 滚动位置按库寄存在组合外面：
+    // 进详情会把本页移出组合，`remember` 的东西全丢；返回时直接复用缓存，
+    // 不再重拉（CategoryState 同一套约定，见 [CloudLibraryState]）。弹窗类
+    // 瞬态 UI 不寄存，返回时回到关闭态。
+    val state = rememberCloudLibraryState("lib:$libraryId")
+    if (!state.managerSeeded) {
+        // 首次组合按调用方参数决定初始视图；寄存后跨组合保留用户切换结果。
+        state.manager = initialManager
+        state.managerSeeded = true
+    }
+    val manager = state.manager
+    val lib = state.lib
+    val metaError = state.metaError
+    val scanStatus = state.scanStatus
+    val scanError = state.scanError
+    val wallItems = state.wallItems
+    val wallMore = state.wallMore
+    val wallErrors = state.wallErrors
+    val wallLoading = state.wallLoading
+    val wallError = state.wallError
+    val listPage = state.listPage
+    val listLoading = state.listLoading
+    val listError = state.listError
+    val statusFilter = state.statusFilter
+    val typeFilter = state.typeFilter
+    val search = state.search
+    val listOffset = state.listOffset
+    val group = state.group
+    val contentRevision = state.contentRevision
+    val listRevision = state.listRevision
     var actionRow by remember { mutableStateOf<CatalogListRow?>(null) }
     var scrapeDialog by remember { mutableStateOf(false) }
     var scrapePrefsDialog by remember { mutableStateOf(false) }
@@ -132,7 +141,7 @@ fun CloudLibraryScreen(
     var removeConfirm by remember { mutableStateOf(false) }
     var matchDialog by remember { mutableStateOf<Triple<CatalogListRow, Boolean, Boolean>?>(null) }
     var localFixRow by remember { mutableStateOf<CatalogListRow?>(null) }
-    val pulledStubs = remember(libraryId) { mutableSetOf<Long>() }
+    val pulledStubs = state.pulledStubs
     val sourceKey = remember(lib) { lib?.roots?.firstOrNull()?.source ?: "cloud" }
     val aliasEntry = remember(sourceKey, lib?.name, homePrefs.revision) {
         lib?.let { library ->
@@ -149,27 +158,36 @@ fun CloudLibraryScreen(
         runCatchingNoCancellation { repo.catalog.home() }
             .onSuccess { home ->
                 val found = home.libraries.firstOrNull { it.id == libraryId }
-                if (found == null) metaError = "媒体库不可用，请检查来源账号"
+                if (found == null) state.metaError = "媒体库不可用，请检查来源账号"
                 else {
-                    lib = found
-                    metaError = null
+                    state.lib = found
+                    state.metaError = null
+                    // 推进修订标记：目录修订没变时返回本页不再重发 home。
+                    state.metaLoadedRevision = repo.catalogRevision
                 }
             }
-            .onFailure { metaError = it.message }
+            .onFailure { state.metaError = it.message }
     }
 
+    /** 管理列表的「已取回 / 在飞」指纹：筛选 + 分组 + 修订全同即视为同一请求。 */
+    fun listKey(resetGroup: CatalogListRow?): String =
+        "${state.statusFilter}|${state.typeFilter}|${state.search}|" +
+            "${resetGroup?.group}|${state.listRevision}|${repo.catalogRevision}"
+
     suspend fun loadWall(reset: Boolean) {
-        if (!reset && (wallLoading || !wallMore)) return
-        val request = ++wallRequest
-        wallLoading = true
-        wallError = null
+        if (!reset && (state.wallLoading || !state.wallMore)) return
+        val request = ++state.wallRequest
+        state.wallLoading = true
+        state.wallError = null
         if (reset) {
-            wallOffset = 0
-            wallMore = false
-            wallItems = emptyList()
-            wallErrors = emptyList()
+            // 在飞标记：meta 返回引起 effect 重跑时，同一次首屏取数不再重发。
+            state.wallInFlight = true
+            state.wallOffset = 0
+            state.wallMore = false
+            state.wallItems = emptyList()
+            state.wallErrors = emptyList()
         }
-        val start = if (reset) 0 else wallOffset
+        val start = if (reset) 0 else state.wallOffset
         val result = runCatchingNoCancellation {
             repo.discover(
                 query = "",
@@ -179,40 +197,54 @@ fun CloudLibraryScreen(
                 limit = LIBRARY_PAGE,
             )
         }
-        if (request != wallRequest) return
+        if (request != state.wallRequest) return
         result.onSuccess { loaded ->
-            wallItems = if (reset) {
+            state.wallItems = if (reset) {
                 loaded.items.distinctBy { it.id }
             } else {
-                (wallItems + loaded.items).distinctBy { it.id }
+                (state.wallItems + loaded.items).distinctBy { it.id }
             }
-            wallOffset = start + LIBRARY_PAGE
-            wallMore = loaded.more && loaded.items.isNotEmpty()
-            wallErrors = loaded.errors
-        }.onFailure { wallError = it.message }
-        wallLoading = false
+            state.wallOffset = start + LIBRARY_PAGE
+            state.wallMore = loaded.more && loaded.items.isNotEmpty()
+            state.wallErrors = loaded.errors
+            if (reset) {
+                // 推进「已取回」标记：返回本页时内容 / 目录修订没变，
+                // 海报墙 effect 的守卫就跳过重拉（失败不推进，下次再试）。
+                state.wallLoaded = true
+                state.wallLoadedContent = state.contentRevision
+                state.wallLoadedRevision = repo.catalogRevision
+            }
+        }.onFailure { state.wallError = it.message }
+        if (reset) state.wallInFlight = false
+        state.wallLoading = false
     }
 
-    suspend fun loadList(offset: Int, resetGroup: CatalogListRow? = group) {
-        val request = ++listRequest
-        listLoading = true
-        listError = null
-        if (offset == 0) listPage = listPage.copy(items = emptyList(), more = false)
+    suspend fun loadList(offset: Int, resetGroup: CatalogListRow? = state.group) {
+        val request = ++state.listRequest
+        val inFlightKey = listKey(resetGroup)
+        // 在飞标记：meta 返回引起 effect 重跑时，同筛选的取数不再重发。
+        state.listInFlightKey = inFlightKey
+        state.listLoading = true
+        state.listError = null
+        if (offset == 0) state.listPage = state.listPage.copy(items = emptyList(), more = false)
         val result = runCatchingNoCancellation {
             repo.catalog.list(
                 id = libraryId,
-                kind = if (resetGroup == null) typeFilter else "all",
-                status = if (resetGroup == null) statusFilter else "all",
-                search = if (resetGroup == null) search else "",
+                kind = if (resetGroup == null) state.typeFilter else "all",
+                status = if (resetGroup == null) state.statusFilter else "all",
+                search = if (resetGroup == null) state.search else "",
                 group = resetGroup?.group,
                 offset = offset,
                 limit = LIBRARY_PAGE,
             )
         }
-        if (request != listRequest) return
+        if (request != state.listRequest) return
         result.onSuccess { page ->
-            listPage = page
-            listOffset = offset
+            state.listPage = page
+            state.listOffset = offset
+            // 推进「已取回」指纹：返回本页时筛选 / 修订都没变，
+            // 管理列表 effect 的守卫就跳过重拉。
+            state.listLoadedKey = inFlightKey
             // 低读：卡片先渲染，后台最多补 8 条 stub 详情，回来再刷新一次。
             val stubs = page.items.filter { row ->
                 !row.missing &&
@@ -227,17 +259,22 @@ fun CloudLibraryScreen(
                         runCatchingNoCancellation { repo.catalog.readWork(libraryId, row.asset) }
                             .onSuccess { changed = true }
                     }
-                    if (changed) listRevision++
+                    if (changed) state.listRevision++
                 }
             }
         }.onFailure {
-            listError = it.message
-            if (offset == 0) listPage = listPage.copy(items = emptyList(), more = false)
+            state.listError = it.message
+            if (offset == 0) state.listPage = state.listPage.copy(items = emptyList(), more = false)
         }
-        listLoading = false
+        state.listInFlightKey = null
+        state.listLoading = false
     }
 
-    LaunchedEffect(libraryId, repo.catalogRevision) { reloadMeta() }
+    LaunchedEffect(libraryId, repo.catalogRevision) {
+        // 元信息已取回且目录修订没变（从详情返回）：复用缓存，不重发 home。
+        if (state.lib != null && state.metaLoadedRevision == repo.catalogRevision) return@LaunchedEffect
+        reloadMeta()
+    }
     // 扫描 / 刮削状态轮询；message / scraped / running 变化时刷新可见列表 / 海报墙。
     LaunchedEffect(libraryId) {
         var lastKey = ""
@@ -245,14 +282,14 @@ fun CloudLibraryScreen(
         while (true) {
             val next = runCatchingNoCancellation { repo.catalog.status(libraryId) }.getOrNull()
             if (next != null) {
-                scanStatus = next
-                scanError = null
+                state.scanStatus = next
+                state.scanError = null
                 val key = "${next.running}|${next.message}|${next.files}|${next.dirs}|${next.scraped}"
                 if (key != lastKey) {
                     lastKey = key
                     if (wasRunning || next.running || next.message.isNotBlank()) {
-                        contentRevision++
-                        listRevision++
+                        state.contentRevision++
+                        state.listRevision++
                     }
                 }
                 if (wasRunning && !next.running) {
@@ -260,21 +297,38 @@ fun CloudLibraryScreen(
                     repo.onCatalogLocalChange?.invoke()
                 }
                 wasRunning = next.running
-            } else if (scanError == null) {
-                scanError = "任务状态暂时无法读取"
+            } else if (state.scanError == null) {
+                state.scanError = "任务状态暂时无法读取"
             }
             delay(1500)
         }
     }
-    LaunchedEffect(manager, contentRevision, lib?.id, repo.catalogRevision) {
-        if (!manager) loadWall(reset = true)
+    LaunchedEffect(state.manager, state.contentRevision, state.lib?.id, repo.catalogRevision) {
+        if (!state.manager) {
+            // 海报墙已按当前内容 / 目录修订取回、或同一次取数还在飞
+            //（从详情返回 / meta 返回引起重跑）：复用，不重拉。
+            val wallCached = (state.wallLoaded &&
+                state.wallLoadedContent == state.contentRevision &&
+                state.wallLoadedRevision == repo.catalogRevision) ||
+                state.wallInFlight
+            if (wallCached) return@LaunchedEffect
+            loadWall(reset = true)
+        }
     }
-    LaunchedEffect(manager, statusFilter, typeFilter, search, group?.group, listRevision, lib?.id, repo.catalogRevision) {
-        if (manager) loadList(0, resetGroup = group)
+    LaunchedEffect(
+        state.manager, state.statusFilter, state.typeFilter, state.search,
+        state.group?.group, state.listRevision, state.lib?.id, repo.catalogRevision,
+    ) {
+        if (state.manager) {
+            // 管理列表已按当前筛选 / 修订取回、或同筛选还在飞：复用，不重拉。
+            val key = listKey(state.group)
+            if (state.listLoadedKey == key || state.listInFlightKey == key) return@LaunchedEffect
+            loadList(0, resetGroup = state.group)
+        }
     }
 
     BackHandler {
-        if (group != null) group = null
+        if (state.group != null) state.group = null
         else if (moreDialog || rootsDialog || actionRow != null || matchDialog != null || localFixRow != null
             || scrapeDialog || scrapePrefsDialog || renameDialog || removeConfirm || addRootPicker
         ) {
@@ -286,7 +340,9 @@ fun CloudLibraryScreen(
     Box(Modifier.fillMaxSize().background(p.background)) {
         if (manager) {
             LazyColumn(
-                Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize(),
+                // 滚动状态由 state 寄存：进详情返回不回到顶部。
+                state = state.managerScroll,
                 contentPadding = PaddingValues(start = DvSpace.Gutter, end = DvSpace.Gutter, bottom = TabReserve),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -299,21 +355,21 @@ fun CloudLibraryScreen(
                         scanError = scanError,
                         group = group,
                         onBack = {
-                            if (group != null) group = null else onBack()
+                            if (state.group != null) state.group = null else onBack()
                         },
-                        onToggleManager = { manager = !manager },
+                        onToggleManager = { state.manager = !state.manager },
                         onScan = {
                             scope.launch {
                                 runCatchingNoCancellation { repo.catalog.scan(libraryId) }
-                                    .onFailure { scanError = it.message }
-                                    .onSuccess { scanError = null }
+                                    .onFailure { state.scanError = it.message }
+                                    .onSuccess { state.scanError = null }
                             }
                         },
                         onCancel = {
                             scope.launch {
                                 runCatchingNoCancellation { repo.catalog.cancel(libraryId) }
-                                    .onSuccess { scanStatus = it }
-                                    .onFailure { scanError = it.message }
+                                    .onSuccess { state.scanStatus = it }
+                                    .onFailure { state.scanError = it.message }
                             }
                         },
                         onScrape = { scrapeDialog = true },
@@ -340,7 +396,7 @@ fun CloudLibraryScreen(
                                         else -> counts?.noPoster
                                     }
                                     DvPill(label, selected = statusFilter == key, badge = count?.toInt(), onClick = {
-                                        statusFilter = key
+                                        state.statusFilter = key
                                     })
                                 }
                             }
@@ -350,12 +406,12 @@ fun CloudLibraryScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 managerTypes.forEach { (key, label) ->
-                                    DvPill(label, selected = typeFilter == key, onClick = { typeFilter = key })
+                                    DvPill(label, selected = typeFilter == key, onClick = { state.typeFilter = key })
                                 }
                             }
                             OutlinedTextField(
                                 value = search,
-                                onValueChange = { search = it },
+                                onValueChange = { state.search = it },
                                 singleLine = true,
                                 label = { Text("搜索本媒体库", style = DvType.Micro) },
                                 textStyle = DvType.Caption.copy(color = p.text),
@@ -366,7 +422,7 @@ fun CloudLibraryScreen(
                 } else {
                     item {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            CloudButton("返回媒体库", glyph = DvGlyph.Back, onClick = { group = null })
+                            CloudButton("返回媒体库", glyph = DvGlyph.Back, onClick = { state.group = null })
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 "${group?.title ?: ""} · ${if (group?.kind == "movie") "选择版本" else "选集"}",
@@ -399,7 +455,7 @@ fun CloudLibraryScreen(
                         onOpen = {
                             if (row.missing) return@ManagerRowCard
                             if (group == null && !row.group.isNullOrEmpty()) {
-                                group = row
+                                state.group = row
                             } else {
                                 onOpenDetail(row.node.itemId)
                             }
@@ -428,6 +484,8 @@ fun CloudLibraryScreen(
             }
         } else {
             LazyVerticalGrid(
+                // 滚动状态由 state 寄存：进详情返回不回到顶部。
+                state = state.wallScroll,
                 columns = GridCells.Fixed(LocalDvWindow.current.gridColumns()),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = DvSpace.Gutter, end = DvSpace.Gutter, bottom = TabReserve),
@@ -443,18 +501,18 @@ fun CloudLibraryScreen(
                         scanError = scanError,
                         group = group,
                         onBack = onBack,
-                        onToggleManager = { manager = !manager },
+                        onToggleManager = { state.manager = !state.manager },
                         onScan = {
                             scope.launch {
                                 runCatchingNoCancellation { repo.catalog.scan(libraryId) }
-                                    .onFailure { scanError = it.message }
+                                    .onFailure { state.scanError = it.message }
                             }
                         },
                         onCancel = {
                             scope.launch {
                                 runCatchingNoCancellation { repo.catalog.cancel(libraryId) }
-                                    .onSuccess { scanStatus = it }
-                                    .onFailure { scanError = it.message }
+                                    .onSuccess { state.scanStatus = it }
+                                    .onFailure { state.scanError = it.message }
                             }
                         },
                         onScrape = { scrapeDialog = true },
@@ -522,7 +580,7 @@ fun CloudLibraryScreen(
             repo = repo,
             libraryId = libraryId,
             onDismiss = { scrapeDialog = false },
-            onStarted = { scrapeDialog = false; listRevision++; contentRevision++ },
+            onStarted = { scrapeDialog = false; state.listRevision++; state.contentRevision++ },
         )
     }
     if (scrapePrefsDialog) {
@@ -534,8 +592,8 @@ fun CloudLibraryScreen(
                 scrapePrefsDialog = false
                 scope.launch {
                     reloadMeta()
-                    listRevision++
-                    contentRevision++
+                    state.listRevision++
+                    state.contentRevision++
                 }
             },
         )
@@ -565,8 +623,8 @@ fun CloudLibraryScreen(
                                 runCatchingNoCancellation { repo.catalog.unbind(libraryId, node) }
                                     .onSuccess {
                                         reloadMeta()
-                                        contentRevision++
-                                        listRevision++
+                                        state.contentRevision++
+                                        state.listRevision++
                                     }
                                     .onFailure { Toast.makeText(context, it.message ?: "解绑失败", Toast.LENGTH_SHORT).show() }
                             }
@@ -593,7 +651,7 @@ fun CloudLibraryScreen(
             CloudButton("刮削设置", glyph = DvGlyph.Settings, onClick = { moreDialog = false; scrapePrefsDialog = true })
             CloudButton("停止当前任务", onClick = {
                 moreDialog = false
-                scope.launch { runCatchingNoCancellation { repo.catalog.cancel(libraryId) }.onSuccess { scanStatus = it } }
+                scope.launch { runCatchingNoCancellation { repo.catalog.cancel(libraryId) }.onSuccess { state.scanStatus = it } }
             })
             CloudButton("移除媒体库（不删网盘文件）", glyph = DvGlyph.Trash, onClick = {
                 moreDialog = false
@@ -663,8 +721,8 @@ fun CloudLibraryScreen(
                         repo.catalog.scan(libraryId, node)
                     }.onSuccess {
                         reloadMeta()
-                        contentRevision++
-                        listRevision++
+                        state.contentRevision++
+                        state.listRevision++
                     }.onFailure { Toast.makeText(context, it.message ?: "绑定失败", Toast.LENGTH_SHORT).show() }
                 }
             },
@@ -680,9 +738,9 @@ fun CloudLibraryScreen(
             onDismiss = { matchDialog = null },
             onDone = {
                 matchDialog = null
-                group = null
-                listRevision++
-                contentRevision++
+                state.group = null
+                state.listRevision++
+                state.contentRevision++
             },
         )
     }
@@ -694,9 +752,9 @@ fun CloudLibraryScreen(
             onDismiss = { localFixRow = null },
             onDone = {
                 localFixRow = null
-                group = null
-                listRevision++
-                contentRevision++
+                state.group = null
+                state.listRevision++
+                state.contentRevision++
             },
         )
     }
@@ -901,3 +959,81 @@ private fun ManagerRowCard(
         }
     }
 }
+
+/**
+ * 自建媒体库页的状态：按库寄存在组合外面。
+ *
+ * 进详情会把本页移出组合，`remember` 的东西全丢；照 [CategoryState] 的约定
+ * 寄存到这里，返回时库元信息、海报墙、管理工作台（含筛选 / 分页 / 分组）、
+ * 滚动位置都保住。目录修订变化（notifyCatalogChanged）或扫描状态推进照常
+ * 静默重拉。弹窗类瞬态 UI 不寄存，返回时回到关闭态。开 `internal` 供单测构造。
+ */
+internal class CloudLibraryState {
+    /** 库元信息（名称 / 根目录 / 数量）。 */
+    var lib by mutableStateOf<CatalogLibrary?>(null)
+    var metaError by mutableStateOf<String?>(null)
+    /** 元信息成功取回时的目录修订；没变 → 返回不重发 home。 */
+    var metaLoadedRevision: Int = -1
+    /** 扫描 / 刮削状态（轮询 effect 实时刷新）。 */
+    var scanStatus by mutableStateOf<CatalogScanStatus?>(null)
+    var scanError by mutableStateOf<String?>(null)
+    /** 管理工作台 / 海报墙视图切换。 */
+    var manager by mutableStateOf(false)
+    /** manager 是否已按调用方 initialManager 参数播种（首次组合用）。 */
+    var managerSeeded = false
+    // —— 海报墙 ——
+    var wallItems by mutableStateOf<List<MediaItem>>(emptyList())
+    var wallMore by mutableStateOf(false)
+    var wallErrors by mutableStateOf<List<String>>(emptyList())
+    var wallLoading by mutableStateOf(true)
+    var wallError by mutableStateOf<String?>(null)
+    var wallOffset by mutableIntStateOf(0)
+    /** 海报墙取数世代计数：晚到的旧请求按世代丢弃。 */
+    var wallRequest by mutableIntStateOf(0)
+    /** 海报墙是否已取回，以及取回时的内容 / 目录修订。 */
+    var wallLoaded = false
+    var wallLoadedContent: Int = -1
+    var wallLoadedRevision: Int = -1
+    /** 海报墙首屏取数是否在飞：meta 返回引起 effect 重跑时不重发。 */
+    var wallInFlight = false
+    // —— 管理工作台列表 ——
+    var listPage by mutableStateOf(CatalogListPage())
+    var listLoading by mutableStateOf(false)
+    var listError by mutableStateOf<String?>(null)
+    /** 管理列表取数世代计数：晚到的旧请求按世代丢弃。 */
+    var listRequest by mutableIntStateOf(0)
+    var statusFilter by mutableStateOf("all")
+    var typeFilter by mutableStateOf("all")
+    var search by mutableStateOf("")
+    var listOffset by mutableIntStateOf(0)
+    /** 分组视图（选集 / 版本选择）；null 为普通列表。 */
+    var group by mutableStateOf<CatalogListRow?>(null)
+    /** 内容修订（扫描状态推进）：变化时静默重拉海报墙 / 管理列表。 */
+    var contentRevision by mutableIntStateOf(0)
+    /** 列表修订（stub 补全 / 刮削启动）：变化时静默重拉管理列表。 */
+    var listRevision by mutableIntStateOf(0)
+    /** 上次成功取回的管理列表指纹（筛选 + 修订）；一致 → 返回不重拉。 */
+    var listLoadedKey: String? = null
+    /** 正在飞的管理列表请求指纹；同筛选重跑（meta 返回）时不重发。 */
+    var listInFlightKey: String? = null
+    /** 已补过 stub 详情的资产，避免重复补。 */
+    val pulledStubs = mutableSetOf<Long>()
+    /** 管理工作台 / 海报墙滚动状态：跟内容一起寄存，返回不回到顶部。 */
+    val managerScroll = LazyListState()
+    val wallScroll = LazyGridState()
+}
+
+/** 媒体库页状态缓存：最多留 8 个库（最近使用的优先）。只在主线程组合里读写，无需加锁。 */
+private val cloudLibraryStates = object : LinkedHashMap<String, CloudLibraryState>(8, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<String, CloudLibraryState>,
+    ): Boolean = size > MAX_CACHED_CLOUD_LIBRARY_STATES
+}
+
+private const val MAX_CACHED_CLOUD_LIBRARY_STATES = 8
+
+@Composable
+private fun rememberCloudLibraryState(key: String): CloudLibraryState =
+    remember(key) {
+        cloudLibraryStates.getOrPut(key) { CloudLibraryState() }
+    }

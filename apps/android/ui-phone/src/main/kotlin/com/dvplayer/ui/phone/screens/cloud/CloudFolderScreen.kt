@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -97,30 +99,21 @@ fun CloudFolderScreen(
         ?: config?.let { CloudNodes.root(it) }
     val isP115 = config?.kind == "p115"
 
-    val path = remember(resolvedSourceId, initialNode?.key) {
-        mutableStateListOf<CatalogNode>().also { if (initialNode != null) it.add(initialNode) }
+    // 目录内容 / 筛选 / 排序 / 滚动位置按（源, 入口目录）寄存在组合外面：
+    // 进详情会把本页移出组合，`remember` 的东西全丢；返回时直接复用缓存，
+    // 不再重拉首屏（CategoryState 同一套约定，见 [CloudFolderState]）。
+    val state = rememberCloudFolderState("$resolvedSourceId/${initialNode?.key}")
+    val path = state.path
+    if (!state.seeded && initialNode != null) {
+        // 首次组合把入口目录播进面包屑；寄存后跨组合保留导航路径。
+        path.add(initialNode)
+        state.seeded = true
     }
     if (initialNode == null) {
         CloudNotice("媒体源不可用，请重新连接", error = true)
         return
     }
 
-    var items by remember { mutableStateOf<List<CatalogNode>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var nextCursor by remember { mutableStateOf<Long?>(null) }
-    var loadGeneration by remember { mutableIntStateOf(0) }
-    val pageCursors = remember { mutableStateListOf(0L) }
-    var sort by remember { mutableStateOf("name") }
-    var descending by remember { mutableStateOf(false) }
-    var grid by remember { mutableStateOf(true) }
-    var foldersFirst by remember { mutableStateOf(true) }
-    var search by remember { mutableStateOf("") }
-    val hiddenTypes = remember { mutableStateListOf<String>() }
-    var selecting by remember { mutableStateOf(false) }
-    val selection = remember { mutableStateMapOf<String, CatalogNode>() }
-    var shortcuts by remember { mutableStateOf<List<CatalogShortcut>>(emptyList()) }
-    var libraries by remember { mutableStateOf<List<CatalogLibrary>>(emptyList()) }
     var menuNode by remember { mutableStateOf<CatalogNode?>(null) }
     var createRoots by remember { mutableStateOf<List<CatalogNode>?>(null) }
     var createScrape by remember { mutableStateOf(false) }
@@ -128,13 +121,12 @@ fun CloudFolderScreen(
     var scrapeLibNode by remember { mutableStateOf<Pair<CatalogLibrary, CatalogNode?>?>(null) }
     var shortcutManager by remember { mutableStateOf(false) }
     var embeddedLibrary by remember { mutableStateOf<Triple<Long, String, Boolean>?>(null) }
-    var reloadTick by remember { mutableIntStateOf(0) }
     val current = path.lastOrNull() ?: initialNode
-    val pinnedKeys = remember(shortcuts) {
-        shortcuts.map { it.node.source to it.node.raw }.toSet()
+    val pinnedKeys = remember(state.shortcuts) {
+        state.shortcuts.map { it.node.source to it.node.raw }.toSet()
     }
-    val boundKeys = remember(libraries) {
-        libraries.flatMap { lib -> lib.roots.map { it.source to it.raw } }.toSet()
+    val boundKeys = remember(state.libraries) {
+        state.libraries.flatMap { lib -> lib.roots.map { it.source to it.raw } }.toSet()
     }
 
     fun openLibrary(id: Long, name: String, manager: Boolean = false) {
@@ -142,47 +134,73 @@ fun CloudFolderScreen(
     }
 
     suspend fun fetchPage(cursor: Long, append: Boolean) {
-        val generation = ++loadGeneration
-        loading = true
-        error = null
-        if (!append) items = emptyList()
+        val generation = ++state.loadGeneration
+        state.loading = true
+        state.error = null
+        if (!append) state.items = emptyList()
         val result = runCatchingNoCancellation {
-            repo.catalog.page(current, cursor = cursor, limit = PAGE_LIMIT, sort = sort, descending = descending)
+            repo.catalog.page(current, cursor = cursor, limit = PAGE_LIMIT, sort = state.sort, descending = state.descending)
         }
-        if (generation != loadGeneration) return
+        if (generation != state.loadGeneration) return
         result.onSuccess {
-            items = if (append) items + it.nodes else it.nodes
-            nextCursor = it.next
+            state.items = if (append) state.items + it.nodes else it.nodes
+            state.nextCursor = it.next
+            // 推进「已取回」标记：返回本页时目录 / 排序 / 修订都没变，
+            // 下面两个 effect 的守卫就跳过重拉（失败不推进，下次再试）。
+            state.loadedDirKey = current.key
+            state.loadedSortKey = "${state.sort}|${state.descending}"
+            state.loadedDirRevision = repo.catalogRevision
         }.onFailure {
-            if (!append) items = emptyList()
-            error = it.message
+            if (!append) state.items = emptyList()
+            state.error = it.message
         }
-        loading = false
+        state.loading = false
     }
 
     LaunchedEffect(current.key, resolvedSourceId) {
-        pageCursors.clear()
-        pageCursors.add(0L)
-        search = ""
-        selection.clear()
+        // 当前目录已取回且目录修订没变（从详情返回）：复用缓存，不重拉。
+        if (state.loadedDirKey == current.key && state.loadedDirRevision == repo.catalogRevision) {
+            return@LaunchedEffect
+        }
+        state.pageCursors.clear()
+        state.pageCursors.add(0L)
+        state.search = ""
+        state.selection.clear()
         fetchPage(0, append = false)
     }
-    LaunchedEffect(sort, descending) {
-        pageCursors.clear(); pageCursors.add(0L)
+    LaunchedEffect(state.sort, state.descending) {
+        // 当前排序组合已在当前目录取过（从详情返回）：复用缓存，不重拉。
+        if (state.loadedSortKey == "${state.sort}|${state.descending}" &&
+            state.loadedDirKey == current.key
+        ) {
+            return@LaunchedEffect
+        }
+        state.pageCursors.clear(); state.pageCursors.add(0L)
         fetchPage(0, append = false)
     }
-    LaunchedEffect(reloadTick, resolvedSourceId, repo.catalogRevision) {
+    LaunchedEffect(state.reloadTick, resolvedSourceId, repo.catalogRevision) {
+        // 快捷文件夹 / 媒体库列表已取回且刷新计数、目录修订都没变（从详情
+        // 返回）：复用缓存，不重发 home。
+        val homeCached = state.homeLoaded &&
+            state.loadedReloadTick == state.reloadTick &&
+            state.homeLoadedCatalogRevision == repo.catalogRevision &&
+            state.homeLoadedSource == resolvedSourceId
+        if (homeCached) return@LaunchedEffect
         runCatchingNoCancellation { repo.catalog.home() }
             .onSuccess {
-                shortcuts = it.shortcuts
-                libraries = it.libraries
+                state.shortcuts = it.shortcuts
+                state.libraries = it.libraries
+                state.homeLoaded = true
+                state.loadedReloadTick = state.reloadTick
+                state.homeLoadedCatalogRevision = repo.catalogRevision
+                state.homeLoadedSource = resolvedSourceId
             }
     }
 
     BackHandler {
-        if (selecting) {
-            selecting = false
-            selection.clear()
+        if (state.selecting) {
+            state.selecting = false
+            state.selection.clear()
         } else if (embeddedLibrary != null) {
             embeddedLibrary = null
         } else if (path.size > 1) {
@@ -214,17 +232,17 @@ fun CloudFolderScreen(
     }
 
     fun toggleSelect(node: CatalogNode) {
-        if (selection.containsKey(node.key)) selection.remove(node.key) else selection[node.key] = node
+        if (state.selection.containsKey(node.key)) state.selection.remove(node.key) else state.selection[node.key] = node
     }
 
-    val visibleItems = remember(items, search, foldersFirst, hiddenTypes.toList()) {
-        var list = items
-        val query = search.trim()
+    val visibleItems = remember(state.items, state.search, state.foldersFirst, state.hiddenTypes.toList()) {
+        var list = state.items
+        val query = state.search.trim()
         if (query.isNotEmpty()) list = list.filter { it.name.contains(query, ignoreCase = true) }
         list = list.filter { node ->
-            node.isFolder || CloudNodes.fileCategory(node) !in hiddenTypes
+            node.isFolder || CloudNodes.fileCategory(node) !in state.hiddenTypes
         }
-        if (foldersFirst) list.sortedByDescending { it.isFolder } else list
+        if (state.foldersFirst) list.sortedByDescending { it.isFolder } else list
     }
 
     var actionNode by remember { mutableStateOf<CatalogNode?>(null) }
@@ -235,8 +253,10 @@ fun CloudFolderScreen(
     }
 
     Box(Modifier.fillMaxSize().background(p.background)) {
-        if (grid) {
+        if (state.grid) {
             LazyVerticalGrid(
+                // 滚动状态由 state 寄存：进详情返回不回到顶部。
+                state = state.gridScroll,
                 columns = GridCells.Fixed(LocalDvWindow.current.gridColumns()),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
@@ -253,28 +273,28 @@ fun CloudFolderScreen(
                         path = path,
                         title = current.name,
                         configKind = config?.kind.orEmpty(),
-                        loading = loading,
-                        error = error,
-                        grid = grid,
-                        sort = sort,
-                        descending = descending,
-                        foldersFirst = foldersFirst,
-                        search = search,
-                        hiddenTypes = hiddenTypes,
-                        selecting = selecting,
-                        selectionCount = selection.size,
+                        loading = state.loading,
+                        error = state.error,
+                        grid = state.grid,
+                        sort = state.sort,
+                        descending = state.descending,
+                        foldersFirst = state.foldersFirst,
+                        search = state.search,
+                        hiddenTypes = state.hiddenTypes,
+                        selecting = state.selecting,
+                        selectionCount = state.selection.size,
                         current = current,
                         pinned = (current.source to current.raw) in pinnedKeys,
-                        hasPrev = pageCursors.size > 1,
-                        hasNext = nextCursor != null,
+                        hasPrev = state.pageCursors.size > 1,
+                        hasNext = state.nextCursor != null,
                         status = buildString {
                             val shown = visibleItems.size
-                            val page = if (pageCursors.size > 1 || nextCursor != null) "第 ${pageCursors.size} 页 · " else ""
+                            val page = if (state.pageCursors.size > 1 || state.nextCursor != null) "第 ${state.pageCursors.size} 页 · " else ""
                             append("$page$shown 项")
-                            append(" · 按${if (sort == "modified") "修改时间" else if (sort == "size") "大小" else "名称"}${if (descending) "降序" else "升序"}")
+                            append(" · 按${if (state.sort == "modified") "修改时间" else if (state.sort == "size") "大小" else "名称"}${if (state.descending) "降序" else "升序"}")
                         },
                         onBack = {
-                            if (selecting) { selecting = false; selection.clear() }
+                            if (state.selecting) { state.selecting = false; state.selection.clear() }
                             else if (path.size > 1) path.removeAt(path.lastIndex) else onBack()
                         },
                         onCrumb = { index ->
@@ -282,48 +302,48 @@ fun CloudFolderScreen(
                                 while (path.size > index + 1) path.removeAt(path.lastIndex)
                             }
                         },
-                        onToggleGrid = { grid = !grid },
+                        onToggleGrid = { state.grid = !state.grid },
                         onSort = { key ->
-                            if (sort == key) descending = !descending else { sort = key; descending = false }
+                            if (state.sort == key) state.descending = !state.descending else { state.sort = key; state.descending = false }
                         },
-                        onToggleFoldersFirst = { foldersFirst = !foldersFirst },
-                        onSearch = { search = it },
-                        onToggleType = { key -> if (key in hiddenTypes) hiddenTypes.remove(key) else hiddenTypes.add(key) },
-                        onRefresh = { reloadTick++; pageCursors.clear(); pageCursors.add(0L); scope.launch { fetchPage(0, false) } },
+                        onToggleFoldersFirst = { state.foldersFirst = !state.foldersFirst },
+                        onSearch = { state.search = it },
+                        onToggleType = { key -> if (key in state.hiddenTypes) state.hiddenTypes.remove(key) else state.hiddenTypes.add(key) },
+                        onRefresh = { state.reloadTick++; state.pageCursors.clear(); state.pageCursors.add(0L); scope.launch { fetchPage(0, false) } },
                         onToggleSelect = {
-                            selecting = !selecting
-                            selection.clear()
-                            if (selecting && current.isFolder) selection[current.key] = current
+                            state.selecting = !state.selecting
+                            state.selection.clear()
+                            if (state.selecting && current.isFolder) state.selection[current.key] = current
                         },
                         onPrev = {
-                            if (pageCursors.size > 1) {
-                                pageCursors.removeAt(pageCursors.lastIndex)
-                                scope.launch { fetchPage(pageCursors.last(), false) }
+                            if (state.pageCursors.size > 1) {
+                                state.pageCursors.removeAt(state.pageCursors.lastIndex)
+                                scope.launch { fetchPage(state.pageCursors.last(), false) }
                             }
                         },
                         onNext = {
-                            nextCursor?.let { cursor ->
-                                pageCursors.add(cursor)
+                            state.nextCursor?.let { cursor ->
+                                state.pageCursors.add(cursor)
                                 scope.launch { fetchPage(cursor, true) }
                             }
                         },
-                        onCreateSelection = { createScrape = false; createRoots = selection.values.toList() },
-                        onAddToLibrary = { addToLibNodes = selection.values.toList() },
-                        onCancelSelection = { selecting = false; selection.clear() },
+                        onCreateSelection = { createScrape = false; createRoots = state.selection.values.toList() },
+                        onAddToLibrary = { addToLibNodes = state.selection.values.toList() },
+                        onCancelSelection = { state.selecting = false; state.selection.clear() },
                         onActions = { showActions(current) },
                     )
                 }
 
-                if (loading && items.isEmpty()) {
+                if (state.loading && state.items.isEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) { CloudNotice("正在读取目录…") }
                 }
-                if (error != null && items.isEmpty()) {
-                    item(span = { GridItemSpan(maxLineSpan) }) { CloudNotice("读取失败：$error", error = true) }
+                if (state.error != null && state.items.isEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) { CloudNotice("读取失败：${state.error}", error = true) }
                 }
-                if (!loading && error == null && visibleItems.isEmpty()) {
+                if (!state.loading && state.error == null && visibleItems.isEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         CloudNotice(
-                            if (search.isNotBlank() || hiddenTypes.isNotEmpty()) "没有找到匹配的文件 · 试试其他关键词或清除筛选"
+                            if (state.search.isNotBlank() || state.hiddenTypes.isNotEmpty()) "没有找到匹配的文件 · 试试其他关键词或清除筛选"
                             else "这个文件夹是空的",
                         )
                     }
@@ -333,10 +353,10 @@ fun CloudFolderScreen(
                         node = node,
                         pinned = node.isFolder && (node.source to node.raw) in pinnedKeys,
                         bound = node.isFolder && (node.source to node.raw) in boundKeys,
-                        selected = selection.containsKey(node.key),
-                        selecting = selecting,
+                        selected = state.selection.containsKey(node.key),
+                        selecting = state.selecting,
                         onClick = {
-                            if (selecting) {
+                            if (state.selecting) {
                                 if (node.isFolder) toggleSelect(node)
                             } else if (node.isFolder) enter(node)
                             else if (node.kind == "video" || node.kind == "audio" || node.kind == "image" || node.kind == "subtitle") {
@@ -350,6 +370,8 @@ fun CloudFolderScreen(
             }
         } else {
             LazyColumn(
+                // 滚动状态由 state 寄存：进详情返回不回到顶部。
+                state = state.listScroll,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = DvSpace.Gutter,
@@ -364,74 +386,76 @@ fun CloudFolderScreen(
                         path = path,
                         title = current.name,
                         configKind = config?.kind.orEmpty(),
-                        loading = loading,
-                        error = error,
-                        grid = grid,
-                        sort = sort,
-                        descending = descending,
-                        foldersFirst = foldersFirst,
-                        search = search,
-                        hiddenTypes = hiddenTypes,
-                        selecting = selecting,
-                        selectionCount = selection.size,
+                        loading = state.loading,
+                        error = state.error,
+                        grid = state.grid,
+                        sort = state.sort,
+                        descending = state.descending,
+                        foldersFirst = state.foldersFirst,
+                        search = state.search,
+                        hiddenTypes = state.hiddenTypes,
+                        selecting = state.selecting,
+                        selectionCount = state.selection.size,
                         current = current,
                         pinned = (current.source to current.raw) in pinnedKeys,
-                        hasPrev = pageCursors.size > 1,
-                        hasNext = nextCursor != null,
+                        hasPrev = state.pageCursors.size > 1,
+                        hasNext = state.nextCursor != null,
                         status = buildString {
                             val shown = visibleItems.size
-                            val page = if (pageCursors.size > 1 || nextCursor != null) "第 ${pageCursors.size} 页 · " else ""
+                            val page = if (state.pageCursors.size > 1 || state.nextCursor != null) "第 ${state.pageCursors.size} 页 · " else ""
                             append("$page$shown 项")
-                            append(" · 按${if (sort == "modified") "修改时间" else if (sort == "size") "大小" else "名称"}${if (descending) "降序" else "升序"}")
+                            append(" · 按${if (state.sort == "modified") "修改时间" else if (state.sort == "size") "大小" else "名称"}${if (state.descending) "降序" else "升序"}")
                         },
                         onBack = {
-                            if (selecting) { selecting = false; selection.clear() }
+                            if (state.selecting) { state.selecting = false; state.selection.clear() }
                             else if (path.size > 1) path.removeAt(path.lastIndex) else onBack()
                         },
                         onCrumb = { index -> while (path.size > index + 1) path.removeAt(path.lastIndex) },
-                        onToggleGrid = { grid = !grid },
-                        onSort = { key -> if (sort == key) descending = !descending else { sort = key; descending = false } },
-                        onToggleFoldersFirst = { foldersFirst = !foldersFirst },
-                        onSearch = { search = it },
-                        onToggleType = { key -> if (key in hiddenTypes) hiddenTypes.remove(key) else hiddenTypes.add(key) },
-                        onRefresh = { reloadTick++; pageCursors.clear(); pageCursors.add(0L); scope.launch { fetchPage(0, false) } },
+                        onToggleGrid = { state.grid = !state.grid },
+                        onSort = { key ->
+                            if (state.sort == key) state.descending = !state.descending else { state.sort = key; state.descending = false }
+                        },
+                        onToggleFoldersFirst = { state.foldersFirst = !state.foldersFirst },
+                        onSearch = { state.search = it },
+                        onToggleType = { key -> if (key in state.hiddenTypes) state.hiddenTypes.remove(key) else state.hiddenTypes.add(key) },
+                        onRefresh = { state.reloadTick++; state.pageCursors.clear(); state.pageCursors.add(0L); scope.launch { fetchPage(0, false) } },
                         onToggleSelect = {
-                            selecting = !selecting
-                            selection.clear()
-                            if (selecting && current.isFolder) selection[current.key] = current
+                            state.selecting = !state.selecting
+                            state.selection.clear()
+                            if (state.selecting && current.isFolder) state.selection[current.key] = current
                         },
                         onPrev = {
-                            if (pageCursors.size > 1) {
-                                pageCursors.removeAt(pageCursors.lastIndex)
-                                scope.launch { fetchPage(pageCursors.last(), false) }
+                            if (state.pageCursors.size > 1) {
+                                state.pageCursors.removeAt(state.pageCursors.lastIndex)
+                                scope.launch { fetchPage(state.pageCursors.last(), false) }
                             }
                         },
                         onNext = {
-                            nextCursor?.let { cursor ->
-                                pageCursors.add(cursor)
+                            state.nextCursor?.let { cursor ->
+                                state.pageCursors.add(cursor)
                                 scope.launch { fetchPage(cursor, true) }
                             }
                         },
-                        onCreateSelection = { createScrape = false; createRoots = selection.values.toList() },
-                        onAddToLibrary = { addToLibNodes = selection.values.toList() },
-                        onCancelSelection = { selecting = false; selection.clear() },
+                        onCreateSelection = { createScrape = false; createRoots = state.selection.values.toList() },
+                        onAddToLibrary = { addToLibNodes = state.selection.values.toList() },
+                        onCancelSelection = { state.selecting = false; state.selection.clear() },
                         onActions = { showActions(current) },
                     )
                 }
-                if (loading && items.isEmpty()) item { CloudNotice("正在读取目录…") }
-                if (error != null && items.isEmpty()) item { CloudNotice("读取失败：$error", error = true) }
-                if (!loading && error == null && visibleItems.isEmpty()) {
-                    item { CloudNotice(if (search.isNotBlank() || hiddenTypes.isNotEmpty()) "没有找到匹配的文件" else "这个文件夹是空的") }
+                if (state.loading && state.items.isEmpty()) item { CloudNotice("正在读取目录…") }
+                if (state.error != null && state.items.isEmpty()) item { CloudNotice("读取失败：${state.error}", error = true) }
+                if (!state.loading && state.error == null && visibleItems.isEmpty()) {
+                    item { CloudNotice(if (state.search.isNotBlank() || state.hiddenTypes.isNotEmpty()) "没有找到匹配的文件" else "这个文件夹是空的") }
                 }
                 items(visibleItems, key = { it.itemId.ifBlank { it.key } }) { node ->
                     FolderListRow(
                         node = node,
                         pinned = node.isFolder && (node.source to node.raw) in pinnedKeys,
                         bound = node.isFolder && (node.source to node.raw) in boundKeys,
-                        selected = selection.containsKey(node.key),
-                        selecting = selecting,
+                        selected = state.selection.containsKey(node.key),
+                        selecting = state.selecting,
                         onClick = {
-                            if (selecting) {
+                            if (state.selecting) {
                                 if (node.isFolder) toggleSelect(node)
                             } else if (node.isFolder) enter(node)
                             else if (node.kind == "video" || node.kind == "audio" || node.kind == "image" || node.kind == "subtitle") {
@@ -447,33 +471,33 @@ fun CloudFolderScreen(
 
     // —— 当前目录 / 文件夹操作弹窗 ——
     actionNode?.let { node ->
-        val pinned = shortcuts.firstOrNull { it.node.source == node.source && it.node.raw == node.raw }
-        val bound = libraries.filter { lib -> lib.roots.any { it.source == node.source && it.raw == node.raw } }
-        val others = libraries.filterNot { lib -> lib.roots.any { it.source == node.source && it.raw == node.raw } }
+        val pinned = state.shortcuts.firstOrNull { it.node.source == node.source && it.node.raw == node.raw }
+        val bound = state.libraries.filter { lib -> lib.roots.any { it.source == node.source && it.raw == node.raw } }
+        val others = state.libraries.filterNot { lib -> lib.roots.any { it.source == node.source && it.raw == node.raw } }
         CloudSheet(title = node.name, onDismiss = { actionNode = null }) {
             if (node != current) {
                 CloudButton("打开文件夹", glyph = DvGlyph.Folder, onClick = { actionNode = null; enter(node) })
             }
             CloudButton("选择文件夹（参与建库 / 追加）", glyph = DvGlyph.CheckCircle, onClick = {
                 actionNode = null
-                selecting = true
-                selection.clear()
-                selection[node.key] = node
+                state.selecting = true
+                state.selection.clear()
+                state.selection[node.key] = node
             })
             if (pinned == null) {
                 CloudButton("固定到首页", glyph = DvGlyph.Star, onClick = {
                     actionNode = null
                     scope.launch {
-                        runCatchingNoCancellation { repo.catalog.pin(node); reloadTick++ }
-                            .onFailure { error = it.message }
+                        runCatchingNoCancellation { repo.catalog.pin(node); state.reloadTick++ }
+                            .onFailure { state.error = it.message }
                     }
                 })
             } else {
                 CloudButton("取消固定", glyph = DvGlyph.Star, onClick = {
                     actionNode = null
                     scope.launch {
-                        runCatchingNoCancellation { repo.catalog.shortcut(pinned.id, "remove"); reloadTick++ }
-                            .onFailure { error = it.message }
+                        runCatchingNoCancellation { repo.catalog.shortcut(pinned.id, "remove"); state.reloadTick++ }
+                            .onFailure { state.error = it.message }
                     }
                 })
             }
@@ -491,7 +515,7 @@ fun CloudFolderScreen(
                     scope.launch {
                         runCatchingNoCancellation { repo.catalog.scan(lib.id, node) }
                             .onSuccess { openLibrary(lib.id, lib.name, true) }
-                            .onFailure { error = it.message }
+                            .onFailure { state.error = it.message }
                     }
                 })
                 CloudButton("刮削此目录 · ${lib.name}", glyph = DvGlyph.Star, onClick = {
@@ -506,7 +530,7 @@ fun CloudFolderScreen(
                             repo.catalog.bind(lib.id, node)
                             repo.catalog.scan(lib.id, node)
                         }.onSuccess { openLibrary(lib.id, lib.name, true) }
-                            .onFailure { error = it.message }
+                            .onFailure { state.error = it.message }
                     }
                 })
             }
@@ -520,9 +544,9 @@ fun CloudFolderScreen(
             scrapeAfter = createScrape,
             onDismiss = { createRoots = null },
             onCreated = { id ->
-                val rootList = libraries.toMutableList()
+                val rootList = state.libraries.toMutableList()
                 createRoots = null
-                reloadTick++
+                state.reloadTick++
                 openLibrary(id, roots.firstOrNull()?.name.orEmpty(), false)
                 rootList.clear()
             },
@@ -532,14 +556,14 @@ fun CloudFolderScreen(
         CloudAddToLibraryDialog(
             repo = repo,
             nodes = nodes,
-            libraries = libraries,
+            libraries = state.libraries,
             onDismiss = { addToLibNodes = null },
             onDone = { id ->
-                val lib = libraries.firstOrNull { it.id == id }
+                val lib = state.libraries.firstOrNull { it.id == id }
                 addToLibNodes = null
-                selection.clear()
-                selecting = false
-                reloadTick++
+                state.selection.clear()
+                state.selecting = false
+                state.reloadTick++
                 openLibrary(id, lib?.name.orEmpty(), true)
             },
         )
@@ -552,7 +576,7 @@ fun CloudFolderScreen(
             onDismiss = { scrapeLibNode = null },
             onStarted = {
                 scrapeLibNode = null
-                reloadTick++
+                state.reloadTick++
                 openLibrary(lib.id, lib.name, true)
             },
         )
@@ -560,9 +584,9 @@ fun CloudFolderScreen(
     if (shortcutManager) {
         CloudShortcutManagerDialog(
             repo = repo,
-            shortcuts = shortcuts,
+            shortcuts = state.shortcuts,
             onDismiss = { shortcutManager = false },
-            onChanged = { reloadTick++ },
+            onChanged = { state.reloadTick++ },
         )
     }
 }
@@ -806,3 +830,69 @@ private fun FolderListRow(
         }
     }
 }
+
+/**
+ * 网盘目录页的状态：按（源, 入口目录）寄存在组合外面。
+ *
+ * 进详情会把本页移出组合，`remember` 的东西全丢；照 [CategoryState] 的约定
+ * 寄存到这里，返回时目录内容、面包屑、排序 / 筛选、滚动位置都保住。目录修订
+ * 变化（notifyCatalogChanged）或手动「刷新」照常重拉。弹窗类瞬态 UI（操作
+ * 菜单 / 建库对话框等）不寄存，返回时回到关闭态。开 `internal` 供单测构造。
+ */
+internal class CloudFolderState {
+    /** 面包屑导航路径：寄存后跨组合保留，返回不跳回根目录。 */
+    val path = mutableStateListOf<CatalogNode>()
+    /** 入口目录是否已播进 path（首次组合 seeding 用）。 */
+    var seeded = false
+    /** 当前目录条目。 */
+    var items by mutableStateOf<List<CatalogNode>>(emptyList())
+    var loading by mutableStateOf(true)
+    var error by mutableStateOf<String?>(null)
+    /** 下一页游标；null 表示没有下一页。 */
+    var nextCursor by mutableStateOf<Long?>(null)
+    /** 取数世代计数：晚到的旧请求按世代丢弃。 */
+    var loadGeneration by mutableIntStateOf(0)
+    /** 每页起始游标（「上一页 / 下一页」用）。 */
+    val pageCursors = mutableStateListOf(0L)
+    var sort by mutableStateOf("name")
+    var descending by mutableStateOf(false)
+    var grid by mutableStateOf(true)
+    var foldersFirst by mutableStateOf(true)
+    var search by mutableStateOf("")
+    val hiddenTypes = mutableStateListOf<String>()
+    var selecting by mutableStateOf(false)
+    val selection = mutableStateMapOf<String, CatalogNode>()
+    /** 快捷文件夹 / 媒体库（home 内容）。 */
+    var shortcuts by mutableStateOf<List<CatalogShortcut>>(emptyList())
+    var libraries by mutableStateOf<List<CatalogLibrary>>(emptyList())
+    /** 手动刷新计数：头部「刷新」+1，触发目录与 home 内容重取。 */
+    var reloadTick by mutableIntStateOf(0)
+    /** 已取回的目录 key + 当时的目录修订；与当前一致 → 返回不重拉。 */
+    var loadedDirKey: String? = null
+    var loadedDirRevision: Int = -1
+    /** 已取回的「排序|升降序」+ 目录 key；与当前一致 → 返回不重拉。 */
+    var loadedSortKey: String? = null
+    /** home 内容是否已取回，以及取回时的刷新计数 / 目录修订 / 源。 */
+    var homeLoaded = false
+    var loadedReloadTick: Int = -1
+    var homeLoadedCatalogRevision: Int = -1
+    var homeLoadedSource: String? = null
+    /** 网格 / 列表滚动状态：跟内容一起寄存，返回不回到顶部。 */
+    val gridScroll = LazyGridState()
+    val listScroll = LazyListState()
+}
+
+/** 目录页状态缓存：最多留 8 个入口（最近使用的优先）。只在主线程组合里读写，无需加锁。 */
+private val cloudFolderStates = object : LinkedHashMap<String, CloudFolderState>(8, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<String, CloudFolderState>,
+    ): Boolean = size > MAX_CACHED_CLOUD_FOLDER_STATES
+}
+
+private const val MAX_CACHED_CLOUD_FOLDER_STATES = 8
+
+@Composable
+private fun rememberCloudFolderState(key: String): CloudFolderState =
+    remember(key) {
+        cloudFolderStates.getOrPut(key) { CloudFolderState() }
+    }

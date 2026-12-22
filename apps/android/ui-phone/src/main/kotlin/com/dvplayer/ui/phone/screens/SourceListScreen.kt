@@ -28,8 +28,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -152,6 +154,13 @@ fun SourceListScreen(
     // 线路上下文：卡片上的线路胶囊和 ⋯ 菜单都打开同一个弹层。
     var lineSheetConfig by remember { mutableStateOf<SourceConfig?>(null) }
 
+    // 卡片展示数据（网盘资料 / 线路别名 / 库统计 / 最后播放）与滚动位置按
+    // 仓库实例寄存在组合外面：从源首页返回会把本页移出组合，`remember` 的
+    // 东西全丢、首屏闪一下空数据；返回时直接复用缓存（CategoryState 同一套
+    // 约定，见 [SourceListState]）。本页是媒体栈唯一的根页，缓存按仓库实例
+    // 寄存（一个 App 一份仓库）。
+    val state = rememberSourceListState(repo)
+
     // 卡片副标题（当前线路别名）和库统计：先读缓存立即显示，再在后台刷新。
     val context = LocalContext.current
     val cacheDir = remember(context) { context.cacheDir.absolutePath }
@@ -163,28 +172,34 @@ fun SourceListScreen(
     val syncJson = remember { Json { encodeDefaults = true; explicitNulls = false } }
 
     // 网盘账号资料卡：只缓存展示字段（头像 Base64 / 昵称 / 会员 / 容量），离线失败保留旧值并给提示。
-    var cloudProfiles by remember { mutableStateOf<Map<String, CatalogProfile>>(emptyMap()) }
-    var cloudProfileErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var profileTick by remember { mutableIntStateOf(0) }
+    // 资料按源取一次就寄存在 state 里：返回本页不重发（手动刷新按钮才重取）。
     val cloudProfileKey = repo.configs
         .filter { it.kind == "p115" || it.kind == "quark" }
         .joinToString("|") { "${it.id}:${it.kind}:${it.name}" }
-    LaunchedEffect(cloudProfileKey, profileTick) {
+    LaunchedEffect(cloudProfileKey, state.profileTick) {
+        // 资料键与刷新计数都没变（从源首页返回）：复用缓存，不重发请求。
+        if (state.profilesLoadedKey == cloudProfileKey &&
+            state.profilesLoadedTick == state.profileTick
+        ) {
+            return@LaunchedEffect
+        }
         val targets = repo.configs.filter { it.kind == "p115" || it.kind == "quark" }
         val live = targets.mapTo(mutableSetOf()) { it.id }
-        cloudProfiles = cloudProfiles.filterKeys { it in live }
-        cloudProfileErrors = cloudProfileErrors.filterKeys { it in live }
-        val refresh = profileTick > 0
+        state.cloudProfiles = state.cloudProfiles.filterKeys { it in live }
+        state.cloudProfileErrors = state.cloudProfileErrors.filterKeys { it in live }
+        val refresh = state.profileTick > 0
         for (cfg in targets) {
             runCatchingNoCancellation { repo.catalog.profile(cfg.id, refresh) }
                 .onSuccess {
-                    cloudProfiles = cloudProfiles + (cfg.id to it)
-                    cloudProfileErrors = cloudProfileErrors - cfg.id
+                    state.cloudProfiles = state.cloudProfiles + (cfg.id to it)
+                    state.cloudProfileErrors = state.cloudProfileErrors - cfg.id
                 }
                 .onFailure {
-                    cloudProfileErrors = cloudProfileErrors + (cfg.id to "账号资料暂时无法刷新")
+                    state.cloudProfileErrors = state.cloudProfileErrors + (cfg.id to "账号资料暂时无法刷新")
                 }
         }
+        state.profilesLoadedKey = cloudProfileKey
+        state.profilesLoadedTick = state.profileTick
     }
 
     fun scrape(config: SourceConfig) {
@@ -241,10 +256,6 @@ fun SourceListScreen(
         }
     }
 
-    var lineNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var sourceCounts by remember { mutableStateOf<Map<String, SourceCounts>>(emptyMap()) }
-    /** sourceId → 该源最近一次播放的时间（epoch 毫秒）；没有记录就不放 key。 */
-    var lastPlayedBySource by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     val connectedKey = repo.connections.filterValues { it.ok || it.offlineIndex }.keys.sorted().joinToString(",")
     // lineNames 也要进 key：只改别名时 id / kind / base / lines 都不变，
     // 不拼进去的话卡片会一直滞留旧别名。按 key 排序保证同一状态拼出同一个串。
@@ -256,10 +267,13 @@ fun SourceListScreen(
     } + "#" + connectedKey + "#" + repo.connecting + "#" + repo.reconnecting.size
 
     LaunchedEffect(cardDataKey) {
+        // 配置 / 连接状态都没变（从源首页返回）：统计与线路别名复用缓存，
+        // 不再读磁盘快照、不重发统计请求。
+        if (state.loadedCardDataKey == cardDataKey) return@LaunchedEffect
         val configs = repo.configs
         val live = configs.map { it.id }.toSet()
-        lineNames = lineNames.filterKeys { it in live }
-        sourceCounts = sourceCounts.filterKeys { it in live }
+        state.lineNames = state.lineNames.filterKeys { it in live }
+        state.sourceCounts = state.sourceCounts.filterKeys { it in live }
 
         val cached = withContext(Dispatchers.IO) {
             configs.mapNotNull { config ->
@@ -268,7 +282,7 @@ fun SourceListScreen(
                     ?.let { config.id to it }
             }
         }
-        if (cached.isNotEmpty()) sourceCounts = sourceCounts + cached
+        if (cached.isNotEmpty()) state.sourceCounts = state.sourceCounts + cached
 
         val names = withContext(Dispatchers.IO) {
             configs
@@ -281,14 +295,17 @@ fun SourceListScreen(
                 }
                 .toMap()
         }
-        lineNames = names
+        state.lineNames = names
 
         // 一轮建连 / 重连还没结束就别统计，等状态落定再拉。
         if (repo.connecting || repo.reconnecting.isNotEmpty()) return@LaunchedEffect
         val targets = configs.filter {
             SourceAddress.supportsLines(it.kind) && repo.connections[it.id]?.ok == true
         }
-        if (targets.isEmpty()) return@LaunchedEffect
+        if (targets.isEmpty()) {
+            state.loadedCardDataKey = cardDataKey
+            return@LaunchedEffect
+        }
         val fresh = coroutineScope {
             targets.map { config ->
                 async(Dispatchers.IO) {
@@ -299,7 +316,8 @@ fun SourceListScreen(
                 }
             }.awaitAll()
         }
-        sourceCounts = sourceCounts + fresh.filterNotNull()
+        state.sourceCounts = state.sourceCounts + fresh.filterNotNull()
+        state.loadedCardDataKey = cardDataKey
     }
 
     // 「最后播放」cache-first：首次组合先读磁盘快照立即显示，不等网络；
@@ -307,11 +325,15 @@ fun SourceListScreen(
     // 并回写快照。一轮建连 / 重连没结束不刷，避免逐条点亮的过程中反复拉；
     // 连接状态进 key：轮末 connecting 翻转时这里会重跑，不会漏掉刷新。
     // 刷新失败（records() 回空表）时合并没有副作用，旧值保留、卡片不清空。
+    // 快照只读一次（寄存在 state）；records 刷新是返回本页时的有意重取
+    //（播放完回来「最后播放」要跟上），保持原样不守卫。
     LaunchedEffect(Unit) {
+        if (state.snapshotLoaded) return@LaunchedEffect
         val snapshot = withContext(Dispatchers.IO) { lastPlayedStore.load() }
-        if (snapshot.isNotEmpty() && lastPlayedBySource.isEmpty()) {
-            lastPlayedBySource = snapshot
+        if (snapshot.isNotEmpty() && state.lastPlayedBySource.isEmpty()) {
+            state.lastPlayedBySource = snapshot
         }
+        state.snapshotLoaded = true
     }
     LaunchedEffect(connectedKey, repo.connecting, repo.reconnecting) {
         if (repo.connecting || repo.reconnecting.isNotEmpty()) return@LaunchedEffect
@@ -328,7 +350,7 @@ fun SourceListScreen(
             lastPlayedStore.save(result)
             result
         }
-        lastPlayedBySource = merged
+        state.lastPlayedBySource = merged
     }
 
     // 排序只在「连接状态 / 打开记录 / 配置」变了之后重算，滚动不重排。
@@ -407,9 +429,9 @@ fun SourceListScreen(
             prefs.view == LibraryView.Grid -> LibraryGrid(
                 configs = shown,
                 repo = repo,
-                lineNames = lineNames,
-                sourceCounts = sourceCounts,
-                lastPlayedBySource = lastPlayedBySource,
+                lineNames = state.lineNames,
+                sourceCounts = state.sourceCounts,
+                lastPlayedBySource = state.lastPlayedBySource,
                 onOpenSource = onOpenSource,
                 onReconnect = onReconnect,
                 onEditSource = onEditSource,
@@ -417,19 +439,23 @@ fun SourceListScreen(
                 onScrapeSource = { scrape(it) },
                 onSwitchLine = onSwitchLine,
                 onOpenLines = { lineSheetConfig = it },
-                cloudProfiles = cloudProfiles,
-                cloudProfileErrors = cloudProfileErrors,
-                onRefreshProfile = { id -> profileTick++; cloudProfileErrors = cloudProfileErrors - id },
+                cloudProfiles = state.cloudProfiles,
+                cloudProfileErrors = state.cloudProfileErrors,
+                onRefreshProfile = { id ->
+                    state.profileTick++
+                    state.cloudProfileErrors = state.cloudProfileErrors - id
+                },
                 reorder = reorder,
+                scrollState = state.gridScroll,
                 modifier = Modifier.weight(1f),
             )
 
             else -> LibraryList(
                 configs = shown,
                 repo = repo,
-                lineNames = lineNames,
-                sourceCounts = sourceCounts,
-                lastPlayedBySource = lastPlayedBySource,
+                lineNames = state.lineNames,
+                sourceCounts = state.sourceCounts,
+                lastPlayedBySource = state.lastPlayedBySource,
                 onOpenSource = onOpenSource,
                 onReconnect = onReconnect,
                 onEditSource = onEditSource,
@@ -437,10 +463,14 @@ fun SourceListScreen(
                 onScrapeSource = { scrape(it) },
                 onSwitchLine = onSwitchLine,
                 onOpenLines = { lineSheetConfig = it },
-                cloudProfiles = cloudProfiles,
-                cloudProfileErrors = cloudProfileErrors,
-                onRefreshProfile = { id -> profileTick++; cloudProfileErrors = cloudProfileErrors - id },
+                cloudProfiles = state.cloudProfiles,
+                cloudProfileErrors = state.cloudProfileErrors,
+                onRefreshProfile = { id ->
+                    state.profileTick++
+                    state.cloudProfileErrors = state.cloudProfileErrors - id
+                },
                 reorder = reorder,
+                scrollState = state.listScroll,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -688,6 +718,7 @@ private fun LibraryGrid(
     cloudProfileErrors: Map<String, String> = emptyMap(),
     onRefreshProfile: ((String) -> Unit)? = null,
     reorder: SourceReorderState,
+    scrollState: LazyGridState,
     modifier: Modifier = Modifier,
 ) {
     val p = DvTheme.palette
@@ -701,6 +732,8 @@ private fun LibraryGrid(
     }
     val groups = remember(configs) { groupSources(configs) }
     LazyVerticalGrid(
+        // 滚动状态由调用方寄存（SourceListState）：返回本页不回到顶部。
+        state = scrollState,
         columns = GridCells.Fixed(columns),
         modifier = modifier
             .fillMaxWidth()
@@ -793,12 +826,15 @@ private fun LibraryList(
     cloudProfileErrors: Map<String, String> = emptyMap(),
     onRefreshProfile: ((String) -> Unit)? = null,
     reorder: SourceReorderState,
+    scrollState: LazyListState,
     modifier: Modifier = Modifier,
 ) {
     val p = DvTheme.palette
     val haptics = LocalHapticFeedback.current
     val groups = remember(configs) { groupSources(configs) }
     LazyColumn(
+        // 滚动状态由调用方寄存（SourceListState）：返回本页不回到顶部。
+        state = scrollState,
         modifier = modifier
             .fillMaxWidth()
             .onGloballyPositioned { reorder.updateContainer(it.boundsInRoot()) },
@@ -1799,3 +1835,55 @@ private fun EmptySourceHint(onAddSource: () -> Unit, modifier: Modifier = Modifi
         }
     }
 }
+
+/**
+ * 源列表页的展示状态：按仓库实例寄存在组合外面。
+ *
+ * 媒体栈 AnimatedContent 压栈 / 退栈会把本页移出组合，`remember` 的东西全丢；
+ * 照 [CategoryState] 的约定寄存到这里，返回时网盘资料 / 线路别名 / 库统计 /
+ * 最后播放 / 滚动位置都保住，不再闪一下空数据。本页是媒体栈唯一的根页
+ * （[PhoneRoute.Sources]），一个 App 只有一份仓库，缓存按仓库实例寄存。
+ *
+ * 开 `internal` 供单测直接构造。
+ */
+internal class SourceListState {
+    /** 网格 / 列表滚动状态：跟卡片一起寄存，返回不回到顶部。 */
+    val gridScroll = LazyGridState()
+    val listScroll = LazyListState()
+    /** 网盘账号资料卡展示字段（头像 / 昵称 / 会员 / 容量）。 */
+    var cloudProfiles by mutableStateOf<Map<String, CatalogProfile>>(emptyMap())
+    var cloudProfileErrors by mutableStateOf<Map<String, String>>(emptyMap())
+    /** 手动刷新资料计数：卡片「刷新」按钮 +1，触发一次强制刷新。 */
+    var profileTick by mutableIntStateOf(0)
+    /** 已成功取回资料的源集合指纹；与当前一致且计数没变 → 返回不重发。 */
+    var profilesLoadedKey: String? = null
+    var profilesLoadedTick: Int = -1
+    /** sourceId → 当前线路别名。 */
+    var lineNames by mutableStateOf<Map<String, String>>(emptyMap())
+    /** sourceId → 库统计（电影 / 剧集数）。 */
+    var sourceCounts by mutableStateOf<Map<String, SourceCounts>>(emptyMap())
+    /** 已完成统计的卡片数据指纹；与当前一致 → 返回不读快照、不重发统计。 */
+    var loadedCardDataKey: String? = null
+    /** sourceId → 该源最近一次播放的时间（epoch 毫秒）；没有记录就不放 key。 */
+    var lastPlayedBySource by mutableStateOf<Map<String, Long>>(emptyMap())
+    /** 磁盘快照只读一次。 */
+    var snapshotLoaded by mutableStateOf(false)
+}
+
+/**
+ * 源列表状态缓存：按仓库实例寄存（一个 App 一份仓库）；最多留 8 份，
+ * 淘汰的下次进入重取。只在主线程组合里读写，无需加锁。
+ */
+private val sourceListStates = object : LinkedHashMap<DvRepository, SourceListState>(8, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<DvRepository, SourceListState>,
+    ): Boolean = size > MAX_CACHED_SOURCE_LIST_STATES
+}
+
+private const val MAX_CACHED_SOURCE_LIST_STATES = 8
+
+@Composable
+private fun rememberSourceListState(repo: DvRepository): SourceListState =
+    remember(repo) {
+        sourceListStates.getOrPut(repo) { SourceListState() }
+    }

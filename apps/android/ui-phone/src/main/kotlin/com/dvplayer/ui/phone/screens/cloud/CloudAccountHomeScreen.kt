@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -90,37 +91,53 @@ fun CloudAccountHomeScreen(
     val connection = repo.connections[sourceId]
     val offline = connection?.offlineIndex == true
 
-    var home by remember(sourceId) { mutableStateOf<CatalogHome?>(null) }
-    var error by remember(sourceId) { mutableStateOf<String?>(null) }
-    var loading by remember(sourceId) { mutableStateOf(true) }
-    var records by remember(sourceId) { mutableStateOf<List<PlayRecord>>(emptyList()) }
-    var tick by remember(sourceId) { mutableIntStateOf(0) }
+    // 首页内容按 sourceId 寄存在组合外面：进详情 / 目录页会把本页移出组合，
+    // `remember` 的东西全丢、返回时闪一屏空数据再重拉；返回时直接复用缓存
+    //（CategoryState 同一套约定，见 [CloudAccountHomeState]）。
+    val state = rememberCloudAccountHomeState(sourceId)
     var manageShortcuts by remember { mutableStateOf(false) }
 
-    LaunchedEffect(sourceId, tick, repo.catalogRevision) {
-        loading = true
-        error = null
+    LaunchedEffect(sourceId, state.tick, repo.catalogRevision) {
+        // 首页已取回且目录修订 / 刷新计数没变（从详情、目录页返回）：不重发
+        // home，各分区原样还在。「继续观看」是播放记录，刚从播放页回来时
+        // 进度可能变了，顺手刷一次（SourceHomeScreen 的 refreshWatches 同口径）。
+        val homeCached = state.home != null &&
+            state.loadedCatalogRevision == repo.catalogRevision &&
+            state.loadedTick == state.tick
+        if (homeCached) {
+            state.records = runCatchingNoCancellation { repo.records() }
+                .getOrDefault(emptyList())
+                .filter { it.sourceId == sourceId }
+                .take(12)
+            return@LaunchedEffect
+        }
+        state.loading = true
+        state.error = null
         runCatchingNoCancellation { repo.catalog.home() }
-            .onSuccess { home = it; error = null }
-            .onFailure { error = it.message }
-        records = runCatchingNoCancellation { repo.records() }
+            .onSuccess { state.home = it; state.error = null }
+            .onFailure { state.error = it.message }
+        state.records = runCatchingNoCancellation { repo.records() }
             .getOrDefault(emptyList())
             .filter { it.sourceId == sourceId }
             .take(12)
-        loading = false
+        state.loadedCatalogRevision = repo.catalogRevision
+        state.loadedTick = state.tick
+        state.loading = false
     }
 
     val rootNode = remember(config) { config?.let { CloudNodes.root(it) } }
-    val libraries = remember(home, sourceId) {
-        home?.libraries?.filter { lib -> lib.roots.any { it.source == sourceId } }.orEmpty()
+    val libraries = remember(state.home, sourceId) {
+        state.home?.libraries?.filter { lib -> lib.roots.any { it.source == sourceId } }.orEmpty()
     }
-    val shortcuts = remember(home, sourceId) {
-        home?.shortcuts?.filter { it.node.source == sourceId }.orEmpty()
+    val shortcuts = remember(state.home, sourceId) {
+        state.home?.shortcuts?.filter { it.node.source == sourceId }.orEmpty()
     }
-    val recordsFiltered = records.take(10)
+    val recordsFiltered = state.records.take(10)
 
     LazyColumn(
-        Modifier.fillMaxSize().background(p.background),
+        modifier = Modifier.fillMaxSize().background(p.background),
+        // 滚动状态寄存在组合外（state.scroll）：进详情返回不回到顶部。
+        state = state.scroll,
         contentPadding = PaddingValues(start = DvSpace.Gutter, end = DvSpace.Gutter, bottom = TabReserve),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -196,7 +213,7 @@ fun CloudAccountHomeScreen(
                 SectionHeader(
                     title = "媒体库",
                     trailing = "${libraries.size} 个",
-                    onTrailing = { tick++ },
+                    onTrailing = { state.tick++ },
                 )
             }
             item(key = "libs") {
@@ -205,7 +222,7 @@ fun CloudAccountHomeScreen(
                     libraries = libraries,
                     sourceId = sourceId,
                     homePrefs = homePrefs,
-                    refreshGeneration = tick + repo.catalogRevision +
+                    refreshGeneration = state.tick + repo.catalogRevision +
                         (if (connection?.ok == true) 1 else 0),
                     onOpen = { lib ->
                         val alias = homePrefs.entries(sourceId)
@@ -274,8 +291,8 @@ fun CloudAccountHomeScreen(
             }
         }
         item(key = "state") {
-            if (error != null) {
-                CloudNotice("无法读取自建库：$error", error = true)
+            if (state.error != null) {
+                CloudNotice("无法读取自建库：${state.error}", error = true)
             }
         }
     }
@@ -285,7 +302,7 @@ fun CloudAccountHomeScreen(
             repo = repo,
             shortcuts = shortcuts,
             onDismiss = { manageShortcuts = false },
-            onChanged = { tick++ },
+            onChanged = { state.tick++ },
         )
     }
 }
@@ -445,3 +462,42 @@ private fun CloudShortcutCard(
         }
     }
 }
+
+/**
+ * 网盘账号首页的状态：按 sourceId 寄存在组合外面。
+ *
+ * 进详情 / 目录页会把本页移出组合，`remember` 的东西全丢；照 [CategoryState]
+ * 的约定寄存到这里，返回时首页内容、「继续观看」、滚动位置都保住。目录修订
+ * 变化（notifyCatalogChanged）照常静默重拉。开 `internal` 供单测直接构造。
+ */
+internal class CloudAccountHomeState {
+    /** 页面滚动状态：跟内容一起寄存，返回不回到顶部。 */
+    val scroll = LazyListState()
+    /** 首页内容（库 / 快捷文件夹 / 分组）。 */
+    var home by mutableStateOf<CatalogHome?>(null)
+    var error by mutableStateOf<String?>(null)
+    var loading by mutableStateOf(true)
+    /** 该源的最近播放记录（「继续观看」区）。 */
+    var records by mutableStateOf<List<PlayRecord>>(emptyList())
+    /** 手动刷新计数：标题栏按钮 +1，触发一次强制重拉。 */
+    var tick by mutableIntStateOf(0)
+    /** 上次成功取回首页时的目录修订；变化 → 静默重拉。 */
+    var loadedCatalogRevision: Int = -1
+    /** 上次成功取回首页时的刷新计数；与当前一致 → 返回不重发。 */
+    var loadedTick: Int = -1
+}
+
+/** 首页状态缓存：最多留 8 个源（最近使用的优先）。只在主线程组合里读写，无需加锁。 */
+private val cloudAccountHomeStates = object : LinkedHashMap<String, CloudAccountHomeState>(8, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<String, CloudAccountHomeState>,
+    ): Boolean = size > MAX_CACHED_CLOUD_ACCOUNT_HOME_STATES
+}
+
+private const val MAX_CACHED_CLOUD_ACCOUNT_HOME_STATES = 8
+
+@Composable
+private fun rememberCloudAccountHomeState(sourceId: String): CloudAccountHomeState =
+    remember(sourceId) {
+        cloudAccountHomeStates.getOrPut(sourceId) { CloudAccountHomeState() }
+    }

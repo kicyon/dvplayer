@@ -220,6 +220,39 @@ fun CloudSheet(
     }
 }
 
+/**
+ * 账号资料卡的状态：按源寄存在组合外面。
+ *
+ * 从详情 / 目录页返回会把资料卡移出组合，`remember` 的资料全丢、每次返回
+ * 都重发一次 profile 请求；照 [CategoryState] 的约定寄存到这里，资料按
+ * 刷新计数取一次就复用（手动「刷新」才重取）。开 `internal` 供单测构造。
+ */
+internal class CloudProfileState {
+    var profile by mutableStateOf<CatalogProfile?>(null)
+    var warning by mutableStateOf<String?>(null)
+    var loading by mutableStateOf(false)
+    /** 手动刷新计数：「刷新」按钮 +1，触发一次强制刷新。 */
+    var tick by mutableIntStateOf(0)
+    var refreshOnce by mutableStateOf(false)
+    /** 上次成功取回资料时的刷新计数；与当前一致 → 返回不重发。 */
+    var loadedTick: Int = -1
+}
+
+/** 资料卡状态缓存：最多留 8 个源（最近使用的优先）。只在主线程组合里读写，无需加锁。 */
+private val cloudProfileStates = object : LinkedHashMap<String, CloudProfileState>(8, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<String, CloudProfileState>,
+    ): Boolean = size > MAX_CACHED_CLOUD_PROFILE_STATES
+}
+
+private const val MAX_CACHED_CLOUD_PROFILE_STATES = 8
+
+@Composable
+private fun rememberCloudProfileState(sourceId: String): CloudProfileState =
+    remember(sourceId) {
+        cloudProfileStates.getOrPut(sourceId) { CloudProfileState() }
+    }
+
 /** 账号资料卡：头像 / 昵称 / userId / 会员 / 容量与提示 / 刷新，离线兜底。 */
 @Composable
 fun CloudProfileCard(
@@ -231,27 +264,27 @@ fun CloudProfileCard(
     val p = DvTheme.palette
     val scope = rememberCoroutineScope()
     val config = repo.configs.firstOrNull { it.id == sourceId }
-    var profile by remember(sourceId) { mutableStateOf<CatalogProfile?>(null) }
-    var warning by remember(sourceId) { mutableStateOf<String?>(null) }
-    var loading by remember(sourceId) { mutableStateOf(false) }
-    var tick by remember(sourceId) { mutableIntStateOf(0) }
-    var refreshOnce by remember(sourceId) { mutableStateOf(false) }
+    val state = rememberCloudProfileState(sourceId)
 
-    LaunchedEffect(sourceId, tick) {
-        if (loading) return@LaunchedEffect
-        loading = true
-        val refresh = refreshOnce
-        refreshOnce = false
+    LaunchedEffect(sourceId, state.tick) {
+        if (state.loading) return@LaunchedEffect
+        // 当前刷新计数下资料已取回（从详情 / 目录页返回）：复用缓存，不重发。
+        if (state.profile != null && state.loadedTick == state.tick) return@LaunchedEffect
+        state.loading = true
+        val refresh = state.refreshOnce
+        state.refreshOnce = false
         runCatchingNoCancellation { repo.catalog.profile(sourceId, refresh) }
             .onSuccess {
-                profile = it
-                warning = it.warning.takeIf { w -> w.isNotBlank() }
+                state.profile = it
+                state.warning = it.warning.takeIf { w -> w.isNotBlank() }
+                state.loadedTick = state.tick
             }
             .onFailure {
                 // 离线 / 凭据过期：保留旧资料，只给一句可读提示，不显示原始 Cookie / 堆栈。
-                warning = "账号资料暂时无法刷新"
+                // 失败不推进 loadedTick：下次返回再试。
+                state.warning = "账号资料暂时无法刷新"
             }
-        loading = false
+        state.loading = false
     }
 
     val shape = RoundedCornerShape(DvRadius.Card)
@@ -264,7 +297,7 @@ fun CloudProfileCard(
             .padding(horizontal = 12.dp, vertical = if (compact) 8.dp else 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val avatar = profile?.avatar.orEmpty()
+            val avatar = state.profile?.avatar.orEmpty()
             if (avatar.isNotEmpty()) {
                 Avatar(avatar, if (compact) 28.dp else 40.dp)
             } else {
@@ -280,7 +313,7 @@ fun CloudProfileCard(
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                val display = profile?.displayName?.takeIf { it.isNotBlank() }
+                val display = state.profile?.displayName?.takeIf { it.isNotBlank() }
                     ?: config?.account?.takeIf { it.isNotBlank() }
                     ?: config?.name
                     ?: "网盘账号"
@@ -291,12 +324,12 @@ fun CloudProfileCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val membership = profile?.membership?.takeIf { it.isNotBlank() }
-                    ?: if (profile?.vip == true) "VIP 会员" else ""
+                val membership = state.profile?.membership?.takeIf { it.isNotBlank() }
+                    ?: if (state.profile?.vip == true) "VIP 会员" else ""
                 val sub = buildString {
                     if (membership.isNotEmpty()) append(membership)
-                    val total = profile?.total
-                    val used = profile?.used
+                    val total = state.profile?.total
+                    val used = state.profile?.used
                     if (total != null && total > 0 && used != null) {
                         if (isNotEmpty()) append(" · ")
                         append("${CloudNodes.formatSize(used)} / ${CloudNodes.formatSize(total)}")
@@ -307,22 +340,22 @@ fun CloudProfileCard(
                 }
             }
             Text(
-                if (loading) "刷新中…" else "刷新",
+                if (state.loading) "刷新中…" else "刷新",
                 style = DvType.Micro,
-                color = if (loading) p.faint else p.accentInk,
+                color = if (state.loading) p.faint else p.accentInk,
                 modifier = Modifier
                     .clip(RoundedCornerShape(DvRadius.Badge))
                     .clickableNoRipple {
-                        if (!loading) {
-                            refreshOnce = true
-                            tick++
+                        if (!state.loading) {
+                            state.refreshOnce = true
+                            state.tick++
                         }
                     }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
-        val used = profile?.used
-        val total = profile?.total
+        val used = state.profile?.used
+        val total = state.profile?.total
         if (!compact && total != null && total > 0 && used != null) {
             Spacer(Modifier.height(8.dp))
             val fraction = (used.toDouble() / total.toDouble()).coerceIn(0.0, 1.0).toFloat()
@@ -342,7 +375,7 @@ fun CloudProfileCard(
                 )
             }
         }
-        warning?.takeIf { it.isNotBlank() }?.let {
+        state.warning?.takeIf { it.isNotBlank() }?.let {
             Spacer(Modifier.height(6.dp))
             Text(it, style = DvType.Micro, color = p.warning)
         }
