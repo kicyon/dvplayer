@@ -1248,16 +1248,25 @@ class PlaybackActivity : ComponentActivity() {
     }
 
     /**
-     * 网络 DV 候选的起播前定案：`/stream` 没给 profile 但条目级标记说它是 DV 时，
-     * 用 HTTP Range 读码流头尾扫 dvcC / dvvC，起播前就定下软解 / 硬解——否则只能
-     * 赌起播后的补判窗（赶上也是首帧附近的事，赶不上整片硬解 DV 偏色）。
+     * 网络 DV 候选的起播前定案：`/stream` 没给 profile 而条目有 DV 嫌疑（条目级
+     * DV 标志，或 HEVC 家族编码——服务器把 DV 片报成 SDR 时标志会撒谎，编码是
+     * 仅剩的嫌疑信号，见 [DolbyVisionProbe.needsRemoteProbe]）时，用 HTTP Range
+     * 读码流头尾扫 dvcC / dvvC，起播前就定下软解 / 硬解——否则只能赌起播后的
+     * 补判窗（赶上也是首帧附近的事，赶不上整片硬解 DV 偏色）。
      *
      * 只对 [DolbyVisionProbe.needsRemoteProbe] 认定的候选跑：普通源不付这份起播
      * 延迟。探测失败（不支持 Range、超时、源要代理——这里不走代理）返回 null，
      * 落回补判，不产生副作用。跑在 load 的 IO 线程上，阻塞无妨。
      */
     private fun remoteProbeDv(play: PlaySource, allowSelfSigned: Boolean): Int? {
-        if (!DolbyVisionProbe.needsRemoteProbe(play.url, play.dvProfile, play.dolbyVision)) {
+        if (
+            !DolbyVisionProbe.needsRemoteProbe(
+                play.url,
+                play.dvProfile,
+                play.dolbyVision,
+                play.videoCodec,
+            )
+        ) {
             return null
         }
         val startedAt = System.currentTimeMillis()
@@ -1353,9 +1362,10 @@ class PlaybackActivity : ComponentActivity() {
                 // 本地文件起播前探一次；网络源用核心 play_source 带出来的 profile
                 // （飞牛 dv_profile / Emby / Jellyfin 的 dolby_vision_profile）：拿得到
                 // 就在 load 前定下软解 / SDR 呈现，不再等起播后的补判闪窗口。
-                // 拿不到（null）分两种：条目级标记说它是 DV（核心交叉兜底）→ 起播前
-                // 远端探测码流头尾定案（只这一类源付探测延迟）；连 DV 嫌疑都没有 →
-                // 不额外读码流，由 mpv 打开文件后从容器头里报补判兜住。
+                // 拿不到（null）分两种：有 DV 嫌疑（条目级 DV 标志，或 HEVC 家族
+                // 编码——服务器把 DV 报成 SDR 时标志会撒谎）→ 起播前远端探测码流
+                // 头尾定案（只这一类源付探测延迟）；连嫌疑都没有 → 不额外读码流，
+                // 由 mpv 打开文件后从容器头里报补判兜住。
                 val dvProfile = if (play.url.contains("://")) {
                     play.dvProfile ?: remoteProbeDv(play, config?.allowSelfSigned ?: true)
                 } else {

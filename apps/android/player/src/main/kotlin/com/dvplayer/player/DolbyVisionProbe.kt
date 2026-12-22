@@ -36,19 +36,38 @@ object DolbyVisionProbe {
     private val TAGS = arrayOf("dvcC", "dvvC")
 
     /**
+     * HEVC 家族编码别名（含 DV 载体 fourcc）：DV 的载体主流是 HEVC，见
+     * [needsRemoteProbe]。dvh1 / dvhe / dvav 并非 HEVC（dvav 还是 AVC 基底），
+     * 列入只为旧核心 DV 标志未带出时双保险兜底。
+     */
+    private val HEVC_FAMILY = setOf("hevc", "hvc1", "hev1", "h265", "dvh1", "dvhe", "dvav")
+
+    /**
      * 起播前是否值得做远端探测（[probeRemote]）：网络源 + 核心没给出 profile +
-     * 条目级标记说它是 DV。
+     * 条目级标记说它是 DV，**或**视频编码属于 HEVC 家族。
      *
-     * 只在「有 DV 嫌疑但 profile 未知」时才探：探测要 Range 读头尾几 MB，对普通
-     * 源是白付的起播延迟；条目级 DV 标记（核心交叉兜底带出来的）就是那个嫌疑
-     * 信号。探出 profile 起播前定软解 / 硬解；探不出（流不是 DV、不支持 Range、
-     * 超时）返回 null，落回起播后的补判，不产生副作用。
+     * 为什么要看编码：条目级 DV 标记来自服务器元数据（Emby / Jellyfin 的
+     * VideoRangeType / DvProfile），服务器会撒谎——报 SDR、流实为 DV。这时标记
+     * 为 false，起播前探测被旁路，只剩起播后的补判窗兜底；补判一旦落空（容器
+     * DV 标记没被内核报出）就整片按普通 HEVC 硬解、色彩映射全错。HEVC 是 DV 的
+     * 绝对多数载体（P5 / P7 / P8 全是 HEVC），把「HEVC 家族」也当嫌疑信号，
+     * H.264 / AV1 等源仍不付探测延迟。探测本身无副作用：探不出落回补判。
      */
     fun needsRemoteProbe(
         url: String,
         dvProfile: Int?,
         dolbyVisionFlag: Boolean,
-    ): Boolean = url.contains("://") && dvProfile == null && dolbyVisionFlag
+        videoCodec: String? = null,
+    ): Boolean = url.contains("://") && dvProfile == null &&
+        (dolbyVisionFlag || isHevcFamily(videoCodec))
+
+    /**
+     * HEVC 家族的编码别名（各服务器对同一编码给的写法不统一）。dvh1 / dvhe /
+     * dvav 是 DV 专用 fourcc，核心 [is_dolby_vision] 已直接判 DV（标志为真）；
+     * 列在这里是双保险——核心是旧版本、标志还没带出来时，编码嫌疑仍能触发探测。
+     */
+    private fun isHevcFamily(codec: String?): Boolean =
+        codec?.lowercase() in HEVC_FAMILY
 
     /**
      * 探测本地文件的 DV 配置记录。找到返回 profile/level；不是 DV 返回 null。

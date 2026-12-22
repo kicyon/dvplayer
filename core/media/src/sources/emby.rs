@@ -2086,6 +2086,17 @@ fn resolution_label(video: &StreamDto) -> Option<String> {
 
 /// HDR 标签：优先用服务器给的 `VideoRangeType`，没有再按色彩参数猜。
 fn color_label(video: &StreamDto) -> Option<String> {
+    // DV fourcc 补服务器 range 声明的漏：VideoRangeType 会撒谎（报 SDR、流实为
+    // DV），dvh1 / dvhe / dvav / dav1 是元数据层仅剩的可信信号。range 已声明
+    // DOVI* 家族时走下面的原分支（含 DOVIInvalid 口径），行为不变。
+    let range_is_dovi = video
+        .video_range_type
+        .as_deref()
+        .is_some_and(is_dovi_video_range);
+    if !range_is_dovi && video.codec.as_deref().is_some_and(is_dv_codec) {
+        return Some(dv_label(video.dv_profile_number()));
+    }
+
     if let Some(range) = video.video_range_type.as_deref().filter(|r| !r.is_empty()) {
         // DOVI* 全家族（含 DOVIWith*）与 DV 判定（is_dovi_video_range）走同一
         // 前缀匹配，归一成 Dolby Vision 口径显示：枚举原始串（DOVIWithEL 等）
@@ -2141,13 +2152,28 @@ fn is_dovi_video_range(range: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DOVI"))
 }
 
-/// DV 判定：VideoRangeType 属于 DOVI* 家族，或 profile 数字大于 0。
+/// DV 判定：VideoRangeType 属于 DOVI* 家族，或 profile 数字大于 0，
+/// 或 codec 是 DV 专用 fourcc（[is_dv_codec]）。
 fn is_dolby_vision(video: &StreamDto) -> bool {
     video
         .video_range_type
         .as_deref()
         .is_some_and(is_dovi_video_range)
         || video.dv_profile_number().is_some()
+        || video.codec.as_deref().is_some_and(is_dv_codec)
+}
+
+/// DV 专用 codec fourcc（容器里的 sample entry 名）：`dvh1`（P7 / P8 的 BL）、
+/// `dvhe`（P5 起的 MP4）、`dvav`（AVC 基底，derived from avc3）、`dav1`
+/// （AV1 基底，consistent with av01）。服务器的 VideoRangeType
+/// 会撒谎（报 SDR、流实为 DV），这时 fourcc 是元数据层仅剩的可信 DV 信号：
+/// DV 标志据此恢复为真，播放端（Android 壳层）据此触发码流头尾探测，面板
+/// 口径也归一到 DV。
+fn is_dv_codec(codec: &str) -> bool {
+    matches!(
+        codec.to_ascii_lowercase().as_str(),
+        "dvh1" | "dvhe" | "dvav" | "dav1",
+    )
 }
 
 /// Emby 的时间是 `2024-05-01T12:34:56.0000000Z`，只需要拆到秒。
@@ -2392,6 +2418,82 @@ mod tests {
         let profile_only: StreamDto =
             serde_json::from_str(r#"{"Type": "Video", "DvProfile": 7}"#).unwrap();
         assert!(is_dolby_vision(&profile_only));
+    }
+
+    /// 服务器元数据撒谎的组合：VideoRangeType 报 SDR、流实为 DV。此时 range
+    /// 与 profile 都不可信，DV 专用 fourcc 是仅剩的信号；播放端靠它把条目送进
+    /// 起播前码流探测（DolbyVisionProbe.needsRemoteProbe），面板口径也归一 DV。
+    #[test]
+    fn dv_codec_fourcc_covers_lying_sdr_manifest() {
+        // 服务器报 SDR + dvh1：判 DV，显示口径归一 Dolby Vision。
+        let lying: StreamDto = serde_json::from_str(
+            r#"{"Type": "Video", "VideoRangeType": "SDR", "Codec": "dvh1"}"#,
+        )
+        .unwrap();
+        assert!(is_dolby_vision(&lying), "SDR + dvh1 应判为 DV");
+        assert_eq!(color_label(&lying).as_deref(), Some("Dolby Vision"));
+
+        // dvhe + profile 数字：附「 P7」。
+        let lying_p7: StreamDto = serde_json::from_str(
+            r#"{"Type": "Video", "VideoRangeType": "SDR", "Codec": "dvhe", "DvProfile": 7}"#,
+        )
+        .unwrap();
+        assert!(is_dolby_vision(&lying_p7));
+        assert_eq!(
+            color_label(&lying_p7).as_deref(),
+            Some("Dolby Vision P7"),
+        );
+
+        // AVC 基底的 DV。
+        let lying_avc: StreamDto = StreamDto {
+            kind: "Video".into(),
+            codec: Some("dvav".into()),
+            ..Default::default()
+        };
+        assert!(is_dolby_vision(&lying_avc));
+
+        // AV1 基底的 DV。
+        let lying_av1: StreamDto = StreamDto {
+            kind: "Video".into(),
+            codec: Some("dav1".into()),
+            ..Default::default()
+        };
+        assert!(is_dolby_vision(&lying_av1));
+
+        // 大小写不敏感（有的服务器给大写 fourcc）。
+        let upper: StreamDto = StreamDto {
+            kind: "Video".into(),
+            codec: Some("DVH1".into()),
+            ..Default::default()
+        };
+        assert!(is_dolby_vision(&upper));
+
+        // 普通 HEVC / H.264 不受影响：服务器报 SDR 就是 SDR，不多判。
+        for codec in ["hevc", "hvc1", "hev1", "h264", "av1"] {
+            let plain: StreamDto = StreamDto {
+                kind: "Video".into(),
+                codec: Some(codec.to_string()),
+                video_range_type: Some("SDR".into()),
+                ..Default::default()
+            };
+            assert!(!is_dolby_vision(&plain), "{codec} 不应判为 DV");
+            assert_eq!(color_label(&plain).as_deref(), None, "{codec} 显示口径不变");
+        }
+
+        // range 已声明 DOVI* 家族时 fourcc 不改变行为（原分支口径不变）。
+        let dovi_range: StreamDto = StreamDto {
+            kind: "Video".into(),
+            codec: Some("dvh1".into()),
+            video_range_type: Some("DOVIInvalid".into()),
+            dolby_vision_profile: Some(7),
+            ..Default::default()
+        };
+        assert!(is_dolby_vision(&dovi_range));
+        assert_eq!(
+            color_label(&dovi_range).as_deref(),
+            Some("Dolby Vision"),
+            "DOVIInvalid 口径不变：不附 profile",
+        );
     }
 
     /// 显示口径：DOVI* 全 8 枚举统一归一成 Dolby Vision，不透出枚举原始串；
