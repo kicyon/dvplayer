@@ -1040,23 +1040,11 @@ impl JellyfinSource {
         let video = streams.iter().find(|s| s.kind == "Video").cloned();
         let resolution = video.as_ref().and_then(resolution_label);
         let color_range = video.as_ref().and_then(color_label);
-        let dolby_vision = video
-            .as_ref()
-            .map(|v| {
-                v.video_range_type
-                    .as_deref()
-                    .map(|r| r.eq_ignore_ascii_case("DOVI"))
-                    .unwrap_or(false)
-                    || v.dolby_vision_profile.unwrap_or(0) > 0
-            })
-            .unwrap_or(false);
+        let dolby_vision = video.as_ref().is_some_and(is_dolby_vision);
         // 流里带 profile 数字时带出去：播放端起播前就能定 P5 软解 / P7·P8 的
-        // SDR 呈现。只有 video_range_type=DOVI、数字缺失时留 None，由播放端
-        // 起播后的补判兜住。
-        let dv_profile = video
-            .as_ref()
-            .and_then(|v| v.dolby_vision_profile)
-            .filter(|p| *p > 0);
+        // SDR 呈现。只有 video_range_type 是 DOVI* 家族、数字缺失时留 None，
+        // 由播放端起播后的补判兜住。
+        let dv_profile = video.as_ref().and_then(|v| v.dv_profile_number());
 
         let audio_streams: Vec<AudioTrack> = streams
             .iter()
@@ -1245,11 +1233,7 @@ impl JellyfinSource {
                 interlaced: Some(v.is_interlaced),
                 bit_depth: v.bit_depth,
                 pixel_format: v.pixel_format.clone().filter(|s| !s.is_empty()),
-                dolby_vision: v.dolby_vision_profile.unwrap_or(0) > 0
-                    || v.video_range_type
-                        .as_deref()
-                        .map(|r| r.eq_ignore_ascii_case("DOVI"))
-                        .unwrap_or(false),
+                dolby_vision: is_dolby_vision(v),
             }
         });
 
@@ -2063,6 +2047,10 @@ struct StreamDto {
     video_range_type: Option<String>,
     #[serde(default)]
     dolby_vision_profile: Option<i32>,
+    // Jellyfin 官方 API 把 DV profile 数字叫 `DvProfile`（没有
+    // `DolbyVisionProfile`）；两个字段名都读，见 `dv_profile_number`。
+    #[serde(default)]
+    dv_profile: Option<i32>,
     // —— 详情页「媒体信息」要的字段，Emby / Jellyfin 都给全 ——
     #[serde(default)]
     width: Option<i32>,
@@ -2090,6 +2078,16 @@ struct StreamDto {
     display_title: Option<String>,
     #[serde(default)]
     channel_layout: Option<String>,
+}
+
+impl StreamDto {
+    /// DV profile 数字：优先 `DolbyVisionProfile`（保持原有语义），
+    /// 退到 Jellyfin 官方字段 `DvProfile`；0 一律当缺失。
+    fn dv_profile_number(&self) -> Option<i32> {
+        self.dolby_vision_profile
+            .filter(|p| *p > 0)
+            .or_else(|| self.dv_profile.filter(|p| *p > 0))
+    }
 }
 
 // —— 映射与解析 ——
@@ -2155,7 +2153,7 @@ fn color_label(video: &StreamDto) -> Option<String> {
         };
     }
 
-    if video.dolby_vision_profile.unwrap_or(0) > 0 {
+    if video.dv_profile_number().is_some() {
         return Some("DV".into());
     }
 
@@ -2168,6 +2166,26 @@ fn color_label(video: &StreamDto) -> Option<String> {
     }
 
     None
+}
+
+/// Jellyfin 官方 VideoRangeType 的 DV 取值是一个 DOVI* 家族（DOVI、
+/// DOVIWithEL、DOVIWithHDR10、DOVIWithHLG、DOVIWithSDR、DOVIWithHDR10Plus、
+/// DOVIWithELHDR10Plus、DOVIInvalid），精确匹配 "DOVI" 只命中 P5/P10，
+/// 用前缀匹配覆盖全家族；SDR / HDR10 / HDR10Plus / HLG 等非 DV 枚举不以
+/// DOVI 开头，不受影响。
+fn is_dovi_video_range(range: &str) -> bool {
+    range
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DOVI"))
+}
+
+/// DV 判定：VideoRangeType 属于 DOVI* 家族，或 profile 数字大于 0。
+fn is_dolby_vision(video: &StreamDto) -> bool {
+    video
+        .video_range_type
+        .as_deref()
+        .is_some_and(is_dovi_video_range)
+        || video.dv_profile_number().is_some()
 }
 
 /// Jellyfin 的时间是 `2024-05-01T12:34:56.0000000Z`，只需要拆到秒。
@@ -2334,6 +2352,79 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(color_label(&sdr), None);
+    }
+
+    #[test]
+    fn dv_profile_reads_both_field_names() {
+        // Jellyfin 官方字段名 DvProfile
+        let jellyfin_style: StreamDto =
+            serde_json::from_str(r#"{"Type": "Video", "DvProfile": 8}"#).unwrap();
+        assert_eq!(jellyfin_style.dv_profile_number(), Some(8));
+
+        // DolbyVisionProfile（原有字段名）
+        let legacy: StreamDto =
+            serde_json::from_str(r#"{"Type": "Video", "DolbyVisionProfile": 5}"#).unwrap();
+        assert_eq!(legacy.dv_profile_number(), Some(5));
+
+        // 两者都有：DolbyVisionProfile 优先
+        let both: StreamDto = serde_json::from_str(
+            r#"{"Type": "Video", "DolbyVisionProfile": 5, "DvProfile": 8}"#,
+        )
+        .unwrap();
+        assert_eq!(both.dv_profile_number(), Some(5));
+
+        // 两者都有且 DolbyVisionProfile 为 0（当缺失）：退到 DvProfile
+        let legacy_zero: StreamDto = serde_json::from_str(
+            r#"{"Type": "Video", "DolbyVisionProfile": 0, "DvProfile": 8}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_zero.dv_profile_number(), Some(8));
+
+        // 都没有：None
+        let none: StreamDto = serde_json::from_str(r#"{"Type": "Video"}"#).unwrap();
+        assert_eq!(none.dv_profile_number(), None);
+    }
+
+    #[test]
+    fn dovi_detection_uses_prefix_and_covers_all_official_enums() {
+        // Jellyfin 官方 DOVI* 家族全部判 DV
+        for range in [
+            "DOVI",
+            "DOVIWithEL",
+            "DOVIWithHDR10",
+            "DOVIWithHLG",
+            "DOVIWithSDR",
+            "DOVIWithHDR10Plus",
+            "DOVIWithELHDR10Plus",
+            "DOVIInvalid",
+        ] {
+            assert!(is_dovi_video_range(range), "{range} 应判为 DV");
+            let video = StreamDto {
+                kind: "Video".into(),
+                video_range_type: Some(range.to_string()),
+                ..Default::default()
+            };
+            assert!(is_dolby_vision(&video), "{range} 的 DV 标志应为 true");
+        }
+
+        // 非 DV 枚举不受影响
+        for range in ["HDR10", "HDR10Plus", "HLG", "SDR", "Unknown"] {
+            assert!(!is_dovi_video_range(range), "{range} 不应判为 DV");
+            let video = StreamDto {
+                kind: "Video".into(),
+                video_range_type: Some(range.to_string()),
+                ..Default::default()
+            };
+            assert!(!is_dolby_vision(&video), "{range} 的 DV 标志应为 false");
+        }
+
+        // 大小写不敏感
+        assert!(is_dovi_video_range("doviwithel"));
+
+        // 没有 range 字符串、只有 profile 数字 > 0 时仍是 DV
+        let profile_only: StreamDto =
+            serde_json::from_str(r#"{"Type": "Video", "DvProfile": 7}"#).unwrap();
+        assert!(is_dolby_vision(&profile_only));
     }
 
     #[test]
