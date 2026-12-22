@@ -273,11 +273,14 @@ fun CloudProfileCard(
         state.loading = true
         val refresh = state.refreshOnce
         state.refreshOnce = false
+        // 刷新计数记发请求时的快照：响应在飞期间用户再点刷新，这份
+        // 旧一轮的资料不能冒充新一轮的结果（否则那一轮被静默吞掉）。
+        val tickAtRequest = state.tick
         runCatchingNoCancellation { repo.catalog.profile(sourceId, refresh) }
             .onSuccess {
                 state.profile = it
                 state.warning = it.warning.takeIf { w -> w.isNotBlank() }
-                state.loadedTick = state.tick
+                state.loadedTick = tickAtRequest
             }
             .onFailure {
                 // 离线 / 凭据过期：保留旧资料，只给一句可读提示，不显示原始 Cookie / 堆栈。

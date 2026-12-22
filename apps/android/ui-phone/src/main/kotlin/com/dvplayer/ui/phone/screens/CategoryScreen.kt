@@ -198,6 +198,9 @@ fun CategoryScreen(
         // loading 两条路径都置位：静默重拉期间也挡住「加载更多」，
         // 免得旧页追加和整表替换打架（列表非空，不会闪「加载中…」文字）。
         state.loading = true
+        // 观看修订记发请求时的快照：响应在飞期间观看状态再变化，这份
+        // 列表不能冒充「已跟上最新修订」，否则返回时守卫误判不重拉。
+        val watchedAtRequest = repo.watchedRevision
         val res = runCatchingNoCancellation {
             repo.items(libraryId, page = 1, pageSize = 60, query = query)
         }
@@ -210,7 +213,7 @@ fun CategoryScreen(
             state.page = 1
             state.error = null
             state.loadedKey = queryKey
-            state.watchedRevision = repo.watchedRevision
+            state.watchedRevision = watchedAtRequest
         }.onFailure {
             // 静默重拉失败保留旧列表、不弹错（下次返回再试）；首拉失败才显错误。
             if (!silent) state.error = it.message

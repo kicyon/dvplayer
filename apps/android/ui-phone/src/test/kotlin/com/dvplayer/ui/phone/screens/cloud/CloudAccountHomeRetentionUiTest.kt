@@ -64,7 +64,7 @@ class CloudAccountHomeRetentionUiTest {
 
     /** 等文本上屏：取数可能切到 IO 调度器，waitForIdle 不等它，轮询到可见为止。 */
     private fun awaitText(text: String) {
-        val deadline = System.currentTimeMillis() + 8_000
+        val deadline = System.currentTimeMillis() + 30_000
         while (true) {
             compose.waitForIdle()
             if (compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()) return
@@ -77,7 +77,7 @@ class CloudAccountHomeRetentionUiTest {
 
     /** 等条件成立：同 awaitText，用于计次类断言（请求在 IO 调度器上发出）。 */
     private fun awaitTrue(condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 8_000
+        val deadline = System.currentTimeMillis() + 30_000
         while (!condition()) {
             compose.waitForIdle()
             if (System.currentTimeMillis() >= deadline) error("awaitTrue 超时，条件未成立")

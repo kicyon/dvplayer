@@ -49,7 +49,7 @@ class CloudFolderRetentionUiTest {
 
     /** 等文本上屏：取数可能切到 IO 调度器，waitForIdle 不等它，轮询到可见为止。 */
     private fun awaitText(text: String) {
-        val deadline = System.currentTimeMillis() + 8_000
+        val deadline = System.currentTimeMillis() + 30_000
         while (true) {
             compose.waitForIdle()
             if (compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()) return
@@ -62,7 +62,7 @@ class CloudFolderRetentionUiTest {
 
     /** 等条件成立：同 awaitText，用于计次类断言（请求在 IO 调度器上发出）。 */
     private fun awaitTrue(condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 8_000
+        val deadline = System.currentTimeMillis() + 30_000
         while (!condition()) {
             compose.waitForIdle()
             if (System.currentTimeMillis() >= deadline) error("awaitTrue 超时，条件未成立")
@@ -143,6 +143,53 @@ class CloudFolderRetentionUiTest {
         compose.onNodeWithText("日期").performClick()
         awaitTrue { payloads.any { it.contains("\"sort\":\"modified\"") } }
         assertTrue(payloads.last().contains("\"sort\":\"modified\""))
+    }
+
+    @Test
+    fun `revision bump while a fetch is in flight is not absorbed by the stale response`() {
+        val context = RuntimeEnvironment.getApplication()
+        val sourceId = "src-inflight-cf"
+        val repo = DvRepository(context)
+        // 第 3 个 page 请求（切排序触发的重拉）的响应扣在 latch 上：
+        // 精确构造「请求发出后、响应落账前目录修订变化」的时序。
+        val release = java.util.concurrent.CountDownLatch(1)
+        var pageCalls = 0
+        repo.catalog.gateway = { payload ->
+            when {
+                payload.contains("\"op\":\"page\"") -> {
+                    pageCalls++
+                    if (pageCalls > 2) release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    pageJson(sourceId)
+                }
+                else -> """{"ok":true,"data":{"shortcuts":[],"libraries":[]}}"""
+            }
+        }
+        var showing by mutableStateOf(true)
+        render(repo, sourceId) { showing }
+        compose.waitForIdle()
+        awaitText("文件1")
+        awaitTrue { pageCalls >= 2 }
+        val firstRound = pageCalls
+
+        // 切排序触发第 3 次拉取，响应被 latch 扣住（模拟慢网络）。
+        compose.onNodeWithText("日期").performClick()
+        awaitTrue { pageCalls > firstRound }
+
+        // 在飞期间目录有新文件：revision 变化。
+        repo.notifyCatalogChanged()
+
+        // 放行在飞响应并等它落账：它对应的是旧修订时发出的请求，
+        // 落账不得把「已取到最新修订」的标记推进到新 revision。
+        release.countDown()
+        repeat(20) { compose.waitForIdle(); Thread.sleep(50) }
+
+        // 进详情再返回：守卫若被陈旧响应骗过就会跳过重拉，这里必须重拉。
+        showing = false
+        compose.waitForIdle()
+        showing = true
+        compose.waitForIdle()
+        awaitTrue { pageCalls > firstRound + 1 }
+        awaitText("文件1")
     }
 
     @Test

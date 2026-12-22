@@ -135,6 +135,9 @@ fun CloudFolderScreen(
 
     suspend fun fetchPage(cursor: Long, append: Boolean) {
         val generation = ++state.loadGeneration
+        // 发请求时的修订快照：响应在飞期间目录再变化，这份内容不能冒充
+        // 「已取到最新修订」，否则返回重进时守卫会误判跳过重拉。
+        val revisionAtRequest = repo.catalogRevision
         state.loading = true
         state.error = null
         if (!append) state.items = emptyList()
@@ -147,9 +150,10 @@ fun CloudFolderScreen(
             state.nextCursor = it.next
             // 推进「已取回」标记：返回本页时目录 / 排序 / 修订都没变，
             // 下面两个 effect 的守卫就跳过重拉（失败不推进，下次再试）。
+            // 修订记发请求时的快照而不是响应时的当前值（见上）。
             state.loadedDirKey = current.key
             state.loadedSortKey = "${state.sort}|${state.descending}"
-            state.loadedDirRevision = repo.catalogRevision
+            state.loadedDirRevision = revisionAtRequest
         }.onFailure {
             if (!append) state.items = emptyList()
             state.error = it.message
@@ -186,13 +190,17 @@ fun CloudFolderScreen(
             state.homeLoadedCatalogRevision == repo.catalogRevision &&
             state.homeLoadedSource == resolvedSourceId
         if (homeCached) return@LaunchedEffect
+        // 同 fetchPage：修订记发请求时的快照，在飞期间目录变化不被吸收；
+        // 刷新计数同理，用户在飞期间再点刷新时这一轮不能冒充那一轮。
+        val revisionAtRequest = repo.catalogRevision
+        val reloadAtRequest = state.reloadTick
         runCatchingNoCancellation { repo.catalog.home() }
             .onSuccess {
                 state.shortcuts = it.shortcuts
                 state.libraries = it.libraries
                 state.homeLoaded = true
-                state.loadedReloadTick = state.reloadTick
-                state.homeLoadedCatalogRevision = repo.catalogRevision
+                state.loadedReloadTick = reloadAtRequest
+                state.homeLoadedCatalogRevision = revisionAtRequest
                 state.homeLoadedSource = resolvedSourceId
             }
     }

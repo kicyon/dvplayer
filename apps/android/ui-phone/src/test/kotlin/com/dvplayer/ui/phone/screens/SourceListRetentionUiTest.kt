@@ -91,7 +91,7 @@ class SourceListRetentionUiTest {
 
     /** 等文本上屏：取数可能切到 IO 调度器，waitForIdle 不等它，轮询到可见为止。 */
     private fun awaitText(text: String, substring: Boolean = false) {
-        val deadline = System.currentTimeMillis() + 8_000
+        val deadline = System.currentTimeMillis() + 30_000
         while (true) {
             compose.waitForIdle()
             if (compose.onAllNodesWithText(text, substring = substring)

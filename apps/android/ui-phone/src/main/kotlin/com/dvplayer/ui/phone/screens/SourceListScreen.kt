@@ -187,7 +187,10 @@ fun SourceListScreen(
         val live = targets.mapTo(mutableSetOf()) { it.id }
         state.cloudProfiles = state.cloudProfiles.filterKeys { it in live }
         state.cloudProfileErrors = state.cloudProfileErrors.filterKeys { it in live }
-        val refresh = state.profileTick > 0
+        // 刷新计数记发请求时的快照：响应在飞期间用户再点刷新，这一轮
+        // 旧结果不能冒充新一轮的（与 CloudFolderScreen.fetchPage 同一约定）。
+        val tickAtRequest = state.profileTick
+        val refresh = tickAtRequest > 0
         for (cfg in targets) {
             runCatchingNoCancellation { repo.catalog.profile(cfg.id, refresh) }
                 .onSuccess {
@@ -199,7 +202,7 @@ fun SourceListScreen(
                 }
         }
         state.profilesLoadedKey = cloudProfileKey
-        state.profilesLoadedTick = state.profileTick
+        state.profilesLoadedTick = tickAtRequest
     }
 
     fun scrape(config: SourceConfig) {

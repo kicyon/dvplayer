@@ -155,6 +155,9 @@ fun CloudLibraryScreen(
     val title = aliasEntry?.takeIf { it.isNotBlank() } ?: lib?.name ?: initialTitle
 
     suspend fun reloadMeta() {
+        // 修订记发请求时的快照：响应在飞期间目录变化，这份内容不能冒充
+        // 「已取到最新修订」（与 CloudFolderScreen.fetchPage 同一约定）。
+        val revisionAtRequest = repo.catalogRevision
         runCatchingNoCancellation { repo.catalog.home() }
             .onSuccess { home ->
                 val found = home.libraries.firstOrNull { it.id == libraryId }
@@ -163,7 +166,7 @@ fun CloudLibraryScreen(
                     state.lib = found
                     state.metaError = null
                     // 推进修订标记：目录修订没变时返回本页不再重发 home。
-                    state.metaLoadedRevision = repo.catalogRevision
+                    state.metaLoadedRevision = revisionAtRequest
                 }
             }
             .onFailure { state.metaError = it.message }
@@ -177,6 +180,10 @@ fun CloudLibraryScreen(
     suspend fun loadWall(reset: Boolean) {
         if (!reset && (state.wallLoading || !state.wallMore)) return
         val request = ++state.wallRequest
+        // 内容与修订都记发请求时的快照：响应在飞期间内容 / 目录再变化，
+        // 这份数据不能冒充「已取到最新」（与 CloudFolderScreen.fetchPage 同一约定）。
+        val revisionAtRequest = repo.catalogRevision
+        val contentAtRequest = state.contentRevision
         state.wallLoading = true
         state.wallError = null
         if (reset) {
@@ -210,9 +217,10 @@ fun CloudLibraryScreen(
             if (reset) {
                 // 推进「已取回」标记：返回本页时内容 / 目录修订没变，
                 // 海报墙 effect 的守卫就跳过重拉（失败不推进，下次再试）。
+                // 内容与修订记发请求时的快照，在飞期间的变化不被吸收。
                 state.wallLoaded = true
-                state.wallLoadedContent = state.contentRevision
-                state.wallLoadedRevision = repo.catalogRevision
+                state.wallLoadedContent = contentAtRequest
+                state.wallLoadedRevision = revisionAtRequest
             }
         }.onFailure { state.wallError = it.message }
         if (reset) state.wallInFlight = false

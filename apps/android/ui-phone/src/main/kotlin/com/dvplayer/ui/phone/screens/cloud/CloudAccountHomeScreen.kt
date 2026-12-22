@@ -113,6 +113,11 @@ fun CloudAccountHomeScreen(
         }
         state.loading = true
         state.error = null
+        // 修订 / 刷新计数都记发请求时的快照：响应在飞期间目录变化或用户
+        // 再点刷新，这份内容不能冒充新一轮的结果（与 CloudFolderScreen
+        // 的 fetchPage 同一约定）。
+        val revisionAtRequest = repo.catalogRevision
+        val tickAtRequest = state.tick
         runCatchingNoCancellation { repo.catalog.home() }
             .onSuccess { state.home = it; state.error = null }
             .onFailure { state.error = it.message }
@@ -120,8 +125,8 @@ fun CloudAccountHomeScreen(
             .getOrDefault(emptyList())
             .filter { it.sourceId == sourceId }
             .take(12)
-        state.loadedCatalogRevision = repo.catalogRevision
-        state.loadedTick = state.tick
+        state.loadedCatalogRevision = revisionAtRequest
+        state.loadedTick = tickAtRequest
         state.loading = false
     }
 
