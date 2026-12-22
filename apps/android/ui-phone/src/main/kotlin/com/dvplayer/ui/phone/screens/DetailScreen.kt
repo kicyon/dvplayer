@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -65,8 +65,8 @@ import com.dvplayer.ui.phone.ui.IconAction
 import com.dvplayer.core.Person
 import com.dvplayer.core.MediaItem
 import com.dvplayer.core.PlayRecord
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.heightIn
@@ -167,68 +167,78 @@ private fun DetailBody(
     val posterWidth = if (window.expanded) 250.dp else 200.dp
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // 「资源」跨源条目 / 版本行（含离线不可用行）：不挡首屏，到了再渲染该分栏。
-    var sources by remember(itemId) { mutableStateOf<List<ItemSource>>(emptyList()) }
-    var currentOnly by remember(itemId) { mutableStateOf(false) }
-    var pickedVersionId by remember(itemId) { mutableStateOf<String?>(null) }
-    var versionTick by remember(itemId) { mutableIntStateOf(0) }
-    var showVersionMenu by remember(itemId) { mutableStateOf(false) }
-    var showVersionPrefs by remember(itemId) { mutableStateOf(false) }
-    var playAfterVersionPick by remember(itemId) { mutableStateOf(false) }
-    var playFromStartAfterPick by remember(itemId) { mutableStateOf(false) }
-    var detail by remember(itemId) { mutableStateOf<MediaDetail?>(null) }
-    var favorite by remember(itemId) { mutableStateOf(false) }
-    var watched by remember(itemId) { mutableStateOf(false) }
-    var error by remember(itemId) { mutableStateOf<String?>(null) }
-    var episodes by remember(itemId) { mutableStateOf<List<MediaItem>>(emptyList()) }
-    // 季 / 多季：继续观看只带季 id，详情页上溯到整部剧后显示季切换条。
-    var seasons by remember(itemId) { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var selectedSeasonId by remember(itemId) { mutableStateOf<String?>(null) }
-    // 上溯时记下入口那一季，整部剧加载出来后默认选中它。
-    var pendingSeasonId by remember(itemId) { mutableStateOf<String?>(null) }
-    var resolvedId by remember(itemId) { mutableStateOf<String?>(null) }
-    // 用户点季切换时 +1：effect 重跑，详情 / 演职员按当前季重取，选中集也
-    // 重新解析（媒体信息跟着新选中集重取）。
-    var seasonTick by remember { mutableIntStateOf(0) }
-    var people by remember(itemId) { mutableStateOf<List<Person>>(emptyList()) }
-    var mediaInfo by remember(itemId) { mutableStateOf<MediaInfo?>(null) }
-    // 详情页选的音轨 / 字幕：按条目存进 TrackPrefs（和桌面 trackKey 同口径），
-    // 播放页起播时自动应用。初值 -1 = 没选过，媒体信息到了再按存值 / 默认轨对齐。
-    var audioChoice by remember { mutableIntStateOf(-1) }
-    var subtitleChoice by remember { mutableIntStateOf(-1) }
-    var pickingAudio by remember { mutableStateOf(false) }
-    var pickingSubtitle by remember { mutableStateOf(false) }
-    // 选集：按季动态分出的快捷段要能把这一行滚过去。
-    val episodeListState = rememberLazyListState()
-    // 滚动内容高度（px）：手机背景预合成位图按它出图（清晰顶 + 融合带 +
-    // 糊场延续铺满整个滚动内容，见 PosterFieldBackdrop）。
-    var contentHeight by remember(itemId) { mutableIntStateOf(0) }
-    var selectedRangeFrom by remember(itemId) { mutableIntStateOf(0) }
-    // 续播集的集号与 id：集号做分段高亮的兜底，id 用于首屏自动定位到
-    // 看到一半的那一集（macOS 的 autoJumpToResumeIfNeeded）。
-    var resumeEpisode by remember(itemId) { mutableStateOf<Int?>(null) }
-    var resumeEpisodeId by remember(itemId) { mutableStateOf<String?>(null) }
-    var didAutoJumpEpisode by remember(itemId) { mutableStateOf(false) }
     // 播放结束的版本号：播放中进度只写到服务端 / 本地，详情页这份是播放前的
     // 快照。每 +1 就重取一次，让「播放 第 22 集 01:30」跟上真实进度
     // （对齐桌面版的 dvPlayerPlaybackClosed → DetailCache.drop + load()）。
     val playbackRevision by PlaybackEvents.revision.collectAsState()
+    // 页面状态按（仓库, 条目 id）寄存在组合外面：Detail→Detail（演员作品 /
+    // 相关影视 / 跨源资源条目）压新页时，媒体栈 AnimatedContent 会把本页移出
+    // 组合，`remember` 的东西全丢；返回时直接复用缓存（CategoryState /
+    // SourceListState 同一套约定，见 [DetailState]）——不重拉、不丢滚动 /
+    // 选中集 / 季 / 续播定位。是否重取由守卫决定：播放修订 / 切季 / 已看修订
+    // 任一变了才静默重取（续播点、已看角标、跨源可用性要跟上）。
+    val state = rememberDetailState(repo, itemId, playbackRevision)
+    // 「资源」跨源条目 / 版本行（含离线不可用行）：不挡首屏，到了再渲染该分栏。
+    var sources by state.sources
+    var currentOnly by state.currentOnly
+    var pickedVersionId by state.pickedVersionId
+    var versionTick by state.versionTick
+    var showVersionMenu by state.showVersionMenu
+    var showVersionPrefs by state.showVersionPrefs
+    var playAfterVersionPick by state.playAfterVersionPick
+    var playFromStartAfterPick by state.playFromStartAfterPick
+    var detail by state.detail
+    var favorite by state.favorite
+    var watched by state.watched
+    var error by state.error
+    var episodes by state.episodes
+    // 季 / 多季：继续观看只带季 id，详情页上溯到整部剧后显示季切换条。
+    var seasons by state.seasons
+    var selectedSeasonId by state.selectedSeasonId
+    // 上溯时记下入口那一季，整部剧加载出来后默认选中它。
+    var pendingSeasonId by state.pendingSeasonId
+    var resolvedId by state.resolvedId
+    // 用户点季切换时 +1：effect 重跑，详情 / 演职员按当前季重取，选中集也
+    // 重新解析（媒体信息跟着新选中集重取）。
+    var seasonTick by state.seasonTick
+    var people by state.people
+    var mediaInfo by state.mediaInfo
+    // 详情页选的音轨 / 字幕：按条目存进 TrackPrefs（和桌面 trackKey 同口径），
+    // 播放页起播时自动应用。初值 -1 = 没选过，媒体信息到了再按存值 / 默认轨对齐。
+    var audioChoice by state.audioChoice
+    var subtitleChoice by state.subtitleChoice
+    var pickingAudio by state.pickingAudio
+    var pickingSubtitle by state.pickingSubtitle
+    // 选集：按季动态分出的快捷段要能把这一行滚过去。跟数据一起寄存，返回不丢定位。
+    val episodeListState = state.episodeListState
+    // 滚动内容高度（px）：手机背景预合成位图按它出图（清晰顶 + 融合带 +
+    // 糊场延续铺满整个滚动内容，见 PosterFieldBackdrop）。
+    var contentHeight by state.contentHeight
+    var selectedRangeFrom by state.selectedRangeFrom
+    // 续播集的集号与 id：集号做分段高亮的兜底，id 用于首屏自动定位到
+    // 看到一半的那一集（macOS 的 autoJumpToResumeIfNeeded）。
+    var resumeEpisode by state.resumeEpisode
+    var resumeEpisodeId by state.resumeEpisodeId
+    var didAutoJumpEpisode by state.didAutoJumpEpisode
     // 上次解析选中集时见过的播放版本号：区分「第一次进页面」和「播放结束回来」
     // ——后者要把选中集切到「刚播的那集」（见 [resolveSelectedEpisode]）。
-    var lastPlaybackRevision by remember(itemId) { mutableIntStateOf(playbackRevision) }
+    // 首次寄存时对齐到当前修订（[rememberDetailState] 传入）：新页面实例不把
+    // 进程里早先的播放当成「播放结束回来」；返回复用时不动——它记的是本页
+    // 上次见过的值。
+    var lastPlaybackRevision by state.lastPlaybackRevision
     // 选中集：单击选中并高亮，媒体信息 / 播放按钮 / 轨道选择都跟着它；
     // 双击才起播。初始 = 续播集（有则）否则本季第 1 集，与原媒体信息目标同口径。
-    var selectedEpisodeId by remember(itemId) { mutableStateOf<String?>(null) }
+    var selectedEpisodeId by state.selectedEpisodeId
     // 轨道偏好的键：选中集优先、电影回退到条目 id（桌面版 DetailPage.trackKey
     // 同口径）——偏好按条目存，不能全应用共享一个下标。
     val trackKey = selectedEpisodeId ?: itemId
     // 播放记录表：播放按钮的集号与续播位置按 selectedEpisodeId + 这张表实时
     // 派生——单击换集后按钮文案要立刻跟，不能只在加载 effect 里
     // 算一次，否则按钮停在旧集号上。
-    var playRecords by remember(itemId) { mutableStateOf<List<PlayRecord>>(emptyList()) }
+    var playRecords by state.playRecords
     // 双击判定用：上一击的集与时刻（SystemClock.uptimeMillis）。
-    var lastTapEpisodeId by remember(itemId) { mutableStateOf<String?>(null) }
-    var lastTapAt by remember(itemId) { mutableStateOf(0L) }
+    var lastTapEpisodeId by state.lastTapEpisodeId
+    var lastTapAt by state.lastTapAt
     // 上溯后的 id：从季 / 单集进来时收藏、播放、资源都按整部剧走。
     val effectiveId = resolvedId ?: itemId
     // 版本归属的条目：电影是它自己，剧集是当前选中的那一集（有则）。
@@ -305,28 +315,59 @@ private fun DetailBody(
         versionTargetId, currentOnly, playbackRevision, resumeEpisodeId,
         episodes.size, detail?.tmdbId, detail?.kind, selectedSeasonId, versionTick,
     ) {
-        val rows = runCatchingNoCancellation {
+        // 指纹与 effect 键同一组值：全部没变（Detail→Detail 返回本页）→ 复用
+        // 寄存的资源列表，不重发。失败不推进指纹，下次进入再试；失败期间
+        // 旧列表留着（与列表页静默重拉失败留旧值同一口径）。
+        val versionsKey = buildString {
+            append(versionTargetId); append('|'); append(currentOnly); append('|')
+            append(playbackRevision); append('|'); append(resumeEpisodeId); append('|')
+            append(episodes.size); append('|'); append(detail?.tmdbId); append('|')
+            append(detail?.kind); append('|'); append(selectedSeasonId); append('|')
+            append(versionTick)
+        }
+        if (state.versionsLoadedKey == versionsKey) return@LaunchedEffect
+        runCatchingNoCancellation {
             repo.detailVersions(versionTargetId, currentOnly)
-        }.getOrDefault(emptyList())
-        sources = rows
-        if (rows.isNotEmpty()) {
-            val picked = pickedVersionId?.let { id ->
-                rows.firstOrNull { it.itemId == id && it.available }
+        }.onSuccess { rows ->
+            sources = rows
+            if (rows.isNotEmpty()) {
+                val picked = pickedVersionId?.let { id ->
+                    rows.firstOrNull { it.itemId == id && it.available }
+                }
+                val pick = repo.versionPrefs.resolve(
+                    rows = rows,
+                    scope = versionScopeFor(versionTargetId),
+                    currentItemId = versionTargetId,
+                    resumeItemId = resumeIdForVersion(versionTargetId),
+                    explicitPick = picked,
+                )
+                pickedVersionId = pick.row
+                    .takeIf { it.available && it.itemId != versionTargetId }
+                    ?.itemId
             }
-            val pick = repo.versionPrefs.resolve(
-                rows = rows,
-                scope = versionScopeFor(versionTargetId),
-                currentItemId = versionTargetId,
-                resumeItemId = resumeIdForVersion(versionTargetId),
-                explicitPick = picked,
-            )
-            pickedVersionId = pick.row
-                .takeIf { it.available && it.itemId != versionTargetId }
-                ?.itemId
+            state.versionsLoadedKey = versionsKey
         }
     }
 
     LaunchedEffect(itemId, playbackRevision, seasonTick) {
+        // Detail→Detail 返回（或任何离开后回到本页）：主数据已落地、播放修订 /
+        // 切季 / 已看修订都没变——复用寄存状态，不重拉（骨架不闪、滚动 /
+        // 选中集 / 续播定位都保住）。任一修订变了才重取：播放结束（续播点 /
+        // 已看角标跟上）、切了季（选集按新季）、已看状态在外部变过（角标
+        // 静默跟上，与列表页同一约定）。
+        if (state.loaded &&
+            state.loadedPlaybackRevision == playbackRevision &&
+            state.loadedSeasonTick == seasonTick &&
+            state.loadedWatchedRevision == repo.watchedRevision
+        ) {
+            return@LaunchedEffect
+        }
+        // 修订记发请求时的快照（与媒体源列表返回重拉竞态修复同一约定）：
+        // 响应在飞期间修订再变，这份数据不能冒充「已跟上最新修订」，
+        // 否则下次返回守卫会误判不重拉。失败不推进守卫，下次进入再试。
+        val revisionAtRequest = playbackRevision
+        val seasonAtRequest = seasonTick
+        val watchedAtRequest = repo.watchedRevision
         runCatchingNoCancellation {
             // 要按上溯后的剧 id 重取：换季时不能退回入口那一季的单季详情。
             var d = repo.detail(effectiveId)
@@ -400,6 +441,12 @@ private fun DetailBody(
                 cameFromPlayback = cameFromPlayback,
                 lastPlayedItemId = PlaybackEvents.lastPlayedItemId.value,
             )
+
+            // 成功才推进守卫指纹（失败下次进入再试）；修订记的是请求时快照。
+            state.loaded = true
+            state.loadedPlaybackRevision = revisionAtRequest
+            state.loadedSeasonTick = seasonAtRequest
+            state.loadedWatchedRevision = watchedAtRequest
         }
             .onFailure { error = it.message }
     }
@@ -413,12 +460,16 @@ private fun DetailBody(
     // 没变——快速连选多集时，旧回包不能盖掉新选中。
     LaunchedEffect(itemId, selectedEpisodeId) {
         val target = selectedEpisodeId ?: return@LaunchedEffect
+        // Detail→Detail 返回本页：这一集的媒体信息已取过 → 复用寄存值，不重发
+        //（音轨 / 字幕选择也不被打回默认）。取到才记指纹，取不到下次进入再试。
+        if (state.mediaInfoLoadedFor == target) return@LaunchedEffect
         // 与本页其他取数口同一口径：runCatchingNoCancellation 包住，取不到
         // 媒体信息（核心不可用等）按「没有」处理，不把整页带崩。
         val info = runCatchingNoCancellation { repo.mediaInfo(target) }.getOrNull()
         if (selectedEpisodeId != target) return@LaunchedEffect
         mediaInfo = info
         if (info != null) {
+            state.mediaInfoLoadedFor = target
             // 有字幕就默认选中文：没手动选过时按「简体 → 繁体 → 任意中文 →
             // 服务器默认」挑一条（和桌面版 TrackPrefs.resolveSubtitle 一致）。
             // 只改界面上的选中态，不写回 TrackPrefs——用户没表态，换一部片
@@ -539,7 +590,8 @@ private fun DetailBody(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState()),
+                // 页面滚动位置寄存在 [DetailState]：Detail→Detail 返回不回到顶部。
+                .verticalScroll(state.pageScroll),
         ) {
             // 背景分两种：
             // - 手机：一张预合成位图（清晰顶 + 融合带 + 糊场延续）画在
@@ -1095,7 +1147,7 @@ private fun DetailBody(
                                     modifier = Modifier
                                         .padding(top = 10.dp)
                                         .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState())
+                                        .horizontalScroll(state.trackRowScroll)
                                         .height(IntrinsicSize.Max),
                                     horizontalArrangement = Arrangement.spacedBy(22.dp),
                                 ) {
@@ -1118,7 +1170,7 @@ private fun DetailBody(
                                         modifier = Modifier
                                             .padding(top = 10.dp)
                                             .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState())
+                                            .horizontalScroll(state.trackRowScroll)
                                             .height(IntrinsicSize.Max),
                                         horizontalArrangement = Arrangement.spacedBy(24.dp),
                                     ) {
@@ -2294,4 +2346,113 @@ private fun RangeChip(label: String, active: Boolean, onClick: () -> Unit) {
             .clickableNoRipple(onClick)
             .padding(horizontal = 12.dp, vertical = 5.dp),
     )
+}
+
+/**
+ * 详情页的展示状态：按（仓库, 条目 id）寄存在组合外面。
+ *
+ * Detail→Detail（演员作品 / 相关影视 / 跨源资源条目）压新页时，媒体栈
+ * AnimatedContent 会把本页移出组合，`remember` 的东西全丢；返回时直接复用
+ * 缓存（CategoryState / SourceListState 同一套约定）——不重拉、不丢滚动 /
+ * 选中集 / 季 / 续播定位。
+ *
+ * 寄存边界（页面会话 vs 播放会话）：
+ * - 数据与交互态（详情 / 选集 / 季 / 选中集 / 轨道选择 / 滚动位置）跟页面
+ *   走，返回即恢复，不重置；
+ * - 三个修订决定要不要重取：播放修订（[PlaybackEvents.revision]，续播点 /
+ *   已看角标要跟上）、切季计数（[DetailBody] 的 seasonTick，选集按新季）、
+ *   已看修订（[DvRepository.watchedRevision]，外部变更静默跟上）。任一变了
+ *   才重取，其余状态原地保留（与列表页「筛选变重拉、修订变静默重拉」同构）。
+ *
+ * 开 `internal` 供单测直接构造。
+ */
+internal class DetailState {
+    /** 页面纵向滚动：跟数据一起寄存，返回不回到顶部。 */
+    val pageScroll = ScrollState(0)
+
+    /** 选集行横向滚动：跟数据一起寄存，返回不丢定位。 */
+    val episodeListState = LazyListState()
+
+    /** 媒体信息轨道卡行横向滚动（轨道卡 / 兜底信息卡两个分支共用一份）。 */
+    val trackRowScroll = ScrollState(0)
+
+    val sources = mutableStateOf<List<ItemSource>>(emptyList())
+    val currentOnly = mutableStateOf(false)
+    val pickedVersionId = mutableStateOf<String?>(null)
+    val versionTick = mutableIntStateOf(0)
+    val showVersionMenu = mutableStateOf(false)
+    val showVersionPrefs = mutableStateOf(false)
+    val playAfterVersionPick = mutableStateOf(false)
+    val playFromStartAfterPick = mutableStateOf(false)
+    val detail = mutableStateOf<MediaDetail?>(null)
+    val favorite = mutableStateOf(false)
+    val watched = mutableStateOf(false)
+    val error = mutableStateOf<String?>(null)
+    val episodes = mutableStateOf<List<MediaItem>>(emptyList())
+    val seasons = mutableStateOf<List<MediaItem>>(emptyList())
+    val selectedSeasonId = mutableStateOf<String?>(null)
+    val pendingSeasonId = mutableStateOf<String?>(null)
+    val resolvedId = mutableStateOf<String?>(null)
+    val seasonTick = mutableIntStateOf(0)
+    val people = mutableStateOf<List<Person>>(emptyList())
+    val mediaInfo = mutableStateOf<MediaInfo?>(null)
+    val audioChoice = mutableIntStateOf(-1)
+    val subtitleChoice = mutableIntStateOf(-1)
+    val pickingAudio = mutableStateOf(false)
+    val pickingSubtitle = mutableStateOf(false)
+    val contentHeight = mutableIntStateOf(0)
+    val selectedRangeFrom = mutableIntStateOf(0)
+    val resumeEpisode = mutableStateOf<Int?>(null)
+    val resumeEpisodeId = mutableStateOf<String?>(null)
+    val didAutoJumpEpisode = mutableStateOf(false)
+    val lastPlaybackRevision = mutableIntStateOf(0)
+    val selectedEpisodeId = mutableStateOf<String?>(null)
+    val playRecords = mutableStateOf<List<PlayRecord>>(emptyList())
+    val lastTapEpisodeId = mutableStateOf<String?>(null)
+    val lastTapAt = mutableStateOf(0L)
+
+    // —— 守卫：以下字段只决定「返回 / 重进时重不重取」，不参与渲染 ——
+    /** 主数据（详情 / 选集 / 记录 / 演职员）成功落地过至少一次。 */
+    var loaded = false
+
+    /** 上次成功落地时的播放修订 / 切季计数 / 已看修订快照（请求时记的）。 */
+    var loadedPlaybackRevision = -1
+    var loadedSeasonTick = -1
+    var loadedWatchedRevision = -1
+
+    /** 资源列表上次成功拉取时的键（与版本 effect 的键同一组值）。 */
+    var versionsLoadedKey: String? = null
+
+    /** 媒体信息已成功取到的选中集 id；取不到不记，下次进入再试。 */
+    var mediaInfoLoadedFor: String? = null
+}
+
+/**
+ * 详情页状态缓存：按（仓库, 条目 id）寄存；最多留 8 份，淘汰的下次进入
+ * 重取。只在主线程组合里读写，无需加锁。仓库进键：一个 App 一份仓库，
+ * 单测每个用例换仓库实例即天然隔离，不会串状态。
+ */
+private val detailStates =
+    object : LinkedHashMap<Pair<DvRepository, String>, DetailState>(8, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<Pair<DvRepository, String>, DetailState>,
+        ): Boolean = size > MAX_CACHED_DETAIL_STATES
+    }
+
+private const val MAX_CACHED_DETAIL_STATES = 8
+
+/**
+ * 取（或新建）本页的寄存状态。[playbackRevision] 只在首次建状态时用：
+ * 「上次见过的播放修订」对齐到当前值，新页面实例不把进程里早先的播放
+ * 当成「播放结束回来」（cameFromPlayback 只对页面活着期间的播放生效）。
+ */
+@Composable
+private fun rememberDetailState(
+    repo: DvRepository,
+    itemId: String,
+    playbackRevision: Int,
+): DetailState = remember(repo, itemId) {
+    detailStates.getOrPut(repo to itemId) {
+        DetailState().apply { lastPlaybackRevision.value = playbackRevision }
+    }
 }
