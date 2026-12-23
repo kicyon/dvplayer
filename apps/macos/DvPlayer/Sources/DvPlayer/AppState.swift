@@ -264,6 +264,13 @@ final class AppState: ObservableObject {
     @Published var toast: String?
     /// 待确认的操作；ShellView 负责画那张深色确认卡片。
     @Published var confirm: ConfirmRequest?
+    /// 自定义源导入 / 管理弹层请求；ShellView 负责整窗盖那张弹层
+    /// （压暗遮罩 + 居中卡片），管理页里的删除确认再盖在它上面。
+    /// nil = 未打开；`config == nil` 是新增导入，否则管理已有来源。
+    @Published var customSheet: CustomSheetRequest?
+    /// 服务器添加 / 编辑表单请求；同样由 ShellView 窗口根整窗盖
+    /// （`ServerFormSheet`），和自定义源弹层同口径。
+    @Published var serverForm: ServerFormRequest?
 
     private(set) var core: Core?
     private var toastTask: Task<Void, Never>?

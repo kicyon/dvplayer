@@ -288,15 +288,13 @@ struct CustomSourceManageSheet: View {
                 }
                 HStack(spacing: 9) {
                     FieldLabel(text: "默认站点")
-                    Picker("", selection: defaultBinding) {
-                        ForEach(enabledOptions) { site in
-                            Text(site.name.isEmpty ? site.key : site.name)
-                                .tag(site.key)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .disabled(enabledOptions.isEmpty)
+                    ThemedMenu(
+                        options: enabledOptions.map { site in
+                            ThemedMenuOption(value: site.key,
+                                             label: site.name.isEmpty ? site.key : site.name)
+                        },
+                        selection: defaultBinding,
+                        disabled: enabledOptions.isEmpty)
                     if enabledOptions.isEmpty {
                         Text("启用至少一个站点后可选择")
                             .font(.system(size: Tokens.micro))

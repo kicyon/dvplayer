@@ -103,7 +103,8 @@ struct CustomSheetContainer<Content: View, Footer: View>: View {
                     RoundedRectangle(cornerRadius: Theme.radiusCard)
                         .stroke(Theme.line, lineWidth: 1)
                 )
-                .shadow(color: .black.opacity(0.35), radius: 26, x: 0, y: 10)
+                // 不挂投影：靠遮罩分层、发丝描边立轮廓；外阴影会在
+                // 浅色遮罩上给卡片投出一圈暗晕，看着像多裹了一层壳。
             }
         }
         .transition(.opacity)
@@ -389,17 +390,14 @@ private struct CustomSettingsFieldRow: View {
                             .foregroundStyle(Theme.danger)
                     }
                 }
-                Picker("", selection: Binding(
-                    get: { selectedOption },
-                    set: { value = $0 }
-                )) {
-                    ForEach(Array(field.options.enumerated()), id: \.offset) { _, option in
-                        Text(option.label.isEmpty ? option.value.displayText : option.label)
-                            .tag(option.value)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
+                ThemedMenu(
+                    options: field.options.map { option in
+                        ThemedMenuOption(value: option.value,
+                                         label: option.label.isEmpty
+                                             ? option.value.displayText : option.label)
+                    },
+                    selection: Binding(get: { selectedOption },
+                                       set: { value = $0 }))
             case "number":
                 HStack(spacing: 4) {
                     FieldLabel(text: title)

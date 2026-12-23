@@ -713,48 +713,4 @@ struct HorizontalRow<Item: Identifiable, Content: View>: View {
     }
 }
 
-// MARK: - 开关
-
-/// 开关：和 Windows 的 `Switch` 同一套（琥珀轨道 + 白色旋钮）。
-///
-/// 不用系统的 `.switch`：它的开启色跟着系统强调色走。系统强调色设成石墨色时，
-/// 开着的开关也是灰的，看着像禁用；而且和整体的琥珀强调色不一致。
-struct DvSwitchStyle: ToggleStyle {
-    /// 火车开 / 关的轨道色。IPTV 页传固定琥珀，其它页面默认跟主题强调色。
-    var accent: Color = Theme.accent
-
-    @Environment(\.controlSize) private var controlSize
-    @Environment(\.isEnabled) private var isEnabled
-
-    // 常规档尺寸走令牌（ctrl.switch，三端已一致）；small 是紧凑变体，单列。
-    private var trackWidth: CGFloat { controlSize == .small ? 32 : Tokens.switchTrackWidth }
-    private var trackHeight: CGFloat { controlSize == .small ? 20 : Tokens.switchTrackHeight }
-    private var knobSize: CGFloat { controlSize == .small ? 14 : Tokens.switchKnob }
-
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 10) {
-            configuration.label
-            Spacer(minLength: 12)
-            ZStack(alignment: configuration.isOn ? .trailing : .leading) {
-                Capsule()
-                    .fill(configuration.isOn ? accent : Theme.switchTrack)
-                    .frame(width: trackWidth, height: trackHeight)
-                // 旋钮一律白色：开关的「头」在彩色轨道上要用白点，
-                // 深色圆点压在琥珀上太硬，和系统的开关观感也对不上。
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: knobSize, height: knobSize)
-                    .padding((trackHeight - knobSize) / 2)
-                    .shadow(color: .black.opacity(0.20), radius: 1.5, y: 0.5)
-            }
-            .animation(.easeOut(duration: 0.16), value: configuration.isOn)
-        }
-        // .disabled(true) 不会拦住 onTapGesture，这里自己判断一次。
-        .opacity(isEnabled ? 1 : 0.45)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard isEnabled else { return }
-            configuration.isOn.toggle()
-        }
-    }
-}
+// 开关 DvSwitchStyle 与主题下拉 ThemedMenu 在 ThemeControls.swift。

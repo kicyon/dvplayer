@@ -67,6 +67,39 @@ struct ShellView: View {
         .ignoresSafeArea(.container, edges: .top)
         // 导航展开 / 收起时，正文左缘、顶栏都走同一条 spring 推挤（§6.10）。
         .animation(Theme.navSpring, value: state.railOpen)
+        // 自定义源导入 / 管理弹层盖整窗（含顶栏与侧栏），和确认卡片同口径；
+        // 挂在 ShellView 窗口根而不是服务器页里：页面内 overlay 遮罩盖不到
+        // 顶栏，弹层也只会在页面区内居中。管理弹层里的删除确认（state.confirm）
+        // 排在它之后，盖在弹层上面。
+        .overlay {
+            if let request = state.customSheet {
+                Group {
+                    if let config = request.config {
+                        CustomSourceManageSheet(config: config) {
+                            state.customSheet = nil
+                        }
+                    } else {
+                        CustomSourceImportSheet {
+                            state.customSheet = nil
+                        }
+                    }
+                }
+                .environmentObject(state)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: state.customSheet?.id)
+        // 服务器添加 / 编辑表单同样盖整窗：遮罩盖住顶栏与侧栏，
+        // 卡片相对整窗居中；新增时从选类型弹框翻转进来。
+        .overlay {
+            if let request = state.serverForm {
+                ServerFormSheet(request: request) {
+                    state.serverForm = nil
+                }
+                .environmentObject(state)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: state.serverForm?.id)
         // 确认卡片盖住整窗（含侧栏），和 Windows 的模态确认框一致。
         .overlay {
             if let request = state.confirm {

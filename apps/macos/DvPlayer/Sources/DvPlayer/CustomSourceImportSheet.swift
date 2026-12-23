@@ -100,14 +100,35 @@ struct CustomSourceImportSheet: View {
     @ViewBuilder
     private var formContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Picker("", selection: $inputMode) {
+            // 系统分段控件的选中色是系统蓝，和主题色对不上；换成主题
+            // 令牌自绘分段：选中块 accentSoft 底 + accentInk 字（Theme
+            // 约定「选中块一律用 accentSoft + accentInk」），轨道用
+            // 中性 chip 叠层，深浅色外观都跟着主题走。
+            HStack(spacing: 2) {
                 ForEach(InputMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+                    Button {
+                        inputMode = mode
+                    } label: {
+                        Text(mode.title)
+                            .font(.system(size: Tokens.control,
+                                          weight: inputMode == mode ? .semibold : .regular))
+                            .foregroundStyle(inputMode == mode ? Theme.accentInk : Theme.muted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: Theme.radiusControl - 2)
+                                    .fill(inputMode == mode ? Theme.accentSoft : .clear)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                    .accessibilityAddTraits(inputMode == mode ? .isSelected : [])
                 }
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .disabled(busy)
+            .padding(2)
+            .background(Theme.chip, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+            .opacity(busy ? 0.5 : 1)
 
             if inputMode == .file {
                 VStack(alignment: .leading, spacing: 6) {
