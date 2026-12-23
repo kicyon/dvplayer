@@ -59,7 +59,8 @@
       <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
         <TextBlock Text="自动刷新" FontSize="13" VerticalAlignment="Center"
                    Foreground="{DynamicResource MutedBrush}" />
-        <ComboBox x:Name="RefreshBox" Width="150" Margin="12,0,0,0" FontSize="12.5">
+        <ComboBox x:Name="RefreshBox" Width="150" Margin="12,0,0,0" FontSize="12.5"
+                  Style="{StaticResource Select}">
           <ComboBoxItem Content="仅打开时" />
           <ComboBoxItem Content="每 5 分钟" />
           <ComboBoxItem Content="每 2 分钟" />

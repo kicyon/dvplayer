@@ -2788,15 +2788,24 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             ? $"{match.Title}（{matchYear}）"
             : match.Title;
 
-        var menu = new ContextMenu { PlacementTarget = button };
+        var menu = new ContextMenu
+        {
+            Style = (Style)FindResource("DarkContextMenu"),
+            PlacementTarget = button,
+        };
 
-        var ratingItem = new MenuItem { Header = rating is null ? "评分" : $"评分：{rating} / 10" };
+        var ratingItem = new MenuItem
+        {
+            Header = rating is null ? "评分" : $"评分：{rating} / 10",
+            Style = (Style)FindResource("DarkMenuItem"),
+        };
         for (var value = 1; value <= 10; value++)
         {
             var score = value;
             var item = new MenuItem
             {
                 Header = $"{score} 分",
+                Style = (Style)FindResource("DarkMenuItem"),
                 IsCheckable = true,
                 IsChecked = rating == score,
             };
@@ -2806,15 +2815,26 @@ public partial class SeriesPage : Page, ITopBarScrollAware
 
         if (rating is not null)
         {
-            ratingItem.Items.Add(new Separator());
-            var clear = new MenuItem { Header = "清除评分" };
+            ratingItem.Items.Add(new Separator
+            {
+                Style = (Style)FindResource("DarkMenuSeparator"),
+            });
+            var clear = new MenuItem
+            {
+                Header = "清除评分",
+                Style = (Style)FindResource("DarkMenuItem"),
+            };
             clear.Click += async (_, _) => await SetTraktRatingAsync(match, null);
             ratingItem.Items.Add(clear);
         }
 
         menu.Items.Add(ratingItem);
 
-        var watchItem = new MenuItem { Header = watch ? "移出 Trakt 待看" : "加入 Trakt 待看" };
+        var watchItem = new MenuItem
+        {
+            Header = watch ? "移出 Trakt 待看" : "加入 Trakt 待看",
+            Style = (Style)FindResource("DarkMenuItem"),
+        };
         watchItem.Click += async (_, _) =>
         {
             try
@@ -2832,6 +2852,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
         var collectionItem = new MenuItem
         {
             Header = collection ? "移出 Trakt 收藏" : "加入 Trakt 收藏",
+            Style = (Style)FindResource("DarkMenuItem"),
         };
         collectionItem.Click += async (_, _) =>
         {
@@ -2849,8 +2870,15 @@ public partial class SeriesPage : Page, ITopBarScrollAware
 
         if (match.WebUrl is { } webUrl)
         {
-            menu.Items.Add(new Separator());
-            var open = new MenuItem { Header = "在 Trakt 打开" };
+            menu.Items.Add(new Separator
+            {
+                Style = (Style)FindResource("DarkMenuSeparator"),
+            });
+            var open = new MenuItem
+            {
+                Header = "在 Trakt 打开",
+                Style = (Style)FindResource("DarkMenuItem"),
+            };
             open.Click += (_, _) =>
             {
                 try
