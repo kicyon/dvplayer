@@ -1439,6 +1439,10 @@
               <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right" />
               <Setter TargetName="Knob" Property="Margin" Value="0,0,3,0" />
             </Trigger>
+            <!-- 禁用态压暗：和 macOS DvSwitchStyle 的 0.45 不透明度同口径。 -->
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter Property="Opacity" Value="0.45" />
+            </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>

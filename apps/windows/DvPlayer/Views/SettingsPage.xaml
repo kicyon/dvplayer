@@ -251,7 +251,7 @@
               <controls:SecretBox x:Name="TmdbKeyBox" ValueChanged="OnSecretValueChanged"
                                   controls:InputHint.Text="留空则只显示豆瓣热门" />
               <TextBlock Text="在 themoviedb.org 免费申请 v3 API Key；填了才会显示 TMDB 趋势榜。"
-                         FontSize="11.5" Foreground="{DynamicResource FaintBrush}"
+                         FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
                          Margin="0,6,0,0" TextWrapping="Wrap" />
 
               <TextBlock Text="TMDB 代理（可选）" Style="{StaticResource FieldLabel}" />
@@ -259,7 +259,7 @@
                        controls:InputHint.Text="http://127.0.0.1:7897"
                        TextChanged="OnSettingTextChanged" />
               <TextBlock Text="留空跟随系统代理。只影响 TMDB 的 API 和海报，豆瓣 / MoviePilot 不走。"
-                         FontSize="11.5" Foreground="{DynamicResource FaintBrush}"
+                         FontSize="12.5" Foreground="{DynamicResource FaintBrush}"
                          Margin="0,6,0,0" TextWrapping="Wrap" />
 
               <WrapPanel Margin="0,14,0,0">

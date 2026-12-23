@@ -149,7 +149,8 @@ internal static class CloudCatalog
 
     internal static TextBlock SectionText(string text)
     {
-        var label = Label(text, 15, "TextBrush", true);
+        // 区块标题走 type.section 16（15 是禁用档，见 UI-DESIGN §2）。
+        var label = Label(text, 16, "TextBrush", true);
         label.Margin = new Thickness(0, 16, 0, 8);
         return label;
     }

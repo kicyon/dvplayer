@@ -275,13 +275,16 @@ fun TvSettingsScreen(
                         Text("还没有源", color = palette.faint, fontSize = 13.sp)
                     }
                 }
+                // 开关类统一胶囊开关（三端口径一致）：行本身不进焦点序，
+                // 焦点落右侧 TvSwitch，OK 切换——和播放组开关行同形态。
                 TvSettingRow(
                     DvGlyph.Search,
                     "跨源搜索聚合",
-                    value = if (repo.searchScopePrefs.disableCrossSource) "已关闭" else "开启",
                     hint = "关闭后全局搜索只查当前源，自定义聚合暂不可用",
-                    onClick = {
-                        repo.searchScopePrefs.chooseDisableCrossSource(!repo.searchScopePrefs.disableCrossSource)
+                    trailing = {
+                        TvSwitch(!repo.searchScopePrefs.disableCrossSource) { next ->
+                            repo.searchScopePrefs.chooseDisableCrossSource(!next)
+                        }
                     },
                 )
             }

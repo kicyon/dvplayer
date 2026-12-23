@@ -396,7 +396,9 @@ fun CloudProfileCard(
     }
 }
 
-/** 通用小按钮（弹窗 / 工具条）：与 DvPill 同一套观感，带按压反馈。 */
+/** 通用小按钮（弹窗 / 工具条）：与 DvPill 同一套观感，带按压反馈。
+ *  [large] 为大尺寸档（横 24 / 竖 12，整高靠规范 44dp 大按钮档），
+ *  用于表单保存这类主行动按钮；弹窗工具条维持小尺寸档。 */
 @Composable
 fun CloudButton(
     text: String,
@@ -405,6 +407,7 @@ fun CloudButton(
     primary: Boolean = false,
     enabled: Boolean = true,
     glyph: DvGlyph? = null,
+    large: Boolean = false,
 ) {
     val p = DvTheme.palette
     val shape = RoundedCornerShape(DvRadius.Control)
@@ -419,7 +422,10 @@ fun CloudButton(
                 },
             )
             .then(if (enabled) Modifier.clickableNoRipple(onClick) else Modifier)
-            .padding(horizontal = 11.dp, vertical = 8.dp),
+            .padding(
+                horizontal = if (large) 24.dp else 12.dp,
+                vertical = if (large) 12.dp else 8.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -437,7 +443,7 @@ fun CloudButton(
         }
         Text(
             text,
-            style = DvType.Caption,
+            style = DvType.Control,
             fontWeight = FontWeight.SemiBold,
             color = when {
                 !enabled -> p.faint

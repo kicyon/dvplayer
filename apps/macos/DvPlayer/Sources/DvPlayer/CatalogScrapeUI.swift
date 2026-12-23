@@ -167,21 +167,23 @@ struct CatalogScrapePreferencesSheet: View {
             header
             Rectangle().fill(Theme.line).frame(height: 1)
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     if libraryId != nil {
-                        Toggle("允许这个库自动联网刮削", isOn: $online)
-                            .toggleStyle(DvSwitchStyle())
-                            .font(.system(size: Tokens.control))
-                            .foregroundStyle(Theme.text)
-                            .disabled(isHome)
-                        Toggle("使用全局偏好", isOn: $inherit)
-                            .toggleStyle(DvSwitchStyle())
-                            .font(.system(size: Tokens.control))
-                            .foregroundStyle(Theme.text)
-                        if isHome {
-                            Text("家庭视频不启用联网刮削。")
-                                .font(.system(size: Tokens.caption))
-                                .foregroundStyle(Theme.danger)
+                        scrapeCard("本库覆盖") {
+                            Toggle("允许这个库自动联网刮削", isOn: $online)
+                                .toggleStyle(DvSwitchStyle())
+                                .font(.system(size: Tokens.card))
+                                .foregroundStyle(Theme.text)
+                                .disabled(isHome)
+                            Toggle("使用全局偏好", isOn: $inherit)
+                                .toggleStyle(DvSwitchStyle())
+                                .font(.system(size: Tokens.card))
+                                .foregroundStyle(Theme.text)
+                            if isHome {
+                                Text("家庭视频不启用联网刮削。")
+                                    .font(.system(size: Tokens.caption))
+                                    .foregroundStyle(Theme.danger)
+                            }
                         }
                     }
                     if libraryId == nil || !inherit {
@@ -196,6 +198,9 @@ struct CatalogScrapePreferencesSheet: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 16)
             }
+            // 内容区底跟设置页同用 bg，SurfaceCard（surface）才看得见分层；
+            // header / footer 维持 sheet  chrome 的 surface。
+            .background(Theme.bg)
             Rectangle().fill(Theme.line).frame(height: 1)
             HStack {
                 Spacer()
@@ -233,64 +238,73 @@ struct CatalogScrapePreferencesSheet: View {
     }
 
     private var fields: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            section("自动刮削")
-            if libraryId == nil {
-                toggleRow("新建电影、剧集或混合库时默认勾选联网刮削", $prefs.autoNew)
+        VStack(alignment: .leading, spacing: 12) {
+            scrapeCard("自动刮削") {
+                if libraryId == nil {
+                    toggleRow("新建电影、剧集或混合库时默认勾选联网刮削", $prefs.autoNew)
+                }
+                toggleRow("扫描后自动补充新增资源的资料", $prefs.autoAdded)
             }
-            toggleRow("扫描后自动补充新增资源的资料", $prefs.autoAdded)
-            pickerRow("保存资料的范围", $prefs.read, [
-                ("low", "只记身份，打开时再取详情"), ("full", "扫描时取详情、海报和剧照"),
-            ])
-            toggleRow("优先读取网盘同目录的 NFO", $prefs.nfo)
-            toggleRow("优先使用同目录的海报", $prefs.localPoster)
-            toggleRow("批量刮削时跳过已锁定的匹配", $prefs.skipLocked)
-
-            section("标题与语言")
-            pickerRow("标题和简介", $prefs.language, [
-                ("zh-CN", "简体中文"), ("zh-TW", "繁体中文"), ("en-US", "英语"),
-                ("ja-JP", "日语"), ("ko-KR", "韩语"),
-            ])
-            let languages: [(String, String)] = [
-                ("zh", "中文"), ("en", "英语"), ("ja", "日语"), ("ko", "韩语"),
-                ("original", "作品原语言"), ("any", "不限语言"),
-            ]
-            pickerRow("首选海报", $prefs.posterLanguage, languages)
-            pickerRow("备用海报", $prefs.fallback, languages)
-            pickerRow("均无匹配时", $prefs.last, [
-                ("original", "优先作品原语言"), ("any", "不限语言"),
-            ])
-
-            section("图片质量")
-            let sizes: [(String, String)] = [
-                ("w342", "省流 · 342 px"), ("w500", "标准 · 500 px"),
-                ("w780", "高清 · 780 px"), ("original", "原图"),
-            ]
-            pickerRow("电影海报", $prefs.movieSize, sizes)
-            pickerRow("剧集海报", $prefs.tvSize, sizes)
-            pickerRow("背景图", $prefs.backdropSize, [
-                ("w780", "780 px"), ("w1280", "1280 px"), ("original", "原图"),
-            ])
-            pickerRow("分集缩略图", $prefs.stillSize, [
-                ("w185", "185 px"), ("w300", "300 px"), ("original", "原图"),
-            ])
-            Text("图片宽度取决于原图。偏好在下次刮削时生效。")
-                .font(.system(size: Tokens.caption))
-                .foregroundStyle(Theme.faint)
+            scrapeCard("刮削优先级") {
+                pickerRow("保存资料的范围", $prefs.read, [
+                    ("low", "只记身份，打开时再取详情"), ("full", "扫描时取详情、海报和剧照"),
+                ])
+                toggleRow("优先读取网盘同目录的 NFO", $prefs.nfo)
+                toggleRow("优先使用同目录的海报", $prefs.localPoster)
+                toggleRow("批量刮削时跳过已锁定的匹配", $prefs.skipLocked)
+            }
+            scrapeCard("标题和语言") {
+                pickerRow("标题和简介", $prefs.language, [
+                    ("zh-CN", "简体中文"), ("zh-TW", "繁体中文"), ("en-US", "英语"),
+                    ("ja-JP", "日语"), ("ko-KR", "韩语"),
+                ])
+                let languages: [(String, String)] = [
+                    ("zh", "中文"), ("en", "英语"), ("ja", "日语"), ("ko", "韩语"),
+                    ("original", "作品原语言"), ("any", "不限语言"),
+                ]
+                pickerRow("首选海报", $prefs.posterLanguage, languages)
+                pickerRow("备用海报", $prefs.fallback, languages)
+                pickerRow("均无匹配时", $prefs.last, [
+                    ("original", "优先作品原语言"), ("any", "不限语言"),
+                ])
+            }
+            scrapeCard("图片质量") {
+                let sizes: [(String, String)] = [
+                    ("w342", "省流 · 342 px"), ("w500", "标准 · 500 px"),
+                    ("w780", "高清 · 780 px"), ("original", "原图"),
+                ]
+                pickerRow("电影海报", $prefs.movieSize, sizes)
+                pickerRow("剧集海报", $prefs.tvSize, sizes)
+                pickerRow("背景图", $prefs.backdropSize, [
+                    ("w780", "780 px"), ("w1280", "1280 px"), ("original", "原图"),
+                ])
+                pickerRow("分集缩略图", $prefs.stillSize, [
+                    ("w185", "185 px"), ("w300", "300 px"), ("original", "原图"),
+                ])
+                Text("图片宽度取决于原图。偏好在下次刮削时生效。")
+                    .font(.system(size: Tokens.caption))
+                    .foregroundStyle(Theme.faint)
+            }
         }
     }
 
-    private func section(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: Tokens.section, weight: .semibold))
-            .foregroundStyle(Theme.text)
-            .padding(.top, 8)
+    /// 刮削偏好分组卡：和设置页同型——SurfaceCard + 卡内 SectionTitle；
+    /// 分组语义跟手机端（本库覆盖 / 自动刮削 / 刮削优先级 / 标题和语言 / 图片质量）。
+    private func scrapeCard<Content: View>(_ title: String,
+                                           @ViewBuilder content: () -> Content) -> some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: title)
+                content()
+            }
+        }
     }
 
     private func toggleRow(_ label: String, _ binding: Binding<Bool>) -> some View {
         Toggle(label, isOn: binding)
             .toggleStyle(DvSwitchStyle())
-            .font(.system(size: Tokens.control))
+            // 设置行标题跟设置卡档位（type.card 14），不用控制档 13.5。
+            .font(.system(size: Tokens.card))
             .foregroundStyle(Theme.text)
     }
 
@@ -298,7 +312,7 @@ struct CatalogScrapePreferencesSheet: View {
                            _ options: [(String, String)]) -> some View {
         HStack(spacing: 12) {
             Text(label)
-                .font(.system(size: Tokens.control))
+                .font(.system(size: Tokens.card))
                 .foregroundStyle(Theme.text)
                 .frame(width: 160, alignment: .leading)
             Picker("", selection: binding) {

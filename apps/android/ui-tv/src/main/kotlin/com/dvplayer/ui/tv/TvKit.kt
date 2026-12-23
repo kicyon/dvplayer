@@ -251,7 +251,8 @@ fun TvBarAction(
 }
 
 /**
- * 开关（设置页）：比手机侧 DvToggle 大一档，焦点环 2dp 主色。
+ * 开关（设置页）：ctrl.switch 令牌（轨 44×26、旋钮 20，三端一致），
+ * 旋钮横移跟手机侧 DvToggle 同款 120ms 过渡；焦点环 2dp 主色。
  *
  * 环画在开关本体外侧的载体上，本体四边让 4dp（border 画在载体边界内侧：
  * 2dp 环 + 2dp 行底色缝）：ON 态本体底色就是主色，环贴着本体画会同色融成
@@ -263,6 +264,11 @@ fun TvSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val interactionSource = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(999.dp)
+    val pos by animateFloatAsState(
+        targetValue = if (on) 1f else 0f,
+        animationSpec = tween(durationMillis = 120),
+        label = "tvSwitchKnobPos",
+    )
     Box(
         Modifier
             .tvFocusRing(focused, shape)
@@ -271,20 +277,22 @@ fun TvSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
     ) {
         Box(
             Modifier
-                .width(40.dp)
-                .height(22.dp)
+                .width(44.dp)
+                .height(26.dp)
                 .onFocusChanged { focused = it.isFocused }
                 .clickable(interactionSource = interactionSource, indication = null) { onChange(!on) }
                 .background(
                     if (on) palette.accent else palette.surfaceAlt,
                     shape,
                 ),
-            contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
+            contentAlignment = Alignment.CenterStart,
         ) {
+            // 旋钮横移行程 = 44 - 20 - 3×2 = 18dp；垂直只靠 CenterStart 居中
+            //（20dp 旋钮在 26dp 轨内上下各 3dp），不叠顶部内衬以免滑块偏下。
             Box(
                 Modifier
-                    .padding(3.dp)
-                    .size(16.dp)
+                    .padding(start = (3 + 18 * pos).dp)
+                    .size(20.dp)
                     .background(Color.White, RoundedCornerShape(999.dp)),
             )
         }

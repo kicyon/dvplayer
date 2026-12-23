@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -54,10 +55,15 @@ import com.dvplayer.data.ScrapePrefs
 import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
+import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvToasts
 import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
+import com.dvplayer.ui.phone.screens.CardBox
+import com.dvplayer.ui.phone.screens.DvToggle
+import com.dvplayer.ui.phone.screens.GroupTitle
+import com.dvplayer.ui.phone.screens.SettingDivider
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -688,7 +694,11 @@ fun CloudScrapeModeDialog(
     }
 }
 
-/** 单行下拉选择（刮削偏好字段）。 */
+/**
+ * 单行下拉选择（刮削偏好字段）：行标题跟设置行基线 15sp Medium，
+ * 下拉控件走控制档——字 13.5sp（[DvType.Control]）、圆角 [DvRadius.Control] 9、
+ * 箭头 12dp（行内图标档）；同页同类选择器同宽（0.58 权重）。
+ */
 @Composable
 private fun ChoiceRow(
     label: String,
@@ -699,30 +709,30 @@ private fun ChoiceRow(
     val p = DvTheme.palette
     var open by remember { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = DvType.Caption, color = p.text, modifier = Modifier.weight(0.42f))
+        Text(label, style = DvType.Body, fontWeight = FontWeight.Medium, color = p.text, modifier = Modifier.weight(0.42f))
         Box(Modifier.weight(0.58f)) {
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(DvRadius.Badge)).background(p.surfaceAlt)
-                    .clickableNoRipple { open = true }.padding(horizontal = 8.dp, vertical = 7.dp),
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(DvRadius.Control)).background(p.surfaceAlt)
+                    .clickableNoRipple { open = true }.padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     options.firstOrNull { it.first == value }?.second ?: value,
-                    style = DvType.Caption,
+                    style = DvType.Control,
                     color = p.text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                DvGlyph(DvGlyph.ChevronDown, tint = p.muted, sizeDp = 10)
+                DvGlyph(DvGlyph.ChevronDown, tint = p.muted, sizeDp = 12)
             }
             DropdownMenu(expanded = open, onDismissRequest = { open = false }, containerColor = p.surface) {
                 options.forEach { (key, text) ->
                     DropdownMenuItem(
-                        text = { Text(text, style = DvType.Caption, color = if (key == value) p.accentInk else p.text) },
+                        text = { Text(text, style = DvType.Control, color = if (key == value) p.accentInk else p.text) },
                         onClick = { open = false; onChange(key) },
                     )
                 }
@@ -731,21 +741,16 @@ private fun ChoiceRow(
     }
 }
 
+/** 开关行：行标题 15sp Medium + 胶囊开关，和设置页 [com.dvplayer.ui.phone.screens.DvToggle] 行同规格。 */
 @Composable
-private fun FlagRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     val p = DvTheme.palette
     Row(
-        Modifier.fillMaxWidth().clickableNoRipple { onChange(!checked) }.padding(vertical = 6.dp),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        DvGlyph(
-            if (checked) DvGlyph.CheckCircle else DvGlyph.Folder,
-            tint = if (checked) p.accentInk else p.faint,
-            sizeDp = 15,
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(label, style = DvType.Caption, color = p.text, modifier = Modifier.weight(1f))
-        Text(if (checked) "已开启" else "已关闭", style = DvType.Micro, color = p.faint)
+        Text(label, style = DvType.Body, fontWeight = FontWeight.Medium, color = p.text, modifier = Modifier.weight(1f))
+        DvToggle(checked, onChange)
     }
 }
 
@@ -803,61 +808,98 @@ fun CloudScrapePreferencesEditor(
 
     Column(Modifier.fillMaxWidth()) {
         if (libraryId != null && data != null) {
-            FlagRow(
-                label = if (data.home) "家庭视频不启用联网刮削" else "允许这个库自动联网刮削",
-                checked = if (data.home) false else online,
-                onChange = { if (!data.home) online = it },
-            )
-            FlagRow("使用全局偏好（继承）", inherit, onChange = { inherit = it })
+            ScrapeGroup("本库覆盖") {
+                SwitchRow(
+                    label = if (data.home) "家庭视频不启用联网刮削" else "允许这个库自动联网刮削",
+                    checked = if (data.home) false else online,
+                    onChange = { if (!data.home) online = it },
+                )
+                SettingDivider()
+                SwitchRow("使用全局偏好（继承）", inherit, onChange = { inherit = it })
+            }
+            Spacer(Modifier.height(12.dp))
         }
         if (libraryId == null || !inherit) {
-            Text("自动刮削", style = DvType.CardTitle, color = p.text)
-            if (libraryId == null) FlagRow("新建库时默认勾选联网刮削", autoNew, onChange = { autoNew = it })
-            FlagRow("扫描后自动补充新增资源的资料", autoAdded, onChange = { autoAdded = it })
-            ChoiceRow(
-                "保存资料范围",
-                read,
-                listOf("low" to "只记身份，打开时再取详情", "full" to "扫描时取详情、海报和剧照"),
-            ) { read = it }
-            FlagRow("优先读取网盘同目录 NFO", nfo, onChange = { nfo = it })
-            FlagRow("优先使用同目录海报", localPoster, onChange = { localPoster = it })
-            FlagRow("批量刮削跳过已锁定匹配", skipLocked, onChange = { skipLocked = it })
-            Text("标题与语言", style = DvType.CardTitle, color = p.text)
-            ChoiceRow(
-                "标题和简介",
-                language,
-                listOf("zh-CN" to "简体中文", "zh-TW" to "繁体中文", "en-US" to "英语", "ja-JP" to "日语", "ko-KR" to "韩语"),
-            ) { language = it }
-            val languages = listOf("zh" to "中文", "en" to "英语", "ja" to "日语", "ko" to "韩语", "original" to "作品原语言", "any" to "不限语言")
-            ChoiceRow("首选海报", posterLanguage, languages) { posterLanguage = it }
-            ChoiceRow("备用海报", fallback, languages) { fallback = it }
-            ChoiceRow(
-                "均无匹配时",
-                last,
-                listOf("original" to "优先作品原语言", "any" to "不限语言"),
-            ) { last = it }
-            Text("图片质量", style = DvType.CardTitle, color = p.text)
-            val posterSizes = listOf("w342" to "省流 · 342 px", "w500" to "标准 · 500 px", "w780" to "高清 · 780 px", "original" to "原图")
-            ChoiceRow("电影海报", movieSize, posterSizes) { movieSize = it }
-            ChoiceRow("剧集海报", tvSize, posterSizes) { tvSize = it }
-            ChoiceRow(
-                "背景图",
-                backdropSize,
-                listOf("w780" to "780 px", "w1280" to "1280 px", "original" to "原图"),
-            ) { backdropSize = it }
-            ChoiceRow(
-                "分集缩略图",
-                stillSize,
-                listOf("w185" to "185 px", "w300" to "300 px", "original" to "原图"),
-            ) { stillSize = it }
-            Text("图片宽度取决于原图，偏好在下次刮削时生效。", style = DvType.Micro, color = p.faint)
+            ScrapeGroup("自动刮削") {
+                if (libraryId == null) {
+                    SwitchRow("新建库时默认勾选联网刮削", autoNew, onChange = { autoNew = it })
+                    SettingDivider()
+                }
+                SwitchRow("扫描后自动补充新增资源的资料", autoAdded, onChange = { autoAdded = it })
+            }
+            Spacer(Modifier.height(12.dp))
+            ScrapeGroup("刮削优先级") {
+                ChoiceRow(
+                    "保存资料范围",
+                    read,
+                    listOf("low" to "只记身份，打开时再取详情", "full" to "扫描时取详情、海报和剧照"),
+                ) { read = it }
+                SettingDivider()
+                SwitchRow("优先读取网盘同目录 NFO", nfo, onChange = { nfo = it })
+                SettingDivider()
+                SwitchRow("优先使用同目录海报", localPoster, onChange = { localPoster = it })
+                SettingDivider()
+                SwitchRow("批量刮削跳过已锁定匹配", skipLocked, onChange = { skipLocked = it })
+            }
+            Spacer(Modifier.height(12.dp))
+            ScrapeGroup("标题和语言") {
+                ChoiceRow(
+                    "标题和简介",
+                    language,
+                    listOf("zh-CN" to "简体中文", "zh-TW" to "繁体中文", "en-US" to "英语", "ja-JP" to "日语", "ko-KR" to "韩语"),
+                ) { language = it }
+                SettingDivider()
+                val languages = listOf("zh" to "中文", "en" to "英语", "ja" to "日语", "ko" to "韩语", "original" to "作品原语言", "any" to "不限语言")
+                ChoiceRow("首选海报", posterLanguage, languages) { posterLanguage = it }
+                SettingDivider()
+                ChoiceRow("备用海报", fallback, languages) { fallback = it }
+                SettingDivider()
+                ChoiceRow(
+                    "均无匹配时",
+                    last,
+                    listOf("original" to "优先作品原语言", "any" to "不限语言"),
+                ) { last = it }
+            }
+            Spacer(Modifier.height(12.dp))
+            ScrapeGroup("图片质量") {
+                val posterSizes = listOf("w342" to "省流 · 342 px", "w500" to "标准 · 500 px", "w780" to "高清 · 780 px", "original" to "原图")
+                ChoiceRow("电影海报", movieSize, posterSizes) { movieSize = it }
+                SettingDivider()
+                ChoiceRow("剧集海报", tvSize, posterSizes) { tvSize = it }
+                SettingDivider()
+                ChoiceRow(
+                    "背景图",
+                    backdropSize,
+                    listOf("w780" to "780 px", "w1280" to "1280 px", "original" to "原图"),
+                ) { backdropSize = it }
+                SettingDivider()
+                ChoiceRow(
+                    "分集缩略图",
+                    stillSize,
+                    listOf("w185" to "185 px", "w300" to "300 px", "original" to "原图"),
+                ) { stillSize = it }
+                Text(
+                    "图片宽度取决于原图，偏好在下次刮削时生效。",
+                    style = DvType.Caption,
+                    color = p.faint,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
         }
-        error?.let { Text("保存失败：$it", style = DvType.Micro, color = p.danger) }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        error?.let {
+            Text(
+                "保存失败：$it",
+                style = DvType.Micro,
+                color = p.danger,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 12.dp)) {
             CloudButton(
                 text = if (busy) "保存中…" else "保存",
                 primary = true,
                 enabled = !busy,
+                large = true,
                 onClick = {
                     if (busy) return@CloudButton
                     busy = true
@@ -886,6 +928,24 @@ fun CloudScrapePreferencesEditor(
                     }
                 },
             )
+        }
+    }
+}
+
+/**
+ * 刮削设置分组卡：组题在卡外 + [CardBox] 卡（内衬横 12 [DvSpace.CardPad]），
+ * 跟设置主页「分组标题卡外 + 卡片装行」同构；编辑器共享弹窗（媒体库刮削设置）
+ * 也走同一形态，平铺问题由此收口。
+ */
+@Composable
+private fun ScrapeGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Column {
+        GroupTitle(title)
+        Spacer(Modifier.height(8.dp))
+        CardBox {
+            Column(Modifier.padding(horizontal = DvSpace.CardPad, vertical = 12.dp)) {
+                content()
+            }
         }
     }
 }
@@ -1142,15 +1202,15 @@ fun CloudMatchDialog(
         }
         if (candidates.isEmpty() && status.contains("结果")) CloudNotice("没有找到匹配结果")
         if (multiple) {
-            FlagRow(
+            SwitchRow(
                 label = if (kindTv) "应用到整部剧" else "应用到所有版本",
                 checked = wholeGroup,
                 onChange = { wholeGroup = it },
             )
         }
         if (!postersOnly) {
-            FlagRow("锁定匹配结果", lockMatch, onChange = { lockMatch = it })
-            FlagRow("同时更新海报和背景图", artwork, onChange = { artwork = it })
+            SwitchRow("锁定匹配结果", lockMatch, onChange = { lockMatch = it })
+            SwitchRow("同时更新海报和背景图", artwork, onChange = { artwork = it })
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (postersOnly && row.posterLocked) {
