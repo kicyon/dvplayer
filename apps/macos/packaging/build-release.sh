@@ -14,8 +14,8 @@
 #   apps/macos/packaging/build-release.sh -SkipDmg     # 只出 zip
 #   apps/macos/packaging/build-release.sh -Version 0.1.5   # 覆盖版本号（只影响产物名）
 #
-# 签名：默认 ad-hoc（codesign --sign -）。没有公证证书，别人首次打开要
-# 右键「打开」或在「系统设置 → 隐私与安全性」里放行。
+# 签名：默认 ad-hoc（codesign --sign -，不带 hardened runtime）。没有公证证书，
+# 别人首次打开要按 docs/INSTALL-MACOS.md 放行。
 # 有开发者证书时用 SIGN_IDENTITY="Developer ID Application: xxx" 指定，
 # 再配公证凭据（APPLE_API_KEY_P8/ID/ISSUER 或 APPLE_APP_SPECIFIC_PASSWORD），
 # 脚本会签 dmg 并提交 notarytool 公证、staple 票据（逻辑在 macos-sign.sh）。

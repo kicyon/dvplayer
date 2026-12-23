@@ -393,8 +393,9 @@ core.playSource() ──► PlaySource(url, headers, position, duration, 轨道)
 - 成品 ~39MB，`otool -L` 全过一遍没有 `prefix*` / 本机路径残留。
 - **签名必须自内向外**：先 `Contents/Frameworks/*.dylib`，再整个 `.app`。
   直接签 `.app` 会报 `code object is not signed at all`（内层还没签）。
-  默认 ad-hoc（`codesign --sign -`），没有公证证书；macOS 15+ 右键「打开」不一定
-  够用，分发说明里要给 `xattr -dr com.apple.quarantine` 的应急命令。
+  默认 ad-hoc（`codesign --sign -`，不带 hardened runtime），没有公证证书；
+  macOS 15+ 右键「打开」不一定够用，用户放行步骤见
+  [INSTALL-MACOS.md](INSTALL-MACOS.md)。
   有证书时 `SIGN_IDENTITY="Developer ID Application: xxx"`，公证自己跑 `notarytool`。
 - **包内文件必须可写**：`xattr -dr` 修改扩展属性要求文件本身可写，只读的
   dylib 会让整条命令报 `[Errno 13] Permission denied` 并中断。依赖栈现在都是

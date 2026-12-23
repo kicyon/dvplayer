@@ -32,8 +32,8 @@ run-name: macOS ${{ inputs.arch || 'both' }}${{ inputs.release_tag != '' && form
 #     后把票据 staple 到 dmg 和 .app 上；
 #   - 公证凭据二选一：APPLE_API_KEY_P8 / APPLE_API_KEY_ID / APPLE_API_ISSUER，
 #     或 APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID；
-#   - 没配证书就回退 ad-hoc 自签（不公证），用户首次打开要右键「打开」或
-#     `xattr -dr com.apple.quarantine`；工作流会给出 warning 提醒补配。
+#   - 没配证书就回退 ad-hoc 自签（不公证、不开 hardened runtime），用户首次
+#     打开按 docs/INSTALL-MACOS.md 放行；工作流会给出 warning 提醒补配。
 
 on:
   workflow_dispatch:
@@ -455,6 +455,14 @@ jobs:
             fi
           else
             echo "::notice::ad-hoc 签名（SIGN_IDENTITY 未设置）"
+            # ad-hoc 没有 TeamIdentifier；带 hardened runtime 时 dyld 的
+            # library validation 会拒载包内 dylib（用户端启动即崩）。
+            for target in "$APP" "$APP/Contents/Frameworks/"*.dylib; do
+              if codesign -dv --verbose=2 "$target" 2>&1 | grep -qE '^CodeDirectory .*flags=[^ ]*runtime'; then
+                echo "::error file=$target::ad-hoc 产物带 hardened runtime，dyld 会拒载包内 dylib"
+                BAD=1
+              fi
+            done
           fi
 
           # 包内只读文件会让用户清 quarantine 的 `xattr -dr` 报 Errno 13。

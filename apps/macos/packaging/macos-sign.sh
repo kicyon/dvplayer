@@ -3,8 +3,10 @@
 #
 # 证书来源：环境变量 SIGN_IDENTITY（如 "Developer ID Application: XXX (TEAMID)"）。
 # 为空或 "-" 时为 ad-hoc 自签：
-#   - `codesign --sign -`，不加 --timestamp（自签不被 Apple 认，也不联网）；
-#   - 不公证，用户首次打开要右键「打开」或清 quarantine。
+#   - `codesign --sign -`，不加 --timestamp，也不开 hardened runtime；
+#   - ad-hoc 没有 TeamIdentifier；开 hardened runtime 后 dyld 的
+#     library validation 会拒载同包内的 ad-hoc dylib，应用启动即崩；
+#   - 不公证，用户首次打开要按 docs/INSTALL-MACOS.md 放行。
 # 配置了 Developer ID 时：
 #   - 带 hardened runtime 和 `--timestamp` 真签（Apple 时间戳服务抖动时重试）；
 #   - 证书需已在 keychain 里：CI 由工作流「Import macOS certificates」导入，
@@ -56,11 +58,13 @@ sign_app() {
     # 失效（`code object is not signed at all`）。
     if is_adhoc; then
         echo "== 签名：ad-hoc（未配置 Developer ID 证书）==" >&2
+        # ad-hoc 没有 TeamIdentifier，不能启用 hardened runtime：否则 dyld 的
+        # library validation 会以 “different Team IDs” 拒载包内 libmpv 等 dylib。
         for dylib in "$fw"/*.dylib; do
             [[ -e "$dylib" ]] || continue
-            codesign --force --sign - --options runtime --timestamp=none "$dylib"
+            codesign --force --sign - --timestamp=none "$dylib"
         done
-        codesign --force --sign - --options runtime --timestamp=none "$app"
+        codesign --force --sign - --timestamp=none "$app"
     else
         echo "== 签名：$SIGN_IDENTITY（Developer ID + hardened runtime）==" >&2
         for dylib in "$fw"/*.dylib; do
@@ -70,7 +74,16 @@ sign_app() {
         real_sign "$app"
     fi
     codesign --verify --deep --strict --verbose=2 "$app"
-    if ! is_adhoc; then
+    if is_adhoc; then
+        local target
+        for target in "$fw"/*.dylib "$app"; do
+            [[ -e "$target" ]] || continue
+            if codesign -dv --verbose=2 "$target" 2>&1 | grep -qE '^CodeDirectory .*flags=[^ ]*runtime'; then
+                echo "错误：ad-hoc 签名不能启用 hardened runtime（$target）" >&2
+                return 1
+            fi
+        done
+    else
         codesign -dv --verbose=2 "$app" 2>&1 | grep -E 'Authority|TeamIdentifier|flags|Identifier' >&2 || true
     fi
 }
