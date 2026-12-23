@@ -68,7 +68,11 @@ import com.dvplayer.design.DvTheme
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.text.BreakIterator
 
 // ------------------------------------------------------------------ 本机显示偏好
@@ -76,9 +80,16 @@ import java.text.BreakIterator
 /** 别名 / 库名的字素簇上限（与手机侧 HomeLibraryConfig.MAX_ALIAS 同口径）。 */
 private const val TvLibraryAliasMax = 24
 
+/** 网盘库（catalog 管线，Long id）的统一偏好键：加前缀与服务器库（字符串 id）区分。 */
+internal fun tvCatalogLibraryKey(id: Long): String = "catalog:$id"
+
+/** 服务器库（hub 管线，[MediaLibrary.id] 本身是字符串）的统一偏好键。 */
+internal fun tvHubLibraryKey(id: String): String = "hub:$id"
+
 /** 单个库在首页上的本机显示配置：[alias] 空 = 用服务器原名；[hidden] 只影响首页封面卡行。 */
 data class TvLibraryHomeEntry(
-    val id: Long,
+    /** 统一键（[tvCatalogLibraryKey] / [tvHubLibraryKey]），两条管线共用一份配置。 */
+    val id: String,
     val alias: String = "",
     val hidden: Boolean = false,
 )
@@ -97,18 +108,65 @@ data class TvLibraryHomeItem(
  * 媒体库行 · 服务器库条目（hub 管线：飞牛 / Emby / Plex 等媒体服务器源的
  * [com.dvplayer.core.MediaLibrary]，如飞牛 `GET /mediadb/list` 的返回）。
  *
- * 与网盘自建库（[TvLibraryHomeItem]，catalog 管线）不同：服务器库没有本机
- * 显示偏好（[TvHomeLibraryPrefs] 只覆盖 catalog 库），恒显示、不参与排序 /
- * 改名 / 隐藏；内容页走 hub 条目管线（[TvHubLibrary]），不是 catalog 宫格页。
+ * 与网盘自建库（[TvLibraryHomeItem]，catalog 管线）并列：内容页走 hub 条目
+ * 管线（[TvHubLibrary]），不是 catalog 宫格页。本机显示偏好
+ * （[TvHomeLibraryPrefs]：顺序 / 别名 / 隐藏）两条管线同口径覆盖，
+ * [title] 已套别名、[hidden] 表示是否从首页封面卡行隐藏。
  */
 data class TvHubLibraryItem(
     val lib: MediaLibrary,
+    /** 显示名（别名优先，空 = 服务器原名）。 */
+    val title: String,
+    /** 当前本机别名（空 = 未改过名）；改名弹层的初始草稿用。 */
+    val alias: String,
+    val hidden: Boolean,
 )
 
 /**
+ * 首页封面卡行与管理弹层共用的合并库条目：两条管线各一种，按偏好条目
+ * 顺序排成一份列表（[TvHomeLibraryPrefs.resolveMerged]）。卡面渲染与内容页
+ * 路由按管线分流（服务器库走 [TvHubLibrary]、网盘库走 [TvCloudLibrary]）。
+ */
+sealed interface TvHomeLibraryCard {
+    /** 统一偏好键（[tvCatalogLibraryKey] / [tvHubLibraryKey]）。 */
+    val key: String
+
+    /** 显示名（别名优先，空 = 服务器原名）。 */
+    val title: String
+
+    /** 当前本机别名（空 = 未改过名）；改名弹层的初始草稿用。 */
+    val alias: String
+
+    val hidden: Boolean
+
+    /** 管理弹层副标题行：网盘库「N 个视频 · 模式」；服务器库无扫描统计，空串不渲染。 */
+    val meta: String
+
+    /** 网盘自建库（catalog 管线）。 */
+    data class Catalog(val item: TvLibraryHomeItem) : TvHomeLibraryCard {
+        override val key: String get() = tvCatalogLibraryKey(item.lib.id)
+        override val title: String get() = item.title
+        override val alias: String get() = item.alias
+        override val hidden: Boolean get() = item.hidden
+        override val meta: String
+            get() = "${item.lib.count} 个视频 · ${libraryModeLabel(item.lib.mode)}"
+    }
+
+    /** 服务器库（hub 管线）。 */
+    data class Hub(val item: TvHubLibraryItem) : TvHomeLibraryCard {
+        override val key: String get() = tvHubLibraryKey(item.lib.id)
+        override val title: String get() = item.title
+        override val alias: String get() = item.alias
+        override val hidden: Boolean get() = item.hidden
+        override val meta: String get() = ""
+    }
+}
+
+/**
  * TV 首页媒体库显示偏好（顺序 / 别名 / 可见性），与手机侧 HomeLibraryPrefs 同口径：
- * 按库 id 存本机 JSON，只改本机显示、不动服务器；服务器新出现的库追加到末尾并默认
- * 显示，已不存在的 id 忽略。网盘媒体库（catalog）是全局一份，不按源分。
+ * 按统一库键存本机 JSON，只改本机显示、不动服务器；两条管线共用一份配置——
+ * 网盘库（catalog，键 [tvCatalogLibraryKey]）与服务器库（hub，键 [tvHubLibraryKey]）
+ * 排进同一份顺序列表，新出现的库追加到末尾并默认显示，已不存在的键忽略。
  *
  * [revision] 是 Compose 状态：写完 +1，首页封面卡行与管理弹层据此重渲染。
  */
@@ -122,11 +180,11 @@ class TvHomeLibraryPrefs(context: Context) {
 
     fun entries(): List<TvLibraryHomeEntry> = decode(entriesRaw())
 
-    /** 服务器库列表套上本机配置：配置顺序 + 别名显示名 + 隐藏标记。 */
+    /** 服务器库列表（catalog 管线）套上本机配置：配置顺序 + 别名显示名 + 隐藏标记。 */
     fun resolve(libs: List<CatalogLibrary>): List<TvLibraryHomeItem> {
-        val byId = libs.associateBy { it.id }
-        return normalize(libs, entries()).map { entry ->
-            val lib = byId.getValue(entry.id)
+        val byKey = libs.associateBy { tvCatalogLibraryKey(it.id) }
+        return normalize(byKey.keys.toList(), entries()).mapNotNull { entry ->
+            val lib = byKey[entry.id] ?: return@mapNotNull null
             TvLibraryHomeItem(
                 lib = lib,
                 title = entry.alias.ifBlank { lib.name },
@@ -136,11 +194,37 @@ class TvHomeLibraryPrefs(context: Context) {
         }
     }
 
-    /** 把 [fromId] 挪到 [toId] 的位置（排序）。 */
-    fun move(libs: List<CatalogLibrary>, fromId: Long, toId: Long) {
-        update(libs) { list ->
-            val from = list.indexOfFirst { it.id == fromId }
-            val to = list.indexOfFirst { it.id == toId }
+    /**
+     * 两条管线合并解析（首页封面卡行与管理弹层共用）：网盘库 + 服务器库
+     * 按偏好条目顺序排成一份列表，别名 / 隐藏同口径套上。无配置时的基础序
+     * 与封面卡行既有观感一致：服务器库在前、网盘库在后。
+     */
+    fun resolveMerged(
+        catalog: List<CatalogLibrary>,
+        hub: List<MediaLibrary>,
+    ): List<TvHomeLibraryCard> {
+        val catalogByKey = catalog.associateBy { tvCatalogLibraryKey(it.id) }
+        val hubByKey = hub.associateBy { tvHubLibraryKey(it.id) }
+        val keys = hubByKey.keys.toList() + catalogByKey.keys.toList()
+        return normalize(keys, entries()).mapNotNull { entry ->
+            val alias = entry.alias.trim().truncateToGraphemes(TvLibraryAliasMax)
+            hubByKey[entry.id]?.let {
+                TvHomeLibraryCard.Hub(
+                    TvHubLibraryItem(it, alias.ifBlank { it.title }, alias, entry.hidden),
+                )
+            } ?: catalogByKey[entry.id]?.let {
+                TvHomeLibraryCard.Catalog(
+                    TvLibraryHomeItem(it, alias.ifBlank { it.name }, alias, entry.hidden),
+                )
+            }
+        }
+    }
+
+    /** 把 [fromKey] 挪到 [toKey] 的位置（排序）；[keys] 是当前全部库键（合并序）。 */
+    fun move(keys: List<String>, fromKey: String, toKey: String) {
+        update(keys) { list ->
+            val from = list.indexOfFirst { it.id == fromKey }
+            val to = list.indexOfFirst { it.id == toKey }
             if (from < 0 || to < 0 || from == to) null
             else {
                 val item = list.removeAt(from)
@@ -150,9 +234,9 @@ class TvHomeLibraryPrefs(context: Context) {
         }
     }
 
-    fun setHidden(libs: List<CatalogLibrary>, libraryId: Long, hidden: Boolean) {
-        update(libs) { list ->
-            val index = list.indexOfFirst { it.id == libraryId }
+    fun setHidden(keys: List<String>, key: String, hidden: Boolean) {
+        update(keys) { list ->
+            val index = list.indexOfFirst { it.id == key }
             if (index < 0 || list[index].hidden == hidden) null
             else {
                 list[index] = list[index].copy(hidden = hidden)
@@ -162,10 +246,10 @@ class TvHomeLibraryPrefs(context: Context) {
     }
 
     /** 空字符串 = 恢复服务器原名。 */
-    fun rename(libs: List<CatalogLibrary>, libraryId: Long, alias: String) {
-        update(libs) { list ->
+    fun rename(keys: List<String>, key: String, alias: String) {
+        update(keys) { list ->
             val trimmed = alias.trim().truncateToGraphemes(TvLibraryAliasMax)
-            val index = list.indexOfFirst { it.id == libraryId }
+            val index = list.indexOfFirst { it.id == key }
             if (index < 0 || list[index].alias == trimmed) null
             else {
                 list[index] = list[index].copy(alias = trimmed)
@@ -185,14 +269,14 @@ class TvHomeLibraryPrefs(context: Context) {
     private fun entriesRaw(): String? = prefs.getString(KEY, null)
 
     private fun update(
-        libs: List<CatalogLibrary>,
+        keys: List<String>,
         block: (MutableList<TvLibraryHomeEntry>) -> List<TvLibraryHomeEntry>?,
     ) {
-        // 先把服务器新出现的库补进来再改：只存配置里那几条的话，
+        // 先把新出现的库补进来再改：只存配置里那几条的话，
         // 第一次排序会把没动过的库全挤到后面（手机侧同口径）。
-        val draft = normalize(libs, entries()).toMutableList()
+        val draft = normalize(keys, entries()).toMutableList()
         val edited = block(draft) ?: return
-        val normalized = normalize(libs, edited)
+        val normalized = normalize(keys, edited)
         prefs.edit().putString(KEY, encode(normalized)).apply()
         revision += 1
     }
@@ -207,7 +291,7 @@ private val tvLibraryPrefsJson = Json { ignoreUnknownKeys = true }
 
 @Serializable
 private data class TvLibraryEntryJson(
-    val id: Long,
+    val id: String,
     val alias: String = "",
     val hidden: Boolean = false,
 )
@@ -222,36 +306,49 @@ private fun decode(raw: String?): List<TvLibraryHomeEntry> {
     if (raw.isNullOrBlank()) return emptyList()
     return runCatching {
         val array = tvLibraryPrefsJson.parseToJsonElement(raw).jsonArray
-        array.mapNotNull { element ->
-            // 单条坏了只丢那一条，不把整份配置连坐。
-            runCatching {
-                val json = tvLibraryPrefsJson.decodeFromJsonElement(
-                    TvLibraryEntryJson.serializer(),
-                    element,
-                )
-                TvLibraryHomeEntry(json.id, json.alias, json.hidden)
-            }.getOrNull()
-        }
+        array.mapNotNull(::decodeEntry)
     }.getOrDefault(emptyList())
 }
 
 /**
- * 配置套服务器库列表：配置里有的按配置顺序（已不存在的 id 忽略、重复的取首条），
- * 服务器新出现、配置里没有的追加到末尾并默认显示（手机侧 HomeLibraryConfig.normalize 同口径）。
+ * 单条解码：id 收字符串统一键；历史版本的纯数字 id 是 catalog 库
+ * （那时偏好只覆盖网盘库），按 [tvCatalogLibraryKey] 迁移。单条坏了
+ * 返回 null，调用方只丢那一条、不连坐整份。
+ */
+private fun decodeEntry(element: JsonElement): TvLibraryHomeEntry? =
+    runCatching {
+        val json = element.jsonObject
+        val idPrimitive = json["id"]?.jsonPrimitive ?: return null
+        val id = if (idPrimitive.isString) {
+            idPrimitive.content.trim()
+        } else {
+            tvCatalogLibraryKey(idPrimitive.content.toLong())
+        }
+        if (id.isBlank()) return null
+        TvLibraryHomeEntry(
+            id = id,
+            alias = json["alias"]?.jsonPrimitive?.content.orEmpty(),
+            hidden = json["hidden"]?.jsonPrimitive?.boolean ?: false,
+        )
+    }.getOrNull()
+
+/**
+ * 配置套库键列表：配置里有的按配置顺序（已不存在的键忽略、重复的取首条），
+ * 新出现、配置里没有的键追加到末尾并默认显示（手机侧 HomeLibraryConfig.normalize 同口径）。
  */
 private fun normalize(
-    libs: List<CatalogLibrary>,
+    keys: List<String>,
     entries: List<TvLibraryHomeEntry>,
 ): List<TvLibraryHomeEntry> {
-    val known = libs.mapTo(HashSet()) { it.id }
-    val seen = HashSet<Long>()
-    val result = ArrayList<TvLibraryHomeEntry>(libs.size)
+    val known = keys.toHashSet()
+    val seen = HashSet<String>()
+    val result = ArrayList<TvLibraryHomeEntry>(keys.size)
     entries.forEach { entry ->
         if (entry.id !in known || !seen.add(entry.id)) return@forEach
         result += entry.copy(alias = entry.alias.trim().truncateToGraphemes(TvLibraryAliasMax))
     }
-    libs.forEach { lib ->
-        if (seen.add(lib.id)) result += TvLibraryHomeEntry(lib.id)
+    keys.forEach { key ->
+        if (seen.add(key)) result += TvLibraryHomeEntry(key)
     }
     return result
 }
@@ -309,14 +406,17 @@ private val TvLibraryCoverWidth = 260.dp
  *
  * 原「媒体库入口单行条」按新 IA 换成这一行：封面卡 OK 直达该库的内容页
  * （路由在宿主 TvRoot），管理钮开排序 / 改名 / 隐藏弹层（[TvLibraryManagerDialog]，
- * 管理入口留首页）。数据是两条管线的合并（Windows LibrariesPage 同款接法）：
- * - 服务器库（[hubItems]，hub 管线 [com.dvplayer.data.DvRepository.libraryOf]：
- *   飞牛 / Emby / Plex 等源的库，如飞牛 `GET /mediadb/list`）排在前，内容页
- *   走 [TvHubLibrary]；不参与本机显示偏好，恒显示。
- * - 网盘自建库（[items]，与网盘工作台同一条
- *   [com.dvplayer.data.CloudCatalogRepository.home] 管线）排在后，内容页走
- *   [TvCloudLibrary]；本机显示偏好（顺序 / 别名 / 隐藏）只覆盖它们。
- * 封面走数据层 LibraryCollage 合成器，回退链拼贴 → 海报 → 渐变 + Folder 图标
+ * 管理入口留首页）。数据是两条管线的合并（Windows LibrariesPage 同款接法），
+ * 由 [TvHomeLibraryPrefs.resolveMerged] 排成一份列表（[cards]）：
+ * - 服务器库（hub 管线 [com.dvplayer.data.DvRepository.libraryOf]：
+ *   飞牛 / Emby / Plex 等源的库，如飞牛 `GET /mediadb/list`）内容页走
+ *   [TvHubLibrary]；
+ * - 网盘自建库（与网盘工作台同一条
+ *   [com.dvplayer.data.CloudCatalogRepository.home] 管线）内容页走
+ *   [TvCloudLibrary]。
+ * 本机显示偏好（顺序 / 别名 / 隐藏）两条管线同口径：无配置时服务器库在
+ * 前、网盘库在后（既有观感），管理弹层改动后按配置序渲染。封面走数据层
+ * LibraryCollage 合成器，回退链拼贴 → 海报 → 渐变 + Folder 图标
  * （手机 SourceHomeScreen 库卡同款口径）。空态只在两条管线都真空时显示。
  *
  * 焦点纪律：封面卡与管理钮都可聚焦；跨行 UP/DOWN 交给默认焦点搜索
@@ -328,43 +428,38 @@ private val TvLibraryCoverWidth = 260.dp
  */
 @Composable
 fun TvLibraryHomeRow(
-    items: List<TvLibraryHomeItem>,
+    /** 合并库条目（偏好解析后的两条管线合并序）：卡面渲染与路由按管线分流。 */
+    cards: List<TvHomeLibraryCard>,
     loading: Boolean,
     error: String?,
     onOpenLibrary: (TvLibraryHomeItem) -> Unit,
     onManage: () -> Unit,
-    /** 服务器库（hub 管线）：排网盘自建库之前，恒显示（无本机偏好）。 */
-    hubItems: List<TvHubLibraryItem> = emptyList(),
     /** 服务器库卡 OK：进该库内容页（[TvHubLibrary]，路由在宿主 TvRoot）。 */
     onOpenHubLibrary: (TvHubLibraryItem) -> Unit = {},
 ) {
     val palette = DvTheme.palette
     val repo = LocalDvRepo.current
-    val visible = items.filterNot { it.hidden }
-    val hiddenCount = items.size - visible.size
-    // 「N 个库」计数 = 可见网盘库 + 服务器库（两条管线合并后的总数）。
-    val totalCount = visible.size + hubItems.size
+    val visible = cards.filterNot { it.hidden }
+    val hiddenCount = cards.size - visible.size
     // 拼贴封面缓存：行组合期间持有，重拉 / 进出宫格页不重复合成。
     // 两条管线分开存：网盘库按 Long id、服务器库按字符串 id。
     val covers = remember { mutableStateMapOf<Long, Bitmap?>() }
     val hubCovers = remember { mutableStateMapOf<String, Bitmap?>() }
     // 封面卡 UP / 管理钮 DOWN 的显式落点（见 doc 的焦点兜底说明）。
     val manageFocus = remember { FocusRequester() }
-    val cardFocus = remember { HashMap<Long, FocusRequester>() }
-    val hubCardFocus = remember { HashMap<String, FocusRequester>() }
-    // 管理钮 DOWN 的第一张卡：服务器库在前（与卡行顺序一致）。
+    val cardFocus = remember { HashMap<String, FocusRequester>() }
+    // 管理钮 DOWN 的第一张卡（与卡行顺序一致）。
     val firstCardFocus: () -> FocusRequester? = {
-        hubItems.firstOrNull()?.let { hubCardFocus[it.lib.id] }
-            ?: visible.firstOrNull()?.let { cardFocus[it.lib.id] }
+        visible.firstOrNull()?.let { cardFocus[it.key] }
     }
 
     Column(Modifier.fillMaxWidth()) {
         // 标题行：「媒体库」+ 可见库数 + 管理钮（管理入口恒在首页封面卡区）。
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("媒体库", color = palette.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            if (totalCount > 0) {
+            if (visible.isNotEmpty()) {
                 Spacer(Modifier.width(8.dp))
-                Text("$totalCount 个库", color = palette.faint, fontSize = 12.sp)
+                Text("${visible.size} 个库", color = palette.faint, fontSize = 12.sp)
             }
             Spacer(Modifier.weight(1f))
             TvHomeLibraryManageButton(
@@ -376,7 +471,7 @@ fun TvLibraryHomeRow(
         Spacer(Modifier.height(2.dp))
         // 空态 / 失败 / 全隐藏判定都看「整行是否真空」：服务器库在就不算空
         // （接口真返回空才显示空态引导，网盘管线空不代表整行空）。
-        val rowEmpty = visible.isEmpty() && hubItems.isEmpty()
+        val rowEmpty = visible.isEmpty()
         when {
             error != null && rowEmpty -> Text(
                 "媒体库读取失败",
@@ -385,7 +480,7 @@ fun TvLibraryHomeRow(
                 modifier = Modifier.padding(vertical = 8.dp),
             )
             loading && rowEmpty -> TvLibraryCoverRowSkeleton()
-            visible.isEmpty() && hubItems.isEmpty() && hiddenCount > 0 ->
+            rowEmpty && hiddenCount > 0 ->
                 TvLibraryHiddenHint(hiddenCount, onManage)
             rowEmpty -> Column(Modifier.padding(vertical = 8.dp)) {
                 // 空态引导口径沿用原媒体库列表页（不留空白行区）。
@@ -401,28 +496,34 @@ fun TvLibraryHomeRow(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             ) {
-                // 服务器库在前（Windows 库卡合并顺序：服务器库 + 网盘库）。
-                items(hubItems, key = { "hub:${it.lib.id}" }) { item ->
-                    TvHubLibraryCoverCard(
-                        repo = repo,
-                        item = item,
-                        cover = hubCovers[item.lib.id],
-                        onCover = { hubCovers[item.lib.id] = it },
-                        focusRequester = hubCardFocus.getOrPut(item.lib.id) { FocusRequester() },
-                        onAscend = { runCatching { manageFocus.requestFocus() } },
-                        onClick = { onOpenHubLibrary(item) },
-                    )
-                }
-                items(visible, key = { it.lib.id }) { item ->
-                    TvLibraryCoverCard(
-                        repo = repo,
-                        item = item,
-                        cover = covers[item.lib.id],
-                        onCover = { covers[item.lib.id] = it },
-                        focusRequester = cardFocus.getOrPut(item.lib.id) { FocusRequester() },
-                        onAscend = { runCatching { manageFocus.requestFocus() } },
-                        onClick = { onOpenLibrary(item) },
-                    )
+                // 合并序渲染（偏好条目序；无配置时服务器库在前、网盘库在后）。
+                items(visible, key = { it.key }) { card ->
+                    when (card) {
+                        is TvHomeLibraryCard.Hub -> {
+                            val item = card.item
+                            TvHubLibraryCoverCard(
+                                repo = repo,
+                                item = item,
+                                cover = hubCovers[item.lib.id],
+                                onCover = { hubCovers[item.lib.id] = it },
+                                focusRequester = cardFocus.getOrPut(card.key) { FocusRequester() },
+                                onAscend = { runCatching { manageFocus.requestFocus() } },
+                                onClick = { onOpenHubLibrary(item) },
+                            )
+                        }
+                        is TvHomeLibraryCard.Catalog -> {
+                            val item = card.item
+                            TvLibraryCoverCard(
+                                repo = repo,
+                                item = item,
+                                cover = covers[item.lib.id],
+                                onCover = { covers[item.lib.id] = it },
+                                focusRequester = cardFocus.getOrPut(card.key) { FocusRequester() },
+                                onAscend = { runCatching { manageFocus.requestFocus() } },
+                                onClick = { onOpenLibrary(item) },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -721,8 +822,9 @@ private fun List<MediaItem>.artBackdrops(): List<String> =
  * （[DvRepository.libraryCoverKey]，素材取库首页 12 条条目的海报 / 背景，
  * pageSize 与桌面端同取 12）→ 库自带单张海报 [MediaLibrary.posterPath] →
  * 三格补位（海报先、背景补）→ 渐变色块 + 文件夹图标。服务器库没有
- * 「N 个视频 · 模式」meta（那是网盘库的扫描统计），不渲染 meta 行；无本机
- * 显示偏好，恒显示。拼贴依赖源连接（allowOffline = false），源未连上时
+ * 「N 个视频 · 模式」meta（那是网盘库的扫描统计），不渲染 meta 行；本机
+ * 显示偏好（顺序 / 别名 / 隐藏）与网盘库同口径（[TvHubLibraryItem.title]
+ * 已套别名）。拼贴依赖源连接（allowOffline = false），源未连上时
  * key 为空、自然落回退链。
  */
 @Composable
@@ -748,7 +850,8 @@ private fun TvHubLibraryCoverCard(
     val fallbackArts = remember(arts) { libraryFallbackArts(arts.first, arts.second) }
     // 拼贴封面合成：结果写回行级缓存，重拉时不重复合成。revision 由
     // libraryCoverKey 内部按源内容修订号带入（源保存 / 删除 / 切线会失效）。
-    LaunchedEffect(repo.catalogRevision, lib.id) {
+    // item.title（别名）进 key：改名后重新合成、封面库名跟显示名一致。
+    LaunchedEffect(repo.catalogRevision, lib.id, item.title) {
         val page = runCatchingNoCancellation {
             repo.items(
                 lib.id,
@@ -766,7 +869,7 @@ private fun TvHubLibraryCoverCard(
             posters = nextArts.first,
             backdrops = nextArts.second,
             refreshGeneration = repo.catalogRevision,
-            displayTitle = lib.title,
+            displayTitle = item.title,
             allowOffline = false,
         )
         onCover(key?.let { repo.libraryCover(it) })
@@ -845,7 +948,7 @@ private fun TvHubLibraryCoverCard(
         }
         Spacer(Modifier.height(7.dp))
         Text(
-            lib.title,
+            item.title,
             color = if (focused) palette.text else palette.subtle,
             fontSize = 15.sp,
             fontWeight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
@@ -866,29 +969,30 @@ private fun TvHubLibraryCoverCard(
  * 管理语义与手机侧「我的媒体」管理页一致，TV 遥控器形态：排序用上移 / 下移钮
  * （遥控器没有拖拽），改名走 [TvInputDialog]（屏幕键盘，中文层可拼音候选），
  * 隐藏一键切换、改动即时保存（没有「保存 / 取消」）。被隐藏的库留在底部
- * 「已隐藏」组里，避免隐藏之后连入口都找不到。全部改动只写本机显示偏好
- * （[TvHomeLibraryPrefs]），不动服务器。
+ * 「已隐藏」组里，避免隐藏之后连入口都找不到。列表是两条管线的合并
+ * （[TvHomeLibraryCard]：服务器库 + 网盘库，偏好序），首页所见即弹层所管。
+ * 全部改动只写本机显示偏好（[TvHomeLibraryPrefs]），不动服务器。
  */
 @Composable
 fun TvLibraryManagerDialog(
-    items: List<TvLibraryHomeItem>,
-    onMove: (Long, Long) -> Unit,
-    onRename: (Long, String) -> Unit,
-    onHide: (Long, Boolean) -> Unit,
+    cards: List<TvHomeLibraryCard>,
+    onMove: (String, String) -> Unit,
+    onRename: (String, String) -> Unit,
+    onHide: (String, Boolean) -> Unit,
     onReset: () -> Unit,
     onClose: () -> Unit,
 ) {
     BackHandler(enabled = true) { onClose() }
-    var renameTarget by remember { mutableStateOf<TvLibraryHomeItem?>(null) }
+    var renameTarget by remember { mutableStateOf<TvHomeLibraryCard?>(null) }
     var resetConfirm by remember { mutableStateOf(false) }
-    val visible = items.filterNot { it.hidden }
-    val hidden = items.filter { it.hidden }
+    val visible = cards.filterNot { it.hidden }
+    val hidden = cards.filter { it.hidden }
     // 初始焦点：首个可见行的「改名」（全隐藏落首个隐藏行，空列表落「关闭」）。
     val firstActionFocus = remember { FocusRequester() }
     val closeFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
         runCatching {
-            if (items.isNotEmpty()) firstActionFocus.requestFocus() else closeFocus.requestFocus()
+            if (cards.isNotEmpty()) firstActionFocus.requestFocus() else closeFocus.requestFocus()
         }
     }
 
@@ -899,7 +1003,7 @@ fun TvLibraryManagerDialog(
             initial = renaming.alias,
             chinese = true,
             onConfirm = { name ->
-                onRename(renaming.lib.id, name)
+                onRename(renaming.key, name)
                 renameTarget = null
             },
             onDismiss = { renameTarget = null },
@@ -940,26 +1044,26 @@ fun TvLibraryManagerDialog(
                 fontSize = 12.sp,
             )
             Spacer(Modifier.height(10.dp))
-            if (items.isEmpty()) {
+            if (cards.isEmpty()) {
                 Text("还没有媒体库。", color = DvTheme.palette.faint, fontSize = 13.sp)
             } else {
-                visible.forEachIndexed { index, item ->
+                visible.forEachIndexed { index, card ->
                     TvLibraryManagerRow(
-                        item = item,
+                        card = card,
                         initialFocus = index == 0,
                         initialFocusRequester = firstActionFocus,
                         onMoveUp = if (index > 0) {
-                            { onMove(item.lib.id, visible[index - 1].lib.id) }
+                            { onMove(card.key, visible[index - 1].key) }
                         } else {
                             null
                         },
                         onMoveDown = if (index < visible.size - 1) {
-                            { onMove(item.lib.id, visible[index + 1].lib.id) }
+                            { onMove(card.key, visible[index + 1].key) }
                         } else {
                             null
                         },
-                        onRename = { renameTarget = item },
-                        onHideToggle = { onHide(item.lib.id, true) },
+                        onRename = { renameTarget = card },
+                        onHideToggle = { onHide(card.key, true) },
                     )
                     Spacer(Modifier.height(6.dp))
                 }
@@ -972,15 +1076,15 @@ fun TvLibraryManagerDialog(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.height(6.dp))
-                    hidden.forEach { item ->
+                    hidden.forEach { card ->
                         TvLibraryManagerRow(
-                            item = item,
+                            card = card,
                             initialFocus = visible.isEmpty(),
                             initialFocusRequester = firstActionFocus,
                             onMoveUp = null,
                             onMoveDown = null,
-                            onRename = { renameTarget = item },
-                            onHideToggle = { onHide(item.lib.id, false) },
+                            onRename = { renameTarget = card },
+                            onHideToggle = { onHide(card.key, false) },
                         )
                         Spacer(Modifier.height(6.dp))
                     }
@@ -990,7 +1094,7 @@ fun TvLibraryManagerDialog(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TvDialogButton(
                     "恢复默认",
-                    enabled = items.isNotEmpty(),
+                    enabled = cards.isNotEmpty(),
                     onClick = { resetConfirm = true },
                 )
                 Spacer(Modifier.weight(1f))
@@ -1003,10 +1107,11 @@ fun TvLibraryManagerDialog(
 /**
  * 管理弹层单库行：名称 + meta，上移 / 下移 / 改名 / 隐藏（显示）按钮。
  * [onMoveUp] / [onMoveDown] 为 null 时不渲染排序钮（已隐藏组不参与排序）。
+ * meta 空串（服务器库无扫描统计）不渲染副标题行。
  */
 @Composable
 private fun TvLibraryManagerRow(
-    item: TvLibraryHomeItem,
+    card: TvHomeLibraryCard,
     initialFocus: Boolean,
     initialFocusRequester: FocusRequester,
     onMoveUp: (() -> Unit)?,
@@ -1022,20 +1127,22 @@ private fun TvLibraryManagerRow(
     ) {
         Column(Modifier.weight(1f)) {
             Text(
-                item.title,
+                card.title,
                 color = palette.text,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                "${item.lib.count} 个视频 · ${libraryModeLabel(item.lib.mode)}",
-                color = palette.faint,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (card.meta.isNotEmpty()) {
+                Text(
+                    card.meta,
+                    color = palette.faint,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (onMoveUp != null) {
             TvDialogButton("上移", onClick = onMoveUp)
@@ -1048,6 +1155,6 @@ private fun TvLibraryManagerRow(
             focusRequester = if (initialFocus) initialFocusRequester else null,
             onClick = onRename,
         )
-        TvDialogButton(if (item.hidden) "显示" else "隐藏", onClick = onHideToggle)
+        TvDialogButton(if (card.hidden) "显示" else "隐藏", onClick = onHideToggle)
     }
 }

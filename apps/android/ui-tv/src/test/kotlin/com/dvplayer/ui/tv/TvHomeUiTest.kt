@@ -8,7 +8,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
-import com.dvplayer.core.CatalogLibrary
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaItem
 import com.dvplayer.core.MediaLibrary
@@ -300,11 +299,8 @@ class TvHomeUiTest : TvScreenTestBase() {
     fun `hidden libraries stay off the home row`() {
         // 本机偏好隐藏一个库：首页行只剩另一个（偏好只改本机显示）。
         TvHomeLibraryPrefs(context).setHidden(
-            listOf(
-                CatalogLibrary(id = 7, name = "琅琊榜馆"),
-                CatalogLibrary(id = 8, name = "电影库"),
-            ),
-            7,
+            listOf(tvCatalogLibraryKey(7), tvCatalogLibraryKey(8)),
+            tvCatalogLibraryKey(7),
             true,
         )
         val repo = readyRepo()
@@ -354,6 +350,105 @@ class TvHomeUiTest : TvScreenTestBase() {
         compose.onNodeWithText("关闭").performClick()
         compose.onNodeWithText("qw").assertExists()
         compose.onNodeWithText("琅琊榜馆").assertDoesNotExist()
+    }
+
+    /** 只有服务器库（catalog 空）的仓库：Owner 场景——首页有 hub 库卡、无网盘库。 */
+    private fun hubOnlyRepo(): FakeDvRepo = FakeDvRepo(context).apply {
+        seedSource("s1", "飞牛")
+        makeReady()
+        markConnected("s1")
+        libraryResult = listOf(
+            MediaLibrary(id = "fnos-guid-1", title = "飞牛电影库", sourceId = "s1"),
+        )
+        catalog.gateway = catalogGateway("[]")
+    }
+
+    @Test
+    fun `manager dialog covers hub libraries instead of empty state`() {
+        // Owner 直报回归钉：TV 只有服务器库、无网盘库时，管理弹层不再是
+        // 「还没有媒体库」空态——首页所见的 hub 库进弹层、可排序 / 改名 / 隐藏。
+        val repo = hubOnlyRepo()
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("飞牛电影库") }
+        compose.onNode(hasText("管理") and hasClickAction()).performClick()
+        compose.onNodeWithText("管理媒体库").assertExists()
+        // 弹层内有 hub 库行（标题 + 管理钮），不是空态。首页卡在弹层底下
+        // 仍组合，同名文本两个节点：取首个断存在。
+        assertTrue(hasNode("飞牛电影库"))
+        compose.onNodeWithText("还没有媒体库。").assertDoesNotExist()
+        compose.onNodeWithText("隐藏").assertExists()
+        compose.onNodeWithText("关闭").performClick()
+    }
+
+    @Test
+    fun `manager dialog hides a hub library and the home row follows`() {
+        // hub 库在弹层里隐藏：弹层落「已隐藏」组；关弹层后首页行出全隐藏占位
+        // （偏好只改本机首页显示，两条管线同口径）。
+        val repo = hubOnlyRepo()
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("飞牛电影库") }
+        compose.onNode(hasText("管理") and hasClickAction()).performClick()
+        compose.onAllNodesWithText("隐藏")[0].performClick()
+        compose.onNodeWithText("已隐藏（1）").assertExists()
+        compose.onNodeWithText("显示").assertExists()
+        compose.onNodeWithText("关闭").performClick()
+        // 回首页：hub 库退场，唯一库被隐藏 → 全隐藏占位（不是空态引导）。
+        compose.onNodeWithText("1 个媒体库不在首页显示").assertExists()
+        compose.onNodeWithText("还没有媒体库。").assertDoesNotExist()
+    }
+
+    @Test
+    fun `manager dialog renames a hub library and the home card follows`() {
+        // hub 库改名链路：弹层第一行「改名」→ 屏幕键盘输入 → 关弹层后
+        // 首页卡题变别名（拼贴 displayTitle 同口径带别名）。
+        val repo = hubOnlyRepo()
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("飞牛电影库") }
+        compose.onNode(hasText("管理") and hasClickAction()).performClick()
+        compose.onNodeWithText("重命名「飞牛电影库」").assertDoesNotExist()
+        compose.onAllNodesWithText("改名")[0].performClick()
+        compose.onNodeWithText("重命名「飞牛电影库」").assertExists()
+        compose.onNodeWithText("q").performClick()
+        compose.onNodeWithText("w").performClick()
+        compose.onNodeWithText("完成").performClick()
+        compose.onNodeWithText("管理媒体库").assertExists()
+        // 弹层内显示名已同步别名（首页卡在弹层底下同名，取首个）。
+        assertTrue(hasNode("qw"))
+        compose.onNodeWithText("关闭").performClick()
+        // 回首页：卡题变别名，原名退场。
+        compose.onNodeWithText("qw").assertExists()
+        compose.onNodeWithText("飞牛电影库").assertDoesNotExist()
+    }
+
+    @Test
+    fun `hub and catalog libraries share one ordered manager list`() {
+        // 两管线合并：弹层一份列表（hub 在前、网盘库在后，无配置默认序），
+        // 隐藏第一行（hub 库）后首页只藏它、网盘库照显。
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "飞牛")
+            makeReady()
+            markConnected("s1")
+            libraryResult = listOf(
+                MediaLibrary(id = "fnos-guid-1", title = "飞牛电影库", sourceId = "s1"),
+            )
+            catalog.gateway = catalogGateway(twoLibrariesJson)
+        }
+        render(repo, HomeFeed(repo))
+        awaitUi { hasNode("琅琊榜馆") }
+        compose.onNode(hasText("管理") and hasClickAction()).performClick()
+        compose.onNodeWithText("管理媒体库").assertExists()
+        // 合并列表：hub 库 + 两个网盘库都在（3 行 3 枚「隐藏」钮）。
+        // 弹层底下的首页卡同名，文本取首个。
+        assertTrue(hasNode("飞牛电影库"))
+        assertTrue(hasNode("琅琊榜馆"))
+        assertTrue(hasNode("电影库"))
+        compose.onAllNodesWithText("隐藏").fetchSemanticsNodes().let { assertEquals(3, it.size) }
+        compose.onAllNodesWithText("隐藏")[0].performClick()
+        compose.onNodeWithText("关闭").performClick()
+        // 首页：hub 库藏了，两个网盘库还在，计数收一（3 → 2）。
+        compose.onNodeWithText("飞牛电影库").assertDoesNotExist()
+        compose.onNodeWithText("琅琊榜馆").assertExists()
+        compose.onNodeWithText("2 个库").assertExists()
     }
 
     @Test
