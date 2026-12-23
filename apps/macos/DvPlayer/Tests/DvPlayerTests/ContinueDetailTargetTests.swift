@@ -69,6 +69,16 @@ final class ContinueDetailTargetTests: XCTestCase {
         XCTAssertEqual(AppState.continueDetailId(for: episode), "\(source):42")
     }
 
+    func testBlankParentFallsBackToSeries() {
+        // 自定义源 meta 缺字段时可能给出空串：按「没带父级」处理，
+        // 退到剧 id，别把空 id 带进详情（Android blankParentFallsBackToSeries 同一用例）。
+        let episode = record(itemId: "\(source):59",
+                             parentId: "",
+                             seriesId: "\(source):41",
+                             seasonNumber: 1, episodeNumber: 3)
+        XCTAssertEqual(AppState.continueDetailId(for: episode), "\(source):41")
+    }
+
     func testEpisodeWithoutParentFallsBackToSeries() {
         // 单集记录没带 parentId（个别源只给 seriesId）：退回剧 id。
         let episode = record(itemId: "\(source):59",

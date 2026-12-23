@@ -286,11 +286,11 @@ fun PhoneApp(
     val heroPage = tab == 0 && when (topRoute) {
         is PhoneRoute.SourceHome -> {
             val cfg = repo.configs.firstOrNull { it.id == topRoute.sourceId }
-            val liveOnly = cfg != null && SourceKindCatalog.isCustom(cfg.kind) &&
-                repo.libraryOf(topRoute.sourceId).let { libs ->
-                    libs.isNotEmpty() && libs.all { it.category == "live" }
-                }
-            cfg?.kind != "p115" && cfg?.kind != "quark" && !liveOnly
+            // 与 macOS / Windows 同口径：自定义源只要有直播库就直接进直播视图，
+            // 不再要求「所有库都是直播」（央视频满足，混合源此前被漏掉）。
+            val hasLive = cfg != null && SourceKindCatalog.isCustom(cfg.kind) &&
+                repo.libraryOf(topRoute.sourceId).any { it.category == "live" }
+            cfg?.kind != "p115" && cfg?.kind != "quark" && !hasLive
         }
         is PhoneRoute.Detail -> true
         else -> false
@@ -673,10 +673,8 @@ private fun MediaHost(
 
             is PhoneRoute.SourceHome -> {
                 val cfg = repo.configs.firstOrNull { it.id == current.sourceId }
-                val liveOnly = cfg != null && SourceKindCatalog.isCustom(cfg.kind) &&
-                    repo.libraryOf(current.sourceId).let { libs ->
-                        libs.isNotEmpty() && libs.all { it.category == "live" }
-                    }
+                val hasLive = cfg != null && SourceKindCatalog.isCustom(cfg.kind) &&
+                    repo.libraryOf(current.sourceId).any { it.category == "live" }
                 if (cfg?.kind == "p115" || cfg?.kind == "quark") {
                     CloudAccountHomeScreen(
                         repo = repo,
@@ -687,8 +685,8 @@ private fun MediaHost(
                         onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
                         onOpenWatch = onOpenWatch,
                     )
-                } else if (liveOnly) {
-                    // 仅含直播库的自定义源直接进入直播指南，
+                } else if (hasLive) {
+                    // 有直播库的自定义源直接进入直播指南（与 macOS / Windows 一致），
                     // 不再先铺一层无意义的频道海报首页 / 通用详情页。
                     val first = repo.libraryOf(current.sourceId).firstOrNull {
                         it.category == "live" && it.id.isNotBlank()

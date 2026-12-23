@@ -245,7 +245,15 @@ final class AppState: ObservableObject {
         guard (record.episodeNumber ?? 0) > 0 || (record.seasonNumber ?? 0) > 0 else {
             return record.itemId
         }
-        return record.parentId ?? record.seriesId ?? record.itemId
+        // 空串要按「没带父级」处理：自定义源 meta 缺字段时会给空 id，
+        // 直接把它带进详情就是一条空路由（Android / Windows 同判据）。
+        if let parent = record.parentId, !parent.isEmpty {
+            return parent
+        }
+        if let series = record.seriesId, !series.isEmpty {
+            return series
+        }
+        return record.itemId
     }
 
     @Published var connections: [SourceConnection] = []
