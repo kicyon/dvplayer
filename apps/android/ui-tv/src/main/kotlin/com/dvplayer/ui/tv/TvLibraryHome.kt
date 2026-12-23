@@ -633,10 +633,10 @@ private fun TvLibraryCoverCard(
             }
             .onFocusChanged { focused = it.isFocused }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
-            // 放大倍率比全局 1.08 收一档：封面卡 260dp 比续播卡宽，1.08 的
-            // 居中放大每侧溢出 10.4dp，会超过 LazyRow 8dp 的 contentPadding
-            // 让焦点环左右被视口裁掉；1.06 溢出 7.8dp，观感与全局一致。
-            .tvFocusScale(focused, scale = 1.06f),
+            // 统一 1.06 档（核算见 [tvFocusScale] doc）：封面卡 260dp 居中放大
+            // 每侧溢出 7.8dp，落在 LazyRow 8dp contentPadding 内，焦点环不被
+            // 视口裁切。
+            .tvFocusScale(focused),
     ) {
         Box(
             Modifier
@@ -791,7 +791,7 @@ private fun TvHubLibraryCoverCard(
             .onFocusChanged { focused = it.isFocused }
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             // 放大倍率与网盘库卡一致（见 [TvLibraryCoverCard] 的裁切核算）。
-            .tvFocusScale(focused, scale = 1.06f),
+            .tvFocusScale(focused),
     ) {
         Box(
             Modifier
