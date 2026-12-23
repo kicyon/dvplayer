@@ -708,7 +708,6 @@ private fun TvLibraryCoverCard(
             library = media,
             posters = posters,
             backdrops = backdrops,
-            refreshGeneration = repo.catalogRevision,
             displayTitle = item.title,
             allowOffline = true,
         )
@@ -868,7 +867,6 @@ private fun TvHubLibraryCoverCard(
             library = lib,
             posters = nextArts.first,
             backdrops = nextArts.second,
-            refreshGeneration = repo.catalogRevision,
             displayTitle = item.title,
             allowOffline = false,
         )

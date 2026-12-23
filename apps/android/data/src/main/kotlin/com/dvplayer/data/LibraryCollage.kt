@@ -62,21 +62,25 @@ object LibraryCollage {
         backdrops: List<String>,
         title: String,
         style: LibraryCollageStyle,
-        cacheNamespace: String,
     ): Bitmap? {
         val posterPaths = posters.asSequence().filter(String::isNotBlank).distinct()
             .take(max(1, style.posterCount)).toList()
         val backdropPaths = backdrops.asSequence().filter(String::isNotBlank).distinct()
             .take(max(1, style.backdropCount)).toList()
+        // 素材取图宽度与首页海报行一致（2 倍显示宽口径）：同 URL 同宽度与行海报
+        // 共用同一缓存键，首拉不再各下一份；拼贴成品另按封面键独立缓存。
+        val materialWidth = homePosterFetchWidthPx(
+            repo.androidContext.resources.displayMetrics.density,
+        )
         val posterBitmaps = mutableListOf<Bitmap>()
         val backdropBitmaps = mutableListOf<Bitmap>()
         for (path in posterPaths) {
             currentCoroutineContext().ensureActive()
-            repo.bitmap(path, 240, cacheNamespace)?.let(posterBitmaps::add)
+            repo.bitmap(path, materialWidth)?.let(posterBitmaps::add)
         }
         for (path in backdropPaths) {
             currentCoroutineContext().ensureActive()
-            repo.bitmap(path, 240, cacheNamespace)?.let(backdropBitmaps::add)
+            repo.bitmap(path, materialWidth)?.let(backdropBitmaps::add)
         }
         currentCoroutineContext().ensureActive()
         if (posterBitmaps.isEmpty() && backdropBitmaps.isEmpty()) return null

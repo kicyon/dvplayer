@@ -397,6 +397,14 @@ class MediaHub private constructor(private var handle: Long) : Closeable {
 
     fun imageSource(path: String): ImageSource = decodeEnvelope(Native.hubImageSource(raw(), path))
 
+    /**
+     * 带显示宽度（像素）的图片地址：核心按源拼服务端缩放参数（飞牛 `?w=`、
+     * Emby / Jellyfin `maxWidth`），别再把原图整张拉下来。按 2 倍显示宽传值
+     * （docs/ARCHITECTURE.md 的图片尺寸约定，与桌面端一致）；0 = 按用途默认。
+     */
+    fun imageSource(path: String, width: Int): ImageSource =
+        decodeEnvelope(Native.hubImageSourceW(raw(), path, width))
+
     override fun close() {
         if (handle != 0L) {
             Native.hubFree(handle)

@@ -923,6 +923,25 @@ pub extern "system" fn Java_com_dvplayer_core_Native_hubImageSource<'l>(
     }
 }
 
+/// 带显示宽度的图片地址（像素），转发 `dv_hub_image_source_w`。
+/// `width <= 0` 与 [Java_com_dvplayer_core_Native_hubImageSource] 等价（核心约定）。
+#[no_mangle]
+pub extern "system" fn Java_com_dvplayer_core_Native_hubImageSourceW<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    handle: jlong,
+    path: JString<'l>,
+    width: jint,
+) -> jstring {
+    let p = read(&mut env, &path);
+    unsafe {
+        take(
+            &mut env,
+            core::dv_hub_image_source_w(handle as *const core::HubHandle, cstr(&p), width),
+        )
+    }
+}
+
 /// `dv_version` 的 JNI 版本（和 `Native.version()` 对齐，便于统一排查）。
 #[no_mangle]
 pub extern "system" fn Java_com_dvplayer_core_Native_coreVersion<'l>(

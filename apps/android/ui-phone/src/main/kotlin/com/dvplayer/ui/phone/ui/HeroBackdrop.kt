@@ -61,6 +61,13 @@ private val fadeImages = object : android.util.LruCache<String, ImageBitmap>(12 
 }
 
 /**
+ * Hero / 详情背景的取图宽度 = 2 倍显示宽，上限 1600（与桌面端 hero / 详情
+ * 背景口径一致）。合成输出宽度另有内部上限（makeBackdrop / progressiveFadeCover），
+ * 这个宽度只决定服务端缩放参数与解码采样。
+ */
+internal fun heroFetchWidthPx(widthPx: Int): Int = (widthPx * 2).coerceAtMost(1600)
+
+/**
  * 详情 / 首页的大图背景，照 macOS 的 `DetailPage.backdrop` 做：
  *
  * **一张图**，上半清晰、往下逐渐变模糊。清晰和模糊直接在位图里按行混合，
@@ -166,8 +173,8 @@ fun HeroBackdrop(
         }.coerceIn(startRatio + 0.01f, 1f)
 
         LaunchedEffect(path, widthPx, heightPx, startRatio, endRatio, fitWhole) {
-            // makeBackdrop 内部最多按 720 px 宽出图，解码到 720 就够。
-            val raw = path?.let { repo.bitmap(it, widthPx.coerceAtMost(720)) }
+            // 取图按 2 倍显示宽（上限 1600）：服务端缩放后再下载，解码按它采样。
+            val raw = path?.let { repo.bitmap(it, heroFetchWidthPx(widthPx)) }
                 ?: return@LaunchedEffect
             if (widthPx <= 0 || heightPx <= 0) return@LaunchedEffect
             val fitPx = widthPx.toFloat() * raw.height / raw.width
@@ -386,9 +393,9 @@ private fun ProgressiveFadeBackdrop(
                 image = cached
                 return@LaunchedEffect
             }
-            // progressiveFadeCover 内部最多按 720 px 宽出图，解码到 720 就够，
-            // 1080p 手机上没必要先解一张 1080 的再缩。
-            val raw = path?.let { repo.bitmap(it, widthPx.coerceAtMost(720)) }
+            // 取图按 2 倍显示宽（上限 1600）：服务端缩放后再下载；合成输出
+            // 另有 720 上限，宽出来的部分在合成时降采样，画面更扎实。
+            val raw = path?.let { repo.bitmap(it, heroFetchWidthPx(widthPx)) }
                 ?: return@LaunchedEffect
             val built = withContext(Dispatchers.Default) {
                 progressiveFadeCover(raw, widthPx, heightPx, fadeStart, pageColor)
@@ -481,10 +488,10 @@ fun PosterFieldBackdrop(
         LaunchedEffect(path, widthPx, contentHeight > 0) {
             if (path == null || widthPx <= 0 || contentHeight <= 0) return@LaunchedEffect
             val seq = ++loadSeq
-            // 用显示宽度给解码降采样，与 RemoteImage 同口径；解码宽最多
-            // 720px。
-            val raw = loader?.let { it(path, widthPx.coerceAtMost(720)) }
-                ?: repo.bitmap(path, widthPx.coerceAtMost(720))
+            // 取图按 2 倍显示宽（上限 1600，与首页 hero 同口径）；合成宽必须
+            // 等于容器宽，晚到的窄图先等比放大再合成（见下）。
+            val raw = loader?.let { it(path, heroFetchWidthPx(widthPx)) }
+                ?: repo.bitmap(path, heroFetchWidthPx(widthPx))
             // 无图：两层都清，回暗纯色底（无图兜底零变动）。
             if (raw == null) {
                 settledField = null

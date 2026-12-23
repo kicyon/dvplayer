@@ -30,6 +30,7 @@ import com.dvplayer.core.SourceConnection
 import com.dvplayer.core.SourceCounts
 import com.dvplayer.core.config.SourceStore
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
@@ -40,7 +41,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -232,7 +235,41 @@ open class DvRepository(context: Context) {
     private val images = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
+
+    /**
+     * 图片取图的全局锁：只护缓存索引（[imageInflight] 单飞表）的读写；
+     * 下载 / 解码在锁外跑，由 [imageSlots] 限并发。之前所有缓存未命中都在
+     * 这把锁里串行取图，首页 270+ 张图排队，整页排空以分钟计。
+     */
     private val imageLock = Mutex()
+
+    /**
+     * 在途图片任务（单飞去重）：同一缓存键在途只取一次，并发请求共享同一份结果。
+     * 读写都在 [imageLock] 内；任务结束自己按身份摘除（避免误删同键新任务）。
+     */
+    private val imageInflight = mutableMapOf<String, ImageFlight>()
+
+    /**
+     * 取图任务的作用域：在途任务不跟调用方（组合 / 页面）的取消同生共死，
+     * 取消后结果照样落缓存，下次进页面直接命中。
+     */
+    private val imageFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * 图片取图的有界并发上限：同一时刻最多 [imageLoadConcurrency] 张在下载 / 解码。
+     * 取 4 的依据：目标服务器一家在 Cloudflare 后（PiliPill / Emby）、一家是家用
+     * NAS（fnOS），保守起步防打爆；图片是独立资源类别，壳层独立限流即可，
+     * 不与核心的列表闸门（LIST_CONCURRENCY=2）耦合。
+     */
+    internal open val imageLoadConcurrency: Int = 4
+
+    /** 并发闸门：[bitmap] 的在途任务取槽后执行。lazy 建，测试子类覆写上限才生效。 */
+    private val imageSlots by lazy { Semaphore(imageLoadConcurrency) }
+
+    /** 单飞任务的结果通道；创建与摘除都在 [imageLock] 内。 */
+    private class ImageFlight {
+        val result = CompletableDeferred<Bitmap?>()
+    }
 
     /**
      * 海报磁盘缓存目录（内存 LruCache 之下、网络下载之上的一级）。
@@ -254,10 +291,9 @@ open class DvRepository(context: Context) {
     private val posterCacheLimit = 256L * 1024 * 1024
 
     /**
-     * 是否已经清理过磁盘缓存。只在 [imageLock] 内读写（[bitmap] 全程持锁），
-     * 无需原子量。
+     * 是否已经清理过磁盘缓存。CAS 保证只跑一次（磁盘索引维护，不在全局锁内）。
      */
-    private var posterTrimmed = false
+    private val posterTrimmed = AtomicBoolean(false)
     private val coverRevisions = mutableStateMapOf<String, Int>()
     private val covers = object : LruCache<LibraryCoverKey, Bitmap>(12 * 1024 * 1024) {
         override fun sizeOf(key: LibraryCoverKey, value: Bitmap): Int = value.byteCount
@@ -280,7 +316,6 @@ open class DvRepository(context: Context) {
         library: MediaLibrary,
         posters: List<String>,
         backdrops: List<String>,
-        refreshGeneration: Int,
         /** 本机显示名（别名）；非空时烙进封面图，替代服务器原名。 */
         displayTitle: String? = null,
         /** 网盘媒体库素材由 catalog 提供，不依赖 MediaCore 的源连接状态。 */
@@ -301,7 +336,6 @@ open class DvRepository(context: Context) {
             posters = collageArtPaths(posters, maxOf(1, style.posterCount)),
             backdrops = collageArtPaths(backdrops, maxOf(1, style.backdropCount)),
             revision = sourceContentRevision(library.sourceId),
-            refreshGeneration = refreshGeneration,
             allowOffline = allowOffline,
         )
     }
@@ -315,9 +349,10 @@ open class DvRepository(context: Context) {
         if (!current()) return@withLock null
         covers.get(key)?.let { return@withLock it }
         try {
+            // 素材键不带命名空间：与海报行同 URL 同宽度共用同一缓存键，
+            // 首拉不再各下一份；拼贴成品仍按 [LibraryCoverKey]（含 revision）独立缓存。
             val cover = LibraryCollage.compose(
                 this, key.posters, key.backdrops, key.title, key.style,
-                "${key.sourceId}:${key.revision}:${key.refreshGeneration}",
             ) ?: return@withLock null
             currentCoroutineContext().ensureActive()
             if (!current()) return@withLock null
@@ -425,7 +460,10 @@ open class DvRepository(context: Context) {
         } finally {
             connecting = false
             ready = true
-            loaded.forEach { invalidateLibraryCovers(it.id) }
+            // 这里不作废拼贴缓存：库列表就绪不是内容变更，revision 0→1 换键会把
+            // 先于它发出的首批拼贴请求整批作废重拉，还在磁盘缓存里留下一批
+            // 零命中的旧键文件。内容真变（保存 / 删除源、切线、重连、拼贴设置
+            // 变更）才走 [invalidateLibraryCovers]。
         }
     }
 
@@ -1049,46 +1087,105 @@ open class DvRepository(context: Context) {
     }
 
     /**
-     * 图片按 URL 缓存：Emby 的海报 URL 里带 token，同一个条目的 URL 是稳定的，
-     * 所以 URL 当 key 比自己拼 `sourceId:itemId` 更省事。
-     */
-    /**
-     * 取图片位图。[targetWidth] 是显示宽度（像素）：会按它做 2 的幂降采样，
-     * 别为了 104dp 的海报解码一张 2000px 的原图——内存、GC、纹理上传都吃不消。
-     * 传 0 表示不降采样（播放页的剧照这类单张大图）。
+     * 取图片位图。[targetWidth] 是取图宽度（像素，按 2 倍显示宽约定由调用方传入）：
+     * 核心按它拼服务端缩放参数（飞牛 `?w=`、Emby / Jellyfin `maxWidth`），
+     * 本地解码也按它做 2 的幂降采样——别为了 104dp 的海报拉一张原图再解，
+     * 带宽、内存、GC、纹理上传都吃不消。传 0 表示按核心默认取图、不降采样
+     * （播放页的剧照这类单张大图）。
      *
-     * 缓存键带上目标宽度：同一张图在 hero（大）和卡片（小）各留一份，
-     * 避免小图被大图挤掉。
+     * 并发语义：缓存未命中不再全局串行——同一键的并发请求共享一次在途下载
+     * （单飞去重），不同键按 [imageLoadConcurrency] 有界并发；下载 / 解码在
+     * 全局锁外跑，[imageLock] 只护单飞表。取图任务活到完成为止（不跟调用方
+     * 取消同生共死），结果照样落缓存。
+     *
+     * 缓存键带上取图宽度：同一张图在 hero（大）和卡片（小）各留一份，
+     * 避免小图被大图挤掉；同 URL 同宽度的调用方（拼贴素材 / 海报行）共键。
      */
     open suspend fun bitmap(path: String?, targetWidth: Int = 0, cacheNamespace: String = ""): Bitmap? {
         val trimmed = path?.takeIf { it.isNotBlank() } ?: return null
         val key = imageCacheKey(trimmed, targetWidth).let {
             if (cacheNamespace.isEmpty()) it else "$cacheNamespace|$it"
         }
+        // 内存缓存命中直接返回（LruCache 自带同步，不持锁）。
         images.get(key)?.let { return it }
-        return imageLock.withLock {
-            images.get(key)?.let { return@withLock it }
-            withContext(Dispatchers.IO) {
-                trimPosterCacheOnce()
-                // 磁盘级（对齐桌面端 PosterStore 三级）：第二次启动直接读本地
-                // 字节解码，不走网络往返。
-                val disk = runCatching { posterDiskRead(key) }.getOrNull()
-                if (disk != null) {
-                    decodeSampled(disk, targetWidth)
-                        ?.also { images.put(key, it) }
-                        ?.let { return@withContext it }
+        // 单飞去重：同键在途只取一次，并发请求共享同一份结果；
+        // 取图任务活到完成为止，结束后自己按身份摘除在途标记。
+        val flight = imageLock.withLock {
+            imageInflight[key] ?: ImageFlight().also { f ->
+                imageInflight[key] = f
+                imageFetchScope.launch {
+                    val bitmap = try {
+                        // 并发闸门在单飞任务这一层取：同一时刻最多
+                        // [imageLoadConcurrency] 张在下载 / 解码。
+                        imageSlots.withPermit { loadImageOnce(key, trimmed, targetWidth) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    // 非空结果落内存缓存；null = 取图失败，不缓存，下次再试。
+                    if (bitmap != null) images.put(key, bitmap)
+                    f.result.complete(bitmap)
+                    imageLock.withLock {
+                        if (imageInflight[key] === f) imageInflight.remove(key)
+                    }
                 }
-                runCatching {
-                    val src = resolveSyncObject(trimmed)
-                        ?: resolveImage(trimmed)
-                        ?: return@runCatching null
-                    val bytes = fetch(src) ?: return@runCatching null
-                    // 先落盘再解码：解码失败（坏图）缓存也留着，与桌面端同口径。
-                    posterDiskWrite(key, bytes)
-                    decodeSampled(bytes, targetWidth)?.also { images.put(key, it) }
-                }.getOrNull()
             }
         }
+        return flight.result.await()
+    }
+
+    /**
+     * 首屏预取：把可见区域的图提前送进与 [bitmap] 同一条并发通道（单飞去重、
+     * 有界并发），预热内存缓存。fire-and-forget，不阻塞调用方；同键已有在途
+     * 任务时直接共享，不会重复下载。
+     */
+    fun prefetchImages(paths: List<String>, targetWidth: Int) {
+        if (paths.isEmpty()) return
+        paths.forEach { path ->
+            backgroundScope.launch { runCatching { bitmap(path, targetWidth) } }
+        }
+    }
+
+    /**
+     * 单张取图实体：磁盘 → 网络 → 解码。进入前已由 [bitmap] 的在途任务取过
+     * [imageSlots] 槽。不写内存缓存（由在途任务统一落），拆出来便于测试注入慢取图。
+     */
+    internal open suspend fun loadImageOnce(
+        key: String,
+        path: String,
+        targetWidth: Int,
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        trimPosterCacheOnce()
+        // 磁盘级（对齐桌面端 PosterStore 三级）：第二次启动直接读本地
+        // 字节解码，不走网络往返。
+        val diskT0 = System.currentTimeMillis()
+        val disk = runCatching { posterDiskRead(key) }.getOrNull()
+        if (disk != null) {
+            decodeSampled(disk, targetWidth)?.let { decoded ->
+                Log.d(
+                    "DvImage",
+                    "disk ${System.currentTimeMillis() - diskT0}ms $key",
+                )
+                return@withContext decoded
+            }
+        }
+        runCatching {
+            val src = resolveSyncObject(path)
+                ?: resolveImage(path, targetWidth)
+                ?: return@runCatching null
+            val netT0 = System.currentTimeMillis()
+            val bytes = fetch(src) ?: return@runCatching null
+            // 先落盘再解码：解码失败（坏图）缓存也留着，与桌面端同口径。
+            posterDiskWrite(key, bytes)
+            decodeSampled(bytes, targetWidth)?.also { decoded ->
+                Log.d(
+                    "DvImage",
+                    "net ${System.currentTimeMillis() - netT0}ms ${bytes.size}B $key",
+                )
+                decoded
+            }
+        }.getOrNull()
     }
 
     // ---------------------------------------------------------------- 海报磁盘缓存
@@ -1119,11 +1216,10 @@ open class DvRepository(context: Context) {
 
     /**
      * 目录超过上限就按修改时间从旧到新删，直到回到上限以内（对齐桌面端
-     * PosterStore 的 trimDirectory）。首次取图时跑一次；调用方都持 [imageLock]。
+     * PosterStore 的 trimDirectory）。首次取图时跑一次（CAS 保证）。
      */
     private fun trimPosterCacheOnce() {
-        if (posterTrimmed) return
-        posterTrimmed = true
+        if (!posterTrimmed.compareAndSet(false, true)) return
         val files = posterDir.listFiles()?.toList() ?: return
         var total = files.sumOf { it.length() }
         if (total <= posterCacheLimit) return
@@ -1147,9 +1243,11 @@ open class DvRepository(context: Context) {
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
-    private fun resolveImage(path: String): ImageSource? {
+    private fun resolveImage(path: String, targetWidth: Int): ImageSource? {
         val h = hubHandle ?: return null
-        return runCatching { h.imageSource(path) }.getOrNull()
+        // 带取图宽度寻址（width <= 0 时核心按用途给默认值，与旧接口等价）：
+        // 飞牛拼 `?w=`、Emby / Jellyfin 换 `maxWidth`，服务端缩放后再下载。
+        return runCatching { h.imageSource(path, targetWidth) }.getOrNull()
     }
 
     /**

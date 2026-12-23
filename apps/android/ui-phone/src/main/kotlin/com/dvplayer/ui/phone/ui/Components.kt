@@ -1,6 +1,7 @@
 package com.dvplayer.ui.phone.ui
 
 import com.dvplayer.core.readableResolution
+import com.dvplayer.data.HOME_POSTER_CARD_WIDTH_DP
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -424,7 +425,8 @@ fun PosterCard(
     watchedBadge: Boolean = false,
     subtitle: String? = null,
     progress: Float = 0f,
-    width: Dp = 104.dp,
+    /** 默认宽与拼贴素材共宽（[HOME_POSTER_CARD_WIDTH_DP]）：行海报与拼贴同键。 */
+    width: Dp = HOME_POSTER_CARD_WIDTH_DP.dp,
     fillWidth: Boolean = false,
 ) {
     val p = DvTheme.palette
@@ -504,7 +506,7 @@ fun PosterCard(
     item: MediaItem,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    width: Dp = 104.dp,
+    width: Dp = HOME_POSTER_CARD_WIDTH_DP.dp,
     fillWidth: Boolean = false,
     /**
      * 是否显示「已看」角标：只有首页每库行与库内 Grid 传 true，

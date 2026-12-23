@@ -2,6 +2,7 @@ package com.dvplayer.data
 
 import java.text.BreakIterator
 import java.util.Locale
+import kotlin.math.roundToInt
 
 enum class LibraryCollageStyle(
     val storedValue: String,
@@ -52,10 +53,24 @@ data class LibraryCoverKey(
     val posters: List<String>,
     val backdrops: List<String>,
     val revision: Int,
-    val refreshGeneration: Int,
     val allowOffline: Boolean = false,
     val templateVersion: Int = 4,
 )
+
+/**
+ * 首页首屏海报卡的显示宽度（dp）。行海报与拼贴素材按同一宽度取图
+ * （见 [homePosterFetchWidthPx]），同 URL 同宽度共用同一缓存键。
+ */
+const val HOME_POSTER_CARD_WIDTH_DP = 104f
+
+/**
+ * 首页海报素材的取图宽度（px）= 显示宽度 × 2（按 2 倍显示宽取图，
+ * 与 docs/ARCHITECTURE.md 的图片尺寸约定及桌面端口径一致）。
+ * 行海报（RemoteImage 按布局实宽）与拼贴素材（本函数按屏幕密度换算）
+ * 必须算出同一个值，键才能对上。
+ */
+fun homePosterFetchWidthPx(density: Float): Int =
+    (HOME_POSTER_CARD_WIDTH_DP * density).roundToInt() * 2
 
 internal fun collageArtPaths(paths: List<String>, limit: Int): List<String> =
     paths.asSequence().filter(String::isNotBlank).distinct().take(limit).toList()

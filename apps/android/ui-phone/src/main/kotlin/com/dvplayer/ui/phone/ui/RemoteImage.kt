@@ -49,9 +49,11 @@ fun RemoteImage(
     val p = DvTheme.palette
 
     BoxWithConstraints(modifier = modifier) {
-        // 用显示宽度给解码降采样：104dp 的海报不必解一张 2000px 的原图。
+        // 按 2 倍显示宽取图（docs/ARCHITECTURE.md 图片尺寸约定，与桌面端一致）：
+        // 服务端按这个宽度缩放（飞牛 `?w=`、Emby `maxWidth`），本地解码也按它
+        // 做 2 的幂降采样——104dp 的海报不必拉原图再解一张 2000px。
         // 没有确定宽度（少见）时才按原图解码。
-        val targetPx = if (constraints.hasBoundedWidth) constraints.maxWidth else 0
+        val targetPx = if (constraints.hasBoundedWidth) constraints.maxWidth * 2 else 0
         // 先同步查一次缓存：滚回来的卡片立刻画出已有位图，不闪一帧占位。
         var bitmap by remember(path, targetPx) {
             mutableStateOf<android.graphics.Bitmap?>(

@@ -36,9 +36,9 @@ class LibraryCollageOptionsTest {
     }
 
     @Test
-    fun `cover cache separates servers style content and connection generations`() {
+    fun `cover cache separates servers style content and revision`() {
         val original = LibraryCoverKey("one", "movies", "电影", LibraryCollageStyle.Slice,
-            listOf("poster"), listOf("backdrop"), 1, 0)
+            listOf("poster"), listOf("backdrop"), 1)
         for (changed in listOf(
             original.copy(sourceId = "two"),
             original.copy(libraryId = "shows"),
@@ -47,11 +47,12 @@ class LibraryCollageOptionsTest {
             original.copy(posters = listOf("new-poster")),
             original.copy(backdrops = listOf("new-backdrop")),
             original.copy(revision = 2),
-            original.copy(refreshGeneration = 1),
         )) {
             assertNotEquals(original, changed)
         }
         assertEquals(original, original.copy())
+        // 键里不再有「刷新增益」维度：下拉刷新 / 页面 tick 不动键，
+        // 只有内容修订（revision）与素材 / 样式 / 标题变化才换键。
     }
 
     @Test

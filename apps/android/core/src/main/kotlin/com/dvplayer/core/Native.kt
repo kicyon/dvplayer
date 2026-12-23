@@ -198,6 +198,10 @@ object Native {
     external fun hubRecords(handle: Long): String
     external fun hubImageSource(handle: Long, path: String): String
 
+    /// 带显示宽度（像素）的图片地址：飞牛拼 `?w=`、Emby / Jellyfin 换 `maxWidth`；
+    /// `width <= 0` 与 [hubImageSource] 等价（核心约定，按用途给默认值）。
+    external fun hubImageSourceW(handle: Long, path: String, width: Int): String
+
     /// 核心库版本（`dv_version`，走 JSON 外壳）。
     external fun coreVersion(): String
 

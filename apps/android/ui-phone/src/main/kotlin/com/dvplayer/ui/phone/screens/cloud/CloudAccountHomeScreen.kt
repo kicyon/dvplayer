@@ -227,8 +227,6 @@ fun CloudAccountHomeScreen(
                     libraries = libraries,
                     sourceId = sourceId,
                     homePrefs = homePrefs,
-                    refreshGeneration = state.tick + repo.catalogRevision +
-                        (if (connection?.ok == true) 1 else 0),
                     onOpen = { lib ->
                         val alias = homePrefs.entries(sourceId)
                             .firstOrNull { it.id == "catalog:${lib.id}" }
@@ -318,7 +316,6 @@ private fun CloudLibraryCards(
     libraries: List<CatalogLibrary>,
     sourceId: String,
     homePrefs: HomeLibraryPrefs,
-    refreshGeneration: Int,
     onOpen: (CatalogLibrary) -> Unit,
 ) {
     val columns = if (LocalDvWindow.current.width.value >= 600f) 3 else 2
@@ -334,7 +331,6 @@ private fun CloudLibraryCards(
                         lib = lib,
                         sourceId = sourceId,
                         alias = alias,
-                        refreshGeneration = refreshGeneration,
                         modifier = Modifier.weight(1f),
                         onOpen = { onOpen(lib) },
                     )
@@ -351,7 +347,6 @@ private fun CloudLibraryCard(
     lib: CatalogLibrary,
     sourceId: String,
     alias: String?,
-    refreshGeneration: Int,
     modifier: Modifier,
     onOpen: () -> Unit,
 ) {
@@ -373,7 +368,6 @@ private fun CloudLibraryCard(
         library = media,
         posters = posters,
         backdrops = backdrops,
-        refreshGeneration = refreshGeneration,
         displayTitle = title,
         allowOffline = true,
     )

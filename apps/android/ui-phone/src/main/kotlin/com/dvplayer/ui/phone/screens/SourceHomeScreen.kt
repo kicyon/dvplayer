@@ -100,12 +100,14 @@ import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.DvOnImage
 import com.dvplayer.data.DvRepository
 import com.dvplayer.data.SourceHomeSnapshot
+import com.dvplayer.data.homePosterFetchWidthPx
 import com.dvplayer.data.libraryFallbackArts
 import com.dvplayer.data.randomizeHeroOrder
 import com.dvplayer.data.usePlexLibraryFallback
 import com.dvplayer.ui.phone.data.HomeLibraryPrefs
 import com.dvplayer.ui.phone.ui.HeroBackdrop
 import com.dvplayer.ui.phone.ui.ambientWashColor
+import com.dvplayer.ui.phone.ui.heroFetchWidthPx
 import com.dvplayer.ui.phone.ui.rememberAmbientColor
 import com.dvplayer.ui.phone.ui.cleanTitle
 import com.dvplayer.ui.phone.ui.RemoteImage
@@ -324,6 +326,7 @@ fun SourceHomeScreen(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val vpPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val pageWidthPx = constraints.maxWidth
         // 括号必须包住整个除法：否则 coerce 链 binds 到分母上（真机调过一轮）。
         val washRampStart = (with(LocalDensity.current) { washHeroSlot.toPx() } / vpPx)
             .coerceIn(0.35f, 0.75f)
@@ -337,6 +340,26 @@ fun SourceHomeScreen(
             0.85f to ambientWashColor(p.background, washTint, p.isDark, 0.7f),
             1f to ambientWashColor(p.background, washTint, p.isDark, 1f),
         )
+        // 首屏预取：快照 / 新数据先显后，把 hero 与第一行海报提前送进并发取图
+        // 通道（单飞去重，与卡片组合共享在途任务、不会重复下载），预热内存缓存，
+        // 卡片组合时直接画出。hero 宽与 HeroBackdrop 量的是同一容器宽、第一行
+        // 与海报卡 / 拼贴素材同宽，缓存键才能对上。
+        val posterDensity = LocalDensity.current.density
+        LaunchedEffect(state.loaded, sourceId, pageWidthPx) {
+            if (!state.loaded || myMediaMode) return@LaunchedEffect
+            val hero = heroes.getOrNull(heroIndex) ?: heroes.firstOrNull()
+            repo.prefetchImages(
+                listOfNotNull(hero?.backdrop, hero?.poster).filter { it.isNotBlank() },
+                heroFetchWidthPx(pageWidthPx),
+            )
+            val firstRow = libs.firstNotNullOfOrNull { lib ->
+                libRows[lib.id]?.takeIf { it.isNotEmpty() }
+            }
+            repo.prefetchImages(
+                firstRow.orEmpty().mapNotNull { it.posterPath?.takeIf(String::isNotBlank) },
+                homePosterFetchWidthPx(posterDensity),
+            )
+        }
         if (!myMediaMode) {
             // 视口锚定的 wash 垫在内容底下：LazyColumn 透明、直接透出来。
             Box(Modifier.matchParentSize().background(washBrush))
@@ -848,7 +871,6 @@ fun SourceHomeScreen(
                                         cardHeight = libraryCardHeight,
                                         posters = libArts[lib.id].orEmpty(),
                                         backdrops = libBackdrops[lib.id].orEmpty(),
-                                        refreshGeneration = state.refreshTick,
                                         // 别名要传进封面生成链路：拼图卡上烙的库名
                                         // 和卡片下方的文字层必须是同一个名字。
                                         displayTitle = titleOf(lib),
@@ -891,7 +913,6 @@ fun SourceHomeScreen(
                                         cardHeight = wallCardWidth * 0.5f,
                                         posters = libArts[lib.id].orEmpty(),
                                         backdrops = libBackdrops[lib.id].orEmpty(),
-                                        refreshGeneration = state.refreshTick,
                                         displayTitle = titleOf(lib),
                                         onClick = { onOpenCategory(lib.id, titleOf(lib)) },
                                     )
@@ -997,7 +1018,6 @@ private fun LibraryCard(
     cardHeight: Dp = 150.dp,
     posters: List<String>,
     backdrops: List<String>,
-    refreshGeneration: Int,
     /** 本机显示名（别名或清洗过的原名）；null = 用服务器原名。 */
     displayTitle: String? = null,
     onClick: () -> Unit,
@@ -1006,7 +1026,7 @@ private fun LibraryCard(
     // 别名必须进封面生成链路：LibraryCollage 会把标题烙进拼图图里，
     // 不传的话图片里是旧库名、文字层是新别名，自相矛盾。
     val request = repo.libraryCoverKey(
-        library, posters, backdrops, refreshGeneration, displayTitle,
+        library, posters, backdrops, displayTitle,
     )
     var cover by remember(request) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(request) {
