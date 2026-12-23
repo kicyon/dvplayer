@@ -24,6 +24,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -32,11 +33,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dvplayer.core.Genre
 import com.dvplayer.core.ListQuery
 import com.dvplayer.core.MediaItem
+import com.dvplayer.core.Page
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
@@ -51,6 +54,8 @@ import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.ScreenHeader
 import com.dvplayer.ui.phone.ui.PosterCard
 import com.dvplayer.ui.phone.screens.cloud.CloudFolderScreen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import com.dvplayer.data.runCatchingNoCancellation
@@ -109,7 +114,9 @@ internal fun genreLabel(title: String): String = when (title) {
  * 分类列表：一个库里的全部条目。
  *
  * 排序走 `ListQuery.sort`（核心只支持 added / name / rating / release 四种）。
- * 分页 60 一条，滚到底部继续取——Emby 上一个库几百部很正常，一次拉完要等太久。
+ * 分页 60 一条，滚动接近底部自动取下一页（无限滚动）——Emby 上一个库几百部
+ * 很正常，一次拉完要等太久；底部「加载更多」按钮保留为手动兜底（自动加载
+ * 失败后也靠它重试）。
  */
 @Composable
 fun CategoryScreen(
@@ -198,6 +205,8 @@ fun CategoryScreen(
         // loading 两条路径都置位：静默重拉期间也挡住「加载更多」，
         // 免得旧页追加和整表替换打架（列表非空，不会闪「加载中…」文字）。
         state.loading = true
+        // 列表马上整表替换，上一轮自动加载的失败标记不再有意义。
+        state.autoLoadFailed = false
         // 观看修订记发请求时的快照：响应在飞期间观看状态再变化，这份
         // 列表不能冒充「已跟上最新修订」，否则返回时守卫误判不重拉。
         val watchedAtRequest = repo.watchedRevision
@@ -221,18 +230,36 @@ fun CategoryScreen(
         state.loading = false
     }
 
-    fun loadMore() {
-        if (state.loading || !state.hasMore) return
-        scope.launch {
-            state.loading = true
-            runCatchingNoCancellation {
-                repo.items(libraryId, page = state.page + 1, pageSize = 60, query = query)
-            }.onSuccess {
-                state.items = state.items + it.items
-                state.page += 1
-                state.hasMore = it.more
-            }
-            state.loading = false
+    fun loadMore(fromAuto: Boolean = false) {
+        launchCategoryPageLoad(scope, state, fromAuto) { page ->
+            repo.items(libraryId, page = page, pageSize = 60, query = query)
+        }
+    }
+
+    // 滚动指纹：最后一个可见条目的下标，随滚动变化，用来唤醒自动加载。
+    val lastVisibleIndex by remember(state.grid) {
+        derivedStateOf {
+            state.grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        }
+    }
+
+    // 无限滚动：最后一个可见条目进入网格末尾的预取阈值就自动取下一页。
+    // 判定在触发时读最新布局信息（不缓存）：追加一页后 total 变大，effect
+    // 按新数据复查，不会在已经离底很远时继续连拉。
+    LaunchedEffect(
+        lastVisibleIndex, state.items.size, state.hasMore, state.loading,
+        state.autoLoadFailed, queryKey,
+    ) {
+        if (
+            shouldAutoLoadMore(
+                lastVisibleIndex = lastVisibleIndex,
+                totalItemCount = state.grid.layoutInfo.totalItemsCount,
+                hasMore = state.hasMore,
+                loading = state.loading,
+                blocked = state.autoLoadFailed,
+            )
+        ) {
+            loadMore(fromAuto = true)
         }
     }
 
@@ -253,7 +280,10 @@ fun CategoryScreen(
         // 滚动状态寄存在组合外（state.grid）：进详情返回不丢位置。
         state = state.grid,
         columns = GridCells.Fixed(LocalDvWindow.current.gridColumns()),
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            // 测试定位用（同播放器进度条的 testTag 口径）。
+            .testTag("category-grid"),
         contentPadding = PaddingValues(
             start = DvSpace.Gutter,
             end = DvSpace.Gutter,
@@ -427,6 +457,8 @@ internal class CategoryState {
     var loading by mutableStateOf(true)
     var hasMore by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
+    /** 自动取下一页失败过一次：停止自动重试，手动「加载更多」或换筛选后恢复。 */
+    var autoLoadFailed by mutableStateOf(false)
     /** 已成功取回首屏的筛选指纹；与当前一致且观看状态没变 → 返回不重拉。 */
     var loadedKey: String? = null
     /** 上次取首屏时的 [DvRepository.watchedRevision]；变了就静默重拉对角标。 */
@@ -434,10 +466,55 @@ internal class CategoryState {
 }
 
 /**
- * 分类页状态缓存：最多留 8 个库（最近使用的优先），淘汰的库下次进入重拉。
- * 只在主线程组合里读写，无需加锁。
+ * 取下一页并追加。in-flight 标记在这里同步置位（不在协程里）：自动与手动
+ * 同一帧先后触发时，后一次被这个标记挡掉，避免同一页请求发两遍；正常完成
+ * 或失败时由协程体复位标记。
+ *
+ * 协程若在启动前就被取消（触发与退出页面同帧的帧级时序），协程体不会执行，
+ * 标记无法在协程体内复位；复位放在重进该库的 [rememberCategoryState]——
+ * 那时旧 scope 必已取消，重置安全。
+ *
+ * [fetch] 是 suspend 函数类型，进不了非挂起的 inline lambda，用不了
+ * [runCatchingNoCancellation]；这里直接 try/catch，契约与它一致：
+ * [CancellationException] 原样重抛，其余 [Throwable] 包进 [Result.failure]。
  */
-private val categoryStates = object : LinkedHashMap<String, CategoryState>(8, 0.75f, true) {
+internal fun launchCategoryPageLoad(
+    scope: CoroutineScope,
+    state: CategoryState,
+    fromAuto: Boolean,
+    fetch: suspend (page: Int) -> Page<MediaItem>,
+) {
+    if (state.loading || !state.hasMore) return
+    if (fromAuto && state.autoLoadFailed) return
+    state.autoLoadFailed = false
+    state.loading = true
+    scope.launch {
+        val result = try {
+            Result.success(fetch(state.page + 1))
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Result.failure(throwable)
+        }
+        result
+            .onSuccess {
+                state.items = state.items + it.items
+                state.page += 1
+                state.hasMore = it.more
+            }.onFailure {
+                // 自动加载失败就停手（避免在底部反复重试打服务器）；
+                // 手动入口不受影响，点「加载更多」即重试。
+                if (fromAuto) state.autoLoadFailed = true
+            }
+        state.loading = false
+    }
+}
+
+/**
+ * 分类页状态缓存：最多留 8 个库（最近使用的优先），淘汰的库下次进入重拉。
+ * 只在主线程组合里读写，无需加锁。开 `internal` 供单测注入寄存状态。
+ */
+internal val categoryStates = object : LinkedHashMap<String, CategoryState>(8, 0.75f, true) {
     override fun removeEldestEntry(
         eldest: MutableMap.MutableEntry<String, CategoryState>,
     ): Boolean = size > MAX_CACHED_CATEGORY_STATES
@@ -448,5 +525,35 @@ private const val MAX_CACHED_CATEGORY_STATES = 8
 @Composable
 private fun rememberCategoryState(sourceId: String, libraryId: String): CategoryState =
     remember(sourceId, libraryId) {
-        categoryStates.getOrPut("$sourceId/$libraryId") { CategoryState() }
+        val key = "$sourceId/$libraryId"
+        val cached = categoryStates[key]
+        categoryStates.getOrPut(key) { CategoryState() }.also {
+            if (cached != null) {
+                // 再次进入该库的组合时旧 scope 必已取消：旧 scope 留下的
+                // loading（如协程启动前被取消的帧级时序）在这里复位，
+                // 快路径早退就不会把分页锁死。
+                it.loading = false
+            }
+        }
     }
+
+/** 网格末尾还剩多少个条目时开始自动取下一页（手机 3 列约两到三行）。 */
+private const val AUTO_LOAD_PREFETCH_ITEMS = 8
+
+/**
+ * 滚动接近底部时是否自动取下一页：最后一个可见条目进入网格末尾的预取
+ * 阈值，且还有下一页、没有在飞请求、自动加载没被失败停掉。纯函数，
+ * 供单测直接驱动。
+ */
+internal fun shouldAutoLoadMore(
+    lastVisibleIndex: Int,
+    totalItemCount: Int,
+    hasMore: Boolean,
+    loading: Boolean,
+    blocked: Boolean,
+    prefetch: Int = AUTO_LOAD_PREFETCH_ITEMS,
+): Boolean {
+    if (lastVisibleIndex < 0) return false
+    if (!hasMore || loading || blocked) return false
+    return lastVisibleIndex >= totalItemCount - prefetch
+}
