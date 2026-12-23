@@ -28,10 +28,13 @@ cd apps/macos/DvPlayer && ./build.sh && open "build/DV Player.app"
   `build.sh` 会整条依赖链一起打进 `.app/Contents/Frameworks`
   （进程内 libmpv render API，见 [ADR-0011](../../docs/adr/0011-macos-libmpv-inprocess.md)）
 
-`swift test` 需要 `DYLD_LIBRARY_PATH=<仓库根>/prefix/lib`（测试二进制不在
-bundle 里，得靠它找到 `prefix/lib` 里的依赖）。**运行 `.app` 时不要设这个
-变量**：bundle 自包含；带上它，dyld 会把系统 ImageIO 依赖的 libpng 按名劫持
-成 `prefix/lib` 里通用名的 `libpng.dylib`，首次 PNG 解码即崩（启动 SIGSEGV）。
+`swift test` 不需要设 `DYLD_LIBRARY_PATH`：测试 target 已把 `prefix/lib`
+烘进 rpath（见 DvPlayer/Package.swift 的测试 target）。**任何情况下都不要设
+这个变量**：dyld 解析系统 ImageIO 的私有插件（`libPng.dylib` 等）时会先搜
+`DYLD_LIBRARY_PATH` 指向的目录，而 APFS 大小写不敏感——指到含通用名
+`libpng.dylib` 的目录，自己的 libpng 就会被当成 ImageIO 的 PNG 插件加载，
+缺插件符号的调用点被 dyld 补丁成 0xBAD4007，首次 PNG 编解码即 SIGSEGV。
+bundle 自包含，运行期不依赖这个变量。
 
 ## 发布打包
 

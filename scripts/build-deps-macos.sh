@@ -465,6 +465,13 @@ else
   # view.swift 只需要 Cocoa（它转发 QuartzCore），CAMetalLayer 直接可用。
   # 见 patches/mpv/README.md。
 
+  # libjpeg-turbo 的 cmake install 会留下 libjpeg.dylib 通用名软链，脚本末尾
+  # 的 ImageIO 插件雷区清理会把它删掉；mpv 经 pkg-config 以 -ljpeg 链接，
+  # 重编前若缺这条软链要先补回（只有链接期需要，运行期没人按它找库）。
+  if [ ! -e "$PREFIX/lib/libjpeg.dylib" ] && [ -e "$PREFIX/lib/libjpeg.8.dylib" ]; then
+    ln -s libjpeg.8.dylib "$PREFIX/lib/libjpeg.dylib"
+  fi
+
   rm -rf "$SRC/mpv/_build"
   meson setup "$SRC/mpv/_build" "$SRC/mpv" \
     --prefix="$PREFIX" \
@@ -500,6 +507,19 @@ else
   echo 1 > "$PREFIX/.mpv-disc-menu"
   printf '%s' "$MEDIA_LIBS_FP" >"$PREFIX/.stamp-mpv-media"
 fi
+
+# ImageIO 插件劫持雷区：dyld 解析 ImageIO 私有插件（libPng.dylib /
+# libJPEG.dylib 等）时会先搜 DYLD_LIBRARY_PATH / DYLD_FRAMEWORK_PATH 指向的
+# 目录，而 APFS 大小写不敏感——prefix/lib 里 libpng / libjpeg-turbo 的
+# cmake install 留下的通用名软链（libpng.dylib / libjpeg.dylib）会被当成
+# ImageIO 插件加载（dyld 日志：dylib-from-disk-to-override-cache），缺插件
+# 符号的调用点被 dyld 补丁成 0xBAD4007，首次 PNG 编解码即 SIGSEGV。
+# 运行期没有任何库按这些通用名找依赖（都用 @rpath/libpng16.16.dylib /
+# @rpath/libjpeg.8.3.2.dylib 这类版本名），链接期需要 libjpeg.dylib 的
+# mpv 构建段会自行补回，这里统一清掉。
+for name in libpng.dylib libjpeg.dylib libtiff.dylib libgif.dylib libjp2.dylib libradiance.dylib; do
+  rm -f "$PREFIX/lib/$name"
+done
 
 step "done"
 "$PREFIX/bin/mpv" --version | head -4
