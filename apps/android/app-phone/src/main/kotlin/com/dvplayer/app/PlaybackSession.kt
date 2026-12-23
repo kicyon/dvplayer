@@ -315,6 +315,13 @@ class PlaybackSession(
         private set
 
     /**
+     * 进后台时是不是「我们替用户暂停的」：是才在回前台自动恢复播放；
+     * 用户自己按的暂停不记，回前台保持暂停（判据见 [pauseForBackgroundDue]）。
+     */
+    @Volatile
+    private var pausedByBackground = false
+
+    /**
      * 服务端外挂字幕直链 → 字幕表条目：内核 sub-add 后报的外挂轨
      * （`external-filename` 就是直链）凭它补语言 / 标题、面板行凭它去重。
      */
@@ -492,6 +499,8 @@ class PlaybackSession(
         val paused = engine.state().paused
         // 用户按出来的暂停 / 播放要记下来：复用会话重进播放页时不自动顶掉。
         userPaused = paused
+        // 用户自己接管了播控：进后台时记下的「自动恢复」承诺作废。
+        pausedByBackground = false
         // 让焦点逻辑知道这次是用户自己的意图，别被后续焦点事件反着改。
         audioControl.setWantsPlay(!paused)
     }
@@ -499,13 +508,56 @@ class PlaybackSession(
     fun play() {
         engine.play()
         userPaused = false
+        // 用户（或通知栏等会话层入口）主动恢复：后台暂停的自动恢复不再适用。
+        pausedByBackground = false
         audioControl.setWantsPlay(true)
     }
 
     fun pause() {
         engine.pause()
         userPaused = true
+        // 用户自己按的暂停：回前台不自动播放（[resumeFromBackground] 只认后台暂停）。
+        pausedByBackground = false
         audioControl.setWantsPlay(false)
+    }
+
+    /**
+     * 进后台（HOME / 息屏 / 锁屏 / 切应用）：暂停内核，保留进度。
+     *
+     * 只暂停「正在播」的（[pauseForBackgroundDue]），并记下「替用户暂停」
+     * 的标记，回前台由 [resumeFromBackground] 自动恢复；用户自己按的暂停
+     * 不记，回前台保持暂停。不计入 [userPaused]：那是用户手动暂停的标记，
+     * 决定 [PlaybackHolder] 复用会话时是否自动续播。画中画不进这里——
+     * 小窗还在用户眼前，由调用方豁免。
+     */
+    fun pauseForBackground() {
+        if (closed) return
+        // 同步读内核状态，不读 [_state]：内核事件 200ms 轮询才刷一次，
+        // 用户刚按暂停 / 播放就进后台时状态流还没跟上，会误判（误记后台
+        // 暂停、或漏暂停把声音漏在后台）。与 [togglePause] 的读法同源。
+        val engineState = engine.state()
+        pausedByBackground = pauseForBackgroundDue(
+            paused = engineState.paused,
+            ended = engineState.ended,
+        )
+        if (pausedByBackground) {
+            Log.i(TAG, "进后台：暂停播放（回前台自动恢复）")
+            engine.pause()
+            // 播放意图同步给焦点逻辑：后台期间焦点回来了也不抢着播。
+            audioControl.setWantsPlay(false)
+        }
+    }
+
+    /**
+     * 回前台（onStart）：只恢复「进后台时替用户暂停的」播放
+     * （[resumeFromBackgroundDue]）；用户手选的暂停不动。
+     */
+    fun resumeFromBackground() {
+        if (!resumeFromBackgroundDue(pausedByBackground, closed)) return
+        pausedByBackground = false
+        Log.i(TAG, "回前台：恢复后台暂停的播放")
+        // 走 play() 而不是 engine.play()：播放意图同步给焦点逻辑并重取焦点。
+        play()
     }
 
     /**

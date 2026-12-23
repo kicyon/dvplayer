@@ -246,11 +246,16 @@ object PlaybackHolder {
         )
 
         // 通知栏 / 锁屏控制 + 前台服务。标题与顶栏同源（规整后的），不再是裸 source.title。
+        // 播控按钮走会话层方法（不是裸 engine）：顺带同步 userPaused / 播放意图，
+        // 通知栏上按的暂停 / 播放和播放页里的判定（前后台恢复、复用会话复位）同一口径。
         runCatching {
             val controller = MediaSessionController(
                 appContext, created.engine, created.notificationTitle,
                 positionMs = { created.state.value.positionMs },
                 onSeekTo = created::seekTo,
+                onPlay = created::play,
+                onPause = created::pause,
+                onTogglePause = created::togglePause,
             )
             mediaSession = controller
             PlaybackForegroundService.start(appContext, controller.notification())
@@ -361,6 +366,9 @@ object PlaybackHolder {
                 old.notificationTitle,
                 positionMs = { old.state.value.positionMs },
                 onSeekTo = old::seekTo,
+                onPlay = old::play,
+                onPause = old::pause,
+                onTogglePause = old::togglePause,
             )
             mediaSession = controller
             PlaybackForegroundService.start(AppContextHolder.get(), controller.notification())
@@ -385,6 +393,25 @@ object PlaybackHolder {
     fun hasOtherSession(target: PlaybackSession): Boolean {
         val current = session ?: return false
         return current !== target
+    }
+
+    /**
+     * 播放页进后台（HOME / 息屏 / 锁屏 / 切应用）：暂停播放并保留进度。
+     *
+     * 手机壳有前台服务保活，不暂停的话声音漏在后台。画中画（小窗还在用户
+     * 眼前）不进这里，由播放页豁免。用户自己按的暂停不记「后台暂停」，
+     * 回前台不会被自动恢复（判据见 [pauseForBackgroundDue]）。
+     */
+    fun pauseForBackground() {
+        session?.pauseForBackground()
+    }
+
+    /**
+     * 播放页回前台：只恢复「进后台时替用户暂停的」播放；
+     * 用户手选的暂停保持暂停，不夺回控制权。
+     */
+    fun resumeFromBackground() {
+        session?.resumeFromBackground()
     }
 
     /** 用户真正退出播放：存进度、停服务、释放内核。 */

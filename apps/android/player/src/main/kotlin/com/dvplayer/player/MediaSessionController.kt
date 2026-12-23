@@ -29,11 +29,22 @@ class MediaSessionController(
     private val title: String,
     positionMs: () -> Long = { engine.state().positionMs },
     onSeekTo: (Long) -> Unit = engine::seekTo,
+    /**
+     * 播放 / 暂停 / 切换按钮的落点：缺省直接调内核。调用方可以传会话层
+     * 方法进去（顺带同步用户意图、焦点状态），避免通知栏 / 锁屏 / 蓝牙
+     * 操作之后内核状态与壳层意图脱节。
+     */
+    onPlay: () -> Unit = { engine.play() },
+    onPause: () -> Unit = { engine.pause() },
+    onTogglePause: () -> Unit = { engine.togglePause() },
 ) {
 
     // App sessions inject their cached position and seek method; standalone engine users
     // retain the existing defaults. All system seek entry points use these same callbacks.
     private val seeks = MediaSeekActions(positionMs, onSeekTo)
+    private val playAction: () -> Unit = onPlay
+    private val pauseAction: () -> Unit = onPause
+    private val togglePauseAction: () -> Unit = onTogglePause
     private val session = MediaSession(context, "DVPlayer")
     private var lastTitle: String = title
     private var lastPaused: Boolean? = null
@@ -43,7 +54,7 @@ class MediaSessionController(
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
             when (intent.action) {
-                ACTION_TOGGLE -> engine.togglePause()
+                ACTION_TOGGLE -> togglePauseAction()
                 ACTION_FORWARD -> seeks.forward()
                 ACTION_REWIND -> seeks.rewind()
             }
@@ -53,8 +64,8 @@ class MediaSessionController(
     init {
         ensureChannel()
         session.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() = engine.play()
-            override fun onPause() = engine.pause()
+            override fun onPlay() = playAction()
+            override fun onPause() = pauseAction()
             override fun onSeekTo(pos: Long) = seeks.seekTo(pos)
             override fun onSkipToNext() = seeks.forward()
             override fun onSkipToPrevious() = seeks.rewind()

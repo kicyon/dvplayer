@@ -367,8 +367,12 @@ class PlaybackActivity : ComponentActivity() {
 
     /**
      * 退出 PiP 后进后台（没回前台）= 用户点了 × 关小窗：立即停播退出。
-     * 只按 Home 进后台、或正常后台（没退 PiP）时 pending 为 false，不走这里，
-     * 现状行为（前台服务保活、播放继续）不变。
+     * 只按 Home 进后台、或正常后台（没退 PiP）时 pending 为 false，不走这里。
+     *
+     * 非退 PiP 的普通进后台（HOME / 息屏 / 锁屏 / 切应用）：暂停播放
+     * （[PlaybackHolder.pauseForBackground]，保留进度，回前台自动恢复）。
+     * 画中画里小窗还在用户眼前，不算退场，不暂停。退页（isFinishing）
+     * 也不暂停——onDestroy 直接关会话。
      */
     override fun onStop() {
         super.onStop()
@@ -378,7 +382,18 @@ class PlaybackActivity : ComponentActivity() {
             android.util.Log.i(TAG, "点小窗 × 关闭，停播退出（onStop）")
             PlaybackHolder.close()
             finish()
+        } else if (!isFinishing && !inPip) {
+            PlaybackHolder.pauseForBackground()
         }
+    }
+
+    /**
+     * 回前台（首次进入 / 从 HOME / 息屏回来）：只恢复「进后台时替用户暂停的」
+     * 播放（[PlaybackHolder.resumeFromBackground] 判定，用户手选的暂停不动）。
+     */
+    override fun onStart() {
+        super.onStart()
+        PlaybackHolder.resumeFromBackground()
     }
 
     override fun onDestroy() {
