@@ -420,7 +420,7 @@ private fun CustomLiveImportSummary(result: CustomConfirmResult) {
 private fun importPreviewError(err: Throwable): String {
     val message = CustomSourceErrors.message(err)
     return when {
-        message.contains("无法解封") || message.contains("读取文件") -> "无法读取该文件。"
+        message.contains("无法解封") || message.contains("读取文件") || message.contains("无法打开") -> "无法打开该文件。"
         CustomSourceErrors.classify(err) == CustomErrorKind.InteractionRequired -> "该来源需要原站验证。"
         CustomSourceErrors.classify(err) == CustomErrorKind.ConfirmRequired -> "该来源需要重新确认授权。"
         CustomSourceErrors.classify(err) == CustomErrorKind.Unsupported ||
@@ -483,7 +483,7 @@ fun CustomSourceImportSheet(
     fun applyPreview(next: CustomPreview) {
         clearPreviewUi()
         val blocked = when {
-            next.locked || next.needsKey -> "无法读取该文件。"
+            next.locked || next.needsKey -> "无法打开该文件。"
             next.format == "playlist" && !next.canConfirm -> "本地直播清单请通过 IPTV 添加。"
             else -> confirmBlockedReason(next)
         }

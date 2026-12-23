@@ -116,7 +116,7 @@ jobs:
     # 标签只出发版包（见 release job），debug 包留给分支 / PR。
     if: "!startsWith(github.ref, 'refs/tags/')"
     env:
-      # 客户端构建时注入的固定源密钥；仓库 Secrets 配置后与私有 .enc 匹配。
+      # 可选覆盖内置固定源密钥；核心自带缺省值，未配置也能打开预置 .enc。
       DVPLAYER_SOURCE_KEY: ${{ secrets.DVPLAYER_SOURCE_KEY }}
     steps:
       - uses: actions/checkout@v4
@@ -234,9 +234,6 @@ jobs:
       - name: 编译原生核心（arm64-v8a + armeabi-v7a）
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
-          if [ -z "${DVPLAYER_SOURCE_KEY:-}" ]; then
-            echo "::warning::DVPLAYER_SOURCE_KEY 未配置，预置的 .enc 自定义源将无法解锁"
-          fi
           ABIS="arm64-v8a armeabi-v7a" PROFILE=release scripts/android/build-native.sh
 
       - name: 编译手机 + TV 壳
@@ -280,7 +277,7 @@ jobs:
       DVPLAYER_ANDROID_STORE_PASSWORD: ${{ secrets.DVPLAYER_ANDROID_STORE_PASSWORD }}
       DVPLAYER_ANDROID_KEY_ALIAS: ${{ secrets.DVPLAYER_ANDROID_KEY_ALIAS }}
       DVPLAYER_ANDROID_KEY_PASSWORD: ${{ secrets.DVPLAYER_ANDROID_KEY_PASSWORD }}
-      # 发布包必须在编译核心时注入固定源密钥，否则自定义源 .enc 无法导入。
+      # 可选覆盖内置固定源密钥；核心自带缺省值，未配置也能打开预置 .enc。
       DVPLAYER_SOURCE_KEY: ${{ secrets.DVPLAYER_SOURCE_KEY }}
     steps:
       - name: 判定发的是哪个端
@@ -406,9 +403,6 @@ jobs:
       - name: 编译原生核心（arm64-v8a + armeabi-v7a）
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/28.2.13676358"
-          if [ -z "${DVPLAYER_SOURCE_KEY:-}" ]; then
-            echo "::warning::DVPLAYER_SOURCE_KEY 未配置，预置的 .enc 自定义源将无法解锁"
-          fi
           ABIS="arm64-v8a armeabi-v7a" PROFILE=release scripts/android/build-native.sh
 
       - name: 取标签里的版本

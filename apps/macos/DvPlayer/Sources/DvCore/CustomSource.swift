@@ -27,7 +27,7 @@ public struct CustomSourceError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? { message }
 
     /// 加密源的完整性校验失败等错误统一显示为可读提示，不再引导用户输入密钥。
-    private static let unavailableMessage = "当前版本无法打开该来源文件"
+    private static let unavailableMessage = "无法打开该来源文件"
 
     /// `errorCode` 是核心统一外壳里的具名错误码（可选，老版本没有）。
     /// `message` 只用于兜底分类和直接展示给用户；不包含脚本 / 请求体。

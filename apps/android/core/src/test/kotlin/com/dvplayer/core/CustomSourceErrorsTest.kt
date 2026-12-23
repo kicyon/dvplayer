@@ -52,7 +52,7 @@ class CustomSourceErrorsTest {
             CustomSourceErrors.classifyMessage("LOCKED: 加密来源已锁定，请输入导入密钥解锁"),
         )
         assertEquals(
-            "当前来源无法解封，请确认文件完整或更新应用后重试",
+            "无法打开该来源文件，请确认文件完整。",
             CustomSourceErrors.message(CoreException("LOCKED: 加密来源已锁定", null, "LOCKED")),
         )
     }

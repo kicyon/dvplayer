@@ -873,7 +873,7 @@ struct CustomSourceManageSheet: View {
                     allowHttp: allowConfirmed)
                 if result.locked {
                     replacePreview = nil
-                    errorMessage = "当前版本无法打开该来源文件"
+                    errorMessage = "无法打开该来源文件"
                 } else {
                     replacePreview = result
                     if result.stagingId == nil {

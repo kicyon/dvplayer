@@ -444,7 +444,7 @@ public partial class CustomSourceDialog : Window
         {
             ImportDetailsPanel.Visibility = Visibility.Collapsed;
             ConfirmButton.Visibility = Visibility.Collapsed;
-            SetStatus("这个文件无法用当前版本打开。", true);
+            SetStatus("无法打开该文件。", true);
             UpdateImportControlStates();
             return;
         }
@@ -2037,7 +2037,7 @@ public partial class CustomSourceDialog : Window
 
         if (preview.Data!.IsEncryptedPlaceholder)
         {
-            SetStatus("替换文件无法用当前版本打开。", true);
+            SetStatus("无法打开替换的源文件。", true);
             return;
         }
 

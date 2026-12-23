@@ -319,14 +319,11 @@ jobs:
 
       - name: 编 Rust 核心
         env:
-          # 客户端构建时注入固定源密钥；仓库 Secrets 配置后 .enc 才能自动解锁。
+          # 可选覆盖内置固定源密钥；核心自带缺省值，未配置也能打开预置 .enc。
           DVPLAYER_SOURCE_KEY: ${{ secrets.DVPLAYER_SOURCE_KEY }}
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
-          if [[ -z "${DVPLAYER_SOURCE_KEY:-}" ]]; then
-            echo "::warning::DVPLAYER_SOURCE_KEY 未配置，预置的 .enc 自定义源将无法解锁"
-          fi
           cargo --version
           # workspace 根在 core/ 下，仓库根没有 Cargo.toml。
           # 这里以前少了 cd core，cargo 直接报

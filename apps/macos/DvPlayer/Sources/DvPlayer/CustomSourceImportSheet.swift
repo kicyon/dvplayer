@@ -417,7 +417,7 @@ struct CustomSourceImportSheet: View {
 
     private func applyPreview(_ result: CustomPreview) {
         if result.locked {
-            setStatus("这个文件无法用当前版本打开。")
+            setStatus("无法打开该文件。")
             return
         }
         if result.manifest.format.lowercased() == "playlist",

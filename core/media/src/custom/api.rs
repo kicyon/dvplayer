@@ -422,7 +422,7 @@ fn stage_source_bytes(meta: &StagingMeta, package: &[u8], key: Option<&Zeroizing
     let builtin = if key.is_none() { crypto::builtin_key_text() } else { None };
     let key_text = key.or(builtin.as_ref()).ok_or_else(|| MediaError::Custom {
         code: "KEY_REQUIRED".into(),
-        message: "当前版本没有可用的源文件密钥".into(),
+        message: "无法打开加密源文件".into(),
         retryable: false,
     })?;
     let parsed = crypto::parse_key(key_text)?;
@@ -916,7 +916,7 @@ fn unlock(value: &Value, key: Option<&Zeroizing<String>>) -> Result<Value> {
     let builtin = if key.is_none() { crypto::builtin_key_text() } else { None };
     let key_text = key.or(builtin.as_ref()).ok_or_else(|| MediaError::Custom {
         code: "KEY_REQUIRED".into(),
-        message: "当前版本没有可用的源文件密钥".into(),
+        message: "无法打开加密源文件".into(),
         retryable: false,
     })?;
     let parsed = crypto::parse_key(key_text)?;
@@ -1195,7 +1195,7 @@ fn refresh(value: &Value, key: Option<&Zeroizing<String>>) -> Result<Value> {
     let Outcome::Ready(analysis) = outcome else {
         return Err(MediaError::Custom {
             code: "KEY_REQUIRED".into(),
-            message: "订阅内容无法用当前版本的源文件密钥打开".into(),
+            message: "无法打开订阅内容".into(),
             retryable: false,
         });
     };
