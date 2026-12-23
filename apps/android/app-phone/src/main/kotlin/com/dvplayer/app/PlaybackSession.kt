@@ -29,6 +29,7 @@ import com.dvplayer.ui.phone.danmaku.DanmakuAccessPolicy
 import com.dvplayer.ui.phone.danmaku.DanmakuAss
 import com.dvplayer.ui.phone.danmaku.DanmakuComment
 import com.dvplayer.ui.phone.danmaku.DanmakuImport
+import com.dvplayer.ui.phone.danmaku.DanmakuMatchStatus
 import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
 import com.dvplayer.ui.phone.danmaku.DanmakuSearchResult
 import com.dvplayer.ui.phone.danmaku.DanmakuService
@@ -92,6 +93,10 @@ class PlaybackSession(
     private val danmakuEpisode: Int? = null,
     /** 年份：开着「匹配时带年份」时优先同年（±1）的候选。 */
     private val danmakuYear: Int? = null,
+    /** 播放源当前集的标题（综艺的日期 / 期号 / 上/下标记）：弹幕按集对齐用。 */
+    private val danmakuEpisodeTitle: String? = null,
+    /** 播放源的集数：索引兜底仅在与弹弹play 分集数一致时启用（护栏）。 */
+    private val danmakuEpisodeCount: Int? = null,
     /** 播放地址里已知的时长（毫秒）：判断「短视频不自动加载」。 */
     private val mediaDurationMs: Long = 0,
     /**
@@ -716,7 +721,8 @@ class PlaybackSession(
         danmakuJob?.cancel()
         val generation = danmakuGeneration
         _danmakuStatus.value = "加载弹幕…"
-        Log.i(TAG, "弹幕加载：$title 第 ${danmakuEpisode ?: "电影"} 集")
+        Log.i(TAG, "弹幕加载：$title 第 ${danmakuEpisode ?: "电影"} 集" +
+            danmakuEpisodeTitle?.let { "（$it）" }.orEmpty())
         danmakuJob = danmakuScope.launch {
             try {
                 val result = DanmakuService(settings.activeSourceUrl).fetch(
@@ -726,15 +732,27 @@ class PlaybackSession(
                     settings = settings,
                     appId = access.appId,
                     appSecret = access.appSecret,
+                    episodeTitle = danmakuEpisodeTitle,
+                    sourceEpisodeCount = danmakuEpisodeCount,
                 )
                 // cancel() 拦不住阻塞中的 OkHttp；用 generation 兜住过期回包。
                 if (generation != danmakuGeneration || !isDanmakuVisible) return@launch
                 danmakuEpisodeId = result.episodeId
                 danmakuComments = result.comments
                 danmakuImported = false
-                Log.i(TAG, "弹幕已获取 ${result.comments.size} 条 episodeId=${result.episodeId}")
+                Log.i(
+                    TAG,
+                    "弹幕已获取 ${result.comments.size} 条 episodeId=${result.episodeId} " +
+                        "匹配到：${result.animeTitle} ${result.episodeTitle.orEmpty()}",
+                )
                 regeneratePlan()
-                _danmakuStatus.value = "弹幕 ${result.comments.size}"
+                // 状态条透明展示实际匹配到的作品 / 集，错配可被用户一眼看见。
+                _danmakuStatus.value = DanmakuMatchStatus.text(
+                    sourceName = danmakuSourceName(settings),
+                    animeTitle = result.animeTitle,
+                    episodeTitle = result.episodeTitle,
+                    count = result.comments.size,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -820,7 +838,13 @@ class PlaybackSession(
                 danmakuComments = comments
                 danmakuImported = false
                 regeneratePlan()
-                _danmakuStatus.value = "弹幕 ${comments.size}"
+                // 手动搜索路径同样展示选中的作品 / 集标题。
+                _danmakuStatus.value = DanmakuMatchStatus.text(
+                    sourceName = danmakuSourceName(settings),
+                    animeTitle = result.animeTitle,
+                    episodeTitle = result.episodeTitle,
+                    count = comments.size,
+                )
                 recordHistory(result.animeTitle, null, result.year, result.episodeId)
             } catch (e: CancellationException) {
                 throw e
@@ -881,6 +905,11 @@ class PlaybackSession(
         }
         _danmakuPlan.value = DanmakuAss.plan(danmakuComments, settings)
     }
+
+    /** 当前生效的弹幕源名（状态条透明展示用）；找不到退回内置源名。 */
+    private fun danmakuSourceName(settings: com.dvplayer.core.DanmakuSettings): String =
+        settings.sources.firstOrNull { it.url == settings.activeSourceUrl }?.name
+            ?: "弹弹play"
 
     private fun clearDanmaku() {
         danmakuGeneration += 1

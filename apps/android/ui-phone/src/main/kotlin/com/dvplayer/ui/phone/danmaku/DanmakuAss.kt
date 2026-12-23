@@ -26,14 +26,21 @@ object DanmakuAss {
     /** 全片均匀取样上限（旧实现只取最早的 3000 条，尾部整段空）。 */
     const val MAX_COMMENTS = 1000
 
-    /** 内部是 ASS 脚本字号；面板显示按 720p 基准换算的物理像素，12–36。 */
+    /** 内部是 ASS 脚本字号；面板显示按 720p 基准换算的物理像素，12–39。 */
     const val MIN_FONT_SIZE = 18
-    const val MAX_FONT_SIZE = 54
+    const val MAX_FONT_SIZE = 58
     const val MIN_FONT_PX = 12
-    const val MAX_FONT_PX = 36
+    const val MAX_FONT_PX = 39
 
-    /** 100% 字号对应的脚本字号，和 DanmakuSettings 的 fontPercent 一致。 */
-    const val DEFAULT_FONT_SIZE = 29
+    /**
+     * 100% 字号对应的脚本字号，和 DanmakuSettings 的 fontPercent 一致。
+     *
+     * 38 ≈ 屏高 3.5%（PlayResY=1080 口径），对齐主流弹幕应用的默认观感；
+     * 上一档 29 偏小约四分之一。上限随基准同步抬到 58（面板 39px），
+     * 70–150% 滑块映射 27–57，两端仍不触脚本 18–58 上下限。
+     * 已落盘默认档（fontPercent=100）的老用户升级后自动生效。
+     */
+    const val DEFAULT_FONT_SIZE = 38
 
     /** 100% 速度下滚动弹幕的横向像素速度，平均一条约 9 秒划过一屏。 */
     const val BASE_SCROLL_VELOCITY = 260.0
@@ -52,7 +59,7 @@ object DanmakuAss {
     fun fontScript(px: Int): Int =
         (px * HEIGHT / 720.0).roundToInt().coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE)
 
-    /** 字号百分比 → 脚本字号（100% = 29）。 */
+    /** 字号百分比 → 脚本字号（100% = 38）。 */
     fun scriptSize(fontPercent: Int): Int =
         (DEFAULT_FONT_SIZE * fontPercent.coerceIn(
             DanmakuSettings.MIN_FONT, DanmakuSettings.MAX_FONT,

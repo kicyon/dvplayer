@@ -28,7 +28,7 @@ data class DanmakuSettings(
     val enabled: Boolean = false,
     /** 显示区域：占画面高度的百分比（10–100）。 */
     val areaPercent: Int = 50,
-    /** 字号倍数（70–150，100 = 默认 29 号 ASS 字 / 面板 19px）。 */
+    /** 字号倍数（70–150，100 = 默认 38 号 ASS 字 / 面板 25px）。 */
     val fontPercent: Int = 100,
     /** 滚动速度（50–200，100 = 260px/s，平均 9 秒划过一屏）。 */
     val speedPercent: Int = 100,

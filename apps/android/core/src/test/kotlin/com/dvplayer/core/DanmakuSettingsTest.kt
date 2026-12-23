@@ -271,6 +271,9 @@ class DanmakuSettingsTest {
         // 默认 24 → 100%，在新基准下自动放大；自定义字号保持相对比例。
         assertEquals(100, DanmakuSettingsCodec.decode(mapOf("font_size" to 24)).fontPercent)
         assertEquals(150, DanmakuSettingsCodec.decode(mapOf("font_size" to 36)).fontPercent)
+        // 基准抬到 38 后迁移除数仍是 24：29 基准时代落盘的默认档迁成 120%，
+        // 在 38 基准下比 100% 更大，符合「老用户自动放大」的既有语义。
+        assertEquals(120, DanmakuSettingsCodec.decode(mapOf("font_size" to 29)).fontPercent)
         // 已落盘 font_percent 的用户原样保留（不被旧 font_size 键覆盖）。
         assertEquals(
             130,

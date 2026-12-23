@@ -129,6 +129,10 @@ object PlaybackHolder {
         danmakuEpisode: Int? = null,
         /** 弹幕匹配：年份（可选）。 */
         danmakuYear: Int? = null,
+        /** 弹幕匹配：播放源当前集的标题（综艺的日期 / 期号 / 上/下标记）。 */
+        danmakuEpisodeTitle: String? = null,
+        /** 弹幕匹配：播放源集数（索引兜底护栏：与弹弹play 分集数一致才启用）。 */
+        danmakuEpisodeCount: Int? = null,
         /** 播放地址里已知的时长（毫秒）：短视频不自动加载弹幕。 */
         mediaDurationMs: Long = 0,
         /**
@@ -225,6 +229,8 @@ object PlaybackHolder {
             danmakuTitle = danmakuTitle,
             danmakuEpisode = danmakuEpisode,
             danmakuYear = danmakuYear,
+            danmakuEpisodeTitle = danmakuEpisodeTitle,
+            danmakuEpisodeCount = danmakuEpisodeCount,
             mediaDurationMs = mediaDurationMs,
             notificationTitle = notificationTitle,
         )

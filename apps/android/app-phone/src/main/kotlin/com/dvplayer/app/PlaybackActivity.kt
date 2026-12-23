@@ -636,6 +636,10 @@ class PlaybackActivity : ComponentActivity() {
             val danmakuEpisode: Int?,
             /** 年份（有就带上，匹配时优先同年）。 */
             val danmakuYear: Int?,
+            /** 弹幕匹配：播放源当前集的标题（综艺的日期 / 期号 / 上/下标记）。 */
+            val danmakuEpisodeTitle: String? = null,
+            /** 弹幕匹配：播放源集数（索引兜底护栏用）。 */
+            val danmakuEpisodeCount: Int? = null,
             /** 本会话使用的 hub；仓库长期 hub 只借用，自带 hub 由播放器关闭。 */
             val mediaHub: MediaHub? = null,
             val ownsMediaHub: Boolean = false,
@@ -721,6 +725,8 @@ class PlaybackActivity : ComponentActivity() {
                     danmakuTitle = current.danmakuTitle,
                     danmakuEpisode = current.danmakuEpisode,
                     danmakuYear = current.danmakuYear,
+                    danmakuEpisodeTitle = current.danmakuEpisodeTitle,
+                    danmakuEpisodeCount = current.danmakuEpisodeCount,
                     episodeRecords = episodeRecords,
                     onEpisodePanelOpened = refreshEpisodeRecords,
                     panel = panel,
@@ -760,6 +766,10 @@ class PlaybackActivity : ComponentActivity() {
         danmakuTitle: String?,
         danmakuEpisode: Int?,
         danmakuYear: Int?,
+        /** 播放源当前集的标题（综艺的日期 / 期号）：弹幕按集对齐用。 */
+        danmakuEpisodeTitle: String? = null,
+        /** 播放源集数：弹幕索引兜底护栏用。 */
+        danmakuEpisodeCount: Int? = null,
         /** 选集面板的观看记录快照；null = 还没拉到 / 拉失败。 */
         episodeRecords: List<PlayRecord>?,
         /** 选集面板被打开：再刷一次记录（打开即最新）。 */
@@ -849,6 +859,8 @@ class PlaybackActivity : ComponentActivity() {
                 danmakuTitle = danmakuTitle,
                 danmakuEpisode = danmakuEpisode,
                 danmakuYear = danmakuYear,
+                danmakuEpisodeTitle = danmakuEpisodeTitle,
+                danmakuEpisodeCount = danmakuEpisodeCount,
                 mediaDurationMs = model.durationMs,
                 // 轨道偏好按播放的条目存（桌面版同口径）：详情页选的音轨 /
                 // 字幕起播时套到这一条上，不串到别的片。
@@ -1465,6 +1477,9 @@ class PlaybackActivity : ComponentActivity() {
                         ).takeIf { it.isNotBlank() },
                     danmakuEpisode = episodeList.currentEpisodeNumber,
                     danmakuYear = detail?.releaseDate?.take(4)?.toIntOrNull(),
+                    danmakuEpisodeTitle = episodeList.currentEpisodeTitle,
+                    danmakuEpisodeCount = episodeList.episodeCount
+                        .takeIf { it > 0 },
                     mediaHub = hub,
                     ownsMediaHub = !useRepo,
                 ).also {
@@ -1492,6 +1507,13 @@ class PlaybackActivity : ComponentActivity() {
          * 剧名（「星球大战：幻境」）；这里从季再上溯一级拿父级标题。
          */
         val rootSeriesTitle: String? = null,
+        /**
+         * 播放源当前集的标题（媒体库原文，综艺常为「20261220期」「加更版」这类）：
+         * 弹幕匹配按日期 / 期号对齐候选集、按上/下标记二次筛选用。
+         */
+        val currentEpisodeTitle: String? = null,
+        /** 播放源的集数：弹幕索引兜底护栏（与弹弹play 分集数一致才启用）。 */
+        val episodeCount: Int = 0,
     )
 
     /**
@@ -1557,6 +1579,10 @@ class PlaybackActivity : ComponentActivity() {
             containerKind = containerKind,
             currentEpisodeNumber = currentEpisodeNumber,
             rootSeriesTitle = rootSeriesTitle,
+            // 弹幕按集对齐用媒体库的原始集标题（综艺的日期 / 期号 / 上/下标记）。
+            currentEpisodeTitle = playable.getOrNull(currentIndex)
+                ?.title?.takeIf { it.isNotBlank() },
+            episodeCount = playable.size,
         )
     }
 
