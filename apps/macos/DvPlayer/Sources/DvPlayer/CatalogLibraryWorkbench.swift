@@ -1031,13 +1031,11 @@ private struct CatalogCorrectMatchSheet: View {
             FieldLabel(text: "片名")
             InputField(placeholder: row.node.name, text: $name)
             FieldLabel(text: "内容类型")
-            Picker("", selection: $kindIndex) {
-                ForEach(Self.labels.indices, id: \.self) { index in
-                    Text(Self.labels[index]).tag(index)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
+            ThemedMenu(
+                options: Self.labels.indices.map {
+                    ThemedMenuOption(value: $0, label: Self.labels[$0])
+                },
+                selection: $kindIndex)
             .onChange(of: kindIndex) { value in
                 if value > 1 { tmdbText = "" }
             }

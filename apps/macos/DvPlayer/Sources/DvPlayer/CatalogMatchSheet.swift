@@ -248,13 +248,13 @@ struct CatalogMatchSheet: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     FieldLabel(text: "类型")
-                    Picker("", selection: $kindIndex) {
-                        Text("电影").tag(0)
-                        Text("剧集").tag(1)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 110)
+                    ThemedMenu(
+                        options: [
+                            ThemedMenuOption(value: 0, label: "电影"),
+                            ThemedMenuOption(value: 1, label: "剧集"),
+                        ],
+                        selection: $kindIndex,
+                        width: 110)
                 }
                 Spacer()
             }
@@ -410,18 +410,18 @@ struct CatalogMatchSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             if multiple {
                 Toggle(kindIndex == 1 ? "应用到整部剧" : "应用到所有版本", isOn: $wholeGroup)
-                    .toggleStyle(.checkbox)
+                    .toggleStyle(ThemedCheckbox())
                     .font(.system(size: Tokens.caption))
                     .foregroundStyle(Theme.text)
             }
             if !postersOnly {
                 HStack(spacing: 14) {
                     Toggle("锁定匹配结果", isOn: $lockMatch)
-                        .toggleStyle(.checkbox)
+                        .toggleStyle(ThemedCheckbox())
                         .font(.system(size: Tokens.caption))
                         .foregroundStyle(Theme.text)
                     Toggle("同时更新海报和背景图", isOn: $artwork)
-                        .toggleStyle(.checkbox)
+                        .toggleStyle(ThemedCheckbox())
                         .font(.system(size: Tokens.caption))
                         .foregroundStyle(Theme.text)
                 }

@@ -315,14 +315,12 @@ struct CatalogScrapePreferencesSheet: View {
                 .font(.system(size: Tokens.card))
                 .foregroundStyle(Theme.text)
                 .frame(width: 160, alignment: .leading)
-            Picker("", selection: binding) {
-                ForEach(options, id: \.0) { key, name in
-                    Text(name).tag(key)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(maxWidth: 320, alignment: .leading)
+            ThemedMenu(
+                options: options.map {
+                    ThemedMenuOption(value: $0.0, label: $0.1)
+                },
+                selection: binding,
+                width: 320)
             Spacer(minLength: 0)
         }
     }

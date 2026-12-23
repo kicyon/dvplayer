@@ -74,14 +74,12 @@ struct CatalogCreateSheet: View {
                         .disabled(split)
 
                     FieldLabel(text: "内容类型")
-                    Picker("", selection: $modeIndex) {
-                        ForEach(Self.modeLabels.indices, id: \.self) { index in
-                            Text(Self.modeLabels[index]).tag(index)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .disabled(split)
+                    ThemedMenu(
+                        options: Self.modeLabels.indices.map {
+                            ThemedMenuOption(value: $0, label: Self.modeLabels[$0])
+                        },
+                        selection: $modeIndex,
+                        disabled: split)
 
                     Toggle("联网刮削（将片名、年份或作品 ID 发送到 TMDB）", isOn: $online)
                         .toggleStyle(DvSwitchStyle())
@@ -237,24 +235,22 @@ struct CatalogCreateSheet: View {
                 HStack(spacing: 8) {
                     Toggle("", isOn: $rule.include)
                         .labelsHidden()
-                        .toggleStyle(.checkbox)
+                        .toggleStyle(ThemedCheckbox())
                     Text(rule.node.name)
                         .font(.system(size: Tokens.caption))
                         .foregroundStyle(Theme.text)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .help(rule.node.name)
-                    Picker("", selection: $rule.modeIndex) {
-                        Text("继承上级").tag(0)
-                        ForEach(Self.modeLabels.indices, id: \.self) { index in
-                            Text(Self.modeLabels[index]).tag(index + 1)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 136)
+                    ThemedMenu(
+                        options: ([ThemedMenuOption(value: 0, label: "继承上级")]
+                            + Self.modeLabels.indices.map {
+                                ThemedMenuOption(value: $0 + 1, label: Self.modeLabels[$0])
+                            }),
+                        selection: $rule.modeIndex,
+                        width: 136)
                     Toggle("不联网", isOn: $rule.isPrivate)
-                        .toggleStyle(.checkbox)
+                        .toggleStyle(ThemedCheckbox())
                         .font(.system(size: Tokens.caption))
                         .foregroundStyle(Theme.muted)
                 }

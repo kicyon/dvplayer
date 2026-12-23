@@ -95,14 +95,20 @@ struct SyncSettingsCard: View {
                         .toggleStyle(DvSwitchStyle())
                     }
 
-                    Picker("自动刷新", selection: $refreshMinutes) {
-                        Text("仅打开时").tag(0)
-                        Text("每 5 分钟").tag(5)
-                        Text("每 2 分钟").tag(2)
-                        Text("每 1 分钟").tag(1)
+                    HStack(spacing: 12) {
+                        Text("自动刷新")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(Theme.text)
+                        ThemedMenu(
+                            options: [
+                                ThemedMenuOption(value: 0, label: "仅打开时"),
+                                ThemedMenuOption(value: 5, label: "每 5 分钟"),
+                                ThemedMenuOption(value: 2, label: "每 2 分钟"),
+                                ThemedMenuOption(value: 1, label: "每 1 分钟"),
+                            ],
+                            selection: $refreshMinutes,
+                            width: 150)
                     }
-                    .pickerStyle(.menu)
-                    .font(.system(size: 13))
                     Text("WebDAV 挂在网盘后面时建议保持“仅打开时”或 5 分钟，减少读取风控。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(Theme.faint)

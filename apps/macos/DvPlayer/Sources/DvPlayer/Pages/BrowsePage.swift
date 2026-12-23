@@ -181,15 +181,15 @@ struct BrowseView: View {
 
                 Spacer()
 
-                Picker("", selection: $sort) {
-                    Text("添加日期").tag("added")
-                    Text("名称").tag("name")
-                    Text("发行日期").tag("release")
-                    Text("评分").tag("rating")
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(width: 130)
+                ThemedMenu(
+                    options: [
+                        ThemedMenuOption(value: "added", label: "添加日期"),
+                        ThemedMenuOption(value: "name", label: "名称"),
+                        ThemedMenuOption(value: "release", label: "发行日期"),
+                        ThemedMenuOption(value: "rating", label: "评分"),
+                    ],
+                    selection: $sort,
+                    width: 130)
 
                 Button {
                     descending.toggle()

@@ -47,6 +47,47 @@ struct DvSwitchStyle: ToggleStyle {
     }
 }
 
+// MARK: - 主题勾选框
+
+/// 勾选框：替系统 `.checkbox` —— 系统勾选框的选中色跟系统强调色走，
+/// 描边和勾色也和应用主题对不上（和 ThemedMenu 替 `Picker(.menu)`
+/// 同一个原因）。
+///
+/// 自绘方块 18×18、圆角走 radiusBadge：未选中 surface 底 + line 描边，
+/// 选中 accent 底 + accent 描边 + onAccent 对勾；和 Windows 端隐式
+/// CheckBox 样式同一套尺寸与色板（三端一致）。整行（含标签）可点，
+/// 禁用整块压暗 0.45，和 DvSwitchStyle 同档。
+struct ThemedCheckbox: ToggleStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 7) {
+            ZStack {
+                RoundedRectangle(cornerRadius: Theme.radiusBadge)
+                    .fill(configuration.isOn ? Theme.accent : Theme.surface)
+                RoundedRectangle(cornerRadius: Theme.radiusBadge)
+                    .stroke(configuration.isOn ? Theme.accent : Theme.line, lineWidth: 1)
+                if configuration.isOn {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Theme.onAccent)
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: 18, height: 18)
+            .animation(.easeOut(duration: 0.16), value: configuration.isOn)
+            configuration.label
+        }
+        // .disabled(true) 不会拦住 onTapGesture，这里自己判断一次。
+        .opacity(isEnabled ? 1 : 0.45)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard isEnabled else { return }
+            configuration.isOn.toggle()
+        }
+    }
+}
+
 // MARK: - 主题下拉
 
 /// 下拉一项。
@@ -154,5 +195,8 @@ struct ThemedMenu<Value: Hashable>: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // 选中态补 isSelected 语义：自绘行系统不带勾选状态，
+        // VoiceOver 读不出「当前选中的是哪一项」。
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

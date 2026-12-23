@@ -832,16 +832,16 @@ struct SettingsPage: View {
                                         .foregroundStyle(Theme.faint)
                                 }
                                 Spacer()
-                                Picker("", selection: $state.settings.startPage) {
-                                    Text("服务器").tag("sources")
-                                    Text("每日推荐").tag("daily")
-                                    Text("记录").tag("records")
-                                    Text("搜索").tag("search")
-                                    Text("上次打开的媒体库").tag("lastLibrary")
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .frame(width: 160)
+                                ThemedMenu(
+                                    options: [
+                                        ThemedMenuOption(value: "sources", label: "服务器"),
+                                        ThemedMenuOption(value: "daily", label: "每日推荐"),
+                                        ThemedMenuOption(value: "records", label: "记录"),
+                                        ThemedMenuOption(value: "search", label: "搜索"),
+                                        ThemedMenuOption(value: "lastLibrary", label: "上次打开的媒体库"),
+                                    ],
+                                    selection: $state.settings.startPage,
+                                    width: 160)
                             }
 
                             HStack(spacing: 12) {
@@ -854,19 +854,18 @@ struct SettingsPage: View {
                                         .foregroundStyle(Theme.faint)
                                 }
                                 Spacer()
-                                Picker("", selection: Binding(
-                                    get: { state.settings.bufferSizeMb ?? 512 },
-                                    set: { state.settings.bufferSizeMb = $0 })
-                                ) {
-                                    Text("256 MB").tag(256)
-                                    Text("512 MB").tag(512)
-                                    Text("1 GB").tag(1024)
-                                    Text("2 GB").tag(2048)
-                                    Text("4 GB").tag(4096)
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .frame(width: 160)
+                                ThemedMenu(
+                                    options: [
+                                        ThemedMenuOption(value: 256, label: "256 MB"),
+                                        ThemedMenuOption(value: 512, label: "512 MB"),
+                                        ThemedMenuOption(value: 1024, label: "1 GB"),
+                                        ThemedMenuOption(value: 2048, label: "2 GB"),
+                                        ThemedMenuOption(value: 4096, label: "4 GB"),
+                                    ],
+                                    selection: Binding(
+                                        get: { state.settings.bufferSizeMb ?? 512 },
+                                        set: { state.settings.bufferSizeMb = $0 }),
+                                    width: 160)
                             }
 
                             VStack(alignment: .leading, spacing: 8) {
@@ -956,14 +955,12 @@ struct SettingsPage: View {
                                     .font(.system(size: 14))
                                     .foregroundStyle(Theme.text)
                                 Spacer()
-                                Picker("", selection: subtitleFontBinding) {
-                                    ForEach(SubtitleStyle.fontOptions) { option in
-                                        Text(option.label).tag(option.id)
-                                    }
-                                }
-                                .pickerStyle(.menu)
-                                .labelsHidden()
-                                .frame(width: 160)
+                                ThemedMenu(
+                                    options: SubtitleStyle.fontOptions.map {
+                                        ThemedMenuOption(value: $0.id, label: $0.label)
+                                    },
+                                    selection: subtitleFontBinding,
+                                    width: 160)
                             }
 
                             Toggle("粗体", isOn: subtitleBoldBinding)

@@ -264,7 +264,7 @@ struct CustomSourceManageSheet: View {
                                         }
                                     }
                                 }
-                                .toggleStyle(.checkbox)
+                                .toggleStyle(ThemedCheckbox())
                                 Toggle("隐藏", isOn: Binding(
                                     get: { hiddenSites.contains(site.key) },
                                     set: { on in
@@ -274,7 +274,7 @@ struct CustomSourceManageSheet: View {
                                 ))
                                 .font(.system(size: Tokens.caption))
                                 .foregroundStyle(Theme.muted)
-                                .toggleStyle(.checkbox)
+                                .toggleStyle(ThemedCheckbox())
                                 .help("隐藏这个站点对应的首页媒体库入口；不影响搜索 / 详情。")
                             }
                             if hiddenSites.contains(site.key) {

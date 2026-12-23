@@ -93,14 +93,13 @@ struct IptvEditSheet: View {
                                     .font(.system(size: Tokens.caption))
                                     .foregroundStyle(Theme.text)
                                 Spacer()
-                                Picker("", selection: $draft.refreshMinutes) {
-                                    ForEach(intervalOptions, id: \.self) { minutes in
-                                        Text(IptvFormat.refreshLabel(minutes: minutes)).tag(minutes)
-                                    }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .frame(width: 150)
+                                ThemedMenu(
+                                    options: intervalOptions.map {
+                                        ThemedMenuOption(value: $0,
+                                                         label: IptvFormat.refreshLabel(minutes: $0))
+                                    },
+                                    selection: $draft.refreshMinutes,
+                                    width: 150)
                             }
                         }
                         divider
