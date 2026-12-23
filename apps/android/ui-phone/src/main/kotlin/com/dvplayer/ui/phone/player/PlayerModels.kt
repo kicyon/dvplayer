@@ -177,6 +177,12 @@ data class PlayerEpisode(
 
 data class PlayerUiModel(
     val title: String,
+    /**
+     * 剧名（剧集才有；电影 / 单集为 null）：[title] 里「剧名 + 第 N 集」的那一段。
+     * 切集时 [PlayerUiModelFactory.episodeSwitchTitle] 用它和目标集的集号标签
+     * 现拼新标题——切集意图一确定顶栏就能换新集名，不必等新集 load 完成。
+     */
+    val seriesTitle: String? = null,
     /** 顶栏副标题：源 · 季集。 */
     val subtitle: String? = null,
     /** 竖屏下方的简介；源没给就为空。 */

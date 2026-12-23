@@ -39,6 +39,7 @@ class TvPlaybackActivityTest {
         title: String,
         kind: String = "episode",
         episodeNumber: Int? = null,
+        seasonNumber: Int? = null,
         posterPath: String? = null,
         backdropPath: String? = null,
     ) = MediaItem(
@@ -47,6 +48,7 @@ class TvPlaybackActivityTest {
         kind = kind,
         sourceId = "s1",
         episodeNumber = episodeNumber,
+        seasonNumber = seasonNumber,
         posterPath = posterPath,
         backdropPath = backdropPath,
     )
@@ -307,5 +309,88 @@ class TvPlaybackActivityTest {
             "旧案重提",
             episodeTopBarTitle("（未命名）", null, null, "(未知)", "第 3 集", "旧案重提"),
         )
+    }
+
+    // ------------------------------------------------------------ episodeSwitchTopBarTitle
+    //
+    // 回归背景：切集时旧会话即关、加载壳立即顶上来，壳顶栏原来空着
+    // （集名要等新集 load 完成才随 Ready 页进来）。现在切集意图一确定就用
+    // 当前季的集列表现拼新标题，加载壳立刻显示新集名。
+
+    @Test
+    fun `episodeSwitchTopBarTitle 用目标集拼新集标题`() {
+        val episodes = listOf(
+            ep("e1", "第一集", episodeNumber = 1, seasonNumber = 1),
+            ep("e2", "决斗：复仇", episodeNumber = 2, seasonNumber = 1),
+        )
+        assertEquals(
+            "泪雨王国（第1季 第2集 决斗：复仇）",
+            episodeSwitchTopBarTitle("泪雨王国", 1, episodes, "e2"),
+        )
+    }
+
+    @Test
+    fun `episodeSwitchTopBarTitle 与新集load完成后的标题一致`() {
+        // 时序断言：切集瞬间拼出的标题 == 新集 load 完成后 Ready 页的顶栏
+        // 标题（同一 episodeTopBarTitle 口径、同一份部件），加载壳 → 播放页
+        // 交接处顶栏不二次跳变。
+        val episodes = listOf(
+            ep("e1", "第一集", episodeNumber = 1, seasonNumber = 1),
+            ep("e2", "决斗：复仇", episodeNumber = 2, seasonNumber = 1),
+        )
+        val switching = episodeSwitchTopBarTitle("泪雨王国", 1, episodes, "e2")
+        val afterLoad = episodeTopBarTitle(
+            seriesTitle = "泪雨王国",
+            seasonNumber = 1,
+            episodeNumber = 2,
+            episodeName = "决斗：复仇",
+            numLabel = "第 2 集",
+            fallback = "旧案重提",
+        )
+        assertEquals(afterLoad, switching)
+    }
+
+    @Test
+    fun `episodeSwitchTopBarTitle 目标集缺季号退回当前季号`() {
+        // 邻集键 / 自动连播 / 抽屉选集都在当前季内：目标集没带季号就退回
+        // 当前集解析出的季号。
+        val episodes = listOf(ep("e2", "决斗：复仇", episodeNumber = 2))
+        assertEquals(
+            "泪雨王国（第1季 第2集 决斗：复仇）",
+            episodeSwitchTopBarTitle("泪雨王国", 1, episodes, "e2"),
+        )
+    }
+
+    @Test
+    fun `episodeSwitchTopBarTitle 无剧名只摆季集号集名`() {
+        // 目标集自带季号 1：无剧名时不带括号，季 / 集号照摆
+        // （episodeTopBarTitle 的降级原则）。
+        val episodes = listOf(ep("e2", "决斗：复仇", episodeNumber = 2, seasonNumber = 1))
+        assertEquals(
+            "第1季 第2集 决斗：复仇",
+            episodeSwitchTopBarTitle(null, null, episodes, "e2"),
+        )
+        // 剧名是刮削占位同样省、不带括号。
+        assertEquals(
+            "第1季 第2集 决斗：复仇",
+            episodeSwitchTopBarTitle("（未命名）", null, episodes, "e2"),
+        )
+    }
+
+    @Test
+    fun `episodeSwitchTopBarTitle 目标集不在列表返回null`() {
+        // 跨季直选等：当前季列表里没有那一集，拼不出——加载壳维持无标题壳，
+        // 集名随新集 Ready 页一起进来，不摆旧集名。
+        val episodes = listOf(ep("e1", "第一集", episodeNumber = 1, seasonNumber = 1))
+        assertNull(episodeSwitchTopBarTitle("泪雨王国", 1, episodes, "e9"))
+        assertNull(episodeSwitchTopBarTitle("泪雨王国", 1, emptyList(), "e2"))
+    }
+
+    @Test
+    fun `episodeSwitchTopBarTitle 什么都拼不出返回null`() {
+        // 无剧名、无季 / 集号、无集名：宁可不摆（加载壳维持无标题壳），
+        // 不摆错集名。
+        val episodes = listOf(ep("e2", "   "))
+        assertNull(episodeSwitchTopBarTitle(null, null, episodes, "e2"))
     }
 }

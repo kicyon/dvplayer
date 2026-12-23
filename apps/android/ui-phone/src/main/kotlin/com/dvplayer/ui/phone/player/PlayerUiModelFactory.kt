@@ -49,6 +49,7 @@ object PlayerUiModelFactory {
 
         return PlayerUiModel(
             title = displayTitle(play, detail, seriesTitle, episodes, currentEpisodeNumber),
+            seriesTitle = seriesTitle,
             subtitle = subtitle,
             overview = overview,
             chips = chips(engine, play, video),
@@ -178,6 +179,22 @@ object PlayerUiModelFactory {
         PlayerTitles.realTitle(detail?.title)?.let { return it }
         episodeLabel?.let { return it }
         return "正在播放"
+    }
+
+    /**
+     * 切集时目标集的顶栏标题：切集意图一确定就用当前模型的选集表现拼，
+     * 加载壳顶栏立刻显示新集名，不必等新集 load 完成——否则切换期间顶栏
+     * 一直顶着起播时的标题（从第 1 集放、切 2/3 集时仍显示第 1 集）。
+     *
+     * 与 [displayTitle] 同口径：有剧名拼「剧名 + 两空格 + 集标签」，没有剧名
+     * 只摆集标签（新集自己的 play.title 要等 load 才有，先不猜）。目标集不在
+     * 列表里（或集标签为空）拼不出，返回 null 由调用方退回原标题。
+     */
+    fun episodeSwitchTitle(model: PlayerUiModel?, targetEpisodeId: String): String? {
+        val episode = model?.episodes?.firstOrNull { it.id == targetEpisodeId } ?: return null
+        val label = episode.title.trim().takeIf { it.isNotEmpty() } ?: return null
+        val series = PlayerTitles.realTitle(model.seriesTitle)
+        return if (series != null) "$series  $label" else label
     }
 
     // —— 规格行 ——

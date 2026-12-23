@@ -111,6 +111,97 @@ class PlayerUiModelFactoryTest {
         assertEquals("正在播放", titleOf(""))
     }
 
+    // —— 切集标题：切集意图确定即更新，不等 load ——
+    //
+    // 回归背景：切集时旧会话即关、加载壳立即顶上来，壳标题原来用起播时
+    // intent 带入的旧集标题，新集名要等 load() 完成才到——从第 1 集放、
+    // 自动切 2/3 集，切的瞬间顶栏一直显示第 1 集。现在切集意图一确定就用
+    // 当前选集表现拼新标题。
+
+    private val seriesEpisodes = listOf(
+        PlayerEpisode(id = "e1", title = "第 1 集", duration = "", current = true),
+        PlayerEpisode(id = "e2", title = "第 2 集", duration = ""),
+        PlayerEpisode(id = "e3", title = "第 3 集", duration = ""),
+    )
+
+    /** 正在播第 [current] 集的模型：剧名「漫长的季节」，选集表三条。 */
+    private fun seriesModel(current: String = "e1"): PlayerUiModel =
+        PlayerUiModelFactory.from(
+            detail = MediaDetail(id = current, title = "旧案重提", kind = "episode"),
+            play = play("旧案重提").copy(itemId = current),
+            info = null,
+            sourceName = "测试源",
+            sourceKind = "fnos",
+            seriesTitle = "漫长的季节",
+            episodes = seriesEpisodes.map {
+                if (it.id == current) it.copy(current = true) else it.copy(current = false)
+            },
+        )
+
+    @Test
+    fun `切集标题用剧名加目标集标签`() {
+        // 切集意图确定即拼出「剧名  第 2 集」：与顶栏常规拼装同口径
+        // （剧名 + 两空格 + 集标签），不等新集 load。
+        assertEquals(
+            "漫长的季节  第 2 集",
+            PlayerUiModelFactory.episodeSwitchTitle(seriesModel(), "e2"),
+        )
+        assertEquals(
+            "漫长的季节  第 3 集",
+            PlayerUiModelFactory.episodeSwitchTitle(seriesModel(), "e3"),
+        )
+    }
+
+    @Test
+    fun `切集标题与新集load完成后的标题一致`() {
+        // 时序断言：切集瞬间拼出的标题 == 新集 load 完成后 Ready 页的标题。
+        // 提前更新不丢信息，加载壳 → 播放页的交接处顶栏也不会二次跳变。
+        val switching = PlayerUiModelFactory.episodeSwitchTitle(seriesModel("e1"), "e2")
+        val readyEp2 = PlayerUiModelFactory.from(
+            detail = MediaDetail(id = "e2", title = "旧案重提", kind = "episode"),
+            play = play("旧案重提").copy(itemId = "e2"),
+            info = null,
+            sourceName = "测试源",
+            sourceKind = "fnos",
+            seriesTitle = "漫长的季节",
+            episodes = seriesEpisodes.map { it.copy(current = it.id == "e2") },
+        )
+        assertEquals(readyEp2.title, switching)
+        // 模型上的剧名就是拼装来源（回归时钉住字段映射）。
+        assertEquals("漫长的季节", readyEp2.seriesTitle)
+    }
+
+    @Test
+    fun `无剧名时切集标题只摆集标签`() {
+        // 新集自己的 play.title 要等 load 才有，先不猜：有集标签就摆集标签。
+        val model = PlayerUiModelFactory.from(
+            detail = null,
+            play = play("旧案重提"),
+            info = null,
+            sourceName = "测试源",
+            sourceKind = "fnos",
+            episodes = seriesEpisodes,
+        )
+        assertEquals("第 2 集", PlayerUiModelFactory.episodeSwitchTitle(model, "e2"))
+    }
+
+    @Test
+    fun `剧名是刮削占位时不参与切集拼装`() {
+        // 「（未命名）」这类占位剧名过滤（与 PlayerTitles.realTitle 同口径），
+        // 退回只摆集标签。
+        val model = seriesModel().copy(seriesTitle = "（未命名）")
+        assertEquals("第 2 集", PlayerUiModelFactory.episodeSwitchTitle(model, "e2"))
+    }
+
+    @Test
+    fun `目标集不在列表或无模型时拼不出返回null`() {
+        // 拼不出由调用方退回原标题（加载壳维持原行为），不摆错集名。
+        assertNull(PlayerUiModelFactory.episodeSwitchTitle(seriesModel(), "e9"))
+        assertNull(PlayerUiModelFactory.episodeSwitchTitle(null, "e2"))
+        // 电影 / 单集没有选集表：本来也不会切集，拼不出。
+        assertNull(PlayerUiModelFactory.episodeSwitchTitle(seriesModel().copy(episodes = emptyList()), "e2"))
+    }
+
     // —— 选项第二行说明 ——
 
     private fun modelOf(info: MediaInfo?, streams: PlaySource = play("片名")) =

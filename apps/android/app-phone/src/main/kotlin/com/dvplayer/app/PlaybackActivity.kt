@@ -661,6 +661,10 @@ class PlaybackActivity : ComponentActivity() {
     ) {
         // 选集：点了另一集就换 itemId 重新取播放源，不用退出播放页。
         var playingItemId by remember(itemId) { mutableStateOf(itemId) }
+        // 切集期间显示的标题：切集意图一确定就用当前选集表现拼新集名（见
+        // [PlayerUiModelFactory.episodeSwitchTitle]），加载壳顶栏立刻换新——
+        // 不等新集 load 完成，否则切换期间顶栏一直顶着起播时的旧集标题。
+        var switchingTitle by remember(itemId) { mutableStateOf<String?>(null) }
         val state by produceState<Load>(Load.Loading, playingItemId) {
             // produceState 换 key 只重启 producer、不会把 state 重置回 initialValue；
             // 不先清回 Loading 的话，整段取地址期间旧播放页会残留（旧会话已关）。
@@ -706,7 +710,7 @@ class PlaybackActivity : ComponentActivity() {
         ) { current ->
             when (current) {
                 Load.Loading -> PlayerLoadingScreen(
-                    title = initialTitle,
+                    title = switchingTitle ?: initialTitle,
                     onBack = closeAndBack,
                 )
                 is Load.Failed -> PlayerErrorScreen(current.message, closeAndBack)
@@ -739,6 +743,13 @@ class PlaybackActivity : ComponentActivity() {
                         if (id != playingItemId) {
                             // 先停旧会话：新的一集要重新登录取直链，别让上一集继续响。
                             PlaybackHolder.close()
+                            // 新集标题先拼好：切集意图一确定，加载壳顶栏立刻显示
+                            // 新集名，不等 load 完成（拼不出时保持 null，壳退回原
+                            // 标题，与修复前一致）。
+                            switchingTitle = PlayerUiModelFactory.episodeSwitchTitle(
+                                (state as? Load.Ready)?.model,
+                                id,
+                            )
                             playingItemId = id
                         }
                     },
