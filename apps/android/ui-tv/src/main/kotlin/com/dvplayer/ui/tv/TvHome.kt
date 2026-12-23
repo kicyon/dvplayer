@@ -128,7 +128,14 @@ fun HomeScreen(
             feed.rows.firstOrNull { it.key == "resume" }?.cards.orEmpty().take(4).map {
                 // 续播回退帧：标题优先核心补齐的剧名，meta 承载集号（S01E07），
                 // kicker「继续观看」是 UI 唯一显示的小标签（常规帧的类型信息由 chips 承担）。
-                HomeHero(it.itemId, "继续观看", it.title, meta = it.subtitle.orEmpty(), image = it.posterPath)
+                HomeHero(
+                    itemId = it.itemId,
+                    kicker = "继续观看",
+                    title = it.title,
+                    meta = it.subtitle.orEmpty(),
+                    image = it.posterPath,
+                    detailId = it.detailId,
+                )
             }
         }
     }
@@ -300,7 +307,7 @@ fun HomeScreen(
                             if (hasFocus) focusScope.launch { scrollState.scrollTo(0) }
                         },
                         onPlay = { hero -> onPlayItem(hero.itemId) },
-                        onDetail = { hero -> onOpenDetail(hero.itemId) },
+                        onDetail = { hero -> onOpenDetail(hero.detailId) },
                         fadeEnd = washTop,
                         playFocus = heroPlayFocus,
                         modifier = Modifier.fillMaxSize(),

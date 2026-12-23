@@ -21,6 +21,9 @@ data class HomeCard(
     val progress: Double = 0.0,
     /** 续播剩余秒数；0 表示不展示。 */
     val remainingSeconds: Long = 0,
+    /** 点卡进详情的 id：续播卡取记录所属季 / 剧（见 [continueDetailId]），
+     *  其余与 [itemId] 相同。 */
+    val detailId: String = itemId,
 )
 
 /** 首页的一行：流式填充——每个源返回一次就整体重建一次。 */
@@ -58,6 +61,9 @@ data class HomeHero(
     val chips: List<String> = emptyList(),
     /** 展示图：横版剧照优先，缺了回退竖版海报。 */
     val image: String?,
+    /** 进详情页的 id；续播回退帧取记录所属季 / 剧（见 [continueDetailId]），
+     *  其余与 [itemId] 相同。 */
+    val detailId: String = itemId,
 )
 
 /**
@@ -138,6 +144,7 @@ class HomeFeed(
             .map { r ->
                 HomeCard(
                     itemId = r.itemId,
+                    detailId = r.continueDetailId(),
                     title = r.resumeTitle(),
                     subtitle = r.resumeEpisodeLabel(),
                     posterPath = r.backdropPath?.takeIf { it.isNotBlank() }
