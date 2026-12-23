@@ -20,3 +20,11 @@
 
 - macOS 提供 arm64 与 x86_64 包；Windows 提供便携 zip 与安装包。
 - 第三方声明文件随分发包携带。
+
+### 首次打开指引（macOS）
+
+Releases 的 macOS 包未经 Apple 开发者证书签名公证，首次打开时系统会提示
+「Apple 无法验证“DV Player”……」——属正常现象。点「完成」（**不要**点
+「移到废纸篓」），然后打开**系统设置 → 隐私与安全性**，滚到底部点
+**仍要打开**，输入密码确认即可。习惯终端的用户也可一行完成：
+`xattr -dr com.apple.quarantine "/Applications/DV Player.app"`。

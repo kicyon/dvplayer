@@ -112,6 +112,23 @@ cd apps/macos/DvPlayer && ./build.sh && open "build/DV Player.app"
 `.app/Contents/Frameworks`，换台机器也能直接跑（不用装 Homebrew）。
 详见 [docs/M2-MACOS.md](docs/M2-MACOS.md)。
 
+#### 首次打开指引（Releases 下载的包）
+
+Releases 的包未经 Apple 开发者证书签名公证，首次打开时系统会提示
+「Apple 无法验证“DV Player”……」——属正常现象。点「完成」（**不要**点
+「移到废纸篓」），然后：
+
+1. 打开**系统设置 → 隐私与安全性**；
+2. 滚到底部，在「安全性」区找到 DV Player 被阻止使用的提示
+   → 点**仍要打开**；
+3. 输入密码确认，之后即可正常打开。
+
+习惯终端的话也可以一行完成（移除下载隔离标记）：
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/DV Player.app"
+```
+
 弹幕（弹弹play）的 AppId / AppSecret 不打进仓库，也不在设置里填：打包时从
 `~/.config/dvplayer/danmaku.env` 注入产物，详见 [docs/SECRETS.md](docs/SECRETS.md)。
 
