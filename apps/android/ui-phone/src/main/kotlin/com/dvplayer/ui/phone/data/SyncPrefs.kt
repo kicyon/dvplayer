@@ -127,8 +127,8 @@ object SyncCatalog {
     )
 
     val categories: List<Category> = listOf(
-        Category("servers", "账号与媒体源", "媒体服务器、网盘登录态、外部服务凭据、STRM 定义",
-            false, listOf("sources", "strmLibraries", "cloudAuth", "services"), true),
+        Category("servers", "账号与媒体源", "媒体服务器、自定义源、网盘登录态、外部服务凭据、STRM 定义",
+            false, listOf("sources", "customSources", "strmLibraries", "cloudAuth", "services"), true),
         Category("scrapes", "网盘媒体库与刮削", "媒体库、刮削元数据、手工匹配与 NFO",
             false, listOf("scrapes"), true),
         Category("player", "播放体验", "播放、续播、字幕、弹幕、首页库与显示偏好",

@@ -803,6 +803,14 @@ open class DvRepository(context: Context) {
         h.playSource(itemId)
     }
 
+    /**
+     * 播放页复用的长期 hub（与主界面同一个实例）。
+     *
+     * 既避免播放页重新登录所有源，也让自定义源的本机媒体代理会话留在
+     * 同一个 hub 生命周期里；hub 仍由仓库持有，播放页只借用不关闭。
+     */
+    open suspend fun playbackHub(): MediaHub? = ensureHub()
+
     open suspend fun search(query: String): SearchResult = withContext(Dispatchers.IO) {
         val h = ensureHub() ?: throw CoreException("核心未加载")
         h.search(query)

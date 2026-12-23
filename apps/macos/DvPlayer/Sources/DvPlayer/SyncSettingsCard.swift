@@ -363,8 +363,8 @@ enum SyncCatalog {
     }
 
     static let definitions: [Section] = [
-        Section(id: "servers", title: "账号与媒体源", detail: "媒体服务器、网盘登录态、外部服务凭据、STRM 定义",
-                risky: false, sections: ["sources", "strmLibraries", "cloudAuth", "services", "desktopServices"], enabledByDefault: true),
+        Section(id: "servers", title: "账号与媒体源", detail: "媒体服务器、自定义源、网盘登录态、外部服务凭据、STRM 定义",
+                risky: false, sections: ["sources", "customSources", "strmLibraries", "cloudAuth", "services", "desktopServices"], enabledByDefault: true),
         Section(id: "scrapes", title: "网盘媒体库与刮削", detail: "媒体库、刮削元数据、手工匹配与 NFO",
                 risky: false, sections: ["scrapes"], enabledByDefault: true),
         Section(id: "player", title: "播放体验", detail: "播放、续播、字幕、弹幕、首页库与显示偏好",
@@ -393,6 +393,7 @@ enum SyncCatalog {
 
     static let supportedKeys: [String: [String]] = [
         "sources": ["name", "kind", "base", "username", "password", "lines", "lineNames"],
+        "customSources": ["name", "assetId", "manifest", "packageBase64", "state"],
         "strmLibraries": ["name", "kind", "base", "paths", "onlineScrape"],
         "libraries": ["home", "collage"],
         "preferences": ["pageSize", "showResolution", "scrapePreferences"],
@@ -451,8 +452,8 @@ enum SyncCatalog {
         let dir = AppSettings.directory.path
 
         if categories.contains("sources") {
-            // 自定义源是私有资产 + 本机引用，不进普通同步包（脚本 / 密钥 /
-            // 私有存储都不外发）。
+            // 普通 sources 分区不包含自定义源；私有资产、清单与实例状态
+            // 通过下方 customSources 分区随端到端加密的同步包传输。
             let servers = settings.sources.filter {
                 !$0.isFolderKind && $0.kind != "p115" && $0.kind != "quark"
                     && $0.kind != "custom"
@@ -466,6 +467,21 @@ enum SyncCatalog {
                 items.append(["id": source.id, "data": data])
             }
             sections["sources"] = ["kind": "list", "items": items]
+
+            // 自定义源的加密内容包、私有清单与实例状态一起进入端到端加密的 WebDAV 同步；
+            // 失败时中止整次构建，避免把空分区误当成远端删除。
+            let customRefs: [[String: Any]] = settings.sources
+                .filter { $0.kind == "custom" }
+                .map { ["id": $0.id, "name": $0.name, "base": $0.base] }
+            guard let exported = try? CustomSourceClient.callSync(
+                    op: "exportCustomSources",
+                    payload: ["dataDir": dir, "sources": customRefs]),
+                  let customItems = exported["items"] as? [[String: Any]] else {
+                return nil
+            }
+            let skipped = exported["skipped"] as? [[String: Any]] ?? []
+            if !skipped.isEmpty { return nil }
+            sections["customSources"] = ["kind": "list", "items": customItems]
         }
 
         if categories.contains("strmLibraries") {
@@ -483,13 +499,10 @@ enum SyncCatalog {
         if categories.contains("libraries") {
             // 只导出本机源会把「对方源的条目」变成删除。上次应用过的包里
             // 可能还有本机没有的源（两端源集合不同），把它们原样带回去。
-            // 自定义源的库配置不外发，避免把私有来源的库名 / 封面偏好带进同步包。
-            let customIds = Set(settings.sources.filter { $0.kind == "custom" }.map(\.id))
-            var ids = settings.sources.filter { $0.kind != "custom" }.map(\.id)
+            var ids = settings.sources.map(\.id)
             let extras = Set(settings.homeLibraries.keys)
                 .union(settings.libraryCollages.keys)
                 .subtracting(ids)
-                .subtracting(customIds)
             ids.append(contentsOf: extras.sorted())
             var items: [[String: Any]] = []
             for id in ids {
@@ -642,6 +655,60 @@ enum SyncCatalog {
             }
         }
 
+        if categories.contains("customSources"), let section = sections["customSources"] as? [String: Any] {
+            let rawItems = section["items"] as? [[String: Any]] ?? []
+            let active = rawItems.filter { ($0["deleted"] as? Bool) != true }
+            let localCustom = settings.sources.filter { $0.kind == "custom" }
+            let payload: [String: Any] = [
+                "dataDir": dir,
+                "localIds": localCustom.map(\.id),
+                "items": active,
+            ]
+            if let applyResult = try? CustomSourceClient.callSync(op: "applyCustomSources", payload: payload),
+               let appliedRows = applyResult["sources"] as? [[String: Any]] {
+                var appliedById: [String: SourceConfig] = [:]
+                var appliedOrder: [String] = []
+                for row in appliedRows {
+                    guard let id = row["id"] as? String, !id.isEmpty,
+                          let base = row["base"] as? String, !base.isEmpty else { continue }
+                    let incomingName = (row["name"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let old = settings.sources.first { $0.id == id && $0.kind == "custom" }
+                    var updated = old ?? SourceConfig(
+                        id: id, name: incomingName.isEmpty ? "自定义源" : incomingName,
+                        kind: "custom", base: base, dataDir: dir)
+                    updated.kind = "custom"
+                    updated.base = base
+                    if !incomingName.isEmpty { updated.name = incomingName }
+                    updated.dataDir = old?.dataDir ?? dir
+                    appliedById[id] = updated
+                    appliedOrder.append(id)
+                }
+                let skippedIds = Set((applyResult["skipped"] as? [[String: Any]] ?? [])
+                    .compactMap { $0["id"] as? String })
+                let existingIds = Set(localCustom.map(\.id))
+                var next: [SourceConfig] = []
+                for local in settings.sources {
+                    if local.kind == "custom" {
+                        if let updated = appliedById[local.id] {
+                            next.append(updated)
+                        } else if skippedIds.contains(local.id) {
+                            next.append(local)
+                        }
+                    } else {
+                        next.append(local)
+                    }
+                }
+                for id in appliedOrder where !existingIds.contains(id) {
+                    if let added = appliedById[id] { next.append(added) }
+                }
+                if next != settings.sources {
+                    settings.sources = next
+                    result.sourcesChanged = true
+                }
+            }
+        }
+
         if categories.contains("cloudAuth"),
            let section = sections["cloudAuth"] as? [String: Any],
            let items = section["items"] as? [[String: Any]] {
@@ -739,15 +806,10 @@ enum SyncCatalog {
         if categories.contains("libraries") {
             if let section = sections["libraries"] as? [String: Any],
                let items = section["items"] as? [[String: Any]] {
-                // 自定义源是本机私有来源：远端包不应用它的库配置，本地已有配置原样保留。
-                let customIds = Set(settings.sources.filter { $0.kind == "custom" }.map(\.id))
-                let localCustomHome = settings.homeLibraries.filter { customIds.contains($0.key) }
-                let localCustomCollage = settings.libraryCollages.filter { customIds.contains($0.key) }
-                settings.homeLibraries = localCustomHome
-                settings.libraryCollages = localCustomCollage
+                settings.homeLibraries = [:]
+                settings.libraryCollages = [:]
                 for item in items {
                     guard let id = item["id"] as? String,
-                          !customIds.contains(id),
                           let data = item["data"] as? [String: Any] else { continue }
                     if let home = data["home"],
                        let entries = SyncBridge.decodeObject([HomeLibraryEntry].self, from: home) {

@@ -95,6 +95,8 @@ pub fn call(op: &str, payload: &str, key: Option<&str>) -> Result<Value> {
                 .collect();
             Ok(json!({ "assets": assets }))
         }
+        "exportCustomSources" => export_custom_sources(&value),
+        "applyCustomSources" => apply_custom_sources(&value),
         "diagnostics" => diagnostics(&value),
         "generateKey" => Ok(json!({ "key": crypto::generate_key_b64()? })),
         _ => Err(MediaError::Custom {
@@ -1497,6 +1499,182 @@ fn import_lives_to_iptv_many(data_dir: &str, lives: &[TvBoxLiveSummary]) -> Valu
         }
     }
     json!({ "added": added, "skipped": skipped, "errors": errors })
+}
+
+fn export_custom_sources(value: &Value) -> Result<Value> {
+    let data_dir = data_dir_of(value)?;
+    let mut items = Vec::new();
+    let mut skipped = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let sources = value.get("sources").and_then(Value::as_array).cloned().unwrap_or_default();
+    for source in sources {
+        let id = source.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if id.is_empty() || id.len() > 512 || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let asset_id = source.get("base").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let name = source.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if asset_id.is_empty() || !store::has_asset(&data_dir, asset_id) {
+            skipped.push(json!({ "id": id, "reason": "本机没有该自定义源的内容包" }));
+            continue;
+        }
+        let manifest = match store::read_manifest(&data_dir, asset_id) {
+            Ok(manifest) if manifest.asset_id == asset_id => manifest,
+            _ => {
+                skipped.push(json!({ "id": id, "reason": "自定义源清单损坏或与资产不匹配" }));
+                continue;
+            }
+        };
+        let package = match store::read_package(&data_dir, asset_id) {
+            Ok(package) if !package.is_empty() && package.len() <= format::MAX_INPUT_BYTES => package,
+            _ => {
+                skipped.push(json!({ "id": id, "reason": "自定义源内容包缺失或过大" }));
+                continue;
+            }
+        };
+        let state = match store::load_state(&data_dir, id) {
+            Ok(state) => state,
+            Err(_) => {
+                skipped.push(json!({ "id": id, "reason": "自定义源实例状态损坏" }));
+                continue;
+            }
+        };
+        let display_name = if name.is_empty() { manifest.display_name.clone() } else { name.to_owned() };
+        let manifest_value = serde_json::to_value(&manifest)
+            .map_err(|_| MediaError::Other("自定义源清单序列化失败".into()))?;
+        let state_value = serde_json::to_value(&state)
+            .map_err(|_| MediaError::Other("自定义源状态序列化失败".into()))?;
+        items.push(json!({
+            "id": id,
+            "data": {
+                "name": display_name,
+                "assetId": asset_id,
+                "manifest": manifest_value,
+                "packageBase64": base64::engine::general_purpose::STANDARD.encode(&package),
+                "state": state_value,
+            }
+        }));
+    }
+    Ok(json!({ "items": items, "skipped": skipped }))
+}
+
+fn apply_custom_sources(value: &Value) -> Result<Value> {
+    let data_dir = data_dir_of(value)?;
+    let mut active_ids = std::collections::BTreeSet::new();
+    let mut valid = Vec::new();
+    let mut skipped = Vec::new();
+    let items = value.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim).map(str::to_owned)
+            .filter(|id| !id.is_empty() && id.len() <= 512) else { continue };
+        if item.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        active_ids.insert(id.clone());
+        let Some(data) = item.get("data").and_then(Value::as_object) else {
+            skipped.push(json!({ "id": id, "reason": "自定义源同步数据缺少字段" }));
+            continue;
+        };
+        let asset_id = data.get("assetId").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let manifest: AssetManifest = match data.get("manifest")
+            .cloned()
+            .map(serde_json::from_value::<AssetManifest>)
+            .transpose()
+        {
+            Ok(Some(manifest)) if !asset_id.is_empty() && manifest.asset_id == asset_id && asset_id.len() <= 512 => manifest,
+            _ => {
+                skipped.push(json!({ "id": id, "reason": "自定义源同步清单无效" }));
+                continue;
+            }
+        };
+        let package_text = data.get("packageBase64").and_then(Value::as_str).unwrap_or("");
+        let package = base64::engine::general_purpose::STANDARD
+            .decode(package_text)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(package_text))
+            .unwrap_or_default();
+        if package.is_empty() || package.len() > format::MAX_INPUT_BYTES {
+            skipped.push(json!({ "id": id, "reason": "自定义源同步内容包无效或过大" }));
+            continue;
+        }
+        let state = match data.get("state") {
+            Some(value) if !value.is_null() => match serde_json::from_value::<InstanceState>(value.clone()) {
+                Ok(state) => state,
+                Err(_) => {
+                    skipped.push(json!({ "id": id, "reason": "自定义源同步实例状态无效" }));
+                    continue;
+                }
+            },
+            _ => InstanceState::default(),
+        };
+        let store_bytes: usize = state.store.iter().map(|(k, v)| k.len() + v.len()).sum();
+        if store_bytes > store::MAX_STORE_BYTES {
+            skipped.push(json!({ "id": id, "reason": "自定义源同步脚本存储超过大小上限" }));
+            continue;
+        }
+        let incoming_name = data.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let name = if incoming_name.is_empty() { manifest.display_name.clone() } else { incoming_name.to_owned() };
+        valid.push((id, name, asset_id.to_owned(), manifest, package, state));
+    }
+
+    let mut sources = Vec::new();
+    for (id, name, asset_id, manifest, package, state) in valid {
+        let write = (|| -> Result<()> {
+            let asset_dir = store::asset_dir(&data_dir, &asset_id);
+            store::ensure_private_dir(&asset_dir)?;
+            let existing_package = std::fs::read(store::package_path(&data_dir, &asset_id)).ok();
+            if existing_package.as_deref() != Some(package.as_slice()) {
+                store::write_package(&data_dir, &asset_id, &package)?;
+            }
+            let manifest_value = serde_json::to_value(&manifest)
+                .map_err(|_| MediaError::Other("自定义源清单序列化失败".into()))?;
+            let existing_manifest = store::read_manifest(&data_dir, &asset_id)
+                .ok()
+                .and_then(|existing| serde_json::to_value(existing).ok());
+            if existing_manifest.as_ref() != Some(&manifest_value) {
+                store::write_manifest(&data_dir, &manifest)?;
+            }
+            let state_value = serde_json::to_value(&state)
+                .map_err(|_| MediaError::Other("自定义源状态序列化失败".into()))?;
+            let existing_state = store::load_state(&data_dir, &id)
+                .ok()
+                .and_then(|existing| serde_json::to_value(existing).ok());
+            if existing_state.as_ref() != Some(&state_value) {
+                store::save_state(&data_dir, &id, &state)?;
+            }
+            if store::instance_asset_id(&data_dir, &id).as_deref() != Some(asset_id.as_str()) {
+                store::bind_instance_asset(&data_dir, &id, &asset_id)?;
+            }
+            Ok(())
+        })();
+        match write {
+            Ok(()) => sources.push(json!({
+                "id": id,
+                "name": name,
+                "kind": "custom",
+                "base": asset_id,
+                "dataDir": data_dir,
+            })),
+            Err(_) => skipped.push(json!({ "id": id, "reason": "自定义源同步写入失败" })),
+        }
+    }
+
+    let local_ids = value.get("localIds").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut removed = Vec::new();
+    for local in local_ids {
+        let Some(id) = local.as_str().map(str::trim).filter(|id| !id.is_empty()) else { continue };
+        if active_ids.contains(id) {
+            continue;
+        }
+        let asset_id = store::instance_asset_id(&data_dir, id);
+        store::delete_instance(&data_dir, id)?;
+        if let Some(asset_id) = asset_id {
+            if !store::asset_in_use(&data_dir, &asset_id) {
+                let _ = store::remove_asset(&data_dir, &asset_id);
+            }
+        }
+        removed.push(Value::String(id.to_owned()));
+    }
+    Ok(json!({ "sources": sources, "removed": removed, "skipped": skipped }))
 }
 
 fn diagnostics(_value: &Value) -> Result<Value> {

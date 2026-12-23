@@ -1106,7 +1106,7 @@ fun CustomSourceManageSheet(
         ) {
             CustomSheetTitle(
                 title = "管理 · ${cfg.name.ifBlank { "自定义源" }}",
-                subtitle = "自定义源 ${cfg.base} · 私有资产只在本机",
+                subtitle = "自定义源 ${cfg.base}",
             )
             val currentManifest = manifest
             if (currentManifest != null) {

@@ -245,6 +245,24 @@ private fun DetailBody(
     // 版本归属的条目：电影是它自己，剧集是当前选中的那一集（有则）。
     val versionTargetId = selectedEpisodeId ?: effectiveId
 
+    // 真正可以交给 playSource 的条目：剧集必须落到具体一集，绝不能把
+    // series:/season: 容器 id 直接传给播放器；选集还没回来时优先使用详情
+    // 自带的首集（playItemId），否则返回 null 由点击处拦截并提示。
+    fun currentPlayableTarget(): String? {
+        val d = detail
+        val containerKind = d?.kind?.lowercase()
+        val needsEpisode = containerKind == "series" || containerKind == "tv" || seasons.isNotEmpty()
+        if (!needsEpisode) {
+            return d?.playItemId?.takeIf(String::isNotBlank)
+                ?: d?.singleChildId?.takeIf(String::isNotBlank)
+                ?: effectiveId
+        }
+        return selectedEpisodeId?.takeIf { id -> episodes.any { it.id == id } }
+            ?: resumeEpisodeId?.takeIf { id -> episodes.any { it.id == id } }
+            ?: episodes.firstOrNull()?.id
+            ?: d?.playItemId?.takeIf { it.isNotBlank() && it != d.id }
+    }
+
     fun versionScopeFor(target: String): String {
         val ep = episodes.firstOrNull { it.id == target }
         val seasonNo = ep?.seasonNumber
@@ -268,22 +286,28 @@ private fun DetailBody(
         }
 
     fun startPlay(
-        target: String = versionTargetId,
+        target: String? = null,
         parentId: String? = selectedSeasonId ?: effectiveId,
         fromStart: Boolean = false,
         title: String? = null,
     ) {
+        val resolvedTarget = target?.takeIf(String::isNotBlank) ?: currentPlayableTarget()
+        if (resolvedTarget == null) {
+            DvToasts.show("选集还在加载，请稍候")
+            return
+        }
+        val playTargetId = resolvedTarget
         scope.launch {
             // 双击的新选集可能还没经过 LaunchedEffect 载入版本列表，按目标现取一次。
-            val rows = if (target == versionTargetId) sources else emptyList()
+            val rows = if (playTargetId == versionTargetId) sources else emptyList()
             val loaded = if (rows.isNotEmpty()) {
                 rows
             } else {
-                runCatchingNoCancellation { repo.detailVersions(target, currentOnly) }
+                runCatchingNoCancellation { repo.detailVersions(playTargetId, currentOnly) }
                     .getOrDefault(emptyList())
             }
             if (loaded.isEmpty()) {
-                onPlay(target, parentId, fromStart, title)
+                onPlay(playTargetId, parentId, fromStart, title)
                 return@launch
             }
             val picked = pickedVersionId?.let { id ->
@@ -291,9 +315,9 @@ private fun DetailBody(
             }
             val pick = repo.versionPrefs.resolve(
                 rows = loaded,
-                scope = versionScopeFor(target),
-                currentItemId = target,
-                resumeItemId = resumeIdForVersion(target),
+                scope = versionScopeFor(playTargetId),
+                currentItemId = playTargetId,
+                resumeItemId = resumeIdForVersion(playTargetId),
                 explicitPick = picked,
             )
             if (pick.ask) {
@@ -303,7 +327,7 @@ private fun DetailBody(
                 showVersionMenu = true
             } else {
                 onPlay(
-                    pick.row.takeIf { it.available }?.itemId ?: target,
+                    pick.row.takeIf { it.available }?.itemId ?: playTargetId,
                     parentId,
                     fromStart,
                     title,
@@ -574,12 +598,7 @@ private fun DetailBody(
     // 播放按钮指「要播的那一集」= 选中集（单击选中、双击才播）。
     // 选中集解析出来之前（首帧 / 详情失败）按原优先级兜底：切到 S02 后不能
     // 还去播入口记录那一集（d.playItemId）。
-    val playTarget = selectedEpisodeId
-        ?: resumeEpisodeId
-        ?: episodes.firstOrNull()?.id
-        ?: d?.playItemId
-        ?: d?.singleChildId
-        ?: effectiveId
+    val playTarget = currentPlayableTarget() ?: effectiveId
 
     Box(
         modifier = Modifier

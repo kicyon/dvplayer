@@ -113,6 +113,10 @@ internal suspend fun runAndroidAutoSync(
                 listOf("name", "kind", "base", "username", "password", "lines", "lineNames")
                     .forEach { add(JsonPrimitive(it)) }
             }
+            putJsonArray("customSources") {
+                listOf("name", "assetId", "manifest", "packageBase64", "state")
+                    .forEach { add(JsonPrimitive(it)) }
+            }
             putJsonArray("strmLibraries") {
                 listOf("name", "kind", "base", "paths", "onlineScrape").forEach { add(JsonPrimitive(it)) }
             }
