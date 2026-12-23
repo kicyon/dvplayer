@@ -62,6 +62,7 @@ import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.pressScale
 import com.dvplayer.data.SourceState
 import com.dvplayer.data.sourceBrandColor
+import com.dvplayer.data.sourceErrorSummary
 import com.dvplayer.data.sourceState
 import com.dvplayer.data.sourceSubtitle
 import com.dvplayer.ui.phone.ui.SourceConfigIcon
@@ -296,6 +297,7 @@ fun SourceSwitchSheet(
                             config = config,
                             state = state,
                             current = current,
+                            conn = conn,
                             onClick = {
                                 if (current) dismiss() else dismiss(pick = config)
                             },
@@ -343,6 +345,7 @@ private fun SwitchRow(
     config: SourceConfig,
     state: SourceState,
     current: Boolean,
+    conn: SourceConnection? = null,
     onClick: () -> Unit,
 ) {
     val p = DvTheme.palette
@@ -386,7 +389,8 @@ private fun SwitchRow(
                     when (state) {
                         SourceState.Connected -> Unit
                         SourceState.Connecting -> append(" · 连接中…")
-                        SourceState.Failed -> append(" · 连接失败，点一下重试")
+                        // 失败时显示分类原因（认证 / 连接），不一律「连接失败」。
+                        SourceState.Failed -> append(" · ", sourceErrorSummary(conn))
                         SourceState.Idle -> append(" · 未连接")
                     }
                 },

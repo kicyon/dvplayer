@@ -42,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
@@ -464,41 +465,76 @@ open class DvRepository(context: Context) {
     /** 重新连单个源（失败卡片点一下重试）。 */
     open suspend fun reconnect(sourceId: String) {
         val cfg = configs.firstOrNull { it.id == sourceId } ?: return
-        val h = ensureHub() ?: return
         reconnecting = reconnecting + sourceId
         val attemptedBase = mapOf(cfg.id to cfg.base)
         try {
-            withContext(Dispatchers.IO) {
-                val padded = cfg.copy(dataDir = cfg.dataDir.ifBlank { appContext.filesDir.absolutePath })
-                // 用 addMany 而不是 add：多线路源要拿回这次实际连上的线路（`base`），
-                // 单条 add 只回 id / name / kind，没法把新线路写回设置。
-                val conn = runCatching { h.addMany(listOf(padded)).firstOrNull() }.fold(
-                    onSuccess = {
-                        it ?: SourceConnection(
-                            id = sourceId,
-                            name = cfg.name,
-                            kind = cfg.kind,
-                            ok = false,
-                            error = "未返回连接结果",
-                        )
-                    },
-                    onFailure = { err ->
-                        // 界面只显示一句人话，原始错误留给 logcat 排查。
-                        Log.w("DvSource", "重连 ${cfg.name} 失败", err)
-                        SourceConnection(sourceId, cfg.name, cfg.kind, ok = false, error = err.message)
-                    },
-                )
-                connections[sourceId] = conn
-                adoptNames(listOf(conn))
-                libraries = runCatching { h.libraries() }.getOrDefault(emptyList())
-                counts = loadCounts(h, libraries, connections)
+            // 整轮带超时预算：建连要拿核心的写锁挂适配器，后台慢查询（统计 /
+            // 列表）持读锁期间会把它 convoy 卡住。没有超时的话 `reconnecting`
+            // 一直占着——顶栏刷新后整页状态点全灰、失败原因也被「连接中」
+            // 挡掉。超时保留上一次连接状态、只解除 busy，下一轮重连再给真相。
+            val finished = withTimeoutOrNull(reconnectTimeoutMs) {
+                reconnectOnce(cfg, attemptedBase)
             }
-            // 自动换过线路就把新线路写回设置，下次启动优先试它。
-            connections[sourceId]?.let { adoptActiveLines(listOf(it), attemptedBase) }
+            if (finished == null) {
+                Log.w(
+                    "DvSource",
+                    "重连 ${cfg.name} 超过 ${reconnectTimeoutMs}ms 未返回，保留上一次连接状态",
+                )
+            }
         } finally {
             reconnecting = reconnecting - sourceId
             invalidateLibraryCovers(sourceId)
         }
+    }
+
+    /** 单轮重连的超时预算（见 [reconnect]）：慢源给够，又保证卡片状态终会落定。 */
+    internal open val reconnectTimeoutMs: Long = 30_000
+
+    /**
+     * 一轮重连的实体：建连 + 回填结果 + 线路写回。
+     *
+     * 从 [reconnect] 拆出来是为了让超时套在整轮上；JVM 测试侧覆写它模拟慢源
+     * （核心 JNI 在 JVM 上不可用，与 [reconnect] 开 `open` 同一注入口径）。
+     */
+    internal open suspend fun reconnectOnce(
+        cfg: SourceConfig,
+        attemptedBase: Map<String, String>,
+    ): Boolean {
+        val h = ensureHub() ?: return false
+        withContext(Dispatchers.IO) {
+            val padded = cfg.copy(dataDir = cfg.dataDir.ifBlank { appContext.filesDir.absolutePath })
+            // 用 addMany 而不是 add：多线路源要拿回这次实际连上的线路（`base`），
+            // 单条 add 只回 id / name / kind，没法把新线路写回设置。
+            val conn = runCatching { h.addMany(listOf(padded)).firstOrNull() }.fold(
+                onSuccess = {
+                    it ?: SourceConnection(
+                        id = cfg.id,
+                        name = cfg.name,
+                        kind = cfg.kind,
+                        ok = false,
+                        error = "未返回连接结果",
+                    )
+                },
+                onFailure = { err ->
+                    // 界面只显示一句人话，原始错误留给 logcat 排查。
+                    Log.w("DvSource", "重连 ${cfg.name} 失败", err)
+                    SourceConnection(cfg.id, cfg.name, cfg.kind, ok = false, error = err.message)
+                },
+            )
+            connections[cfg.id] = conn
+            adoptNames(listOf(conn))
+            libraries = runCatching { h.libraries() }.getOrDefault(emptyList())
+            // 每库计数延后到后台（与 [connect] 同口径）：同步等统计会把本轮钉在
+            // 慢源的列表网络上，统计期间的读锁又会挡住别的源重连的挂适配器。
+            val libs = libraries
+            val conns = connections.toMap()
+            backgroundScope.launch {
+                counts = loadCounts(h, libs, conns)
+            }
+        }
+        // 自动换过线路就把新线路写回设置，下次启动优先试它。
+        connections[cfg.id]?.let { adoptActiveLines(listOf(it), attemptedBase) }
+        return true
     }
 
     /**
@@ -507,10 +543,16 @@ open class DvRepository(context: Context) {
      * [attemptedBase] 是这一轮开始时每个源的主线路。用户在这一轮里手动切过线的
      * 源不再写回，否则旧轮次的结果会把用户刚选的线路盖回去。
      *
+     * 用户手动选定的线路（[SourceConfig.linePinned]）永远不写回：选中的那条
+     * 连不上时核心会按候选顺序回退、用别的线路连上，但 `base` 留在用户的选择上
+     * ——否则重开线路对话框时已选线路就丢了，看起来像「选择没生效」。
+     *
      * 只在「HTTP 服务器源 + 新线路确实在候选里 + 与当前 base 不同」时落盘，
      * 本地目录、SMB / NFS / WebDAV 不参与多线路。
+     *
+     * 开 `internal` 供单测直接钉住写回 / 跳过规则。
      */
-    private fun adoptActiveLines(
+    internal fun adoptActiveLines(
         results: List<SourceConnection>,
         attemptedBase: Map<String, String>,
     ) {
@@ -523,6 +565,8 @@ open class DvRepository(context: Context) {
             if (!conn.ok || active.isEmpty()) continue
             val current = latest.firstOrNull { it.id == conn.id } ?: continue
             if (!SourceAddress.supportsLines(current.kind)) continue
+            // 手动选定的线路不被自动换线盖回（见函数注释）。
+            if (current.linePinned) continue
             if (attemptedBase[conn.id] != current.base) continue
             if (current.base == active) continue
             if (active !in current.allLines) continue
@@ -651,7 +695,8 @@ open class DvRepository(context: Context) {
     }
 
     /**
-     * 换一条当前线路：选中的放进 `base`，其余按原顺序留作备用。
+     * 换一条当前线路：选中的放进 `base`，其余按原顺序留作备用，
+     * 并标记为用户手动选定（[SourceConfig.linePinned]）。
      *
      * 只改设置，重连由调用方发起（页面要显示「正在切换线路…」）。返回 false
      * 表示这条线路不可切（不在候选里 / 和当前一样 / 不是 HTTP 源）。
@@ -660,7 +705,7 @@ open class DvRepository(context: Context) {
         val config = configs.firstOrNull { it.id == id } ?: return false
         if (!SourceAddress.supportsLines(config.kind)) return false
         if (line.trim() == config.base || line.trim() !in config.allLines) return false
-        store.upsert(config.withActiveLine(line))
+        store.upsert(config.withActiveLine(line).copy(linePinned = true))
         invalidateLibraryCovers(id)
         configs = store.load()
         return true

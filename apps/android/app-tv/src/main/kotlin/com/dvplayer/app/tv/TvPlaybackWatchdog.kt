@@ -40,10 +40,11 @@ internal object TvPlaybackWatchdog {
 /**
  * 起播 stall 判据（纯函数，单测钉住）：零 libmpv 属性依赖——硬解活锁时属性读
  * 会跟着引擎锁永挂，黑屏看门狗的出帧信号在那种状态下取不到，只能看 Kotlin 侧。
- * 四条同时成立才触发：会话没关、没有错误（错误走错误层）、内核轮询心跳停摆
+ * 五条同时成立才触发：会话没关、没有错误（错误走错误层）、内核轮询心跳停摆
  * （[com.dvplayer.player.mpv.MpvPlayer.pollHeartbeatStalled]，活锁特征；不用
  * 「时长没拿到」——本地源 demux 快，冻结前时长可能已读到，有竞态）、片源应有
- * 视频轨（未知片源不误报）。[pollStalled] 等输入由调用方算：sourceHasVideo 对
+ * 视频轨（未知片源不误报）、页面在前台（进后台播放已暂停，心跳 / 无进展特征
+ * 会误报，判定顺延到回前台，见 [pauseForBackgroundDue]）。[pollStalled] 等输入由调用方算：sourceHasVideo 对
  * 本地源（mediaInfo 不回轨道）按是视频处理，见 TvPlaybackSession。
  */
 internal fun stallFallbackDue(
@@ -51,7 +52,9 @@ internal fun stallFallbackDue(
     errorPresent: Boolean,
     pollStalled: Boolean,
     sourceHasVideo: Boolean,
-): Boolean = !closed && !errorPresent && pollStalled && sourceHasVideo
+    foreground: Boolean = true,
+): Boolean =
+    !closed && !errorPresent && pollStalled && sourceHasVideo && foreground
 
 /**
  * 一次性门：首次命中返回 true 并锁定，之后恒 false——软解重建后若仍不出帧，

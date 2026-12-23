@@ -20,6 +20,7 @@ import com.dvplayer.player.PlayerEngine
 import com.dvplayer.player.PlayerEvent
 import com.dvplayer.player.TrackInfo
 import com.dvplayer.player.TrackKind
+import com.dvplayer.player.UserSeekGate
 import com.dvplayer.player.media3.Media3Player
 import com.dvplayer.player.mpv.MpvPlayer
 import com.dvplayer.ui.tv.TvPlaybackState
@@ -133,6 +134,13 @@ class TvPlaybackSession(
     /** 当前音频轨；null = 没选过。重开 load 后补回去。 */
     @Volatile private var audioPreference: String? = null
     /**
+     * 刚选中、还没被内核 track-list 报出来的服务端外挂字幕直链：面板合成行凭它
+     * 显示选中态；内核报出对应轨后清掉（选中态改由内核行承担，同手机端
+     * `pendingExternalSubtitleUrl` 口径）。重开（retry / 切解码）清空：loadfile
+     * 会重置轨表，sub-add 进去的外挂字幕跟着没了。
+     */
+    @Volatile private var pendingExternalSubtitleUrl: String? = null
+    /**
      * 重开后等待轨道表就绪再补一次字幕 / 音轨选择：load 之后立刻 selectTrack 时
      * mpv 还没解析完轨道，会落空；onEvent(Tracks) 到达时补一次。
      */
@@ -165,8 +173,27 @@ class TvPlaybackSession(
     /** 起播位置：mpv 打开文件前 seek 会丢，等第一次拿到时长再 seek。 */
     @Volatile private var pendingSeekMs = startPositionMs
 
+    /**
+     * 内核时长未知期间挂起的用户 seek 目标（见 [UserSeekGate]）：←/→ 键的
+     * seek 目标是 UI 按当前位置算的绝对值，内核时长未知时盲发 `seek absolute`
+     * 会跳片尾。时长报出的那一刻在 [onEvent] 里落地。
+     */
+    @Volatile private var pendingUserSeekMs: Long? = null
+
     /** Media3 出过视频尺寸 = 解码器出过帧；黑屏看门狗靠它判断。 */
     @Volatile private var videoSizeSeen = false
+
+    /** 页面是否在前台（[pauseForBackground] / [resumeFromBackground] 翻）；后台不跑 stall 兜底。 */
+    @Volatile private var foreground = true
+
+    /**
+     * 进后台时是不是「我们替用户暂停的」：是才在回前台自动恢复播放；
+     * 用户自己按的暂停不记，回前台保持暂停。
+     */
+    @Volatile private var pausedByBackground = false
+
+    /** 默认字幕只在首次 Tracks 事件时应用一次（用户后来手选的不覆盖）。 */
+    @Volatile private var autoSubtitleApplied = false
 
     /** 实际输出（HDR / DV / 音频直通）节流读取：mpv 每次读几个属性，1s 一次够用。 */
     @Volatile private var lastOutputPollAtMs = 0L
@@ -332,6 +359,11 @@ class TvPlaybackSession(
             val gate = StallFallbackGate()
             reportScope.launch {
                 delay(TvPlaybackWatchdog.STALL_WINDOW_MS)
+                // 进后台播放已暂停（[pauseForBackground]），轮询心跳停摆 / 无进展
+                // 特征会误报——判定顺延到回前台再采（真活锁回前台照样命中）。
+                while (!closed && !foreground) {
+                    delay(TvPlaybackWatchdog.POLL_INTERVAL_MS)
+                }
                 val due = stallFallbackDue(
                     closed = closed,
                     errorPresent = _error.value != null,
@@ -343,6 +375,7 @@ class TvPlaybackSession(
                     // 处理。未知片源（mediaInfo 为 null 且非本地）不触发。
                     sourceHasVideo = mediaInfo?.video != null ||
                         repo.isLocalItem(source.itemId),
+                    foreground = foreground,
                 )
                 if (gate.tryConsume(due)) {
                     Log.i(
@@ -373,6 +406,40 @@ class TvPlaybackSession(
 
     fun detach() = postCommand { engine.detach() }
 
+    /** Media3 的字幕 cue 回调：mpv 自己把字画进画面，不需要壳层。 */
+    fun setOnCues(listener: ((androidx.media3.common.text.CueGroup) -> Unit)?) {
+        (engine as? Media3Player)?.onCues = listener
+    }
+
+    /**
+     * 进后台（HOME / 息屏 / 离开页面）：暂停内核并写回续播点。TV 无前台服务
+     * 保活，不停的话声音漏后台；重进时后台期的 VO 拆 / 建命令还会在核心锁上
+     * 排成长队（embed 直出实测黑屏链）。用户手动暂停不记 pausedByBackground，
+     * 回前台不会被自动恢复（判据见 [pauseForBackgroundDue]）。
+     */
+    fun pauseForBackground() {
+        foreground = false
+        if (closed) return
+        pausedByBackground = pauseForBackgroundDue(
+            paused = _state.value.paused,
+            ended = _state.value.ended,
+        )
+        postCommand {
+            if (pausedByBackground) runCatching { engine.pause() }
+            // 停稳后记续播点（save 内部还有一道 closed / live 守卫）。
+            save()
+        }
+    }
+
+    /** 回前台（onStart）：只恢复「进后台时替用户暂停的」播放；用户手选的暂停不动。 */
+    fun resumeFromBackground() {
+        foreground = true
+        if (!resumeFromBackgroundDue(pausedByBackground, closed)) return
+        pausedByBackground = false
+        Log.i(TAG, "回前台：恢复后台暂停的播放")
+        postCommand { runCatching { engine.play() } }
+    }
+
     /**
      * embed VO 用 Surface 当 wid，surfaceChanged 再 attach 会重建 VO / 重开视频链；
      * 返回 true 时调用方跳过 surfaceChanged 的 attach（只认 surfaceCreated 那一次）。
@@ -382,8 +449,19 @@ class TvPlaybackSession(
 
     override fun seekTo(positionMs: Long) {
         val wasEnded = _state.value.ended
+        val targetMs = positionMs.coerceAtLeast(0)
         postCommand {
-            engine.seekTo(positionMs)
+            // 用户 seek 接管：续播挂起作废（用户意图比续播点新）。
+            pendingSeekMs = 0
+            // 内核时长未知时不盲发 seek absolute：mpv 对时长未知的流行为未定义
+            // （现场报告：跳片尾），挂起等时长报出（见 UserSeekGate）。
+            when (val gate = UserSeekGate.decide(engine.state().durationMs, targetMs)) {
+                is UserSeekGate.Decision.SeekNow -> {
+                    pendingUserSeekMs = null
+                    engine.seekTo(gate.targetMs)
+                }
+                is UserSeekGate.Decision.Hold -> pendingUserSeekMs = gate.targetMs
+            }
             if (wasEnded) engine.play()
         }
     }
@@ -395,6 +473,10 @@ class TvPlaybackSession(
         if (_error.value == null) return
         _error.value = null
         pendingSeekMs = lastPositionMs
+        // 重试按续播点重定位，用户挂起的 seek 作废（续播接管）。
+        pendingUserSeekMs = null
+        // loadfile 重置轨表，sub-add 进去的外挂字幕跟着没了（同手机端 retry 口径）。
+        pendingExternalSubtitleUrl = null
         // 重新打开：回到起播加载态（直播等无时长流靠 started 结束加载层）。
         _state.value = _state.value.copy(
             paused = false,
@@ -434,13 +516,32 @@ class TvPlaybackSession(
     }
 
     fun selectTrack(kind: TrackKind, id: String) = postCommand {
+        val externalIndex = if (kind == TrackKind.SUB) TvExternalSubtitles.streamIndex(id) else null
         when (kind) {
             TrackKind.AUDIO -> audioPreference = id
-            TrackKind.SUB -> subtitlePreference = id
+            // 外挂行不进 subtitlePreference：重开补回走 engine.selectTrack（sid），
+            // 外挂轨不在 track-list 里，补回会落空。
+            TrackKind.SUB -> if (externalIndex == null) subtitlePreference = id
             else -> Unit
         }
         // embed VO 不能画字幕 / OSD，字幕轨无论选哪条都画不出来，直接不切。
         if (kind == TrackKind.SUB && embedMpv) return@postCommand
+        if (externalIndex != null) {
+            // 服务端外挂字幕不在内核 track-list 里，必须走 addSubtitle（sid 只能选
+            // 已在列表里的轨）；鉴权头走全局 http-header-fields（init 里设过），
+            // 子轨直链请求能带上。同手机端 PlaybackSession.selectTrack 口径。
+            val url = source.subtitleStreams.getOrNull(externalIndex)?.url
+            if (url.isNullOrBlank()) {
+                Log.w(TAG, "外挂字幕轨不存在：$id")
+                return@postCommand
+            }
+            Log.i(TAG, "加载外挂字幕：$url")
+            pendingExternalSubtitleUrl = url
+            runCatching { engine.addSubtitle(url) }
+            return@postCommand
+        }
+        // 选内嵌轨 / 关字幕：之前挂起的外挂合成行不再显示选中态。
+        pendingExternalSubtitleUrl = null
         engine.selectTrack(kind, id)
     }
 
@@ -480,6 +581,8 @@ class TvPlaybackSession(
             // 重开时沿用 retry 的续播口径：把上次位置记成 pendingSeekMs，等首帧事件后由
             // onEvent 的 pendingSeek 路径定位（直接在这里 seekTo 会被 load 的异步起播冲掉）。
             pendingSeekMs = resumeMs
+            // loadfile 重置轨表，sub-add 进去的外挂字幕跟着没了（同 retry 口径）。
+            pendingExternalSubtitleUrl = null
             // 复位进度上报节流：重开从 0 起播，避免被上一次的节流窗口吞掉新位置。
             lastReportedMs = -1L
             // 清掉错误层：错误状态里切解码要能重新起播；回到起播加载态（与 retry 同口径）。
@@ -503,15 +606,9 @@ class TvPlaybackSession(
         val subs = _state.value.subtitles
         if (subs.isEmpty()) return false
         val target = if (subs.any { it.selected }) "no" else subs.first().id
-        // embed VO 不渲染字幕：直接选轨会让 mpv 解码一条永远画不出来的字幕（白耗）。
-        if (embedMpv) {
-            subtitlePreference = target
-            return true
-        }
-        postCommand {
-            subtitlePreference = target
-            engine.selectTrack(TrackKind.SUB, target)
-        }
+        // 走 selectTrack 同一路由：外挂合成行要经 addSubtitle 分支，直调
+        // engine.selectTrack 会把 external:<n> 当 sid 发出去落空。
+        selectTrack(TrackKind.SUB, target)
         return true
     }
 
@@ -596,6 +693,16 @@ class TvPlaybackSession(
                     lastReportAtMs = SystemClock.elapsedRealtime()
                     pendingSeekMs = 0
                 }
+                // 内核时长未知期间挂起的用户 seek：时长一报出就落地（见
+                // [UserSeekGate]）。不走 resumeSeekTarget 的「片尾附近 → 从头播」
+                // 兜底——那是续播专用语义，用户主动 seek 的目标照办。
+                val userSeek = pendingUserSeekMs
+                if (userSeek != null && s.durationMs > 0) {
+                    pendingUserSeekMs = null
+                    engine.seekTo(userSeek)
+                    lastReportedMs = userSeek
+                    lastReportAtMs = SystemClock.elapsedRealtime()
+                }
                 val duration = if (s.durationMs > 0) s.durationMs else lastDurationMs
                 lastDurationMs = duration
                 val unknown = s.durationMs <= 0 && s.positionMs <= 0
@@ -636,7 +743,8 @@ class TvPlaybackSession(
                     }
                 }
                 val serverSubs = mediaInfo?.subtitles.orEmpty()
-                val subs = event.tracks.filter { it.kind == TrackKind.SUB }.mapIndexed { i, t ->
+                val kernelSubs = event.tracks.filter { it.kind == TrackKind.SUB }
+                val subs = kernelSubs.mapIndexed { i, t ->
                     val server = serverSubs.getOrNull(i)
                     if (server != null && TrackLabels.languageName(t.language) == null) {
                         t.copy(language = server.language)
@@ -646,6 +754,16 @@ class TvPlaybackSession(
                         t
                     }
                 }
+                // 服务端外挂字幕：不在内核 track-list 里，合成面板行（同手机端
+                // ExternalSubtitleRules 口径）；内核已报出 sub-add 进去的轨时由内核行
+                // 承担，合成行退出、挂起选中态清掉。
+                val externalEligible = TvExternalSubtitles.eligible(
+                    source.subtitleStreams,
+                    kernelSubs.mapNotNull { it.externalFilename }.toSet(),
+                )
+                pendingExternalSubtitleUrl?.let { url ->
+                    if (kernelSubs.any { it.externalFilename == url }) pendingExternalSubtitleUrl = null
+                }
                 _state.value = _state.value.copy(
                     audios = audios.map {
                         TvTrack(
@@ -654,16 +772,26 @@ class TvPlaybackSession(
                             selected = it.selected,
                         )
                     },
-                    subtitles = subs.map {
-                        TvTrack(
-                            id = it.id,
-                            title = TrackLabels.subtitleLabel(it.language, it.title).ifBlank { "字幕 ${it.id}" },
-                            selected = it.selected,
-                        )
-                    },
+                    subtitles = buildSubtitleRows(subs, externalEligible, pendingExternalSubtitleUrl),
                     videoCodec = event.tracks.firstOrNull { it.kind == TrackKind.VIDEO }?.codec
                         ?: _state.value.videoCodec,
                 )
+                // 默认字幕（对齐手机 / 桌面端口径）：首次 Tracks 到达、用户没手动
+                // 选过（subtitlePreference == null）且内核没自选中文字幕时，自动挑
+                // 一条中文（简体 → 繁体 → 中文 → 服务器表，见 [resolveAutoSubtitle]）。
+                // embed VO 不渲染字幕，不自动选（选了也是白耗解码）。
+                if (!autoSubtitleApplied) {
+                    autoSubtitleApplied = true
+                    val kernelSelected = subs.any { it.selected }
+                    if (!embedMpv && subtitlePreference == null && !kernelSelected) {
+                        val target = resolveAutoSubtitle(subs, mediaInfo?.subtitles.orEmpty())
+                        if (target != null) {
+                            Log.i(TAG, "自动选默认字幕：${target.title}（${target.id}）")
+                            subtitlePreference = target.id
+                            postCommand { runCatching { engine.selectTrack(TrackKind.SUB, target.id) } }
+                        }
+                    }
+                }
                 // 切音轨 / 轨道就绪后立即刷新音频输出标签（直通 / 解码）。
                 refreshOutput(force = true)
             }

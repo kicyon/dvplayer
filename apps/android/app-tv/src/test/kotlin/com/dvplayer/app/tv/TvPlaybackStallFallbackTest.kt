@@ -75,6 +75,35 @@ class TvPlaybackStallFallbackTest {
     }
 
     @Test
+    fun `进后台不触发（判定顺延到回前台）`() {
+        // HOME 后播放已暂停，轮询心跳停摆 / 无进展特征会误报——后台期不重建，
+        // 否则拆 / 建 VO 命令在核心锁上排成长队，重进应用黑屏（2026-12 tv4k 实锤）。
+        assertFalse(
+            stallFallbackDue(
+                closed = false,
+                errorPresent = false,
+                pollStalled = true,
+                sourceHasVideo = true,
+                foreground = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `回前台心跳仍停摆照常触发`() {
+        // 后台期顺延的判定回前台重采：真活锁（心跳仍停摆）照样命中兜底。
+        assertTrue(
+            stallFallbackDue(
+                closed = false,
+                errorPresent = false,
+                pollStalled = true,
+                sourceHasVideo = true,
+                foreground = true,
+            ),
+        )
+    }
+
+    @Test
     fun `一次性门首次命中后锁定`() {
         val gate = StallFallbackGate()
         assertTrue(gate.tryConsume(true))

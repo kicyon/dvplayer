@@ -109,4 +109,70 @@ class DolbyVisionProbeTest {
             DolbyVisionProbe.needsRemoteProbe("/storage/emulated/0/Movies/dv.mkv", null, true),
         )
     }
+
+    // —— 服务器报 SDR、流实为 DV 的漏网组合 ——
+    //
+    // 条目级 DV 标志来自服务器元数据，服务器会撒谎（VideoRangeType 报 SDR）。
+    // 标志为 false 时 HEVC 家族编码是仅剩的嫌疑信号：DV 的载体几乎全是 HEVC，
+    // 探不出（真 SDR HEVC）落回补判，无副作用。
+
+    @Test
+    fun `服务器报 SDR 但编码是 HEVC 家族时仍探测`() {
+        // 服务器把 DV 片报成 SDR：标志 false，但编码 hevc 触发探测。
+        assertTrue(
+            DolbyVisionProbe.needsRemoteProbe(
+                "https://emby.example/Videos/x/stream?Static=true", null, false, "hevc",
+            ),
+        )
+        for (codec in listOf("hvc1", "hev1", "h265")) {
+            assertTrue(
+                "编码 $codec 应触发探测",
+                DolbyVisionProbe.needsRemoteProbe(
+                    "https://emby.example/Videos/x/stream?Static=true", null, false, codec,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `编码别名大小写不敏感`() {
+        assertTrue(
+            DolbyVisionProbe.needsRemoteProbe(
+                "https://nas/media/range/abc", null, false, "HEVC",
+            ),
+        )
+        assertTrue(
+            DolbyVisionProbe.needsRemoteProbe(
+                "https://nas/media/range/abc", null, false, "DvH1",
+            ),
+        )
+    }
+
+    @Test
+    fun `非 HEVC 编码的无标志源仍不探测`() {
+        for (codec in listOf("h264", "av1", "vp9", "mpeg2", "")) {
+            assertFalse(
+                "编码 $codec 不应触发探测",
+                DolbyVisionProbe.needsRemoteProbe(
+                    "https://nas/media/range/abc", null, false, codec,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `编码嫌疑不越过 profile 已知与本地文件两条硬边界`() {
+        // profile 已知：不需要探测（编码再像 HEVC 也不探）。
+        assertFalse(
+            DolbyVisionProbe.needsRemoteProbe(
+                "https://nas/media/range/abc", 7, false, "hevc",
+            ),
+        )
+        // 本地文件：起播前已有本地探测，不走远端。
+        assertFalse(
+            DolbyVisionProbe.needsRemoteProbe(
+                "/storage/emulated/0/Movies/dv.mkv", null, false, "hevc",
+            ),
+        )
+    }
 }

@@ -119,7 +119,8 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                         onToggleAudioPassthrough = { audioPassCalls += it },
                         onToggleAutoNext = { autoNextCalls += it },
                         onToggleDecodeMode = { decodeCalls += it },
-                    ) { /* 视频槽：设备域，测试传空。 */ }
+                        video = { /* 视频槽：设备域，测试传空。 */ },
+                    )
                 }
             }
         }

@@ -100,7 +100,7 @@ import com.dvplayer.data.LibrarySort
 import com.dvplayer.data.LibraryView
 import com.dvplayer.data.SourceAddress
 import com.dvplayer.data.SourceState
-import com.dvplayer.data.friendlyError
+import com.dvplayer.data.sourceErrorLine
 import com.dvplayer.data.sourceBrandColor
 import com.dvplayer.data.runCatchingNoCancellation
 import com.dvplayer.data.sourceOfflineIndexText
@@ -1148,6 +1148,8 @@ private fun SourceGridCard(
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
     val connected = state == SourceState.Connected
+    // 错误摘要在重连期间也显示：整页灰的时候也要能看到失败原因。
+    val errorLine = sourceErrorLine(conn)
     val tint = sourceBrandColor(config.kind, p.accent)
     val cardShape = RoundedCornerShape(DvRadius.Card)
     val interaction = remember { MutableInteractionSource() }
@@ -1271,10 +1273,10 @@ private fun SourceGridCard(
                     lineHeight = MetaLineHeight,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-            } else if (state == SourceState.Failed) {
+            } else if (errorLine != null) {
                 Spacer(Modifier.width(5.dp))
                 Text(
-                    friendlyError(conn?.error).substringBefore('，'),
+                    errorLine,
                     fontSize = DvType.Micro.fontSize,
                     color = p.danger,
                     maxLines = 1,
@@ -1363,6 +1365,8 @@ private fun SourceListRow(
     val p = DvTheme.palette
     val state = sourceState(conn, busy)
     val connected = state == SourceState.Connected
+    // 错误摘要在重连期间也显示：整页灰的时候也要能看到失败原因。
+    val errorLine = sourceErrorLine(conn)
     val tint = sourceBrandColor(config.kind, p.accent)
     val cardShape = RoundedCornerShape(DvRadius.Card)
     val interaction = remember { MutableInteractionSource() }
@@ -1452,10 +1456,10 @@ private fun SourceListRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                } else if (state == SourceState.Failed) {
+                } else if (errorLine != null) {
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        "连接失败 · 点一下重试",
+                        errorLine,
                         fontSize = DvType.Micro.fontSize,
                         color = p.danger,
                         maxLines = 1,

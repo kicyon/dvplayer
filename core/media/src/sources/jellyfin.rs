@@ -45,6 +45,8 @@ use crate::sources::{
     subtitle_extension, MediaSource,
 };
 use crate::sources::{auth, routing};
+// 与 emby 同因：公益 / 聚合类服务器返回显式 null 字段，严格类型整条解析失败。
+use super::emby::null_as_default;
 
 const TICKS_PER_SECOND: i64 = 10_000_000;
 
@@ -173,7 +175,7 @@ impl JellyfinSource {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct LoginDto {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_default")]
             access_token: String,
             #[serde(default)]
             user: Option<UserDto>,
@@ -274,7 +276,7 @@ impl JellyfinSource {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct PublicInfo {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_default")]
             server_name: String,
         }
 
@@ -347,7 +349,7 @@ impl JellyfinSource {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct ViewsDto {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "null_as_default")]
             items: Vec<ItemDto>,
         }
 
@@ -1847,16 +1849,16 @@ struct UserDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemQueryDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     items: Vec<ItemDto>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     total_record_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     id: String,
     /// 文件 / 目录路径（`Fields=Path`），详情页「位置」用。
     #[serde(default)]
@@ -1867,9 +1869,9 @@ struct ItemDto {
     /// 文件大小（字节）。有的版本只在 `MediaSources` 里给，两处都收。
     #[serde(default)]
     size: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     name: String,
-    #[serde(default, rename = "Type")]
+    #[serde(default, rename = "Type", deserialize_with = "null_as_default")]
     item_type: String,
     #[serde(default)]
     collection_type: Option<String>,
@@ -1917,7 +1919,8 @@ struct ItemDto {
     #[serde(default)]
     provider_ids: Option<ProviderIdsDto>,
     /// 风格名数组（`Genres`），详情页 genre 行用；源没给就为空。
-    #[serde(default)]
+    /// 聚合类服务器会显式给 `null`（实测），按空数组处理。
+    #[serde(default, deserialize_with = "null_as_default")]
     genres: Vec<String>,
 }
 
@@ -1949,11 +1952,11 @@ struct PersonDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UserDataDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     playback_position_ticks: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     played: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     is_favorite: bool,
     #[serde(default)]
     played_percentage: Option<f64>,
@@ -2150,6 +2153,17 @@ fn resolution_label(video: &StreamDto) -> Option<String> {
 
 /// HDR 标签：优先用服务器给的 `VideoRangeType`，没有再按色彩参数猜。
 fn color_label(video: &StreamDto) -> Option<String> {
+    // DV fourcc 补服务器 range 声明的漏：VideoRangeType 会撒谎（字段缺失或
+    // 报 SDR、流实为 DV），dvh1 / dvhe / dvav / dav1 是元数据层仅剩的可信信号。range 已声明
+    // DOVI* 家族时走下面的原分支（含 DOVIInvalid 口径），行为不变。
+    let range_is_dovi = video
+        .video_range_type
+        .as_deref()
+        .is_some_and(is_dovi_video_range);
+    if !range_is_dovi && video.codec.as_deref().is_some_and(is_dv_codec) {
+        return Some(dv_label(video.dv_profile_number()));
+    }
+
     if let Some(range) = video.video_range_type.as_deref().filter(|r| !r.is_empty()) {
         // DOVI* 全家族（含 DOVIWith*）与 DV 判定（is_dovi_video_range）走同一
         // 前缀匹配，归一成 Dolby Vision 口径显示：枚举原始串（DOVIWithEL 等）
@@ -2205,13 +2219,28 @@ fn is_dovi_video_range(range: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DOVI"))
 }
 
-/// DV 判定：VideoRangeType 属于 DOVI* 家族，或 profile 数字大于 0。
+/// DV 判定：VideoRangeType 属于 DOVI* 家族，或 profile 数字大于 0，
+/// 或 codec 是 DV 专用 fourcc（[is_dv_codec]）。
 fn is_dolby_vision(video: &StreamDto) -> bool {
     video
         .video_range_type
         .as_deref()
         .is_some_and(is_dovi_video_range)
         || video.dv_profile_number().is_some()
+        || video.codec.as_deref().is_some_and(is_dv_codec)
+}
+
+/// DV 专用 codec fourcc（容器里的 sample entry 名）：`dvh1`（P7 / P8 的 BL）、
+/// `dvhe`（P5 起的 MP4）、`dvav`（AVC 基底，derived from avc3）、`dav1`
+/// （AV1 基底，consistent with av01）。服务器的 VideoRangeType
+/// 会撒谎（字段缺失或报 SDR、流实为 DV），这时 fourcc 是元数据层仅剩的可信 DV 信号：
+/// DV 标志据此恢复为真，播放端（Android 壳层）据此触发码流头尾探测，面板
+/// 口径也归一到 DV。
+fn is_dv_codec(codec: &str) -> bool {
+    matches!(
+        codec.to_ascii_lowercase().as_str(),
+        "dvh1" | "dvhe" | "dvav" | "dav1",
+    )
 }
 
 /// Jellyfin 的时间是 `2024-05-01T12:34:56.0000000Z`，只需要拆到秒。
@@ -2335,6 +2364,86 @@ mod tests {
         assert_eq!(item.parent_title.as_deref(), Some("某剧"));
     }
 
+    /// 聚合 / 公益类服务器实测形态（与 emby 同因）：服务器把「没有值」的
+    /// 字段序列化成显式 `null`（`Genres: null` 等）。`#[serde(default)]`
+    /// 只覆盖字段缺失，严格类型遇到 `null` 会整条解析失败——继续观看因此
+    /// 静默空白。修复后 null 字段按默认值，其余字段照常解析。
+    #[test]
+    fn item_json_tolerates_explicit_nulls_from_aggregate_servers() {
+        let json = r#"{
+            "Id": "movie-1",
+            "Name": "某电影",
+            "Type": "Movie",
+            "RunTimeTicks": 72000000000,
+            "Genres": null,
+            "Chapters": null,
+            "ProviderIds": null,
+            "UserData": {
+                "PlaybackPositionTicks": 9000000000,
+                "Played": null,
+                "IsFavorite": null,
+                "LastPlayedDate": "2026-12-20T12:00:00.0000000Z"
+            }
+        }"#;
+
+        let dto: ItemDto = serde_json::from_str(json).unwrap();
+        assert_eq!(dto.id, "movie-1");
+        assert_eq!(dto.name, "某电影");
+        assert!(dto.genres.is_empty(), "Genres: null 应按空数组");
+        assert_eq!(dto.run_time_ticks, Some(72000000000));
+        let user = dto.user_data.expect("UserData 应解析");
+        assert_eq!(user.playback_position_ticks, 9000000000);
+        assert!(!user.played, "Played: null 应按 false");
+        assert!(!user.is_favorite, "IsFavorite: null 应按 false");
+        assert_eq!(
+            user.last_played_date.as_deref(),
+            Some("2026-12-20T12:00:00.0000000Z")
+        );
+
+        // 外壳字段也宽容：Items / TotalRecordCount 给 null 不炸整条。
+        let envelope: ItemQueryDto =
+            serde_json::from_str(r#"{"Items": null, "TotalRecordCount": null}"#).unwrap();
+        assert!(envelope.items.is_empty());
+        assert_eq!(envelope.total_record_count, 0);
+    }
+
+    /// 聚合服 null 形态端到端：Resume 响应带 `Genres: null` 等显式 null
+    /// 字段，records() 必须照常解析出记录（修复前整条解析失败 → 界面空白）。
+    #[test]
+    fn records_parse_resume_responses_with_explicit_nulls() {
+        let body = serde_json::json!({
+            "Items": [{
+                "Id": "movie-1",
+                "Name": "某电影",
+                "Type": "Movie",
+                "RunTimeTicks": 72000000000i64,
+                "Genres": null,
+                "ProviderIds": null,
+                "UserData": {
+                    "PlaybackPositionTicks": 9000000000i64,
+                    "Played": null,
+                    "IsFavorite": null,
+                    "LastPlayedDate": "2026-12-20T12:00:00.0000000Z"
+                }
+            }],
+            "TotalRecordCount": 1
+        })
+        .to_string();
+        let (address, _rx) = mock_server(vec![("200 OK", body)]);
+
+        let mut src = source();
+        src.base = format!("http://{address}");
+        src.user_id = Some("user-1".into());
+        src.auth.set("test-key".into());
+
+        let records = src.records().unwrap();
+        assert_eq!(records.len(), 1, "null 字段不应拖垮整条响应");
+        assert_eq!(records[0].item_id, "movie-1");
+        assert_eq!(records[0].position_seconds, 900);
+        assert_eq!(records[0].duration_seconds, 7200);
+        assert_eq!(records[0].last_played, parse_iso8601_seconds("2026-12-20T12:00:00Z"));
+    }
+
     #[test]
     fn series_counts_come_from_child_and_recursive_counts() {
         let json = r#"{
@@ -2451,6 +2560,82 @@ mod tests {
         let profile_only: StreamDto =
             serde_json::from_str(r#"{"Type": "Video", "DvProfile": 7}"#).unwrap();
         assert!(is_dolby_vision(&profile_only));
+    }
+
+    /// 服务器元数据撒谎的组合：VideoRangeType 报 SDR、流实为 DV。此时 range
+    /// 与 profile 都不可信，DV 专用 fourcc 是仅剩的信号；播放端靠它把条目送进
+    /// 起播前码流探测（DolbyVisionProbe.needsRemoteProbe），面板口径也归一 DV。
+    #[test]
+    fn dv_codec_fourcc_covers_lying_sdr_manifest() {
+        // 服务器报 SDR + dvh1：判 DV，显示口径归一 Dolby Vision。
+        let lying: StreamDto = serde_json::from_str(
+            r#"{"Type": "Video", "VideoRangeType": "SDR", "Codec": "dvh1"}"#,
+        )
+        .unwrap();
+        assert!(is_dolby_vision(&lying), "SDR + dvh1 应判为 DV");
+        assert_eq!(color_label(&lying).as_deref(), Some("Dolby Vision"));
+
+        // dvhe + profile 数字：附「 P7」。
+        let lying_p7: StreamDto = serde_json::from_str(
+            r#"{"Type": "Video", "VideoRangeType": "SDR", "Codec": "dvhe", "DvProfile": 7}"#,
+        )
+        .unwrap();
+        assert!(is_dolby_vision(&lying_p7));
+        assert_eq!(
+            color_label(&lying_p7).as_deref(),
+            Some("Dolby Vision P7"),
+        );
+
+        // AVC 基底的 DV。
+        let lying_avc: StreamDto = StreamDto {
+            kind: "Video".into(),
+            codec: Some("dvav".into()),
+            ..Default::default()
+        };
+        assert!(is_dolby_vision(&lying_avc));
+
+        // AV1 基底的 DV。
+        let lying_av1: StreamDto = StreamDto {
+            kind: "Video".into(),
+            codec: Some("dav1".into()),
+            ..Default::default()
+        };
+        assert!(is_dolby_vision(&lying_av1));
+
+        // 大小写不敏感（有的服务器给大写 fourcc）。
+        let upper: StreamDto = StreamDto {
+            kind: "Video".into(),
+            codec: Some("DVH1".into()),
+            ..Default::default()
+        };
+        assert!(is_dolby_vision(&upper));
+
+        // 普通 HEVC / H.264 不受影响：服务器报 SDR 就是 SDR，不多判。
+        for codec in ["hevc", "hvc1", "hev1", "h264", "av1"] {
+            let plain: StreamDto = StreamDto {
+                kind: "Video".into(),
+                codec: Some(codec.to_string()),
+                video_range_type: Some("SDR".into()),
+                ..Default::default()
+            };
+            assert!(!is_dolby_vision(&plain), "{codec} 不应判为 DV");
+            assert_eq!(color_label(&plain).as_deref(), None, "{codec} 显示口径不变");
+        }
+
+        // range 已声明 DOVI* 家族时 fourcc 不改变行为（原分支口径不变）。
+        let dovi_range: StreamDto = StreamDto {
+            kind: "Video".into(),
+            codec: Some("dvh1".into()),
+            video_range_type: Some("DOVIInvalid".into()),
+            dolby_vision_profile: Some(7),
+            ..Default::default()
+        };
+        assert!(is_dolby_vision(&dovi_range));
+        assert_eq!(
+            color_label(&dovi_range).as_deref(),
+            Some("Dolby Vision"),
+            "DOVIInvalid 口径不变：不附 profile",
+        );
     }
 
     /// 显示口径：DOVI* 全 8 枚举统一归一成 Dolby Vision，不透出枚举原始串；

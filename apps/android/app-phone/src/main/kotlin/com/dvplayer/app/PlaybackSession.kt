@@ -17,6 +17,7 @@ import com.dvplayer.player.PlayerEngine
 import com.dvplayer.player.PlayerEvent
 import com.dvplayer.player.TrackInfo
 import com.dvplayer.player.TrackKind
+import com.dvplayer.player.UserSeekGate
 import com.dvplayer.player.media3.Media3Player
 import com.dvplayer.player.mpv.MpvPlayer
 import com.dvplayer.data.DvRepoHolder
@@ -298,6 +299,13 @@ class PlaybackSession(
     @Volatile private var pendingSeekMs = startPositionMs
 
     /**
+     * 内核时长未知期间挂起的用户 seek 目标（见 [UserSeekGate]）：进度条总时长
+     * 按「内核 → 服务端」兜底，UI 拦不住「服务端有、内核没有」的组合，盲发
+     * `seek absolute` 会跳片尾。时长报出的那一刻在 [onEvent] 里落地。
+     */
+    @Volatile private var pendingUserSeekMs: Long? = null
+
+    /**
      * 用户自己按的暂停（区别于焦点丢失 / 拔耳机这类系统挂起）。
      * [PlaybackHolder] 复用会话重进播放页时按它决定要不要自动续播：
      * 非用户挂起的接着播，用户自己暂停的不动。
@@ -462,10 +470,20 @@ class PlaybackSession(
         // keep-open 播完后再 seek 回来，mpv 会重新进入播放；但要显式取消暂停，
         // 否则停在第一帧不动（eof 时 pause 可能已被内核置位）。
         val wasEnded = _state.value.ended
+        // 用户 seek 接管：续播挂起作废（用户意图比续播点新）。
         pendingSeekMs = 0
-        val target = progress.seekTo(positionMs)
+        val targetMs = positionMs.coerceAtLeast(0)
+        val target = progress.seekTo(targetMs)
         _state.value = _state.value.copy(positionMs = target.positionMs, ended = false)
-        engine.seekTo(target.positionMs)
+        // 内核时长未知时不盲发 seek absolute：mpv 对时长未知的流行为未定义
+        // （现场报告：拖进度条跳片尾），挂起等时长报出（见 UserSeekGate）。
+        when (val gate = UserSeekGate.decide(engine.state().durationMs, targetMs)) {
+            is UserSeekGate.Decision.SeekNow -> {
+                pendingUserSeekMs = null
+                engine.seekTo(gate.targetMs)
+            }
+            is UserSeekGate.Decision.Hold -> pendingUserSeekMs = gate.targetMs
+        }
         if (wasEnded) engine.play()
     }
 
@@ -505,6 +523,8 @@ class PlaybackSession(
         // 合成行的选中态挂起要一并清掉。
         pendingExternalSubtitleUrl = null
         pendingSeekMs = progress.snapshot().positionMs
+        // 重试按续播点重定位，用户挂起的 seek 作废（续播接管）。
+        pendingUserSeekMs = null
         _state.value = _state.value.copy(
             paused = false,
             ended = false,
@@ -916,6 +936,17 @@ class PlaybackSession(
                     lastReportedMs = target
                     lastReportAtMs = SystemClock.elapsedRealtime()
                     pendingSeekMs = 0
+                }
+                // 内核时长未知期间挂起的用户 seek：时长一报出就落地（见
+                // [UserSeekGate]）。不做「片尾附近 → 从头播」的兜底——那是续播
+                // 专用语义，用户主动 seek 的目标照办。
+                val userSeek = pendingUserSeekMs
+                if (userSeek != null && s.durationMs > 0) {
+                    pendingUserSeekMs = null
+                    observed = progress.seekTo(userSeek)
+                    engine.seekTo(userSeek)
+                    lastReportedMs = userSeek
+                    lastReportAtMs = SystemClock.elapsedRealtime()
                 }
                 val (position, duration) = observed
                 _state.value = _state.value.copy(

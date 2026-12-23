@@ -12,10 +12,12 @@ import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.annotation.OptIn
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -38,6 +40,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.SubtitleView
 import com.dvplayer.core.HttpHeader
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaInfo
@@ -235,6 +239,26 @@ class TvPlaybackActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) goFullscreen()
+    }
+
+    /**
+     * 回前台（首次进入 / 从 HOME 回来）：只恢复「进后台时替用户暂停的」播放
+     * （会话内 [TvPlaybackSession.resumeFromBackground] 判定，用户手选的暂停不动）。
+     */
+    override fun onStart() {
+        super.onStart()
+        sessionRef?.resumeFromBackground()
+    }
+
+    /**
+     * 进后台（HOME / 息屏 / 锁屏）：暂停播放并写回续播点。TV 无前台服务保活，
+     * 不暂停会漏声音；系统随后销毁 Surface，后台期的 VO 拆 / 建命令还会在核心
+     * 锁上排成长队（embed 直出黑屏链，2026-12 tv4k 实锤）。退页（isFinishing）
+     * 不走这里——onDestroy 直接关会话。
+     */
+    override fun onStop() {
+        if (!isFinishing) sessionRef?.pauseForBackground()
+        super.onStop()
     }
 
     override fun finish() {
@@ -540,6 +564,8 @@ private fun TvPlaybackRoute(
     }
 }
 
+// Media3 的 SubtitleView 是 @UnstableApi（同会话的 @OptIn 口径，lint 认这个）。
+@OptIn(UnstableApi::class)
 @Composable
 private fun ReadyPlayback(
     load: Load.Ready,
@@ -767,6 +793,29 @@ private fun ReadyPlayback(
         }
     }
 
+    // Media3 内核的字幕叠层：文本 / PGS 字幕 cue 由 SubtitleView 画（同手机侧
+    // PlaybackActivity 的接线口径）；mpv 自己把字画进 Surface，不叠（避免两个
+    // 内核各画一份）。不抢焦点不吃按键，只是画。
+    val subtitleView = remember(session, actualEngineId) {
+        if (actualEngineId != EngineId.MEDIA3) {
+            null
+        } else {
+            SubtitleView(context).apply {
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setBottomPaddingFraction(0.08f)
+            }
+        }
+    }
+    DisposableEffect(session, subtitleView) {
+        session.setOnCues { cues -> subtitleView?.setCues(cues.cues) }
+        onDispose {
+            session.setOnCues(null)
+            subtitleView?.setCues(emptyList())
+        }
+    }
+
     CompositionLocalProvider(LocalDvRepo provides repo) {
         TvPlaybackScreen(
             ui = ui,
@@ -811,6 +860,21 @@ private fun ReadyPlayback(
             onToggleDecodeMode = { hardware ->
                 val software = !hardware
                 if (session.setSoftwareDecode(software)) ui.softwareDecode = software
+            },
+            // embed 直出链路不渲染字幕：面板顶部给诚实提示（选轨仍可用，切回
+            // GL / Media3 的解码方式重启播放后生效）。
+            subtitleNote = if (embed) {
+                "embed 直出不渲染字幕；可在设置里切换解码方式（GL / 硬解）后重播"
+            } else {
+                null
+            },
+            subtitleOverlay = {
+                // AndroidView 的 factory 只跑一次：换集后 session 变了要连 View 一起换。
+                subtitleView?.let { view ->
+                    key(session) {
+                        AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth())
+                    }
+                }
             },
             video = {
                 // AndroidView 的 factory 只跑一次：换集后 session 变了要连 View 一起换。
