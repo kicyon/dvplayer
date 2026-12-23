@@ -975,6 +975,20 @@ class PlaybackSession(
                 val s = event.state
                 val revision = progress.seekRevision()
                 var observed = progress.observe(s.positionMs, s.durationMs, revision)
+                // 追平窗决策日志：回归证据要能区分「追平窗拒了旧采样」与「这次
+                // seek 碰巧快没触发问题」；只记拒样/追平/超时三种，不刷屏。
+                when (progress.catchUpDecision) {
+                    PlaybackProgress.CatchUpDecision.REJECTED -> Log.d(
+                        TAG, "追平窗拒旧采样：pos=${s.positionMs} target=${progress.catchUpDecisionTargetMs}",
+                    )
+                    PlaybackProgress.CatchUpDecision.CAUGHT_UP -> Log.d(
+                        TAG, "追平窗追平：pos=${s.positionMs} target=${progress.catchUpDecisionTargetMs}",
+                    )
+                    PlaybackProgress.CatchUpDecision.TIMED_OUT -> Log.d(
+                        TAG, "追平窗超时兜底：pos=${s.positionMs} target=${progress.catchUpDecisionTargetMs}",
+                    )
+                    PlaybackProgress.CatchUpDecision.NONE -> {}
+                }
                 if (pendingSeekMs > 0 && s.durationMs > 0) {
                     // 片尾 5 秒内当已看完：从头播。服务端 ts 可能停在片尾
                     // （上一轮播到结尾），不这么兜会直接落在最后一帧。

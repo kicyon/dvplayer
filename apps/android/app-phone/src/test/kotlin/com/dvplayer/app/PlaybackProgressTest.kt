@@ -14,6 +14,14 @@ class PlaybackProgressTest {
     private fun PlaybackProgress.emit(position: Long, duration: Long): ProgressSnapshot =
         observe(position, duration, seekRevision())
 
+    /** 可控单调时钟：追平窗超时判定用，不依赖真实时间。 */
+    private class FakeClock {
+        @Volatile var nowMs: Long = 0
+    }
+
+    private fun timedProgress(startMs: Long = 0, clock: FakeClock = FakeClock()) =
+        PlaybackProgress(startMs) { clock.nowMs }
+
     @Test
     fun `unknown startup keeps requested resume without inventing a duration`() {
         val cache = PlaybackProgress(42_000)
@@ -163,5 +171,111 @@ class PlaybackProgressTest {
         } finally {
             workers.shutdownNow()
         }
+    }
+
+    // ---- 追平窗：seek 在途时拒绝旧位置采样（慢源回跳修复） ----
+
+    @Test
+    fun `stale samples are rejected while a slow seek is in flight`() {
+        val clock = FakeClock()
+        val cache = timedProgress(clock = clock)
+        cache.emit(45_000, 120_000)
+        cache.seekTo(60_000)
+        // 慢源：seek 落地前引擎持续上报旧位置。旧口径只滤第一个采样，第二个
+        // 起就把乐观更新覆盖回旧位置（进度条弹回）；追平窗内一律拒绝。
+        // 首采样消化排队标志：无拒绝决策。
+        assertEquals(60_000L, cache.emit(44_000, 120_000).positionMs)
+        assertEquals(PlaybackProgress.CatchUpDecision.NONE, cache.catchUpDecision)
+        clock.nowMs = 1_000
+        assertEquals(60_000L, cache.emit(43_000, 120_000).positionMs)
+        assertEquals(PlaybackProgress.CatchUpDecision.REJECTED, cache.catchUpDecision)
+        assertEquals(60_000L, cache.catchUpDecisionTargetMs)
+        clock.nowMs = 4_999
+        assertEquals(60_000L, cache.emit(42_000, 120_000).positionMs)
+        // 引擎追上（进入容差）：采纳并关窗，之后恢复正常。
+        assertEquals(59_000L, cache.emit(59_000, 120_000).positionMs)
+        assertEquals(PlaybackProgress.CatchUpDecision.CAUGHT_UP, cache.catchUpDecision)
+        assertEquals(60_000L, cache.catchUpDecisionTargetMs)
+        assertEquals(59_500L, cache.emit(59_500, 120_000).positionMs)
+        assertEquals(PlaybackProgress.CatchUpDecision.NONE, cache.catchUpDecision)
+    }
+
+    @Test
+    fun `catch-up tolerance boundary matches the UI proximity threshold`() {
+        val cache = timedProgress()
+        cache.emit(45_000, 120_000)
+        cache.seekTo(60_000)
+        cache.emit(45_000, 120_000)
+        // 偏差恰为容差 1500ms：不算追上（严格小于），继续拒绝。
+        assertEquals(60_000L, cache.emit(58_500, 120_000).positionMs)
+        // 再近 1ms：追上，采纳。
+        assertEquals(58_501L, cache.emit(58_501, 120_000).positionMs)
+    }
+
+    @Test
+    fun `overshoot within tolerance also catches up`() {
+        val cache = timedProgress()
+        cache.emit(10_000, 120_000)
+        cache.seekTo(10_000)
+        // 第一个采样消化排队标志、保持显式目标；引擎冲过目标（seek 落地时的
+        // 常见形态）在容差内 → 第二个采样即采纳，不会被当成「偏差过大」拒掉。
+        assertEquals(10_000L, cache.emit(11_499, 120_000).positionMs)
+        assertEquals(11_499L, cache.emit(11_499, 120_000).positionMs)
+    }
+
+    @Test
+    fun `timeout releases the window and adopts the stale position`() {
+        val clock = FakeClock()
+        val cache = timedProgress(clock = clock)
+        cache.emit(45_000, 120_000)
+        cache.seekTo(60_000)
+        assertEquals(60_000L, cache.emit(44_000, 120_000).positionMs)
+        // 超时（>= 5s）：关窗采纳旧位置——seek 迟迟不落地时显示回到真实位置，
+        // 不冻结在目标位。
+        clock.nowMs = 5_000
+        assertEquals(44_000L, cache.emit(44_000, 120_000).positionMs)
+        assertEquals(PlaybackProgress.CatchUpDecision.TIMED_OUT, cache.catchUpDecision)
+        assertEquals(60_000L, cache.catchUpDecisionTargetMs)
+        assertEquals(43_000L, cache.emit(43_000, 120_000).positionMs)
+    }
+
+    @Test
+    fun `second seek resets the catch-up window to the newest target`() {
+        val clock = FakeClock()
+        val cache = timedProgress(clock = clock)
+        cache.emit(45_000, 120_000)
+        cache.seekTo(60_000)
+        cache.emit(44_000, 120_000)
+        // 拖动中反复提交：窗口以最新目标重置——距旧目标 60000 仅 16 秒、
+        // 距新目标 30000 14 秒的采样同样按「未追上」拒绝。
+        cache.seekTo(30_000)
+        cache.emit(44_000, 120_000)
+        assertEquals(30_000L, cache.emit(44_000, 120_000).positionMs)
+        // 新目标追上 → 采纳。
+        assertEquals(30_500L, cache.emit(30_500, 120_000).positionMs)
+    }
+
+    @Test
+    fun `fast seek keeps the optimistic target through the first sample and advances after`() {
+        val cache = timedProgress()
+        cache.emit(45_000, 120_000)
+        cache.seekTo(60_000)
+        // 快源：第一个采样即已≈目标 → 保持显式目标（含排队的 seek 前采样），
+        // 窗口关闭；第二个采样起正常推进，不回跳也不粘连。
+        assertEquals(60_000L, cache.emit(60_000, 120_000).positionMs)
+        assertEquals(PlaybackProgress.CatchUpDecision.NONE, cache.catchUpDecision)
+        assertEquals(60_200L, cache.emit(60_200, 120_000).positionMs)
+        // 偏差在容差内 → 判定追平、关窗；此后无决策。
+        assertEquals(PlaybackProgress.CatchUpDecision.CAUGHT_UP, cache.catchUpDecision)
+        assertEquals(60_400L, cache.emit(60_400, 120_000).positionMs)
+        assertEquals(PlaybackProgress.CatchUpDecision.NONE, cache.catchUpDecision)
+    }
+
+    @Test
+    fun `plain playback without any seek is unaffected`() {
+        val cache = timedProgress()
+        assertEquals(300L, cache.emit(300, 120_000).positionMs)
+        assertEquals(600L, cache.emit(600, 120_000).positionMs)
+        assertEquals(900L, cache.emit(900, 120_000).positionMs)
     }
 }

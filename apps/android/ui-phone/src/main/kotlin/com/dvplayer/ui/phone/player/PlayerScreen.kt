@@ -429,7 +429,10 @@ fun PlayerScreen(
         }
     }
 
-    // seek 后内核的位置事件约 200ms 到；等它追上来再松开预览，避免进度回跳。
+    // seek 追平的主保护在会话层：PlaybackProgress 的追平窗在 seek 落地前拒绝
+    // 引擎的旧位置采样，positionMs 保持目标不回跳（见 PlaybackProgress）。
+    // 这里是 UI 侧兜底：万一状态流错过乐观值，等位置事件进来后对齐目标即解除。
+    // 1500ms 邻近阈值与追平窗容差同值——会话层判定追上的那一刻这里恰好解除。
     LaunchedEffect(pendingSeekMs, playback?.positionMs) {
         val target = pendingSeekMs ?: return@LaunchedEffect
         val actual = playback?.positionMs

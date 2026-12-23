@@ -19,16 +19,18 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * 进度条手势分发（仅圆点拖口径）：
+ * 进度条手势分发：
  *
- * - 圆点热区（[PROGRESS_KNOB_TOUCH_RADIUS_DP] 半径）内按下、移动超过点按阈值 →
- *   拖动：onSeekStart / onSeeking 跟手 / onSeekEnd 松手提交，全程不算点按；
- * - 轨道空白处按下 → 只作点按候选：移动超过阈值即取消点按，也不触发拖动 seek；
- * - 总移动小于 [ChapterRules.TAP_MOVEMENT_THRESHOLD_DP]、松手 → 点按：回调
- *   [PlayerProgress.onTap] 跳触点（点按跳转保留）。
+ * - 按下后总移动超过 [ChapterRules.TAP_MOVEMENT_THRESHOLD_DP] → 拖动：
+ *   onSeekStart / onSeeking 跟手 / onSeekEnd 松手提交——轨道任意位置按下都
+ *   进这条路径（按下点贴近圆点时 knob 跟手；落点离圆点远时第一个 onSeeking
+ *   就把 knob 接到手指位置），全程不算点按；
+ * - 总移动小于阈值、松手 → 点按：回调 [PlayerProgress.onTap] 跳触点。
  *
- * 历史口径两版：最初 detectDragGestures 全轨道拖（纯点按零回调），后改自管手势
- * 仍是全轨道拖 + 点按；现在拖动触发收窄到仅圆点热区，点按口径不变。
+ * 历史口径三版：最初 detectDragGestures 全轨道拖（纯点按零回调）；随后改
+ * 自管手势收窄到「仅圆点拖」——热区外按下拖动零回调（用户感知「滑了没
+ * 反应」）；现在拖动不再按落点收窄，热区外拖动第一个 onSeeking 即跳到触点
+ * 再接管。点按口径自始至终不变。
  *
  * 跑在 Robolectric JVM 上（与 [com.dvplayer.ui.phone.screens.SettingsFieldSecretRevealUiTest]
  * 同一套 createComposeRule 配置）。
@@ -41,9 +43,15 @@ class PlayerProgressGestureTest {
     @get:Rule
     val compose = createComposeRule()
 
+    /**
+     * 历史上的「仅圆点拖」热区半径（dp）：实现已不再按落点收窄，此常量只用于
+     * 边界一致性用例——验证旧热区边界内外 1px 的拖动行为完全一致。
+     */
+    private val legacyKnobTouchRadiusDp = 16.dp
+
     private val events = mutableListOf<String>()
 
-    /** 组合期间拿到的密度：热区 / 阈值换算 px 用，不写死密度。 */
+    /** 组合期间拿到的密度：边界换算 px 用，不写死密度。 */
     private var density: Density = Density(1f)
 
     /** 圆点放在轨道正中（positionMs 取时长一半），方便瞄准「圆点上 / 空白处」按下。 */
@@ -72,9 +80,9 @@ class PlayerProgressGestureTest {
     /** 圆点中心 x（px）：已看比例 0.5 → 轨道正中。 */
     private fun knobX(): Float = bounds().width / 2f
 
-    /** 圆点拖动热区半径（px）。 */
-    private fun touchRadiusPx(): Float =
-        with(density) { PROGRESS_KNOB_TOUCH_RADIUS_DP.dp.toPx() }
+    /** 历史热区半径（px）。 */
+    private fun legacyTouchRadiusPx(): Float =
+        with(density) { legacyKnobTouchRadiusDp.toPx() }
 
     @Test
     fun `tap on the track seeks to the touched position without drag callbacks`() {
@@ -128,7 +136,7 @@ class PlayerProgressGestureTest {
             moveTo(Offset(b.width * 0.8f, midY))
             up()
         }
-        // 仅圆点拖：热区内按下、移动超阈值进拖动 —— 起点一次 onSeekStart，
+        // 圆点上按下、移动超阈值进拖动 —— 起点一次 onSeekStart，
         // 跟手两次 onSeeking，松手一次 onSeekEnd；全程不算点按。
         assertEquals(
             listOf("start", "seeking:0.200", "seeking:0.800", "end"),
@@ -137,20 +145,72 @@ class PlayerProgressGestureTest {
     }
 
     @Test
-    fun `press on empty track and drag does not seek at all`() {
+    fun `press on empty track and drag jumps to the touch point then takes over`() {
         setContent()
         val b = bounds()
         val midY = b.height / 2f
-        // 0.1 宽度处距圆点（0.5 宽度）80dp，远在热区外。
+        // 0.1 宽度处距圆点（0.5 宽度）很远：按下拖动不再零回调——超阈值那一帧
+        // 先 onSeekStart + onSeeking(触点比例) 把 knob 接到手指位置，之后照常
+        // 接管，松手提交。
         compose.onNodeWithTag("progress").performTouchInput {
             down(Offset(b.width * 0.1f, midY))
             moveTo(Offset(b.width * 0.5f, midY))
             moveTo(Offset(b.width * 0.9f, midY))
             up()
         }
-        // 空白轨道上的拖动：不触发拖动 seek（无 start / seeking / end），
-        // 移动已取消点按，也不会回调 onTap。
-        assertEquals(emptyList<String>(), events)
+        assertEquals(
+            listOf("start", "seeking:0.500", "seeking:0.900", "end"),
+            events,
+        )
+    }
+
+    @Test
+    fun `press near the left end of the track drags the same way`() {
+        // 轨道左端（旧口径离圆点最远的死区）：与轨道中段同一路径。
+        setContent()
+        val b = bounds()
+        val midY = b.height / 2f
+        compose.onNodeWithTag("progress").performTouchInput {
+            down(Offset(b.width * 0.02f, midY))
+            moveTo(Offset(b.width * 0.5f, midY))
+            up()
+        }
+        assertEquals(
+            listOf("start", "seeking:0.500", "end"),
+            events,
+        )
+    }
+
+    @Test
+    fun `press near the right end of the track drags the same way`() {
+        // 轨道右端（旧口径离圆点最远的死区）：与轨道中段同一路径。
+        setContent()
+        val b = bounds()
+        val midY = b.height / 2f
+        compose.onNodeWithTag("progress").performTouchInput {
+            down(Offset(b.width * 0.98f, midY))
+            moveTo(Offset(b.width * 0.5f, midY))
+            up()
+        }
+        assertEquals(
+            listOf("start", "seeking:0.500", "end"),
+            events,
+        )
+    }
+
+    @Test
+    fun `press far from the knob with sub-threshold movement is still a tap`() {
+        setContent()
+        val b = bounds()
+        val midY = b.height / 2f
+        // 热区外按下但移动不到阈值：仍是点按（跳触点），拖动不触发。
+        val downX = b.width * 0.1f
+        compose.onNodeWithTag("progress").performTouchInput {
+            down(Offset(downX, midY))
+            moveTo(Offset(downX + 2f, midY))
+            up()
+        }
+        assertEquals(listOf("tap:%.3f".format((downX + 2f) / b.width)), events)
     }
 
     @Test
@@ -158,7 +218,7 @@ class PlayerProgressGestureTest {
         setContent()
         val b = bounds()
         val midY = b.height / 2f
-        val downX = knobX() + touchRadiusPx() - 1f
+        val downX = knobX() + legacyTouchRadiusPx() - 1f
         compose.onNodeWithTag("progress").performTouchInput {
             down(Offset(downX, midY))
             moveTo(Offset(downX + 80f, midY))
@@ -171,17 +231,21 @@ class PlayerProgressGestureTest {
     }
 
     @Test
-    fun `press just outside the knob touch hot zone cannot drag`() {
+    fun `press just outside the knob touch hot zone drags identically`() {
         setContent()
         val b = bounds()
         val midY = b.height / 2f
-        val downX = knobX() + touchRadiusPx() + 1f
+        val downX = knobX() + legacyTouchRadiusPx() + 1f
         compose.onNodeWithTag("progress").performTouchInput {
             down(Offset(downX, midY))
             moveTo(Offset(downX + 80f, midY))
             up()
         }
-        // 热区外 1px 按下：移动只取消点按，拖动不触发。
-        assertEquals(emptyList<String>(), events)
+        // 旧热区边界外 1px：与边界内行为一致（start / seeking / end），
+        // 不再有「落点差 1px 整段拖动无反馈」。
+        assertEquals(
+            listOf("start", "seeking:%.3f".format((downX + 80f) / b.width), "end"),
+            events,
+        )
     }
 }
