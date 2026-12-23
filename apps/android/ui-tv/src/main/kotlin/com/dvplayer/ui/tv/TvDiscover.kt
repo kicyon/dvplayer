@@ -8,6 +8,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -189,6 +190,10 @@ fun TvDiscoverScreen(
                     modifier = Modifier.fillMaxSize(),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
+                    // contentPadding 给焦点放大留溢出位：LazyVerticalGrid 会裁掉
+                    // 视口外的绘制，边缘卡聚焦放大（统一 1.06 档，每侧溢出 ≤4.2dp）
+                    // 后探出视口会被切环切角（同宫格页口径）。
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                 ) {
                     items(items, key = { it.id }) { item ->
                         DiscoverPosterCard(
@@ -220,7 +225,7 @@ fun TvDiscoverScreen(
 
 /**
  * 发现卡：2:3 海报 + 豆瓣 / TMDB 角标 + 评分角标 + 「在库」角标，
- * 焦点环 2dp 主色（与 TV 其它卡同一套语言）。
+ * 焦点环 2dp 主色 + 聚焦放大统一档（与 TV 其它卡同一套语言）。
  */
 @Composable
 private fun DiscoverPosterCard(
@@ -233,7 +238,9 @@ private fun DiscoverPosterCard(
     var focused by remember { mutableStateOf(false) }
     val interactionSource = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(10.dp)
-    Column(Modifier.fillMaxWidth()) {
+    // 聚焦放大走 tvFocusScale 统一档（与 TvPosterCard / TvRecordCard 同口径）：
+    // 整卡（海报 + 标题）一起缩放，环留在海报上。
+    Column(Modifier.fillMaxWidth().tvFocusScale(focused)) {
         Box(
             Modifier
                 .fillMaxWidth()

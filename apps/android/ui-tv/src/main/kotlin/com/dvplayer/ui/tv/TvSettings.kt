@@ -735,12 +735,15 @@ private fun TvGroupLabel(text: String) {
 @Composable
 private fun TvCardBox(content: @Composable () -> Unit) {
     val palette = DvTheme.palette
+    val shape = RoundedCornerShape(14.dp)
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(palette.surface)
-            .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(14.dp)),
+            // 不挂 clip：首 / 末行贴卡片边，行的焦点环（10dp 圆弧）角部会落在
+            // 14dp 圆角裁切弧外被削掉一角（真机实测环不完整）。圆角观感由
+            // background / border 自带 shape 承担，卡内无需要裁切的方角内容。
+            .background(palette.surface, shape)
+            .border(1.dp, Color.White.copy(alpha = 0.06f), shape),
     ) {
         content()
     }

@@ -1478,10 +1478,11 @@ private fun TvEpisodeDrawer(
             Spacer(Modifier.height(8.dp))
         } else {
             // contentPadding 给焦点放大留溢出位：LazyRow 会裁掉视口外的绘制，
-            // 边缘卡聚焦放大（1.08）后探出视口，焦点环和圆角会被切（同 TvCardRow
-            // 口径）。每侧增量实数核算：剧集卡宽 148dp，横向每侧 5.92dp；纵向每侧
-            // ≈4.4dp；8dp 溢出位全覆盖。行间距观感由 Spacer 收窄补齐（同 TvCardRow/
-            // TvHome 口径：contentPadding 占去的间距由相邻 Spacer 减回）。
+            // 边缘卡聚焦放大（统一 1.06 档）后探出视口，焦点环和圆角会被切
+            // （同 TvCardRow 口径）。每侧增量实数核算：剧集卡宽 148dp，横向每侧
+            // 4.44dp；纵向每侧 ≈3.3dp；8dp 溢出位全覆盖。行间距观感由 Spacer
+            // 收窄补齐（同 TvCardRow / TvHome 口径：contentPadding 占去的间距由
+            // 相邻 Spacer 减回）。
             LazyRow(
                 state = listState,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),

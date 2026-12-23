@@ -129,10 +129,11 @@ fun TvCardRow(
             // 占去 8dp，这里收窄到 2dp 补齐。
             Spacer(Modifier.height(2.dp))
             // contentPadding 给焦点放大留溢出位：LazyRow 会裁掉视口外的绘制，
-            // 边缘卡聚焦放大（1.08）后探出视口，焦点环和圆角会被切（同详情页
-            // 演职人员行口径）。每侧增量实数核算：续播卡宽 160dp、海报卡宽 96dp，
-            // 横向每侧 6.4dp / 3.8dp；纵向最高卡（含副标题 ≈167dp）每侧 6.7dp；
-            // 8dp 溢出位全覆盖。行间距观感由调用方收窄行间隔距保持（见 TvHome）。
+            // 边缘卡聚焦放大（统一 1.06 档）后探出视口，焦点环和圆角会被切
+            // （同详情页演职人员行口径）。每侧增量实数核算：续播卡宽 160dp、
+            // 海报卡宽 96dp，横向每侧 4.8dp / 2.9dp；纵向最高卡（含副标题
+            // ≈167dp）每侧 5.0dp；8dp 溢出位全覆盖。行间距观感由调用方收窄
+            // 行间隔距保持（见 TvHome）。
             LazyRow(
                 state = rowState,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),

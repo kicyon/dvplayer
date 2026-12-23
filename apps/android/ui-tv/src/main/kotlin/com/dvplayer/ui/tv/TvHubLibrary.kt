@@ -287,8 +287,8 @@ private fun TvHubLibraryCard(
     Column(
         Modifier
             .fillMaxWidth()
-            // 1.06 档 + 8dp contentPadding 的裁切核算见 doc。
-            .tvFocusScale(focused, scale = 1.06f),
+            // 统一 1.06 档 + 8dp contentPadding 的裁切核算见 doc。
+            .tvFocusScale(focused),
     ) {
         Box(
             Modifier

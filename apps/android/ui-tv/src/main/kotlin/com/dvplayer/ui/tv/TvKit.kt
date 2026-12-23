@@ -98,9 +98,15 @@ fun Modifier.tvFocusRing(focused: Boolean, shape: Shape = RoundedCornerShape(10.
  * 布局，相邻卡不被挤动；放大增量小于卡间距（首页行 14dp / 网格 16dp），
  * 不遮邻卡。静止（scale == 1f）不挂 graphicsLayer：列表里每张卡都带一层
  * 离屏层滚动时白费合成（与 design 模块 pressScale 同口径）。
+ *
+ * 统一档位 1.06（TV 媒体卡全端同口径）：放大每侧溢出 = 卡宽 × 0.03，最宽
+ * 的 260dp 拼贴封面卡 7.8dp、续播宽卡 160dp 4.8dp、宫格海报列 ≤140dp 4.2dp，
+ * 全部落在列表容器 8dp contentPadding 的溢出位内，边缘卡聚焦不被视口裁切。
+ * 调用方不再传自定义档位（历史遗留的显式 1.06f 实参已移除），裁切核算见
+ * TvHubLibrary 宫格 doc。
  */
 @Composable
-fun Modifier.tvFocusScale(focused: Boolean, scale: Float = 1.08f): Modifier {
+fun Modifier.tvFocusScale(focused: Boolean, scale: Float = 1.06f): Modifier {
     val animated by animateFloatAsState(
         targetValue = if (focused) scale else 1f,
         animationSpec = tween(durationMillis = 180),
@@ -244,7 +250,13 @@ fun TvBarAction(
     }
 }
 
-/** 开关（设置页）：比手机侧 DvToggle 大一档，焦点环 2dp 主色。 */
+/**
+ * 开关（设置页）：比手机侧 DvToggle 大一档，焦点环 2dp 主色。
+ *
+ * 环画在开关本体外侧的载体上，本体四边让 4dp（border 画在载体边界内侧：
+ * 2dp 环 + 2dp 行底色缝）：ON 态本体底色就是主色，环贴着本体画会同色融成
+ * 一体看不见（真机实测），让出缝后环落在行的深色底上，开 / 关两态都清晰。
+ */
 @Composable
 fun TvSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
     val palette = DvTheme.palette
@@ -253,22 +265,28 @@ fun TvSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
     val shape = RoundedCornerShape(999.dp)
     Box(
         Modifier
-            .width(40.dp)
-            .height(22.dp)
-            .onFocusChanged { focused = it.isFocused }
-            .clickable(interactionSource = interactionSource, indication = null) { onChange(!on) }
-            .background(
-                if (on) palette.accent else DvTheme.palette.surfaceAlt,
-                shape,
-            )
-            .tvFocusRing(focused, shape),
-        contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
+            .tvFocusRing(focused, shape)
+            .padding(4.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Box(
             Modifier
-                .padding(3.dp)
-                .size(16.dp)
-                .background(Color.White, RoundedCornerShape(999.dp)),
-        )
+                .width(40.dp)
+                .height(22.dp)
+                .onFocusChanged { focused = it.isFocused }
+                .clickable(interactionSource = interactionSource, indication = null) { onChange(!on) }
+                .background(
+                    if (on) palette.accent else palette.surfaceAlt,
+                    shape,
+                ),
+            contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
+        ) {
+            Box(
+                Modifier
+                    .padding(3.dp)
+                    .size(16.dp)
+                    .background(Color.White, RoundedCornerShape(999.dp)),
+            )
+        }
     }
 }

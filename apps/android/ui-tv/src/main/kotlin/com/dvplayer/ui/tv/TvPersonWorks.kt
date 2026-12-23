@@ -3,6 +3,7 @@ package com.dvplayer.ui.tv
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -78,6 +79,9 @@ internal fun TvPersonWorksOverlay(
             modifier = Modifier.fillMaxSize(),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
+            // contentPadding 给焦点放大留溢出位：网格裁掉视口外的绘制，边缘卡
+            // 聚焦放大（统一 1.06 档）后探出视口会被切环切角（同搜索页口径）。
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
         ) {
             items(works, key = { it.id }) { item ->
                 TvPosterCard(

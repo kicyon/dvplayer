@@ -7,6 +7,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -160,6 +161,9 @@ fun TvWatchScreen(
                     modifier = Modifier.fillMaxSize(),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
+                    // contentPadding 给焦点放大留溢出位：网格裁掉视口外的绘制，
+                    // 边缘卡聚焦放大（统一 1.06 档）后探出视口会被切环切角。
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                 ) {
                     items(scopedFavorites, key = { it.id }) { item ->
                         TvPosterCard(
@@ -185,6 +189,9 @@ fun TvWatchScreen(
                 modifier = Modifier.fillMaxSize(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
+                // contentPadding 给焦点放大留溢出位：网格裁掉视口外的绘制，
+                // 边缘宽卡聚焦放大（统一 1.06 档，每侧溢出 ≤6.8dp）不被切。
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             ) {
                 items(shown, key = { it.itemId }) { record ->
                     TvRecordCard(record) { onPlayItem(record.itemId) }
@@ -295,6 +302,8 @@ private fun WatchSkeleton(poster: Boolean = false) {
         modifier = Modifier.fillMaxSize(),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
+        // 与真卡网格同 contentPadding：数据到达换真卡时版式不跳。
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
         userScrollEnabled = false,
     ) {
         items(8) {
