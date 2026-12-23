@@ -822,6 +822,16 @@ final class MpvEngine {
         client.command(["set_property", "mute", muted ? "no" : "yes"])
     }
 
+    /// 换会话前彻底收尾：销毁渲染上下文、销毁 mpv 核心、释放 NSOpenGLContext。
+    ///
+    /// 最后一步是关键：旧上下文只要还活着，新画布的 render pass 就会踩坏
+    /// Apple 的 GL-on-Metal 资源表（段错误 / Metal 断言，实测 2/6～4/6）。
+    /// 全程同步，保证新画布建立时旧的已经不在。
+    func teardownForHandoff() {
+        shutdownNow()
+        videoView?.releaseGLContext()
+    }
+
     /// 关闭 mpv：先销毁渲染上下文（要在 GL 线程），再销毁核心。
     ///
     /// `mpv_terminate_destroy` 会等 mpv 的线程收尾，可能几十毫秒到几百毫秒；
