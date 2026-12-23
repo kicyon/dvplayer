@@ -27,7 +27,7 @@ public struct CustomSourceError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? { message }
 
     /// 加密源的完整性校验失败等错误统一显示为可读提示，不再引导用户输入密钥。
-    private static let unavailableMessage = "当前版本无法打开该来源文件"
+    private static let unavailableMessage = "无法打开该来源文件"
 
     /// `errorCode` 是核心统一外壳里的具名错误码（可选，老版本没有）。
     /// `message` 只用于兜底分类和直接展示给用户；不包含脚本 / 请求体。
@@ -930,30 +930,25 @@ public enum CustomSourceClient {
     /// 与应用数据目录一致；自定义源的私有资产与实例状态都在这里。
     public static var dataDir: String { AppSettings.directory.path }
 
-    /// 原始调用：返回 `data` 字段的 JSON 对象。失败按统一外壳抛出带分类的错误。
-    public static func call(op: String, payload: [String: Any] = [:]) async throws -> [String: Any] {
-        let payloadText: String
+    private static func encodePayload(_ payload: [String: Any]) throws -> String {
         do {
-            payloadText = try Core.encodeJSON(payload)
+            return try Core.encodeJSON(payload)
         } catch {
             throw CustomSourceError(kind: .other, message: "参数无法序列化")
         }
-        let text: String = try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                let pointer: UnsafeMutablePointer<CChar>? = op.withCString { opPtr in
-                    payloadText.withCString { payloadPtr in
-                        dv_custom_call(opPtr, payloadPtr, nil)
-                    }
-                }
-                guard let pointer else {
-                    continuation.resume(throwing: ApiError("核心返回了空指针"))
-                    return
-                }
-                let out = String(cString: pointer)
-                dv_string_free(pointer)
-                continuation.resume(returning: out)
+    }
+
+    private static func invoke(op: String, payloadText: String) throws -> [String: Any] {
+        let pointer: UnsafeMutablePointer<CChar>? = op.withCString { opPtr in
+            payloadText.withCString { payloadPtr in
+                dv_custom_call(opPtr, payloadPtr, nil)
             }
         }
+        guard let pointer else {
+            throw ApiError("核心返回了空指针")
+        }
+        let text = String(cString: pointer)
+        dv_string_free(pointer)
         guard let data = text.data(using: .utf8),
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw CustomSourceError(kind: .other, message: "核心返回的不是合法 JSON")
@@ -967,6 +962,25 @@ public enum CustomSourceClient {
             throw CustomSourceError(kind: .other, message: "核心没有返回数据")
         }
         return payload
+    }
+
+    /// 原始调用：返回 `data` 字段的 JSON 对象。失败按统一外壳抛出带分类的错误。
+    public static func call(op: String, payload: [String: Any] = [:]) async throws -> [String: Any] {
+        let payloadText = try encodePayload(payload)
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String: Any], Error>) in
+            queue.async {
+                do {
+                    continuation.resume(returning: try invoke(op: op, payloadText: payloadText))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// 同步调用：供后台同步线程在构建/应用同步分区时使用，调用方不得在主线程调用。
+    public static func callSync(op: String, payload: [String: Any] = [:]) throws -> [String: Any] {
+        try invoke(op: op, payloadText: try encodePayload(payload))
     }
 
     private static func decode<T: Decodable>(_ type: T.Type,

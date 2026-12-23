@@ -115,6 +115,9 @@ jobs:
     timeout-minutes: 180
     # 标签只出发版包（见 release job），debug 包留给分支 / PR。
     if: "!startsWith(github.ref, 'refs/tags/')"
+    env:
+      # 可选覆盖内置固定源密钥；核心自带缺省值，未配置也能打开预置 .enc。
+      DVPLAYER_SOURCE_KEY: ${{ secrets.DVPLAYER_SOURCE_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -274,6 +277,8 @@ jobs:
       DVPLAYER_ANDROID_STORE_PASSWORD: ${{ secrets.DVPLAYER_ANDROID_STORE_PASSWORD }}
       DVPLAYER_ANDROID_KEY_ALIAS: ${{ secrets.DVPLAYER_ANDROID_KEY_ALIAS }}
       DVPLAYER_ANDROID_KEY_PASSWORD: ${{ secrets.DVPLAYER_ANDROID_KEY_PASSWORD }}
+      # 可选覆盖内置固定源密钥；核心自带缺省值，未配置也能打开预置 .enc。
+      DVPLAYER_SOURCE_KEY: ${{ secrets.DVPLAYER_SOURCE_KEY }}
     steps:
       - name: 判定发的是哪个端
         id: target

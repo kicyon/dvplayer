@@ -207,6 +207,9 @@ jobs:
 
       - name: 编 Rust 核心（dvplayer_media.dll）
         shell: pwsh
+        env:
+          # 可选覆盖内置固定源密钥；核心自带缺省值，未配置也能打开预置 .enc。
+          DVPLAYER_SOURCE_KEY: ${{ secrets.DVPLAYER_SOURCE_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           cd core

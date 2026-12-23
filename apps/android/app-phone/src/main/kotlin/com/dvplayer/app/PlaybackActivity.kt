@@ -621,6 +621,9 @@ class PlaybackActivity : ComponentActivity() {
             val danmakuEpisode: Int?,
             /** 年份（有就带上，匹配时优先同年）。 */
             val danmakuYear: Int?,
+            /** 本会话使用的 hub；仓库长期 hub 只借用，自带 hub 由播放器关闭。 */
+            val mediaHub: MediaHub? = null,
+            val ownsMediaHub: Boolean = false,
         ) : Load
 
         data class Failed(val message: String) : Load
@@ -697,6 +700,8 @@ class PlaybackActivity : ComponentActivity() {
                     proxy = current.proxy,
                     allowSelfSigned = current.allowSelfSigned,
                     mediaInfo = current.info,
+                    mediaHub = current.mediaHub,
+                    ownsMediaHub = current.ownsMediaHub,
                     markerKey = current.markerKey,
                     danmakuTitle = current.danmakuTitle,
                     danmakuEpisode = current.danmakuEpisode,
@@ -733,6 +738,9 @@ class PlaybackActivity : ComponentActivity() {
         proxy: String,
         allowSelfSigned: Boolean,
         mediaInfo: MediaInfo?,
+        /** 本会话借用的核心 hub；自定义源的动态媒体代理会话挂在它上面。 */
+        mediaHub: MediaHub? = null,
+        ownsMediaHub: Boolean = false,
         markerKey: String,
         danmakuTitle: String?,
         danmakuEpisode: Int?,
@@ -832,6 +840,8 @@ class PlaybackActivity : ComponentActivity() {
                 trackItemId = play.itemId,
                 // 通知栏标题与顶栏同源（规整后的），不再是可能为空的裸 source.title。
                 notificationTitle = model.title,
+                playbackHub = mediaHub,
+                ownsPlaybackHub = ownsMediaHub,
             )
         }
 
@@ -1286,29 +1296,62 @@ class PlaybackActivity : ComponentActivity() {
     }
 
     private suspend fun load(itemId: String): Load {
-        val hub = MediaHub.open() ?: return Load.Failed("核心不可用：MediaHub.open 返回 null")
+        val sourceId = itemId.substringBefore(':', "")
+        // 命令行临时源 / 没有长期仓库时，播放页才自建临时 hub；其余情况复用
+        // 主界面的长期 hub：既省掉重复登录全部源，也让自定义源的原生媒体
+        // 代理会话挂在一个不会随 Activity 销毁的 hub 上。
+        val ephemeralConfig = intent.getStringExtra("config") != null
+        val repo = if (ephemeralConfig) null else DvRepoHolder.repo
+        val repoConnection = if (repo != null && sourceId.isNotEmpty()) repo.connections[sourceId] else null
+        val useRepo = repo != null && repoConnection != null
+        val hub = if (useRepo) {
+            repo!!.playbackHub() ?: return Load.Failed("核心不可用：MediaHub.open 返回 null")
+        } else {
+            MediaHub.open() ?: return Load.Failed("核心不可用：MediaHub.open 返回 null")
+        }
+        var handOff = false
         return try {
-            hub.use { media ->
-                val configs = resolveConfigs()
-                if (configs.isEmpty()) {
-                    return Load.Failed(
-                        "还没有配置源。先用 --es config '<SourceConfig JSON>' 启动，\n" +
-                            "或在设置页里添加源。",
-                    )
+            val media = hub
+            val configs = if (useRepo) {
+                repo!!.configs.map {
+                    if (it.dataDir.isBlank()) it.copy(dataDir = filesDir.absolutePath) else it
                 }
+            } else {
+                resolveConfigs()
+            }
+            if (configs.isEmpty()) {
+                return Load.Failed(
+                    "还没有配置源。先用 --es config '<SourceConfig JSON>' 启动，\n" +
+                        "或在设置页里添加源。",
+                )
+            }
 
-                val connections = media.addMany(configs)
+            if (useRepo) {
+                val connection = repoConnection
+                if (connection?.ok != true) {
+                    return Load.Failed("源 $sourceId 未连上：${connection?.error ?: "登录失败"}")
+                }
+            } else {
+                // 临时 hub 只连接正在播放的源，不为了一次起播把别的大型源全登一遍。
+                val targetConfigs = if (sourceId.isNotEmpty()) {
+                    configs.filter { it.id == sourceId }
+                } else {
+                    configs
+                }
+                if (sourceId.isNotEmpty() && targetConfigs.isEmpty()) {
+                    return Load.Failed("源 $sourceId 不在配置里")
+                }
+                val connections = media.addMany(targetConfigs)
                 val okIds = connections.filter { it.ok }.map { it.id }.toSet()
                 if (okIds.isEmpty()) {
                     val detail = connections.joinToString("\n") { "${it.name}：${it.error ?: "登录失败"}" }
                     return Load.Failed("所有源都连不上：\n$detail")
                 }
-
-                val sourceId = itemId.substringBefore(':', "")
                 if (sourceId.isNotEmpty() && sourceId !in okIds) {
                     val failed = connections.firstOrNull { it.id == sourceId }
                     return Load.Failed("源 $sourceId 未连上：${failed?.error ?: "不在配置里"}")
                 }
+            }
 
                 val play = media.playSource(itemId)
                 val detail = runCatching { media.detail(itemId) }.getOrNull()
@@ -1407,10 +1450,17 @@ class PlaybackActivity : ComponentActivity() {
                         ).takeIf { it.isNotBlank() },
                     danmakuEpisode = episodeList.currentEpisodeNumber,
                     danmakuYear = detail?.releaseDate?.take(4)?.toIntOrNull(),
-                )
-            }
+                    mediaHub = hub,
+                    ownsMediaHub = !useRepo,
+                ).also {
+                    if (!useRepo) handOff = true
+                }
         } catch (err: Exception) {
             Load.Failed("${err.javaClass.simpleName}：${err.message ?: "未知错误"}")
+        } finally {
+            // 自建 hub 移交给了播放器（由 PlaybackHolder 关闭）或已失败释放；
+            // 借用的仓库 hub 永远不在这里关闭。
+            if (!useRepo && !handOff) runCatching { hub.close() }
         }
     }
 

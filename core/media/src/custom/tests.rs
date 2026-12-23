@@ -1553,3 +1553,113 @@ dvplayer.registerSource({
         assert_eq!(record.poster_path.as_deref(), Some("https://img.example.com/p.jpg"));
     }
 }
+
+#[test]
+fn custom_sync_export_apply_roundtrip_and_deletes() {
+    let from = tempfile::tempdir().unwrap();
+    let from_dir = from.path().to_string_lossy().to_string();
+    let to = tempfile::tempdir().unwrap();
+    let to_dir = to.path().to_string_lossy().to_string();
+    let manifest = AssetManifest {
+        asset_id: "asset-sync".into(),
+        format: "dvplayer".into(),
+        display_name: "同步合成源".into(),
+        version: "1.0.0".into(),
+        definition_id: "dvplayer.test.sync".into(),
+        permissions: crate::custom::store::Permissions {
+            domains: vec!["example.com".into()],
+            capabilities: vec!["http".into()],
+            unsupported: vec![],
+            http: false,
+        },
+        allowed_hosts: vec!["example.com".into()],
+        source_url: "https://example.com/subscribe".into(),
+        icon_png: Some("aWNvbg==".into()),
+        ..AssetManifest::default()
+    };
+    let mut state = InstanceState::default();
+    state.settings.insert("site".into(), json!("https://example.com"));
+    state.allow_http_confirmed = true;
+    state.store.insert("token".into(), "kept-私密值".into());
+    state.favorites.push("series:1".into());
+    state.records.push(crate::models::PlayRecord {
+        item_id: codec::encode("i", &["series:1".into()]),
+        title: "同步记录".into(),
+        source_id: "sync1".into(),
+        position_seconds: 42,
+        ..Default::default()
+    });
+    write_asset(&from_dir, "sync1", &manifest, b"encrypted-package-bytes", &state);
+
+    let exported = api::call(
+        "exportCustomSources",
+        &json!({
+            "dataDir": from_dir,
+            "sources": [{ "id": "sync1", "name": "同步源", "base": "asset-sync" }],
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(exported["items"].as_array().unwrap().len(), 1);
+    assert_eq!(exported["items"][0]["id"], "sync1");
+    assert_eq!(exported["items"][0]["data"]["name"], "同步源");
+    assert_eq!(exported["items"][0]["data"]["assetId"], "asset-sync");
+    assert_eq!(exported["items"][0]["data"]["manifest"]["sourceUrl"], "https://example.com/subscribe");
+    assert_eq!(exported["items"][0]["data"]["state"]["store"]["token"], "kept-私密值");
+
+    let applied = api::call(
+        "applyCustomSources",
+        &json!({
+            "dataDir": to_dir,
+            "localIds": [],
+            "items": exported["items"],
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(applied["removed"].as_array().unwrap().len(), 0);
+    assert_eq!(applied["skipped"].as_array().unwrap().len(), 0);
+    assert_eq!(applied["sources"][0]["id"], "sync1");
+    assert_eq!(applied["sources"][0]["kind"], "custom");
+    assert_eq!(applied["sources"][0]["base"], "asset-sync");
+    assert_eq!(applied["sources"][0]["dataDir"], to_dir);
+    assert!(store::has_asset(&to_dir, "asset-sync"));
+    assert_eq!(store::read_package(&to_dir, "asset-sync").unwrap(), b"encrypted-package-bytes");
+    assert_eq!(store::read_manifest(&to_dir, "asset-sync").unwrap().source_url, "https://example.com/subscribe");
+    let restored = store::load_state(&to_dir, "sync1").unwrap();
+    assert_eq!(restored.settings["site"], json!("https://example.com"));
+    assert_eq!(restored.store["token"], "kept-私密值");
+    assert_eq!(restored.favorites, vec!["series:1".to_string()]);
+    assert_eq!(restored.records[0].position_seconds, 42);
+
+    // A malformed item is skipped without overwriting the existing instance.
+    let bad = api::call(
+        "applyCustomSources",
+        &json!({
+            "dataDir": to_dir,
+            "localIds": ["sync1"],
+            "items": [
+                { "id": "sync1", "data": { "name": "坏数据", "assetId": "asset-sync",
+                    "manifest": manifest, "packageBase64": "", "state": {} } }
+            ],
+        })
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(bad["sources"].as_array().unwrap().len(), 0);
+    assert_eq!(bad["skipped"].as_array().unwrap().len(), 1);
+    assert!(store::has_asset(&to_dir, "asset-sync"));
+
+    let removed = api::call(
+        "applyCustomSources",
+        &json!({ "dataDir": to_dir, "localIds": ["sync1"], "items": [] }).to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(removed["removed"], json!(["sync1"]));
+    assert!(!store::has_asset(&to_dir, "asset-sync"));
+    assert!(store::instance_asset_id(&to_dir, "sync1").is_none());
+}

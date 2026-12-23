@@ -22,8 +22,8 @@ public partial class SyncSettingsCard : UserControl
 
     private static readonly Category[] Categories =
     {
-        new("servers", "账号与媒体源", "媒体服务器、网盘登录态、外部服务凭据、STRM 定义",
-            false, new[] { "sources", "strmLibraries", "cloudAuth", "services", "desktopServices" }, true),
+        new("servers", "账号与媒体源", "媒体服务器、自定义源、网盘登录态、外部服务凭据、STRM 定义",
+            false, new[] { "sources", "customSources", "strmLibraries", "cloudAuth", "services", "desktopServices" }, true),
         new("scrapes", "网盘媒体库与刮削", "媒体库、刮削元数据、手工匹配与 NFO",
             false, new[] { "scrapes" }, true),
         new("player", "播放体验", "播放、续播、字幕、弹幕、首页库与显示偏好",
@@ -348,10 +348,43 @@ public partial class SyncSettingsCard : UserControl
 
         if (selected.Contains("sources"))
         {
-            // 自定义源的资产、订阅原址与导入密钥只留本机，不进入普通同步包。
             sections["sources"] = ListSection(settings.Sources
                 .Where(source => source.Kind is not ("local" or "strm" or "p115" or "quark" or "custom"))
                 .Select(source => (source.Id, SourceNode(source))));
+
+            var customRefs = new JsonArray();
+            foreach (var custom in settings.Sources.Where(source => source.Kind == "custom"))
+            {
+                customRefs.Add(new JsonObject
+                {
+                    ["id"] = custom.Id,
+                    ["name"] = custom.Name,
+                    ["base"] = custom.Base,
+                });
+            }
+            var exportResponse = MediaCore.CustomCall("exportCustomSources", new JsonObject
+            {
+                ["dataDir"] = dir,
+                ["sources"] = customRefs,
+            }, null);
+            if (!exportResponse.Ok || exportResponse.Data.ValueKind == JsonValueKind.Undefined)
+            {
+                throw new InvalidOperationException(exportResponse.Error ?? "读取本机自定义源失败");
+            }
+            var exported = JsonNode.Parse(exportResponse.Data.GetRawText());
+            if (exported?["skipped"] is JsonArray skippedCustom && skippedCustom.Count > 0)
+            {
+                throw new InvalidOperationException("部分自定义源内容包缺失或损坏，已暂停同步");
+            }
+            if (exported?["items"] is not JsonArray customItems)
+            {
+                throw new InvalidOperationException("核心没有返回自定义源同步数据");
+            }
+            sections["customSources"] = new JsonObject
+            {
+                ["kind"] = "list",
+                ["items"] = customItems.DeepClone(),
+            };
         }
         if (selected.Contains("strmLibraries"))
         {
@@ -475,6 +508,7 @@ public partial class SyncSettingsCard : UserControl
             ["supportedKeys"] = new JsonObject
             {
                 ["sources"] = new JsonArray("name", "kind", "base", "username", "password", "lines", "lineNames"),
+                ["customSources"] = new JsonArray("name", "assetId", "manifest", "packageBase64", "state"),
                 ["strmLibraries"] = new JsonArray("name", "kind", "base", "paths", "onlineScrape"),
                 ["libraries"] = new JsonArray("home", "collage"),
                 ["preferences"] = new JsonArray("pageSize", "showResolution", "scrapePreferences"),
@@ -516,7 +550,7 @@ public partial class SyncSettingsCard : UserControl
         node.Remove("proxy");
         if (source.Kind == "custom")
         {
-            // 防御性剥离：即使以后误把自定义源放进普通 sections，密钥也不外发。
+            // 普通 sources 分区剥离本机路径；自定义源正文/资产走独立的 customSources 分区。
             node.Remove("credential");
             node.Remove("account");
         }
@@ -585,6 +619,92 @@ public partial class SyncSettingsCard : UserControl
             {
                 settings.Sources = next;
                 sourcesChanged = true;
+            }
+        }
+        if (selected.Contains("customSources") &&
+            sections["customSources"] is JsonObject customSection &&
+            customSection["items"] is JsonArray customItems)
+        {
+            var activeItems = new JsonArray();
+            foreach (var item in customItems.OfType<JsonObject>())
+            {
+                if (item["deleted"]?.GetValue<bool>() == true) continue;
+                activeItems.Add(item.DeepClone());
+            }
+            var localCustom = settings.Sources.Where(source => source.Kind == "custom").ToList();
+            var localIds = new JsonArray();
+            foreach (var source in localCustom) localIds.Add(source.Id);
+            var applyResponse = MediaCore.CustomCall("applyCustomSources", new JsonObject
+            {
+                ["dataDir"] = dir,
+                ["localIds"] = localIds,
+                ["items"] = activeItems,
+            }, null);
+            if (!applyResponse.Ok || applyResponse.Data.ValueKind == JsonValueKind.Undefined)
+            {
+                throw new InvalidOperationException(applyResponse.Error ?? "应用自定义源同步数据失败");
+            }
+            var applyNode = JsonNode.Parse(applyResponse.Data.GetRawText());
+            if (applyNode?["sources"] is JsonArray appliedItems)
+            {
+                var appliedById = new Dictionary<string, SourceConfig>(StringComparer.Ordinal);
+                var appliedOrder = new List<string>();
+                foreach (var row in appliedItems.OfType<JsonObject>())
+                {
+                    var id = row["id"]?.GetValue<string>();
+                    var baseValue = row["base"]?.GetValue<string>();
+                    if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(baseValue)) continue;
+                    var incomingName = (row["name"]?.GetValue<string>() ?? "").Trim();
+                    var old = settings.Sources.FirstOrDefault(source =>
+                        source.Id == id && source.Kind == "custom");
+                    var updated = old is null
+                        ? new SourceConfig(id, incomingName.Length == 0 ? "自定义源" : incomingName,
+                            "custom", baseValue, "", "", DataDir: dir)
+                        : old with
+                        {
+                            Name = incomingName.Length == 0 ? old.Name : incomingName,
+                            Kind = "custom",
+                            Base = baseValue,
+                            DataDir = string.IsNullOrEmpty(old.DataDir) ? dir : old.DataDir,
+                        };
+                    appliedById[id] = updated;
+                    appliedOrder.Add(id);
+                }
+                var skippedIds = new HashSet<string>(StringComparer.Ordinal);
+                if (applyNode?["skipped"] is JsonArray skippedRows)
+                {
+                    foreach (var row in skippedRows.OfType<JsonObject>())
+                    {
+                        var id = row["id"]?.GetValue<string>();
+                        if (!string.IsNullOrEmpty(id)) skippedIds.Add(id);
+                    }
+                }
+                var existingIds = localCustom.Select(source => source.Id).ToHashSet(StringComparer.Ordinal);
+                var next = new List<SourceConfig>();
+                foreach (var local in settings.Sources)
+                {
+                    if (local.Kind != "custom")
+                    {
+                        next.Add(local);
+                    }
+                    else if (appliedById.TryGetValue(local.Id, out var updated))
+                    {
+                        next.Add(updated);
+                    }
+                    else if (skippedIds.Contains(local.Id))
+                    {
+                        next.Add(local);
+                    }
+                }
+                foreach (var id in appliedOrder.Where(id => !existingIds.Contains(id)))
+                {
+                    if (appliedById.TryGetValue(id, out var added)) next.Add(added);
+                }
+                if (!next.SequenceEqual(settings.Sources))
+                {
+                    settings.Sources = next;
+                    sourcesChanged = true;
+                }
             }
         }
         if (selected.Contains("cloudAuth") && sections["cloudAuth"] is JsonObject cloudSection &&

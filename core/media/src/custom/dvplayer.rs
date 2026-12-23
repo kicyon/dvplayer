@@ -67,14 +67,8 @@ impl std::fmt::Debug for DvPlayerDefinition {
 
 pub fn parse_definition(def: &Value) -> Result<DvPlayerDefinition> {
     let obj = def.as_object().ok_or_else(|| def_error("DVPlayer 源定义不是对象"))?;
-    let schema = obj.get("schema").and_then(Value::as_i64).unwrap_or(0);
-    if schema != 1 {
-        return Err(MediaError::Custom {
-            code: "UNSUPPORTED_PROTOCOL".into(),
-            message: format!("不支持的 DVPlayer 源 schema：{schema}（仅支持 1）"),
-            retryable: false,
-        });
-    }
+    // schema 仅作为定义元数据透传，不按版本号拒绝；实际可用性由必需方法校验决定。
+    let schema = obj.get("schema").and_then(Value::as_i64).unwrap_or(1);
     let id = required_text(obj.get("id"), "id")?;
     let name = required_text(obj.get("name"), "name")?;
     let version = obj.get("version").and_then(codec::scalar_to_string).unwrap_or_else(|| "0".into());
@@ -87,19 +81,19 @@ pub fn parse_definition(def: &Value) -> Result<DvPlayerDefinition> {
     let mut capabilities = Vec::new();
     let mut unsupported = Vec::new();
     if let Some(list) = obj.get("capabilities") {
-        let array = list.as_array().ok_or_else(|| def_error("capabilities 必须是数组"))?;
-        if array.len() > 32 {
-            return Err(def_error("capabilities 条目过多"));
-        }
-        for item in array {
-            let Some(text) = item.as_str() else {
-                return Err(def_error("capabilities 只能包含字符串"));
-            };
-            if !matches!(text, "http" | "crypto" | "storage" | "media" | "html" | "live" | "cenc-mp4" | "cenc-dash") {
-                return Err(def_error(&format!("未知能力：{text}")));
+        if let Some(array) = list.as_array() {
+            if array.len() > 32 {
+                unsupported.push("能力声明超过 32 项，仅读取前 32 项".into());
             }
-            if !capabilities.iter().any(|c| c == text) {
-                capabilities.push(text.to_string());
+            for item in array.iter().take(32) {
+                let Some(text) = item.as_str() else { continue };
+                if !matches!(text, "http" | "crypto" | "storage" | "media" | "html" | "live" | "cenc-mp4" | "cenc-dash") {
+                    unsupported.push(format!("未识别的能力：{}", text.chars().take(64).collect::<String>()));
+                    continue;
+                }
+                if !capabilities.iter().any(|c| c == text) {
+                    capabilities.push(text.to_string());
+                }
             }
         }
     }
@@ -1235,13 +1229,15 @@ mod tests {
         assert!(parsed.unsupported.is_empty());
         assert!(parsed.has_media_playlist == false);
 
-        let mut bad_schema = def.clone();
-        bad_schema["schema"] = json!(2);
-        assert!(parse_definition(&bad_schema).unwrap_err().to_string().contains("schema"));
+        let mut newer_schema = def.clone();
+        newer_schema["schema"] = json!(2);
+        let parsed_newer = parse_definition(&newer_schema).unwrap();
+        assert_eq!(parsed_newer.schema, 2);
 
-        let mut bad_cap = def.clone();
-        bad_cap["capabilities"] = json!(["http", "filesystem"]);
-        assert!(parse_definition(&bad_cap).unwrap_err().to_string().contains("未知能力"));
+        let mut unknown_cap = def.clone();
+        unknown_cap["capabilities"] = json!(["http", "filesystem"]);
+        let parsed_unknown = parse_definition(&unknown_cap).unwrap();
+        assert!(parsed_unknown.unsupported.iter().any(|s| s.contains("未识别的能力")));
 
         let cenc = json!({
             "schema": 1, "id": "dvplayer.cenc", "name": "加密", "version": "1",

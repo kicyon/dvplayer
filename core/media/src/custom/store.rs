@@ -12,8 +12,9 @@
 //!   staging/<stage_id>/meta.json
 //! ```
 //!
-//! 这里的东西都不走普通配置同步或明文备份；普通 `SourceConfig` 只保存
-//! `kind = "custom"` 与 `base = asset_id`（本机引用）等非敏感字段。
+//! 普通 `SourceConfig` 只保存 `kind = "custom"` 与 `base = asset_id` 引用；
+//! 私有资产与实例状态通过 WebDAV v2 的端到端加密 `customSources` 分区同步，
+//! 不进入日志、明文备份或普通 `sources` 分区。
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -166,7 +167,7 @@ pub struct AssetManifest {
     /// 脚本声明的缓存 TTL（秒）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cache_seconds: BTreeMap<String, u64>,
-    /// 订阅原址（可能带令牌）：只在私有存储，不进入日志 / 普通配置 / 同步。
+    /// 订阅原址（可能带令牌）：只在私有存储和端到端加密同步分区，不进入日志或普通配置。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

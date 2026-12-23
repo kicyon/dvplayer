@@ -25,6 +25,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.dvplayer.core.DanmakuSettingsCodec
+import com.dvplayer.core.DvCore
 import com.dvplayer.core.Native
 import com.dvplayer.core.SourceConfig
 import com.dvplayer.core.SubtitleStyleCodec
@@ -359,6 +360,10 @@ fun SyncSettingsSection(
                                     listOf("name", "kind", "base", "username", "password",
                                         "lines", "lineNames").forEach { add(JsonPrimitive(it)) }
                                 }
+                                putJsonArray("customSources") {
+                                    listOf("name", "assetId", "manifest", "packageBase64", "state")
+                                        .forEach { add(JsonPrimitive(it)) }
+                                }
                                 putJsonArray("strmLibraries") {
                                     listOf("name", "kind", "base", "paths", "onlineScrape")
                                         .forEach { add(JsonPrimitive(it)) }
@@ -517,7 +522,7 @@ internal fun buildSections(
     val sections = mutableMapOf<String, JsonElement>()
     val dataDir = context.filesDir.absolutePath
     if (selected.contains("servers")) {
-        // 自定义源的私有资产 / 订阅地址只在本机，固不走普通配置同步。
+        // 普通 sources 分区不含自定义源；私有资产、订阅与实例状态走 customSources。
         val items = repo.configs
             .filter { it.kind !in setOf("local", "strm", "p115", "quark", "custom") }
             .map {
@@ -529,6 +534,7 @@ internal fun buildSections(
         sections["sources"] = buildJsonObject {
             put("kind", "list"); put("items", JsonArray(items))
         }
+        sections["customSources"] = exportCustomSourcesSection(dataDir, repo.configs)
     }
     // 网盘登录态单独走 cloudAuth：与桌面端 v2 契约一致，普通 sources 永远不含
     // p115 / quark；凭据只从内存（安全存储读出）透传进这一节，不写普通配置。
@@ -635,8 +641,8 @@ internal fun applySections(
         ?: return false
     var changed = false
     val dataDir = context.filesDir.absolutePath
-    // 自定义源连同私有资产、在线订阅快照都不参与普通同步；
-    // 应用远端 sources 时整个跳过，不覆盖也不删除本机自定义源。
+    // 普通 sources 跳过自定义源；自定义源由独立 customSources 分区应用，
+    // 以免缺少内容包的远端 servers 配置覆盖本机实例。
     val specialKinds = setOf("local", "strm", "p115", "quark", "custom")
     fun replaceConfigsIfChanged(next: List<SourceConfig>) {
         if (next != repo.configs) {
@@ -666,6 +672,9 @@ internal fun applySections(
                 next += update(source, source)
             }
             replaceConfigsIfChanged(next)
+        }
+        sections["customSources"]?.let { section ->
+            if (applyCustomSourcesSection(dataDir, repo, section)) changed = true
         }
     }
     if (selected.contains("servers")) {
@@ -909,6 +918,98 @@ private fun decodeSources(
             syncJson.decodeFromJsonElement(SourceConfig.serializer(), withPassword)
         }.getOrNull()
     }.orEmpty()
+
+internal fun exportCustomSourcesSection(dataDir: String, configs: List<SourceConfig>): JsonObject {
+    val refs = buildJsonArray {
+        configs.filter { it.kind == "custom" }.forEach { source ->
+            add(buildJsonObject {
+                put("id", source.id)
+                put("name", source.name)
+                put("base", source.base)
+            })
+        }
+    }
+    val payload = buildJsonObject {
+        put("dataDir", dataDir)
+        put("sources", refs)
+    }
+    val data = DvCore.customCall("exportCustomSources", payload.toString()).jsonObject
+    if ((data["skipped"] as? JsonArray)?.isNotEmpty() == true) {
+        throw IllegalStateException("部分自定义源内容包缺失或损坏，已暂停同步")
+    }
+    val items = data["items"]?.jsonArray ?: JsonArray(emptyList())
+    return buildJsonObject {
+        put("kind", "list")
+        put("items", items)
+    }
+}
+
+internal fun applyCustomSourcesSection(
+    dataDir: String,
+    repo: DvRepository,
+    section: JsonElement,
+): Boolean {
+    val items = (section as? JsonObject)?.get("items")?.jsonArray ?: return false
+    val active = JsonArray(items.filter { element ->
+        val obj = element as? JsonObject ?: return@filter false
+        obj["deleted"]?.jsonPrimitive?.booleanOrNull != true
+    })
+    val localCustom = repo.configs.filter { it.kind == "custom" }
+    val payload = buildJsonObject {
+        put("dataDir", dataDir)
+        putJsonArray("localIds") { localCustom.forEach { add(JsonPrimitive(it.id)) } }
+        put("items", active)
+    }
+    val data = DvCore.customCall("applyCustomSources", payload.toString()).jsonObject
+    val appliedRows = (data["sources"] as? JsonArray)
+        ?.mapNotNull { it as? JsonObject }
+        .orEmpty()
+    val appliedById = LinkedHashMap<String, SourceConfig>()
+    val appliedOrder = mutableListOf<String>()
+    for (row in appliedRows) {
+        val id = row["id"]?.jsonPrimitive?.content.orEmpty()
+        val base = row["base"]?.jsonPrimitive?.content.orEmpty()
+        if (id.isBlank() || base.isBlank()) continue
+        val incomingName = row["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+        val old = repo.configs.firstOrNull { it.id == id && it.kind == "custom" }
+        val fallbackName = old?.name ?: "自定义源"
+        val next = (old ?: SourceConfig(
+            id = id,
+            name = incomingName.ifEmpty { fallbackName },
+            kind = "custom",
+            base = base,
+            dataDir = dataDir,
+        )).copy(
+            name = incomingName.ifEmpty { fallbackName },
+            kind = "custom",
+            base = base,
+            dataDir = old?.dataDir?.takeIf { it.isNotBlank() }
+                ?: row["dataDir"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                ?: dataDir,
+        )
+        appliedById[id] = next
+        appliedOrder.add(id)
+    }
+    val skippedIds = (data["skipped"] as? JsonArray)
+        ?.mapNotNull { (it as? JsonObject)?.get("id")?.jsonPrimitive?.content }
+        .orEmpty()
+        .toSet()
+    val existingIds = localCustom.mapTo(mutableSetOf()) { it.id }
+    val next = repo.configs.mapNotNull { local ->
+        when {
+            local.kind != "custom" -> local
+            appliedById.containsKey(local.id) -> appliedById[local.id]
+            local.id in skippedIds -> local
+            else -> null
+        }
+    }.toMutableList()
+    appliedOrder.filter { it !in existingIds }.forEach { id ->
+        appliedById[id]?.let { next += it }
+    }
+    if (next == repo.configs) return false
+    repo.replaceSources(next)
+    return true
+}
 
 private fun sourceJson(source: SourceConfig, includeCredential: Boolean = false): JsonObject {
     val base = syncJson.encodeToJsonElement(SourceConfig.serializer(), source).jsonObject

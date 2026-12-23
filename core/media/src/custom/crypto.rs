@@ -96,19 +96,18 @@ impl std::fmt::Debug for DecryptedContainer {
     }
 }
 
-/// 客户端构建时注入的固定源密钥；测试构建使用固定的非生产密钥。
+/// 客户端固定内置的源文件封装密钥；构建期 `DVPLAYER_SOURCE_KEY` 可覆盖，
+/// 缺省必须可用，否则发布包和第三方自建包无法打开 `.enc` 源文件。
 pub fn builtin_key_text() -> Option<Zeroizing<String>> {
-    #[cfg(test)]
+    if let Some(text) = option_env!("DVPLAYER_SOURCE_KEY")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
     {
-        return Some(Zeroizing::new("QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI".to_string()));
+        return Some(Zeroizing::new(text.to_string()));
     }
-    #[allow(unreachable_code)]
-    {
-        option_env!("DVPLAYER_SOURCE_KEY")
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(|text| Zeroizing::new(text.to_string()))
-    }
+    Some(Zeroizing::new(
+        "GL_I3dUta9alcMvNMR6oKPeq6qD7RkRe5ermZttymUo".to_string(),
+    ))
 }
 
 /// 解析 Base64URL（或标准 Base64）交付的 32 字节源密钥。

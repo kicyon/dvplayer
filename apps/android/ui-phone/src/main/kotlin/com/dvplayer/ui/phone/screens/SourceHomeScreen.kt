@@ -82,6 +82,7 @@ import com.dvplayer.core.ListQuery
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaItem
 import com.dvplayer.core.Page
+import android.os.SystemClock
 import com.dvplayer.ui.phone.R
 import com.dvplayer.core.MediaLibrary
 import com.dvplayer.core.PlayRecord
@@ -1597,6 +1598,9 @@ private suspend fun upgradeHeroes(
     val upgraded = mutableListOf<HeroCard>()
     var publishedBackdrops = -1
     var enrichedAny = false
+    var enrichedOk = 0
+    val startedAt = SystemClock.elapsedRealtime()
+    val deadline = startedAt + 2_500L
 
     fun publish() {
         if (state.heroGeneration != generation) return
@@ -1620,10 +1624,19 @@ private suspend fun upgradeHeroes(
     }
 
     suspend fun enrich(items: List<MediaItem>) {
-        for (item in items) {
-            if (state.heroGeneration != generation) return
-            val d = runCatchingNoCancellation { repo.detail(item.id) }.getOrNull() ?: continue
+        if (items.isEmpty()) return
+        val results = coroutineScope {
+            items.map { item ->
+                async {
+                    item to runCatchingNoCancellation { repo.detail(item.id) }.getOrNull()
+                }
+            }.awaitAll()
+        }
+        if (state.heroGeneration != generation) return
+        for ((item, d) in results) {
+            if (d == null) continue
             enrichedAny = true
+            enrichedOk++
             val card = heroOf(item, d)
             if (!card.backdrop.isNullOrBlank() || !card.poster.isNullOrBlank()) {
                 upgraded += card
@@ -1634,22 +1647,32 @@ private suspend fun upgradeHeroes(
 
     fun backdropCount() = upgraded.count { !it.backdrop.isNullOrBlank() }
 
-    // 第一轮：候选池里分批取详情。
+    // 第一轮：小批量并发取详情。两种提前收工：
+    // 1) 前两条详情都没有横版图（榜单源通常只给竖版海报）→ 第二轮也拿不到，
+    //    直接停止，避免为了补图串行打 24~48 次 detail；
+    // 2) 凑够 4 张横版图或总耗时超预算。
     var processed = 0
-    for (batch in allItems.take(24).chunked(3)) {
+    val firstCandidates = allItems.distinctBy { it.id }.take(8)
+    var cursor = 0
+    while (cursor < firstCandidates.size && processed < 8 && SystemClock.elapsedRealtime() < deadline) {
         if (state.heroGeneration != generation) return
+        val batch = firstCandidates.drop(cursor).take(2)
+        cursor += batch.size
         processed += batch.size
         enrich(batch)
-        if (processed >= 24) break
-        if (backdropCount() >= 8) break
+        if (state.heroGeneration != generation) return
+        if (backdropCount() >= 4) break
+        if (processed >= 2 && backdropCount() == 0) break
+        if (processed >= 2 && enrichedOk == 0) break
     }
 
     // 第二轮：第一页大多是目录（detail 拿不到横版图）时，照桌面按电影 / 剧集
-    // 再查一批（打散），凑够 4 张横版图就停。
-    if (backdropCount() < 4) {
+    // 再查一批（打散），凑够 4 张横版图就停。只有第一轮确实拿到过横版图才补。
+    if (backdropCount() in 1..3 && SystemClock.elapsedRealtime() < deadline) {
         outer@ for (lib in libs.take(8)) {
             if (state.heroGeneration != generation) return
             for (kind in listOf("movie", "tv")) {
+                if (SystemClock.elapsedRealtime() >= deadline) break@outer
                 val page = runCatchingNoCancellation {
                     repo.items(
                         lib.id,
@@ -1659,7 +1682,8 @@ private suspend fun upgradeHeroes(
                     )
                 }.getOrNull() ?: continue
                 if (page.items.isEmpty()) continue
-                for (batch in page.items.shuffled().chunked(3)) {
+                for (batch in page.items.shuffled().take(4).chunked(2)) {
+                    if (SystemClock.elapsedRealtime() >= deadline) break@outer
                     enrich(batch)
                     if (state.heroGeneration != generation) return
                     if (backdropCount() >= 4) break@outer
@@ -1670,7 +1694,7 @@ private suspend fun upgradeHeroes(
     if (state.heroGeneration != generation) return
     android.util.Log.i(
         "DvHero",
-        "候选 ${allItems.size}，补到 ${backdropCount()} 张横版图，heroes=${state.heroes.size}",
+        "候选 ${allItems.size}，补到 ${backdropCount()} 张横版图，heroes=${state.heroes.size}，耗时 ${SystemClock.elapsedRealtime() - startedAt}ms",
     )
     publish()
     // 一条详情都没补到（断网 / 源离线）就别标成「已升级」，下次进页面还能再试。

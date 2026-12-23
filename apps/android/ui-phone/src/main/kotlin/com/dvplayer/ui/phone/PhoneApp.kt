@@ -285,8 +285,12 @@ fun PhoneApp(
     val topRoute = stack.routes.lastOrNull()
     val heroPage = tab == 0 && when (topRoute) {
         is PhoneRoute.SourceHome -> {
-            val kind = repo.configs.firstOrNull { it.id == topRoute.sourceId }?.kind
-            kind != "p115" && kind != "quark"
+            val cfg = repo.configs.firstOrNull { it.id == topRoute.sourceId }
+            val liveOnly = cfg != null && SourceKindCatalog.isCustom(cfg.kind) &&
+                repo.libraryOf(topRoute.sourceId).let { libs ->
+                    libs.isNotEmpty() && libs.all { it.category == "live" }
+                }
+            cfg?.kind != "p115" && cfg?.kind != "quark" && !liveOnly
         }
         is PhoneRoute.Detail -> true
         else -> false
@@ -669,6 +673,10 @@ private fun MediaHost(
 
             is PhoneRoute.SourceHome -> {
                 val cfg = repo.configs.firstOrNull { it.id == current.sourceId }
+                val liveOnly = cfg != null && SourceKindCatalog.isCustom(cfg.kind) &&
+                    repo.libraryOf(current.sourceId).let { libs ->
+                        libs.isNotEmpty() && libs.all { it.category == "live" }
+                    }
                 if (cfg?.kind == "p115" || cfg?.kind == "quark") {
                     CloudAccountHomeScreen(
                         repo = repo,
@@ -678,6 +686,21 @@ private fun MediaHost(
                         onOpenLibrary = { id, title -> stack.push(PhoneRoute.CloudLibrary(id, title)) },
                         onOpenDetail = { stack.push(PhoneRoute.Detail(it)) },
                         onOpenWatch = onOpenWatch,
+                    )
+                } else if (liveOnly) {
+                    // 仅含直播库的自定义源直接进入直播指南，
+                    // 不再先铺一层无意义的频道海报首页 / 通用详情页。
+                    val first = repo.libraryOf(current.sourceId).firstOrNull {
+                        it.category == "live" && it.id.isNotBlank()
+                    }
+                    SourceLiveScreen(
+                        repo = repo,
+                        sourceId = current.sourceId,
+                        libraryId = first?.id.orEmpty(),
+                        title = first?.title?.ifBlank { cfg?.name ?: "直播" } ?: (cfg?.name ?: "直播"),
+                        onBack = { stack.pop() },
+                        onPlayLive = onPlayLive,
+                        onPlayItem = { itemId, name -> onPlay(itemId, null, false, name) },
                     )
                 } else SourceHomeScreen(
                     repo = repo,

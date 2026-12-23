@@ -193,7 +193,7 @@ impl CustomSource {
 fn locked_error() -> MediaError {
     MediaError::Custom {
         code: "LOCKED".into(),
-        message: "这个源文件无法用当前版本打开".into(),
+        message: "无法打开这个源文件".into(),
         retryable: false,
     }
 }

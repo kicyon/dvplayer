@@ -2,6 +2,7 @@ package com.dvplayer.app
 
 import android.content.Context
 import android.util.Log
+import com.dvplayer.core.MediaHub
 import com.dvplayer.core.PlaySource
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.MediaSessionController
@@ -77,6 +78,18 @@ object PlaybackHolder {
     /** 挂起前是否在播；回滚接回去时按它恢复，别把用户主动暂停的片弄响。 */
     private var suspendedWasPlaying = false
 
+    /**
+     * 当前会话借用的媒体 hub；仓库的长期 hub 只借用不关闭，
+     * 播放页自建的兜底 hub 由 `ownsPlaybackHub` 标记并在退出时关闭，
+     * 免得自定义源的动态媒体代理会话随 hub 一起消失。
+     */
+    private var playbackHubRef: MediaHub? = null
+    private var ownsPlaybackHubRef = false
+
+    /** 切换内核时挂起会话对应的 hub，提交 / 回滚后按归属关闭或恢复。 */
+    private var suspendedPlaybackHub: MediaHub? = null
+    private var suspendedOwnsPlaybackHub = false
+
     /** 通知 / 锁屏控制。跟着 session 一起建。 */
     private var mediaSession: MediaSessionController? = null
 
@@ -127,6 +140,10 @@ object PlaybackHolder {
          * 通知栏 / 锁屏标题：调用方传播放页顶栏的规整结果（同源），缺省用源标题。
          */
         notificationTitle: String = source.title,
+        /** 本次会话使用的 hub；null = 直播等不需要核心的播放。 */
+        playbackHub: MediaHub? = null,
+        /** 是否由播放会话持有并负责关闭（仓库长期 hub 为 false）。 */
+        ownsPlaybackHub: Boolean = false,
     ): PlaybackSession {
         val appContext = context.applicationContext
         val proxyValue = proxy.trim()
@@ -135,6 +152,11 @@ object PlaybackHolder {
                 existing.engineId == engineId &&
                 currentProxy == proxyValue
             if (sameSource) {
+                // 同一条目被重新 load 出一份新自建 hub 时，不能把旧会话的
+                // 代理会话关掉；新 hub 没人接手就原地释放。
+                if (ownsPlaybackHub && playbackHub != null && playbackHub !== playbackHubRef) {
+                    runCatching { playbackHub.close() }
+                }
                 Log.i(TAG, "复用已有会话：${source.url}")
                 // 上一场会话可能没走关闭路径（按 HOME 离开、画中画退出、焦点
                 // 丢失被系统挂起等）而停在暂停 / 播完态：重进时要复位，否则播放
@@ -157,10 +179,26 @@ object PlaybackHolder {
                 // 同一个片换内核：挂起而不是关掉，见 [suspended]。
                 Log.i(TAG, "换内核，挂起旧会话：${existing.engineId} -> $engineId")
                 suspendCurrent(existing)
+                if (playbackHub !== playbackHubRef) {
+                    suspendedPlaybackHub = playbackHubRef
+                    suspendedOwnsPlaybackHub = ownsPlaybackHubRef
+                    playbackHubRef = playbackHub
+                    ownsPlaybackHubRef = ownsPlaybackHub
+                }
             } else {
                 Log.i(TAG, "换片，关闭旧会话")
                 close()
             }
+        }
+
+        if (session == null && playbackHubRef != null && playbackHub !== playbackHubRef) {
+            if (ownsPlaybackHubRef) runCatching { playbackHubRef?.close() }
+            playbackHubRef = null
+            ownsPlaybackHubRef = false
+        }
+        if (playbackHub !== playbackHubRef) {
+            playbackHubRef = playbackHub
+            ownsPlaybackHubRef = ownsPlaybackHub
         }
 
         Log.i(TAG, "新建会话：${source.url} · $engineId")
@@ -273,6 +311,13 @@ object PlaybackHolder {
         }
         suspended = null
         suspendedWasPlaying = false
+        if (suspendedPlaybackHub != null && suspendedPlaybackHub !== playbackHubRef) {
+            if (suspendedOwnsPlaybackHub) runCatching { suspendedPlaybackHub?.close() }
+        } else if (suspendedPlaybackHub === playbackHubRef && suspendedOwnsPlaybackHub) {
+            ownsPlaybackHubRef = true
+        }
+        suspendedPlaybackHub = null
+        suspendedOwnsPlaybackHub = false
     }
 
     /**
@@ -292,8 +337,15 @@ object PlaybackHolder {
         mediaSession?.release()
         mediaSession = null
         runCatching { session?.close() }
+        if (suspendedPlaybackHub != null && playbackHubRef !== suspendedPlaybackHub) {
+            if (ownsPlaybackHubRef) runCatching { playbackHubRef?.close() }
+            playbackHubRef = suspendedPlaybackHub
+            ownsPlaybackHubRef = suspendedOwnsPlaybackHub
+        }
 
         suspended = null
+        suspendedPlaybackHub = null
+        suspendedOwnsPlaybackHub = false
         session = old
         currentUrl = old.sourceUrl
         currentProxy = old.proxyValue
@@ -363,6 +415,12 @@ object PlaybackHolder {
         suspended?.let { runCatching { it.close() } }
         suspended = null
         suspendedWasPlaying = false
+        if (ownsPlaybackHubRef) runCatching { playbackHubRef?.close() }
+        playbackHubRef = null
+        ownsPlaybackHubRef = false
+        if (suspendedOwnsPlaybackHub) runCatching { suspendedPlaybackHub?.close() }
+        suspendedPlaybackHub = null
+        suspendedOwnsPlaybackHub = false
         currentUrl = null
         currentProxy = null
         currentItemId = null

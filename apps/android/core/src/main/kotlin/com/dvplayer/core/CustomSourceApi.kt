@@ -383,7 +383,7 @@ object CustomSourceErrors {
             raw.contains("已锁定")
         return when {
             raw.isEmpty() -> "操作失败，请稍后重试"
-            legacyKeyError -> "当前来源无法解封，请确认文件完整或更新应用后重试"
+            legacyKeyError -> "无法打开该来源文件，请确认文件完整。"
             classify(error) == CustomErrorKind.InteractionRequired ->
                 "需要与来源站点交互（例如验证码 / 登录），请完成原站验证后重试"
             else -> raw
