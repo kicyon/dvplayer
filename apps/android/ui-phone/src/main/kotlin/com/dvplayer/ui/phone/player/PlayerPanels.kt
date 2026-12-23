@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
@@ -57,6 +58,7 @@ import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.design.dvSafeTopPadding
 import com.dvplayer.ui.phone.danmaku.DanmakuAss
+import com.dvplayer.ui.phone.ui.imeBringIntoView
 import com.kyant.backdrop.Backdrop
 
 enum class PlayerPanel { None, Audio, Subtitle, Episodes, Chapters, Ratio, Info, Markers, Danmaku, SubtitleStyle }
@@ -155,8 +157,10 @@ fun PlayerBottomSheet(
                 onClick = onDismiss,
             ),
     ) {
+        // 面板里有输入框（弹幕手动搜索等）：键盘弹出时整层让出输入法高度，
+        // 底部锚定的面板抬到键盘上沿；键盘没弹时是空操作。
         BoxWithConstraints(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().imePadding(),
             contentAlignment = if (wide) Alignment.CenterEnd else Alignment.BottomCenter,
         ) {
             val shape = if (wide) RoundedCornerShape(DvRadius.Panel) else RoundedCornerShape(topStart = DvRadius.Panel, topEnd = DvRadius.Panel)
@@ -782,7 +786,7 @@ private fun PanelField(
                 fontSize = DvType.Micro.fontSize,
             ),
             cursorBrush = androidx.compose.ui.graphics.SolidColor(DvTheme.palette.accentInk),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().imeBringIntoView(),
         )
     }
 }

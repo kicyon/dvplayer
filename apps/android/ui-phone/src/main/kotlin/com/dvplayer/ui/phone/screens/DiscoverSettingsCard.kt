@@ -28,6 +28,7 @@ import com.dvplayer.data.DiscoverPrefs
 import com.dvplayer.data.discover.DiscoverApi
 import com.dvplayer.ui.phone.ui.SecretRevealToggle
 import com.dvplayer.ui.phone.ui.SoftButton
+import com.dvplayer.ui.phone.ui.imeBringIntoView
 import com.dvplayer.ui.phone.ui.rememberSecretReveal
 import kotlinx.coroutines.launch
 
@@ -123,6 +124,6 @@ internal fun SettingsField(
             null
         },
         shape = androidx.compose.foundation.shape.RoundedCornerShape(DvRadius.Control),
-        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp).imeBringIntoView(),
     )
 }

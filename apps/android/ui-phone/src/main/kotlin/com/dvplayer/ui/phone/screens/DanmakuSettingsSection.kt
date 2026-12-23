@@ -41,6 +41,7 @@ import com.dvplayer.design.DvType
 import com.dvplayer.ui.phone.danmaku.DanmakuPrefs
 import com.dvplayer.ui.phone.danmaku.DanmakuService
 import com.dvplayer.ui.phone.player.DanmakuSettingsEditor
+import com.dvplayer.ui.phone.ui.imeBringIntoView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -548,7 +549,7 @@ private fun InlineField(
             singleLine = true,
             textStyle = DvType.Control.copy(color = p.text),
             cursorBrush = SolidColor(p.accentInk),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().imeBringIntoView(),
         )
     }
 }

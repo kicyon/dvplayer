@@ -46,6 +46,7 @@ import com.dvplayer.design.DvType
 import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.ui.phone.ui.FixedMaskVisualTransformation
 import com.dvplayer.ui.phone.ui.SecretRevealToggle
+import com.dvplayer.ui.phone.ui.imeBringIntoView
 import com.dvplayer.ui.phone.ui.rememberSecretReveal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
@@ -374,7 +375,8 @@ fun CloudLoginPanel(
                 maxLines = 6,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp),
+                    .padding(top = 10.dp)
+                    .imeBringIntoView(),
             )
             OutlinedButton(
                 onClick = { begin(useCookie = cookieText.trim()) },

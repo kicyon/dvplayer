@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dvplayer.core.IptvChannel
 import com.dvplayer.core.IptvChannels
+import com.dvplayer.ui.phone.ui.imeBringIntoView
 import com.dvplayer.core.IptvCore
 import com.dvplayer.core.IptvEpg
 import com.dvplayer.core.IptvList
@@ -1224,7 +1225,8 @@ private fun IptvField(
         OutlinedTextField(
             value = value,
             onValueChange = onChange,
-            modifier = Modifier.fillMaxWidth().heightIn(min = if (singleLine) 48.dp else 88.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = if (singleLine) 48.dp else 88.dp)
+                .imeBringIntoView(),
             singleLine = singleLine,
             placeholder = { Text(placeholder, style = DvType.Caption, color = p.faint) },
             textStyle = DvType.Caption.copy(color = p.text),

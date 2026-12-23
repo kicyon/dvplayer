@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -94,7 +95,10 @@ internal fun SettingsSubPage(
     content: LazyListScope.() -> Unit,
 ) {
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        // 键盘弹出时容器让出输入法高度：视口收在键盘上沿，聚焦的输入框
+        // 才能被滚进可视区；API 28 上 ime inset 拿不到高度，窗口本身会被
+        // adjustResize 缩让，这里是无害的空操作。键盘收起 padding 即消失。
+        modifier = Modifier.fillMaxSize().imePadding(),
         contentPadding = PaddingValues(
             start = DvPageInset,
             end = DvPageInset,

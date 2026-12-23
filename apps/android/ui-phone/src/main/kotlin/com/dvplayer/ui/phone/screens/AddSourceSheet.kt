@@ -80,6 +80,7 @@ import com.dvplayer.data.lockedSourceKind
 import com.dvplayer.ui.phone.data.SourceKindCatalog
 import com.dvplayer.ui.phone.ui.DvPill
 import com.dvplayer.ui.phone.ui.SecretRevealToggle
+import com.dvplayer.ui.phone.ui.imeBringIntoView
 import com.dvplayer.ui.phone.ui.rememberSecretReveal
 import com.dvplayer.ui.phone.screens.cloud.CloudLoginPanel
 import kotlinx.coroutines.Dispatchers
@@ -973,7 +974,8 @@ private fun AddressFields(
                     } else {
                         Modifier
                     },
-                ),
+                )
+                .imeBringIntoView(),
         )
         OutlinedTextField(
             value = port,
@@ -990,7 +992,7 @@ private fun AddressFields(
             },
             textStyle = DvType.Caption.copy(color = p.text),
             shape = RoundedCornerShape(DvRadius.Control),
-            modifier = Modifier.width(140.dp),
+            modifier = Modifier.width(140.dp).imeBringIntoView(),
         )
         if (!compact) {
             Text(
@@ -1182,7 +1184,7 @@ private fun BackupLines(
                 },
                 textStyle = DvType.Caption.copy(color = p.text),
                 shape = RoundedCornerShape(DvRadius.Control),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().imeBringIntoView(),
             )
             if (error != null) {
                 // 放在地址栏上面：键盘弹起时下面容易被挡住，这里始终看得见。
@@ -1410,6 +1412,6 @@ private fun Field(
             null
         },
         shape = RoundedCornerShape(DvRadius.Control),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().imeBringIntoView(),
     )
 }

@@ -68,10 +68,13 @@
         </provider>
 
         <!-- 手机播放页（静态布局 → 接核心）。 -->
+        <!-- 弹幕面板里有输入框：windowSoftInputMode 让键盘弹出时窗口缩让，
+             面板抬到键盘上沿（与 MainActivity 同一口径）。 -->
         <activity
             android:name=".PlaybackActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
             android:exported="true"
+            android:windowSoftInputMode="adjustResize"
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
