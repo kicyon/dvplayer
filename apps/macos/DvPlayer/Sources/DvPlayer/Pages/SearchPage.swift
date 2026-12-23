@@ -22,6 +22,7 @@ struct SearchPage: View {
     @State private var loadingMore = false
     @State private var searched = false
     @State private var more = false
+    @State private var nextCursor: String?
     @State private var total = 0
     /// 输入防抖：每次敲字取消上一条待执行的搜索。
     @State private var searchTask: Task<Void, Never>?
@@ -489,6 +490,7 @@ struct SearchPage: View {
         let isAllScope = state.settings.searchScope.kind == SearchScopeKinds.all
 
         if !append {
+            nextCursor = nil
             if currentPlan.empty {
                 results = []
                 discoveryErrors = []
@@ -517,12 +519,13 @@ struct SearchPage: View {
                 loadingMore = false
             }
         }
-        let offset = append ? results.count : 0
+        let requestCursor = append ? nextCursor : nil
+        let offset = append && requestCursor == nil ? results.count : 0
         let limit = max(1, state.settings.pageSize)
         do {
             let data = try await core.discover(
                 query: text, sources: currentPlan.sources, libraries: currentPlan.libraries,
-                offset: offset, limit: limit)
+                offset: offset, limit: limit, cursor: requestCursor)
             guard version == searchVersion else { return }
             if append {
                 let existing = Set(results.map(\.id))
@@ -533,6 +536,7 @@ struct SearchPage: View {
             }
             discoveryErrors = data.errors
             total = data.total
+            nextCursor = data.nextCursor
             more = data.more && !data.items.isEmpty
             errorText = nil
         } catch {
@@ -540,6 +544,7 @@ struct SearchPage: View {
             if !append {
                 results = []
                 discoveryErrors = []
+                nextCursor = nil
                 more = false
                 errorText = error.localizedDescription
             }

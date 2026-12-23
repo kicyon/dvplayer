@@ -367,7 +367,7 @@ impl FnOsSource {
             items: list.into_iter().map(|d| self.map_item(d)).collect(),
             page: 1,
             page_size: 0,
-            has_more: None,
+            has_more: None, next_cursor: None,
         }))
     }
 
@@ -582,7 +582,7 @@ impl FnOsSource {
                 .collect(),
             page,
             page_size,
-            has_more: None,
+            has_more: None, next_cursor: None,
         })
     }
 
@@ -729,7 +729,7 @@ impl FnOsSource {
                 .collect(),
             page,
             page_size,
-            has_more: None,
+            has_more: None, next_cursor: None,
         })
     }
 

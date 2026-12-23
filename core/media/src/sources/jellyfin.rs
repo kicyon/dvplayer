@@ -526,7 +526,7 @@ impl JellyfinSource {
             items: dto.items.iter().map(|d| self.map_item(d)).collect(),
             page,
             page_size,
-            has_more: None,
+            has_more: None, next_cursor: None,
         })
     }
 
@@ -650,7 +650,7 @@ impl JellyfinSource {
             total: dto.total_record_count,
             page,
             page_size,
-            has_more: None,
+            has_more: None, next_cursor: None,
         })
     }
 
@@ -721,7 +721,7 @@ impl JellyfinSource {
             items: dto.items.iter().map(|d| self.map_item(d)).collect(),
             page,
             page_size,
-            has_more: None,
+            has_more: None, next_cursor: None,
         })
     }
 
@@ -1658,7 +1658,7 @@ impl JellyfinSource {
             items: dto.items.iter().map(|d| self.map_item(d)).collect(),
             page,
             page_size,
-            has_more: None,
+            has_more: None, next_cursor: None,
         })
     }
 
@@ -1769,6 +1769,7 @@ impl MediaSource for JellyfinSource {
         query: &str,
         page: i32,
         page_size: i32,
+        _options: &ListQuery,
     ) -> Result<Paged<MediaItem>> {
         JellyfinSource::search_library(self, library_id, query, page, page_size)
     }

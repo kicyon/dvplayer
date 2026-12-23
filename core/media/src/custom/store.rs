@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -35,11 +36,24 @@ pub const STAGE_TTL_MS: u64 = 24 * 3600 * 1000;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Permissions {
+    /// 脚本 API 请求允许访问的域名。
     pub domains: Vec<String>,
-    /// 需要的宿主能力，例如 `html` / `browserSession` / `http` / `crypto` / `storage`。
+    /// 播放清单、分片和媒体请求允许访问的域名。
+    #[serde(default)]
+    pub media_domains: Vec<String>,
+    /// 海报、剧照等图片请求允许访问的域名。
+    #[serde(default)]
+    pub image_domains: Vec<String>,
+    /// 必需的宿主能力，例如 `html` / `http` / `crypto` / `storage`。
     pub capabilities: Vec<String>,
+    /// 可选能力；未知时只隐藏对应功能，不阻止整个源导入。
+    #[serde(default)]
+    pub optional_capabilities: Vec<String>,
     /// 宿主无法安全提供的声明能力及原因。
     pub unsupported: Vec<String>,
+    /// 必需能力或协议版本不可用时，禁止确认执行的原因。
+    #[serde(default)]
+    pub required_unsupported: Vec<String>,
     /// 来源声明允许明文 HTTP（仍需用户逐来源确认）。
     pub http: bool,
 }
@@ -139,6 +153,9 @@ pub struct PlaylistSummary {
     pub tvg_urls: Vec<String>,
 }
 
+fn default_manifest_schema() -> i64 { 1 }
+fn default_manifest_revision() -> i64 { 1 }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AssetManifest {
@@ -151,8 +168,19 @@ pub struct AssetManifest {
     pub author: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub definition_id: String,
-    /// 协议版本；DVPlayer 为 `dvplayer`。
+    /// 协议名称；DVPlayer 为 `dvplayer`。
     pub api: String,
+    /// 协议主版本与兼容修订版本；旧清单缺省按 v1 处理。
+    #[serde(default = "default_manifest_schema")]
+    pub schema: i64,
+    #[serde(default = "default_manifest_revision")]
+    pub revision: i64,
+    /// 当前核心根据声明和已实现方法计算出的可用功能。
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// DVENC 容器版本；明文输入为 0。
+    #[serde(default)]
+    pub container_version: u8,
     pub requires: Vec<String>,
     pub allow_http_declared: bool,
     pub permissions: Permissions,
@@ -444,15 +472,227 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| MediaError::Other("私有存储内容损坏".into()))
 }
 
+static ASSET_TXN_LOCK: Mutex<()> = Mutex::new(());
+
+fn asset_txn_lock() -> MutexGuard<'static, ()> {
+    ASSET_TXN_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn asset_io_error(action: &str, err: std::io::Error) -> MediaError {
+    MediaError::Other(format!("{action}：{err}"))
+}
+
+fn asset_transaction_paths(data_dir: &str, asset_id: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let active = asset_dir(data_dir, asset_id);
+    let name = safe_name(asset_id);
+    let new = assets_dir(data_dir).join(format!("{name}.new"));
+    let old = assets_dir(data_dir).join(format!("{name}.old"));
+    (active, new, old)
+}
+
+/// Return whether a safe, flat asset directory exists.  In particular, never
+/// follow a symlink or recursively remove an unexpected nested directory.
+fn asset_directory_state(path: &Path) -> Result<bool> {
+    let kind = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.file_type(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(asset_io_error("检查资产目录失败", err)),
+    };
+    if !kind.is_dir() {
+        return Err(MediaError::Other(format!("资产路径不是安全目录：{}", path.display())));
+    }
+    for entry in fs::read_dir(path).map_err(|err| asset_io_error("读取资产目录失败", err))? {
+        let entry = entry.map_err(|err| asset_io_error("读取资产目录项失败", err))?;
+        let kind = entry.file_type().map_err(|err| asset_io_error("检查资产目录项失败", err))?;
+        if !kind.is_file() {
+            return Err(MediaError::Other(format!("资产目录包含不受支持的子目录或链接：{}", entry.path().display())));
+        }
+    }
+    Ok(true)
+}
+
+fn remove_asset_directory(path: &Path) -> Result<()> {
+    if !asset_directory_state(path)? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path).map_err(|err| asset_io_error("读取待删除资产目录失败", err))? {
+        let entry = entry.map_err(|err| asset_io_error("读取待删除资产目录项失败", err))?;
+        fs::remove_file(entry.path()).map_err(|err| asset_io_error("删除资产文件失败", err))?;
+    }
+    fs::remove_dir(path).map_err(|err| asset_io_error("删除资产目录失败", err))
+}
+
+fn copy_asset_files(active: &Path, new: &Path) -> Result<()> {
+    for entry in fs::read_dir(active).map_err(|err| asset_io_error("读取旧资产目录失败", err))? {
+        let entry = entry.map_err(|err| asset_io_error("读取旧资产目录项失败", err))?;
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some("manifest.json") | Some("package.bin") | Some("package.prev")) {
+            continue;
+        }
+        fs::copy(entry.path(), new.join(name)).map_err(|err| asset_io_error("复制资产附属文件失败", err))?;
+    }
+    Ok(())
+}
+
+fn asset_cleanup_error(error: MediaError, path: &Path) -> MediaError {
+    match remove_asset_directory(path) {
+        Ok(()) => error,
+        Err(cleanup) => MediaError::Other(format!("{error}；清理事务目录失败：{cleanup}")),
+    }
+}
+
+/// Recover one asset while the caller holds ASSET_TXN_LOCK.
+fn recover_asset_paths(active: &Path, new: &Path, old: &Path) -> Result<()> {
+    let active_exists = asset_directory_state(active)?;
+    let new_exists = asset_directory_state(new)?;
+    let old_exists = asset_directory_state(old)?;
+    match (active_exists, new_exists, old_exists) {
+        (false, false, false) | (true, false, false) => {}
+        // No backup means the new directory was never committed.  This also
+        // removes interrupted initial-import staging.
+        (true, true, false) | (false, true, false) => remove_asset_directory(new)?,
+        // The old directory was moved aside but the new one was not moved in.
+        (false, false, true) => {
+            fs::rename(old, active).map_err(|err| asset_io_error("恢复旧资产目录失败", err))?;
+        }
+        // The new directory is active; only backup cleanup remains.
+        (true, false, true) => remove_asset_directory(old)?,
+        // The process stopped between the two renames.  Restore the old
+        // directory before discarding the uncommitted new directory.
+        (false, true, true) => {
+            fs::rename(old, active).map_err(|err| asset_io_error("回滚未提交资产目录失败", err))?;
+            remove_asset_directory(new)?;
+        }
+        // This is not produced by the two-rename sequence.  Keep the visible
+        // active directory and conservatively discard only transaction copies.
+        (true, true, true) => {
+            remove_asset_directory(new)?;
+            remove_asset_directory(old)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_asset_inner(data_dir: &str, asset_id: &str) -> Result<()> {
+    let (active, new, old) = asset_transaction_paths(data_dir, asset_id);
+    recover_asset_paths(&active, &new, &old)
+}
+
+/// Recover all assets while the caller holds ASSET_TXN_LOCK.
+fn recover_assets_inner(data_dir: &str) -> Result<()> {
+    let dir = assets_dir(data_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(asset_io_error("读取资产根目录失败", err)),
+    };
+    let mut transactions: BTreeMap<String, (PathBuf, PathBuf, PathBuf)> = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| asset_io_error("读取资产根目录项失败", err))?;
+        let kind = entry.file_type().map_err(|err| asset_io_error("检查资产根目录项失败", err))?;
+        if kind.is_symlink() {
+            return Err(MediaError::Other(format!("资产根目录包含链接：{}", entry.path().display())));
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(MediaError::Other("资产目录名不是有效 UTF-8".into()));
+        };
+        let base = name.strip_suffix(".new").or_else(|| name.strip_suffix(".old")).unwrap_or(name);
+        if base.is_empty() {
+            return Err(MediaError::Other("事务目录名无效".into()));
+        }
+        transactions.entry(base.to_string()).or_insert_with(|| {
+            (
+                dir.join(base),
+                dir.join(format!("{base}.new")),
+                dir.join(format!("{base}.old")),
+            )
+        });
+    }
+    for (_, (active, new, old)) in transactions {
+        recover_asset_paths(&active, &new, &old)?;
+    }
+    Ok(())
+}
+
+/// Restore or clean up any interrupted asset directory transaction.
+pub fn recover_assets(data_dir: &str) -> Result<()> {
+    let _guard = asset_txn_lock();
+    recover_assets_inner(data_dir)
+}
+
+/// Replace an asset as one directory transaction, so manifest and package
+/// readers can only observe the old complete directory or the new one.
+pub fn replace_asset(data_dir: &str, asset_id: &str, manifest: &AssetManifest, package: &[u8]) -> Result<()> {
+    if manifest.asset_id != asset_id {
+        return Err(store_error("资产 ID 与清单不匹配"));
+    }
+    let _guard = asset_txn_lock();
+    let (active, new, old) = asset_transaction_paths(data_dir, asset_id);
+    recover_asset_paths(&active, &new, &old)?;
+    ensure_private_dir(&assets_dir(data_dir))?;
+    let had_active = asset_directory_state(&active)?;
+
+    let staged = (|| -> Result<()> {
+        fs::create_dir(&new).map_err(|err| asset_io_error("创建资产暂存目录失败", err))?;
+        ensure_private_dir(&new)?;
+        if had_active {
+            copy_asset_files(&active, &new)?;
+        }
+        write_atomic(&new.join("package.bin"), package)?;
+        write_json(&new.join("manifest.json"), manifest)?;
+        let previous = active.join("package.bin");
+        if had_active && previous.exists() {
+            fs::copy(&previous, new.join("package.prev"))
+                .map_err(|err| asset_io_error("备份旧内容包失败", err))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = staged {
+        return Err(asset_cleanup_error(err, &new));
+    }
+
+    if !had_active {
+        if let Err(err) = fs::rename(&new, &active) {
+            return Err(asset_cleanup_error(asset_io_error("提交新资产目录失败", err), &new));
+        }
+        return Ok(());
+    }
+
+    if let Err(err) = fs::rename(&active, &old) {
+        return Err(asset_cleanup_error(asset_io_error("备份旧资产目录失败", err), &new));
+    }
+    if let Err(err) = fs::rename(&new, &active) {
+        let commit_error = asset_io_error("切换新资产目录失败", err);
+        if let Err(rollback) = fs::rename(&old, &active) {
+            return Err(MediaError::Other(format!("{commit_error}；回滚旧资产目录失败：{rollback}")));
+        }
+        return Err(asset_cleanup_error(commit_error, &new));
+    }
+
+    // The commit is complete.  A cleanup failure is recoverable on the next
+    // read/list and must not turn the successful commit into a reported failure.
+    let _ = remove_asset_directory(&old);
+    Ok(())
+}
+
 pub fn read_manifest(data_dir: &str, asset_id: &str) -> Result<AssetManifest> {
+    let _guard = asset_txn_lock();
+    recover_asset_inner(data_dir, asset_id)?;
     read_json(&manifest_path(data_dir, asset_id))
 }
 
 pub fn write_manifest(data_dir: &str, manifest: &AssetManifest) -> Result<()> {
+    let _guard = asset_txn_lock();
     write_json(&manifest_path(data_dir, &manifest.asset_id), manifest)
 }
 
 pub fn read_package(data_dir: &str, asset_id: &str) -> Result<Vec<u8>> {
+    let _guard = asset_txn_lock();
+    recover_asset_inner(data_dir, asset_id)?;
     let path = package_path(data_dir, asset_id);
     let metadata = fs::metadata(&path).map_err(|_| MediaError::Custom {
         code: "ASSET_MISSING".into(),
@@ -470,24 +710,43 @@ pub fn read_package(data_dir: &str, asset_id: &str) -> Result<Vec<u8>> {
 }
 
 pub fn write_package(data_dir: &str, asset_id: &str, bytes: &[u8]) -> Result<()> {
+    let _guard = asset_txn_lock();
     let path = package_path(data_dir, asset_id);
-    // 保留旧版本用于回滚；只有成功写入新包后才替换。
+    // 保留旧版本用于回滚；备份失败时不能替换当前包。
     let prev = asset_dir(data_dir, asset_id).join("package.prev");
     if path.exists() {
-        let _ = fs::copy(&path, &prev);
+        fs::copy(&path, &prev).map_err(|err| asset_io_error("备份旧内容包失败", err))?;
     }
     write_atomic(&path, bytes)
 }
 
 pub fn has_asset(data_dir: &str, asset_id: &str) -> bool {
+    let _guard = asset_txn_lock();
+    if recover_asset_inner(data_dir, asset_id).is_err() {
+        return false;
+    }
     manifest_path(data_dir, asset_id).exists() && package_path(data_dir, asset_id).exists()
 }
 
-pub fn list_assets(data_dir: &str) -> Vec<AssetManifest> {
+pub fn list_assets(data_dir: &str) -> Result<Vec<AssetManifest>> {
+    let _guard = asset_txn_lock();
+    recover_assets_inner(data_dir)?;
     let mut out = Vec::new();
     let dir = assets_dir(data_dir);
-    let Ok(entries) = fs::read_dir(dir) else { return out };
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(err) => return Err(asset_io_error("读取资产根目录失败", err)),
+    };
     for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(".new") || name.ends_with(".old") {
+            continue;
+        }
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
         let manifest = entry.path().join("manifest.json");
         if let Ok(text) = fs::read(&manifest) {
             if let Ok(item) = serde_json::from_slice::<AssetManifest>(&text) {
@@ -495,13 +754,16 @@ pub fn list_assets(data_dir: &str) -> Vec<AssetManifest> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 pub fn remove_asset(data_dir: &str, asset_id: &str) -> Result<()> {
-    let dir = asset_dir(data_dir, asset_id);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).map_err(|err| MediaError::Other(format!("删除资产失败：{err}")))?;
+    let _guard = asset_txn_lock();
+    let (active, new, old) = asset_transaction_paths(data_dir, asset_id);
+    // Remove transaction paths first so a cleanup error leaves the active
+    // asset available for a later retry.
+    for path in [&new, &old, &active] {
+        remove_asset_directory(path)?;
     }
     Ok(())
 }
@@ -653,6 +915,10 @@ pub fn public_manifest(manifest: &AssetManifest) -> Value {
         "author": manifest.author,
         "definitionId": manifest.definition_id,
         "api": manifest.api,
+        "schema": manifest.schema,
+        "revision": manifest.revision,
+        "features": manifest.features,
+        "containerVersion": manifest.container_version,
         "requires": manifest.requires,
         "allowHttpDeclared": manifest.allow_http_declared,
         "permissions": manifest.permissions,
@@ -670,4 +936,102 @@ pub fn public_manifest(manifest: &AssetManifest) -> Value {
         out["iconPng"] = Value::String(icon.clone());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manifest(asset_id: &str, version: &str) -> AssetManifest {
+        AssetManifest {
+            asset_id: asset_id.to_string(),
+            version: version.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn stage_package(data_dir: &str, asset_id: &str, manifest: &AssetManifest, package: &[u8]) {
+        let (_, new, _) = asset_transaction_paths(data_dir, asset_id);
+        fs::create_dir(&new).unwrap();
+        fs::write(new.join("package.bin"), package).unwrap();
+        write_json(&new.join("manifest.json"), manifest).unwrap();
+    }
+
+    #[test]
+    fn replace_asset_roundtrip_preserves_prev_and_unrelated_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().to_string_lossy().to_string();
+        let asset_id = "roundtrip";
+        replace_asset(&data_dir, asset_id, &test_manifest(asset_id, "1"), b"one").unwrap();
+        let active = asset_dir(&data_dir, asset_id);
+        fs::write(active.join("keep.txt"), b"keep").unwrap();
+
+        replace_asset(&data_dir, asset_id, &test_manifest(asset_id, "2"), b"two").unwrap();
+
+        assert_eq!(read_package(&data_dir, asset_id).unwrap(), b"two");
+        assert_eq!(read_manifest(&data_dir, asset_id).unwrap().version, "2");
+        assert_eq!(fs::read(active.join("package.prev")).unwrap(), b"one");
+        assert_eq!(fs::read(active.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn interrupted_uncommitted_swap_restores_old_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().to_string_lossy().to_string();
+        let asset_id = "interrupted";
+        replace_asset(&data_dir, asset_id, &test_manifest(asset_id, "1"), b"old").unwrap();
+        let (active, new, old) = asset_transaction_paths(&data_dir, asset_id);
+        stage_package(&data_dir, asset_id, &test_manifest(asset_id, "2"), b"new");
+        fs::rename(&active, &old).unwrap();
+
+        assert_eq!(read_package(&data_dir, asset_id).unwrap(), b"old");
+        assert!(active.is_dir());
+        assert!(!new.exists());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn completed_swap_keeps_new_package_and_cleans_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().to_string_lossy().to_string();
+        let asset_id = "completed";
+        replace_asset(&data_dir, asset_id, &test_manifest(asset_id, "1"), b"old").unwrap();
+        let (active, new, old) = asset_transaction_paths(&data_dir, asset_id);
+        stage_package(&data_dir, asset_id, &test_manifest(asset_id, "2"), b"new");
+        fs::rename(&active, &old).unwrap();
+        fs::rename(&new, &active).unwrap();
+
+        assert_eq!(read_package(&data_dir, asset_id).unwrap(), b"new");
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn write_package_backup_failure_leaves_live_package_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().to_string_lossy().to_string();
+        let asset_id = "backup-failure";
+        let active = asset_dir(&data_dir, asset_id);
+        ensure_private_dir(&active).unwrap();
+        let package = package_path(&data_dir, asset_id);
+        fs::write(&package, b"old").unwrap();
+        fs::create_dir(active.join("package.prev")).unwrap();
+
+        assert!(write_package(&data_dir, asset_id, b"new").is_err());
+        assert_eq!(fs::read(package).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_assets_reports_transaction_recovery_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().to_string_lossy().to_string();
+        let asset_id = "list-error";
+        replace_asset(&data_dir, asset_id, &test_manifest(asset_id, "1"), b"one").unwrap();
+        let link = assets_dir(&data_dir).join("broken-link");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+
+        assert!(list_assets(&data_dir).is_err());
+        fs::remove_file(&link).unwrap();
+        assert_eq!(list_assets(&data_dir).unwrap().len(), 1);
+    }
 }

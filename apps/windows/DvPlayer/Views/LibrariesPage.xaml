@@ -327,7 +327,8 @@
           <TextBlock Text="{Binding Title}" Style="{StaticResource SectionTitle}" FontSize="16"
                      VerticalAlignment="Center" />
 
-          <Button Tag="{Binding Id}" Click="OnSectionMoreClick" Cursor="Hand"
+          <Button Tag="{Binding MoreAction}" Visibility="{Binding MoreVisibility}"
+                  Click="OnSectionMoreClick" Cursor="Hand"
                   HorizontalAlignment="Right" VerticalAlignment="Center" ToolTip="查看全部">
             <Button.Template>
               <ControlTemplate TargetType="Button">
@@ -957,6 +958,7 @@
       </Border>
 
       <StackPanel Grid.Row="3" Margin="0,6,0,0">
+        <StackPanel x:Name="CustomFiltersPanel" Visibility="Collapsed" Margin="0,0,0,6" />
         <StackPanel x:Name="Breadcrumb" Orientation="Horizontal" Visibility="Collapsed"
                     Margin="0,0,0,10">
           <Border Background="{DynamicResource SurfaceBrush}" CornerRadius="9" Padding="12,6"

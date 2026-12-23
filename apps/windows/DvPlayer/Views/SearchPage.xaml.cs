@@ -32,7 +32,14 @@ public partial class SearchPage : Page
 
     private int _total;
     private bool _more;
+    private string? _nextCursor;
     private bool _loading;
+    /// <summary>
+    /// 数字分页的偏移量：按 limit 递增，不按展示条数。
+    /// 核心按 offset / limit 还原页码；展示条数因跨源合并去重可能不是
+    /// limit 的整数倍，拿它当 offset 会让核心算错页码、重复或跳过条目。
+    /// </summary>
+    private int _offset;
 
     /// <summary>范围条与聚合编辑器共用的库清单；连上源后惰性拉取。</summary>
     private List<ScopeLibrary> _libraries = new();
@@ -721,6 +728,8 @@ public partial class SearchPage : Page
             _cards.Clear();
             _total = 0;
             _more = false;
+            _nextCursor = null;
+            _offset = 0;
             LoadMoreButton.Visibility = Visibility.Collapsed;
         }
 
@@ -770,10 +779,11 @@ public partial class SearchPage : Page
                 return;
             }
 
-            var offset = append ? _cards.Count : 0;
+            var cursor = append ? _nextCursor : null;
             var limit = Math.Max(1, settings.PageSize);
+            var offset = append && cursor == null ? _offset : 0;
             var result = await Task.Run(() =>
-                core.Discover(query, plan.Sources, plan.Libraries, offset, limit)).ConfigureAwait(true);
+                core.Discover(query, plan.Sources, plan.Libraries, offset, limit, cursor: cursor)).ConfigureAwait(true);
             if (version != _version)
             {
                 return;
@@ -798,7 +808,11 @@ public partial class SearchPage : Page
             }
 
             _total = data.Total;
+            _nextCursor = data.NextCursor;
             _more = data.More && mapped.Count > 0;
+            // 游标分页时核心按游标续页，offset 归零；数字分页按 limit 推进，
+            // 保证 offset / limit 始终得到正确的页码。
+            _offset = cursor is not null ? 0 : offset + limit;
 
             if (_cards.Count == 0)
             {

@@ -129,3 +129,62 @@ public static class HomeLibraryConfig
             : info.SubstringByTextElements(0, MaxAlias);
     }
 }
+
+internal enum HomeSectionMoreKind
+{
+    List,
+    Item,
+}
+
+internal sealed record HomeSectionMoreDecision(
+    string Id,
+    HomeSectionMoreKind Kind,
+    string Title,
+    string SourceId);
+
+/// <summary>首页栏目 moreId/moreTarget 的纯分派规则，虚拟列表不进入真实库集合。</summary>
+internal static class HomeSectionMoreResolver
+{
+    internal static HomeSectionMoreDecision? Resolve(
+        HomeSectionDto section,
+        string sourceId,
+        IReadOnlyList<MediaLibraryDto> libraries,
+        IReadOnlyList<ResolvedHomeLibrary> resolvedLibraries)
+    {
+        var moreId = section.MoreId;
+        if (string.IsNullOrWhiteSpace(moreId))
+        {
+            return null;
+        }
+
+        var real = libraries.FirstOrDefault(library =>
+            library.Id == moreId && library.SourceId == sourceId);
+        var resolved = resolvedLibraries.FirstOrDefault(item =>
+            item.Library.Id == moreId && item.Library.SourceId == sourceId);
+        if (real is not null && (resolved is null || resolved.Hidden ||
+            string.Equals(real.Category, "hidden", StringComparison.Ordinal)))
+        {
+            return null;
+        }
+
+        if (string.Equals(section.MoreTarget, "item", StringComparison.Ordinal))
+        {
+            return new HomeSectionMoreDecision(moreId, HomeSectionMoreKind.Item, "", sourceId);
+        }
+
+        if (real is not null)
+        {
+            return new HomeSectionMoreDecision(
+                moreId, HomeSectionMoreKind.List, resolved!.Title, sourceId);
+        }
+
+        if (string.Equals(section.MoreTarget, "list", StringComparison.Ordinal))
+        {
+            return new HomeSectionMoreDecision(
+                moreId, HomeSectionMoreKind.List, MediaText.Clean(section.Title), sourceId);
+        }
+
+        // 旧核心没有 moreTarget：未枚举成库的目标沿用按条目打开。
+        return new HomeSectionMoreDecision(moreId, HomeSectionMoreKind.Item, "", sourceId);
+    }
+}

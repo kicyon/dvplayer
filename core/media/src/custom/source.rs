@@ -19,8 +19,8 @@ use crate::custom::store::{
 use crate::custom::tvbox::TvBoxAdapter;
 use crate::error::{MediaError, Result};
 use crate::models::{
-    Genre, ImageSource, ListQuery, LiveProgramme, MediaDetail, MediaItem, MediaKind, MediaLibrary,
-    Paged, PlayRecord, PlaySource,
+    FilterDefinition, Genre, HomeFeed, ImageSource, ListQuery, LiveProgramme, MediaDetail, MediaItem,
+    MediaKind, MediaLibrary, Paged, PlayRecord, PlaySource,
 };
 use crate::sources::{MediaSource, SourceConfig};
 
@@ -58,6 +58,15 @@ pub(crate) fn key_from_config(config: &SourceConfig) -> Option<Zeroizing<String>
         }
     }
     Some(Zeroizing::new(text.to_string()))
+}
+
+/// 协议方法未实现时按“没有这个能力”处理；其它错误原样暴露，不伪装成空结果。
+fn unsupported_as_none<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(MediaError::Custom { code, .. }) if code == "UNSUPPORTED" => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 enum Engine {
@@ -257,6 +266,7 @@ impl MediaSource for CustomSource {
             "dvplayer" => {
                 let registered = js::inspect_registration(&source_bytes, js::REGISTER_TIMEOUT)?;
                 let definition = dvplayer::parse_definition(&registered.definition)?;
+                definition.ensure_supported()?;
                 let script = JsInstance::new(js::ScriptKind::DvPlayer, source_bytes, self.state.clone());
                 script.ensure_started()?;
                 let adapter = DvPlayerAdapter::new(
@@ -335,6 +345,37 @@ impl MediaSource for CustomSource {
         }
     }
 
+    fn home_feed(&self) -> Result<Option<HomeFeed>> {
+        let result = match self.engine()? {
+            Engine::DvPlayer(adapter) => adapter.home(),
+            Engine::TvBox(_) => return Ok(None),
+        };
+        self.flush_state().ok();
+        unsupported_as_none(result)
+    }
+
+    fn filter_definitions(&self) -> Result<Option<Vec<FilterDefinition>>> {
+        let result = match self.engine()? {
+            Engine::DvPlayer(adapter) => adapter.filters(),
+            Engine::TvBox(_) => return Ok(None),
+        };
+        self.flush_state().ok();
+        unsupported_as_none(result)
+    }
+
+    fn filter_definitions_scoped(
+        &self,
+        scope_id: Option<&str>,
+        query: &ListQuery,
+    ) -> Result<Option<Vec<FilterDefinition>>> {
+        let result = match self.engine()? {
+            Engine::DvPlayer(adapter) => adapter.filters_scoped(scope_id, query),
+            Engine::TvBox(_) => return Ok(None),
+        };
+        self.flush_state().ok();
+        unsupported_as_none(result)
+    }
+
     fn live_programmes(&self, channel_id: &str, refresh: bool) -> Result<Vec<LiveProgramme>> {
         match self.engine()? {
             Engine::DvPlayer(adapter) => {
@@ -359,9 +400,16 @@ impl MediaSource for CustomSource {
         result
     }
 
-    fn search_library(&self, library_id: &str, query: &str, page: i32, page_size: i32) -> Result<Paged<MediaItem>> {
+    fn search_library(
+        &self,
+        library_id: &str,
+        query: &str,
+        page: i32,
+        page_size: i32,
+        options: &ListQuery,
+    ) -> Result<Paged<MediaItem>> {
         let result = match self.engine()? {
-            Engine::DvPlayer(adapter) => adapter.search_library(library_id, query, page, page_size),
+            Engine::DvPlayer(adapter) => adapter.search_library(library_id, query, page, page_size, options),
             Engine::TvBox(adapter) => adapter.search_library(library_id, query, page, page_size),
         };
         self.flush_state().ok();
@@ -541,7 +589,7 @@ impl MediaSource for CustomSource {
         let offset = ((page - 1) as usize).saturating_mul(page_size as usize);
         let slice: Vec<MediaItem> = items.into_iter().skip(offset).take(page_size as usize).collect();
         let has_more = Some(offset + slice.len() < total as usize);
-        Ok(Paged { items: slice, total, page, page_size, has_more })
+        Ok(Paged { items: slice, total, page, page_size, has_more, next_cursor: None })
     }
 
     fn set_watched(&self, item_id: &str, watched: bool) -> Result<()> {

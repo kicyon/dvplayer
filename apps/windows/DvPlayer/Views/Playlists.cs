@@ -118,15 +118,21 @@ internal static class Playlists
         var all = new List<MediaItemDto>();
         var seenIds = new HashSet<string>();
         var complete = true;
+        string? nextCursor = null;
 
         for (var page = 1; page <= ChildrenMaxPages; page++)
         {
             var pageClock = System.Diagnostics.Stopwatch.StartNew();
-            var result = await Task.Run(() => core.Children(id, page, ChildrenPageSize, query))
+            var requestCursor = nextCursor;
+            var pageQuery = query is null
+                ? new ListQuery { Cursor = requestCursor }
+                : query with { Cursor = requestCursor };
+            var result = await Task.Run(() => core.Children(id, page, ChildrenPageSize, pageQuery))
                 .ConfigureAwait(true);
             Trace.Write($"playlist page={page} id={id} ok={result.Ok} " +
                         $"n={result.Data?.Items?.Count ?? 0} total={result.Data?.KnownTotal?.ToString() ?? "?"} " +
-                        $"more={result.Data?.More} ms={pageClock.ElapsedMilliseconds}");
+                        $"more={result.Data?.More} cursor={requestCursor is not null} " +
+                        $"ms={pageClock.ElapsedMilliseconds}");
             if (!result.Ok)
             {
                 // 中途失败：已拿到的几页照用，但要标出来，别让界面以为这就是全部。
@@ -141,9 +147,19 @@ internal static class Playlists
                 break;
             }
 
+            // 游标原样续传；服务器返回重复游标说明分页没有进展，
+            // 可诊断地停止，别原地空转。
+            if (requestCursor is not null && result.Data?.NextCursor == requestCursor)
+            {
+                complete = false;
+                Trace.Write($"playlist cursor stalled id={id} page={page} cursor={requestCursor}");
+                break;
+            }
+
             // 分批合并去重（与详情页同口径）：分页不稳时同一份条目可能跨页重复
             // 返回，按 Id 过滤再合并，否则选集列表重复、缺集号的兜底编号错位。
             EpisodeMerge.MergeById(all, items, seenIds);
+            nextCursor = result.Data?.NextCursor;
 
             // 以核心的 hasMore 为准（自定义源拿不到总数，短页也可能还有下一页）。
             if (result.Data?.More != true)

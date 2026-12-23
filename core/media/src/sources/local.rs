@@ -1335,7 +1335,7 @@ impl MediaSource for LocalSource {
             total,
             page,
             page_size,
-            has_more: None,
+            has_more: None, next_cursor: None,
         })
     }
 
@@ -1380,7 +1380,7 @@ impl MediaSource for LocalSource {
             total,
             page,
             page_size,
-            has_more: None,
+            has_more: None, next_cursor: None,
         })
     }
 
@@ -1409,7 +1409,7 @@ impl MediaSource for LocalSource {
         Ok(Vec::new())
     }
 
-    fn search_library(&self, library_id: &str, query: &str, page: i32, page_size: i32) -> Result<Paged<MediaItem>> {
+    fn search_library(&self, library_id: &str, query: &str, page: i32, page_size: i32, _options: &ListQuery) -> Result<Paged<MediaItem>> {
         if library_id != LIBRARY_ID {
             return Err(MediaError::Other("本地库不存在".into()));
         }
@@ -1417,7 +1417,7 @@ impl MediaSource for LocalSource {
         let total = hits.len() as i64;
         let offset = (page - 1).max(0) as usize * page_size as usize;
         let items = hits.into_iter().skip(offset).take(page_size as usize).collect();
-        Ok(Paged { items, total, page, page_size, has_more: None })
+        Ok(Paged { items, total, page, page_size, has_more: None, next_cursor: None })
     }
 
     fn search(&self, query: &str) -> Result<Vec<MediaItem>> {

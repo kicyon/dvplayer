@@ -8,7 +8,9 @@ import android.util.LruCache
 import com.dvplayer.core.CoreException
 import com.dvplayer.core.CustomSourceApi
 import com.dvplayer.core.DvCore
+import com.dvplayer.core.FilterDefinition
 import com.dvplayer.core.Genre
+import com.dvplayer.core.HomeFeed
 import com.dvplayer.core.ImageSource
 import com.dvplayer.core.ItemSource
 import com.dvplayer.core.DiscoveryResult
@@ -45,6 +47,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.security.MessageDigest
@@ -834,6 +837,30 @@ open class DvRepository(context: Context) {
         h.items(libraryId, page, pageSize, query)
     }
 
+    /** 自定义源 v2 首页；能力缺失或源未连接时直接抛错，由调用方决定是否展示。 */
+    open suspend fun customHome(sourceId: String): HomeFeed = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.customHome(sourceId)
+    }
+
+    open suspend fun customFilters(sourceId: String): List<FilterDefinition> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.customFilters(sourceId)
+    }
+
+    /**
+     * 按浏览范围与已选条件取动态筛选定义；能力缺失或请求失败时抛错，
+     * 由调用方决定是否降级（分类页失败不阻断网格）。
+     */
+    open suspend fun customFiltersScoped(
+        sourceId: String,
+        scopeId: String = "",
+        query: ListQuery? = null,
+    ): List<FilterDefinition> = withContext(Dispatchers.IO) {
+        val h = ensureHub() ?: throw CoreException("核心未加载")
+        h.customFiltersScoped(sourceId, scopeId, query)
+    }
+
     open suspend fun children(
         parentId: String,
         page: Int = 1,
@@ -913,9 +940,23 @@ open class DvRepository(context: Context) {
         libraries: List<String> = emptyList(),
         offset: Int = 0,
         limit: Int = 60,
+        filters: Map<String, JsonElement> = emptyMap(),
+        sort: String? = null,
+        descending: Boolean = false,
+        cursor: String? = null,
     ): DiscoveryResult = withContext(Dispatchers.IO) {
         val h = ensureHub() ?: throw CoreException("核心未加载")
-        h.discover(query, sources, libraries, offset, limit)
+        h.discover(
+            query = query,
+            sources = sources,
+            libraries = libraries,
+            offset = offset,
+            limit = limit,
+            filters = filters,
+            sort = sort,
+            descending = descending,
+            cursor = cursor,
+        )
     }
 
     /** 当前条目的精确可播放版本（含 label / available）。 */

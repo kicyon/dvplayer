@@ -559,6 +559,9 @@ private fun kindLabel(kind: String): String = when (kind.lowercase()) {
     "season" -> "季"
     "episode" -> "单集"
     "folder" -> "目录"
+    "collection" -> "合集"
+    "channel" -> "频道"
+    "programme" -> "节目"
     "video" -> "视频"
     else -> kind
 }

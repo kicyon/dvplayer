@@ -6,7 +6,13 @@ import Foundation
 
 public struct ApiError: Error, LocalizedError {
     public let message: String
-    public init(_ message: String) { self.message = message }
+    public let code: String?
+    public let retryable: Bool
+    public init(_ message: String, code: String? = nil, retryable: Bool = false) {
+        self.message = message
+        self.code = code
+        self.retryable = retryable
+    }
     public var errorDescription: String? { message }
 }
 
@@ -245,6 +251,35 @@ public struct MediaLibrary: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// 自定义源 v2 首页。栏目和条目 ID 都由核心编码，客户端不解析源原始 ID。
+public struct HomeFeed: Codable, Sendable {
+    public let sections: [HomeSection]
+}
+
+public struct HomeSection: Codable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let kind: String
+    public let moreId: String?
+    /// 「更多」目标类型："list" 进网格、"item" 进详情；旧核心没这个字段，解码为 nil 走 legacy 分派。
+    public let moreTarget: String?
+    public let items: [MediaItem]
+}
+
+public struct FilterOption: Codable, Hashable, Sendable {
+    public let value: String
+    public let label: String
+}
+
+/// 动态筛选定义；type 是协议字段名，dependsOn 只记录上游条件 key。
+public struct FilterDefinition: Codable, Sendable {
+    public let key: String
+    public let label: String
+    public let type: String
+    public let options: [FilterOption]
+    public let dependsOn: String?
+}
+
 public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
     /// 作品级外部 ID（TMDB / IMDb）。缺失时 nil；旧核心不会发这两个键。
     public var tmdbId: String?
@@ -339,13 +374,16 @@ public struct Discovery: Codable, Sendable {
     public var total: Int
     public var more: Bool
     public var errors: [String]
+    /// 单个非网盘媒体库的聚合游标；旧核心不返回时为 nil。
+    public var nextCursor: String?
 
     public init(items: [MediaItem] = [], total: Int = 0, more: Bool = false,
-                errors: [String] = []) {
+                errors: [String] = [], nextCursor: String? = nil) {
         self.items = items
         self.total = total
         self.more = more
         self.errors = errors
+        self.nextCursor = nextCursor
     }
 }
 
@@ -368,6 +406,32 @@ public struct Paged<T: Codable & Sendable>: Codable, Sendable {
     /// 分页扩展：自定义源用游标分页时可能没有真实总数（total 可能 <= 0）。
     /// 新核心给 `hasMore`；老核心缺这个键时用 `page * pageSize < total` 推断。
     public let hasMore: Bool?
+    /// 自定义源的不透明下一页游标；普通源为 nil。
+    public let nextCursor: String?
+
+    public init(items: [T], total: Int, page: Int, pageSize: Int,
+                hasMore: Bool? = nil, nextCursor: String? = nil) {
+        self.items = items
+        self.total = total
+        self.page = page
+        self.pageSize = pageSize
+        self.hasMore = hasMore
+        self.nextCursor = nextCursor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decode([T].self, forKey: .items)
+        total = try c.decode(Int.self, forKey: .total)
+        page = try c.decode(Int.self, forKey: .page)
+        pageSize = try c.decode(Int.self, forKey: .pageSize)
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case items, total, page, pageSize, hasMore, nextCursor
+    }
 
     /// 还能不能继续翻页。优先用核心明确给的 `hasMore`，缺省回退旧的 total 推断。
     public var more: Bool {
@@ -627,15 +691,22 @@ public struct ListQuery: Codable, Sendable {
     public var descending: Bool = false
     /// 是否穿过中间层级递归取子项（整部剧一次列出所有集）。
     public var recursive: Bool = false
+    /// 自定义源 v2 的动态筛选值；普通适配器忽略。
+    public var filters: [String: CustomJSONValue] = [:]
+    /// 自定义源 v2 的不透明分页游标。
+    public var cursor: String?
 
     public init(kinds: [String] = [], genre: String? = nil,
                 sort: String? = nil, descending: Bool = false,
-                recursive: Bool = false) {
+                recursive: Bool = false,
+                filters: [String: CustomJSONValue] = [:], cursor: String? = nil) {
         self.kinds = kinds
         self.genre = genre
         self.sort = sort
         self.descending = descending
         self.recursive = recursive
+        self.filters = filters
+        self.cursor = cursor
     }
 }
 

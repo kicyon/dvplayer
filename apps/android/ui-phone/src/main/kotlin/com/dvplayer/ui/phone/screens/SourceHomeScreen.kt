@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dvplayer.core.HomeSection
 import com.dvplayer.core.ListQuery
 import com.dvplayer.core.MediaDetail
 import com.dvplayer.core.MediaItem
@@ -202,6 +203,17 @@ fun SourceHomeScreen(
 
     // 别名已经是用户起好的名字，不再过一次文件名清洗；只有没别名时才回退到 cleanTitle。
     fun titleOf(lib: MediaLibrary): String = libTitles[lib.id] ?: cleanTitle(lib.title)
+
+    // 自定义源 v2 栏目的「更多」按 moreId / moreTarget 分派（与 macOS
+    // customSectionMore 同口径），判定见 [resolveSectionMore]：显式 list / item
+    // 优先，缺省走旧的库引用分派；入口显隐和点击共用同一个解析结果。
+    fun openSectionMore(target: SectionMoreTarget) {
+        when (target) {
+            is SectionMoreTarget.Category -> onOpenCategory(target.id, titleOf(target.library))
+            is SectionMoreTarget.CategoryTitle -> onOpenCategory(target.id, target.title)
+            is SectionMoreTarget.Detail -> onOpenDetail(target.id)
+        }
+    }
 
     val sourceConnected = repo.connections[sourceId]?.ok == true
     LaunchedEffect(
@@ -927,6 +939,43 @@ fun SourceHomeScreen(
                             }
                         }
                     }
+                } else if (state.customHomeLoaded) {
+                    // 自定义源 v2 结构化首页：栏目直接按 HomeSection 渲染，
+                    // 不伪造成 MediaLibrary——栏目 id 是核心编码的结构化标识，
+                    // 不是媒体库 id，不能走库行的缓存 / 计数 / 别名管线。
+                    state.customSections.forEach { section ->
+                        val row = libRows[section.id].orEmpty()
+                        if (row.isEmpty()) return@forEach
+                        // 入口显隐和点击用同一个解析结果：解析不到目标就不画
+                        // 「更多」，避免点上去没反应的死按钮。
+                        val more = resolveSectionMore(
+                            section.moreId, allLibs, libs, section.moreTarget, section.title,
+                        )
+
+                        item(key = "section-header-${section.id}") {
+                            SectionHeader(
+                                section.title,
+                                trailing = if (more != null) "${row.size}" else null,
+                                onTrailing = if (more != null) { { openSectionMore(more) } } else null,
+                                modifier = Modifier.padding(top = 16.dp, bottom = 8.dp),
+                            )
+                        }
+                        item(key = "section-row-${section.id}") {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = gutter),
+                                horizontalArrangement = Arrangement.spacedBy(rowSpan),
+                            ) {
+                                itemsIndexed(row, key = { _, it -> it.id }) { index, item ->
+                                    PosterCard(
+                                        item = item,
+                                        onClick = { onOpenDetail(item.id) },
+                                        modifier = Modifier.appearStagger(index),
+                                        showsWatchedBadge = true,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else {
                     // 每个库一行（参考图里的「影视 2416」）：不再放一条笼统的「最近添加」。
                     // 箭头由 SectionHeader 统一画（UI-DESIGN §6.3），文案里不再拼 ›。
@@ -966,9 +1015,13 @@ fun SourceHomeScreen(
                 // 「这个源里还没有内容」只在真的任何一行都没有内容时出现：
                 // 本地源常常没有带图的条目（heroes 为空），但列表里是有东西的。
                 // 全部隐藏是另一回事，上面已经有恢复入口。
-                if (!myMediaMode && watches.isEmpty() && libs.isNotEmpty() &&
-                    libRows.values.all { it.isEmpty() }
-                ) {
+                // 自定义源 home 成功返回空 feed 也是「还没有内容」，不回退成错误。
+                val homeRowSourceEmpty = if (state.customHomeLoaded) {
+                    state.customSections.isEmpty() || libRows.values.all { it.isEmpty() }
+                } else {
+                    libs.isNotEmpty() && libRows.values.all { it.isEmpty() }
+                }
+                if (!myMediaMode && watches.isEmpty() && homeRowSourceEmpty) {
                     item {
                         Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                             Text("这个源里还没有内容", style = DvType.Caption, color = p.faint)
@@ -979,6 +1032,61 @@ fun SourceHomeScreen(
 
             item { Spacer(Modifier.height(8.dp)) }
         }
+        }
+    }
+}
+
+/**
+ * 自定义源 v2 栏目「更多」的分派判定（纯函数，供单测直接驱动）。
+ *
+ * 与 macOS `customSectionMore` 同口径：
+ * - 空 moreId → null（不显示入口）；
+ * - 显式 moreTarget = "list" → 进网格：命中同源真实库按老口径（首页可见才进，
+ *   隐藏库仍不给入口）；没命中任何真实库也进网格，标题用栏目名
+ *   （[SectionMoreTarget.CategoryTitle]）；
+ * - 显式 moreTarget = "item" → [SectionMoreTarget.Detail]（按条目进详情）；
+ *   更目标撞上已隐藏的真实库仍不给入口；
+ * - 缺省 / 未知 moreTarget → 旧分派：命中同源真实库且首页可见 → Category，
+ *   隐藏 → null，不命中任何同源真实库 → Detail。
+ *
+ * 只按明确的库引用分派，[allLibs] 是同源真实库全量、[visibleLibs] 是首页可见子集；
+ * 不靠更目标是否出现在当前展示的栏目列表里猜类型。
+ */
+internal sealed interface SectionMoreTarget {
+    data class Category(val id: String, val library: MediaLibrary) : SectionMoreTarget
+    /** 显式 list 但 moreId 不是枚举出的真实库：按栏目名进网格。 */
+    data class CategoryTitle(val id: String, val title: String) : SectionMoreTarget
+    data class Detail(val id: String) : SectionMoreTarget
+}
+
+internal fun resolveSectionMore(
+    moreId: String?,
+    allLibs: List<MediaLibrary>,
+    visibleLibs: List<MediaLibrary>,
+    moreTarget: String? = null,
+    sectionTitle: String = "",
+): SectionMoreTarget? {
+    if (moreId.isNullOrBlank()) return null
+    val realLib = allLibs.firstOrNull { it.id == moreId }
+    val visibleLib = visibleLibs.firstOrNull { it.id == moreId }
+    when (moreTarget) {
+        "list" -> {
+            if (realLib != null) {
+                // 真实库：首页可见才给入口，隐藏库不能因 feed 出现而绕过隐藏。
+                return visibleLib?.let { SectionMoreTarget.Category(moreId, it) }
+            }
+            // 不是枚举出的真实库：显式 list 也进网格，标题用栏目名。
+            return SectionMoreTarget.CategoryTitle(moreId, cleanTitle(sectionTitle))
+        }
+        "item" -> {
+            // 显式按条目进详情；撞上已隐藏的真实库仍不给入口。
+            if (realLib != null && visibleLib == null) return null
+            return SectionMoreTarget.Detail(moreId)
+        }
+        else -> {
+            // 缺省 / 未知值：旧分派口径。
+            if (realLib == null) return SectionMoreTarget.Detail(moreId)
+            return visibleLib?.let { SectionMoreTarget.Category(moreId, it) }
         }
     }
 }
@@ -1341,6 +1449,9 @@ private fun heroOf(item: MediaItem, d: MediaDetail? = null): HeroCard {
     val kind = when ((d?.kind ?: item.kind).lowercase()) {
         "movie" -> "电影"
         "tv", "series", "episode" -> "剧集"
+        "collection" -> "合集"
+        "channel" -> "频道"
+        "programme" -> "节目"
         "video" -> "视频"
         else -> ""
     }
@@ -1389,6 +1500,70 @@ internal suspend fun loadSourceHome(
     /** 下拉刷新用：某个库这次没拉到（断网 / 超时）时保留上一次的内容。 */
     preserveOnFailure: Boolean = false,
 ): Boolean {
+    val isCustom = repo.configs.firstOrNull { it.id == sourceId }?.kind == "custom"
+    val customFeed = if (isCustom) {
+        runCatchingNoCancellation { repo.customHome(sourceId) }.getOrNull()
+    } else {
+        null
+    }
+    // customHome 成功（含成功返回空 feed）才算有结构化首页；能力缺失 / 请求失败
+    // 回退旧库行。成功空 feed 不等于能力缺失，不回退成错误或库行。
+    val customHomeLoaded = isCustom && customFeed != null
+    val customSections = customFeed?.sections.orEmpty()
+
+    // 刷新（preserveOnFailure）时 customHome 失败、但上次成功的结构化首页还在
+    // 手里：整段保留上次的栏目 / hero / 继续观看，不清空、不回退成库行——与下面
+    // 库行路径「整轮都没拿到」同一口径。返回 false：revision 不前进，下次返回
+    // 页面再试；首次加载（没有旧内容）仍回退旧库行。
+    if (isCustom && !customHomeLoaded && preserveOnFailure && state.customHomeLoaded) {
+        return false
+    }
+
+    if (customHomeLoaded) {
+        // 结构化首页：栏目内容直接来自 home feed，不按媒体库逐个拉列表。
+        // 栏目 id 是核心编码的结构化标识，不是媒体库 id——不伪造成 MediaLibrary。
+        // 防御旧核心 / 畸形 feed：栏目 id 或行内条目 id 重复会撞 Compose key
+        //（item(key = "section-…")、itemsIndexed(key = { it.id })）直接崩溃；
+        // 新核心会在协议层拒绝重复 id，这里按 id 去重（留首个）兜底。
+        val sections = customSections.distinctBy { it.id }
+        state.customHomeLoaded = true
+        state.customSections = sections
+        val rows = sections.associate { section ->
+            section.id to section.items.distinctBy { it.id }.take(12)
+        }
+        state.libRows = rows
+        // 栏目素材不写 libArts / libBackdrops：那两个 map 按真实媒体库 id 读，
+        // 供「我的媒体」库卡 / 清单页用；栏目 id 写进去会覆盖同 id 真实库的
+        // 封面，而栏目行自己用 PosterCard 直接取条目图，不读这两个 map。
+
+        val allItems = rows.values.flatten()
+            .filter { !it.backdropPath.isNullOrBlank() || !it.posterPath.isNullOrBlank() }
+            .distinctBy { it.id }
+            .shuffled()
+        val previousId = state.heroes.getOrNull(state.heroIndex)?.id
+        val next = allItems.take(8).map { heroOf(it) }.toMutableList()
+        if (previousId != null) {
+            val at = next.indexOfFirst { it.id == previousId }
+            val keep = state.heroIndex
+            if (at >= 0 && at != keep && keep in next.indices) {
+                next.add(keep, next.removeAt(at))
+            }
+        }
+        state.heroes = next
+        if (state.heroIndex !in next.indices) state.heroIndex = 0
+        applyResumes(state)
+        refreshWatches(repo, state, sourceId)
+        applyResumes(state)
+        state.loadedLibIds = libs.mapTo(HashSet()) { it.id }
+        state.loaded = true
+        state.candidates = allItems
+        return true
+    }
+
+    // 非结构化首页（普通源 / 自定义源无 home 能力或请求失败）：按媒体库拉首屏。
+    state.customHomeLoaded = false
+    state.customSections = emptyList()
+
     if (libs.isEmpty()) {
         // 全部隐藏 / 这个源没有库：首页不能还挂着上一轮的 hero 和库行，
         // 否则用户隐藏完回来看见「幽灵」内容。继续观看仍按本地记录刷。
@@ -1558,6 +1733,9 @@ internal suspend fun persistCachedHome(
     state: SourceHomeState,
     sourceId: String,
 ) {
+    // 结构化首页（含成功空 feed）的栏目 id 不是媒体库 id；
+    // 不写入旧快照，避免下次启动错配。
+    if (state.customHomeLoaded) return
     val snap = SourceHomeSnapshot(
         libIds = state.loadedLibIds.toList(),
         rows = state.libRows,
@@ -1744,6 +1922,9 @@ internal class SourceHomeState {
     /** 手动切换一次 +1，用来重置 6 秒自动轮播的计时。 */
     var heroManualTick by mutableIntStateOf(0)
     var libRows by mutableStateOf<Map<String, List<MediaItem>>>(emptyMap())
+    /** 自定义源 v2 结构化首页是否已成功取回（含成功空 feed）；false 走旧库行。 */
+    var customHomeLoaded by mutableStateOf(false)
+    var customSections by mutableStateOf<List<HomeSection>>(emptyList())
     var libArts by mutableStateOf<Map<String, List<String>>>(emptyMap())
     var libBackdrops by mutableStateOf<Map<String, List<String>>>(emptyMap())
     var watches by mutableStateOf<List<PlayRecord>>(emptyList())

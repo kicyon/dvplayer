@@ -102,6 +102,7 @@ fun SearchScreen(
     var hasMore by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
     var searchOffset by remember { mutableStateOf(0) }
+    var nextCursor by remember { mutableStateOf<String?>(null) }
     var searchGeneration by remember { mutableStateOf(0) }
     var scopeDialog by remember { mutableStateOf(false) }
     var libraries by remember { mutableStateOf<List<ScopeLibraryItem>>(emptyList()) }
@@ -171,7 +172,9 @@ fun SearchScreen(
         } else {
             searchGeneration
         }
-        val requestOffset = if (reset) 0 else searchOffset
+        if (reset) nextCursor = null
+        val requestCursor = if (reset) null else nextCursor
+        val requestOffset = if (reset || requestCursor != null) 0 else searchOffset
         if (q.isEmpty() && browsingAll) {
             results = emptyList()
             searched = false
@@ -190,6 +193,10 @@ fun SearchScreen(
         }
         if (reset) {
             searching = true
+            // 新查询作废进行中的续页：旧续页晚回来时因 generation 不符整段丢弃，
+            // 不会走到这里把 loadingMore 置回 false——这里不同步清掉，
+            // loadingMore 就会永久卡 true，「加载更多」再也触发不了。
+            loadingMore = false
             searched = false
             error = null
             failures = emptyList()
@@ -209,6 +216,7 @@ fun SearchScreen(
                 libraries = plan.libraries,
                 offset = requestOffset,
                 limit = SEARCH_LIMIT,
+                cursor = requestCursor,
             )
         }.onSuccess { result ->
             if (generation != searchGeneration) return
@@ -218,6 +226,7 @@ fun SearchScreen(
                 (results + result.items).distinctBy { it.id }
             }
             searchOffset = requestOffset + SEARCH_LIMIT
+            nextCursor = result.nextCursor
             failures = result.errors
             error = null
             hasMore = result.more && result.items.isNotEmpty()
@@ -226,6 +235,7 @@ fun SearchScreen(
             error = err.message ?: "搜索失败"
             if (reset) results = emptyList()
             searchOffset = 0
+            nextCursor = null
             hasMore = false
         }
         if (generation == searchGeneration) {

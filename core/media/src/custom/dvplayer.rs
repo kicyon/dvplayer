@@ -5,7 +5,7 @@
 //! 方法收到 `env.settings` 与请求对象；`http.request` 为 Promise，二进制走 Base64；
 //! 存储按实例隔离；`media.playlist/media.request` 仅在有动态清单/分片时使用。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,13 +14,14 @@ use serde_json::{json, Map, Value};
 use crate::custom::codec;
 use crate::custom::js::{JsInstance, NORMAL_TIMEOUT, PLAY_TIMEOUT, PROBE_TIMEOUT};
 use crate::custom::net::{self, CancelToken, NetworkPolicy};
+use crate::custom::protocol::{self, Method};
 use crate::custom::store::{
-    AssetManifest, FieldOption, InstanceState, ItemMeta, SettingsField,
+    AssetManifest, FieldOption, InstanceState, ItemMeta, Permissions, SettingsField,
 };
 use crate::error::{MediaError, Result};
 use crate::models::{
-    HttpHeader, ImageSource, ListQuery, LiveProgramme, MediaDetail, MediaItem, MediaKind,
-    MediaLibrary, Paged, PlaySource,
+    FilterDefinition, FilterOption, HomeFeed, HomeSection, HttpHeader, ImageSource, ListQuery,
+    LiveProgramme, MediaDetail, MediaItem, MediaKind, MediaLibrary, Paged, PlaySource,
 };
 
 pub const MAX_LIBRARIES: usize = 64;
@@ -34,14 +35,20 @@ const MAX_PROGRAMMES: usize = 1000;
 #[derive(Clone)]
 pub struct DvPlayerDefinition {
     pub schema: i64,
+    pub revision: i64,
     pub id: String,
     pub name: String,
     pub version: String,
     pub publisher: String,
     pub description: String,
+    pub features: Vec<String>,
+    pub permissions: Permissions,
     pub capabilities: Vec<String>,
     pub unsupported: Vec<String>,
     pub settings_fields: Vec<SettingsField>,
+    pub has_home: bool,
+    pub has_filters: bool,
+    pub has_image: bool,
     pub has_libraries: bool,
     pub has_list: bool,
     pub has_search: bool,
@@ -65,10 +72,111 @@ impl std::fmt::Debug for DvPlayerDefinition {
     }
 }
 
+impl DvPlayerDefinition {
+    /// Unknown versions and missing required capabilities may be previewed, never executed.
+    pub fn ensure_supported(&self) -> Result<()> {
+        let blocked = (self.schema != 1 && self.schema != protocol::SCHEMA_V2)
+            || (self.schema == protocol::SCHEMA_V2
+                && (self.revision < 1
+                    || self.revision > protocol::REVISION_V2
+                    || !self.permissions.required_unsupported.is_empty()));
+        if blocked {
+            return Err(MediaError::Custom {
+                code: "UNSUPPORTED".into(),
+                message: "自定义源协议版本或必需能力不受支持".into(),
+                retryable: false,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn string_array(value: Option<&Value>, field: &str, max: usize) -> Result<Vec<String>> {
+    let array = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| def_error(&format!("DVPlayer 定义 {field} 必须是数组")))?;
+    if array.len() > max {
+        return Err(def_error(&format!("DVPlayer 定义 {field} 过多")));
+    }
+    let mut out = Vec::new();
+    for item in array {
+        let text = item
+            .as_str()
+            .filter(|text| !text.is_empty() && text.len() <= 256)
+            .ok_or_else(|| def_error(&format!("DVPlayer 定义 {field} 包含无效字符串")))?;
+        if !out.iter().any(|existing| existing == text) {
+            out.push(text.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_host_list(value: Option<&Value>, field: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in string_array(value, field, 512)? {
+        if raw.contains("://") || raw.contains('/') || raw.contains('@') || raw.contains(':') {
+            return Err(def_error(&format!("DVPlayer 定义 {field} 必须是域名")));
+        }
+        let (wildcard, bare) = raw
+            .strip_prefix("*.")
+            .map(|suffix| (true, suffix))
+            .unwrap_or((false, raw.as_str()));
+        if bare.is_empty() || bare.contains('*') {
+            return Err(def_error(&format!("DVPlayer 定义 {field} 包含无效通配符")));
+        }
+        let normalized = net::normalize_host(bare);
+        if normalized.is_empty() || normalized.len() > 255 {
+            return Err(def_error(&format!("DVPlayer 定义 {field} 包含无效域名")));
+        }
+        let host = if wildcard { format!("*.{normalized}") } else { normalized };
+        if !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_capability_list(
+    value: Option<&Value>,
+    field: &str,
+    optional: bool,
+    capabilities: &mut Vec<String>,
+    optional_capabilities: &mut Vec<String>,
+    unsupported: &mut Vec<String>,
+    required_unsupported: &mut Vec<String>,
+) -> Result<()> {
+    for capability in string_array(value, field, 32)? {
+        if !matches!(capability.as_str(), "http" | "crypto" | "storage" | "media" | "html" | "live" | "cenc-mp4" | "cenc-dash") {
+            let message = format!("未识别的能力：{}", capability.chars().take(64).collect::<String>());
+            unsupported.push(message.clone());
+            if !optional {
+                required_unsupported.push(message);
+            }
+            continue;
+        }
+        let target = if optional { &mut *optional_capabilities } else { &mut *capabilities };
+        if !target.contains(&capability) {
+            target.push(capability);
+        }
+    }
+    Ok(())
+}
+
+fn parse_integer_field(obj: &Map<String, Value>, key: &str, default: i64) -> Result<i64> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .ok_or_else(|| def_error(&format!("DVPlayer 定义 {key} 必须是整数"))),
+        Some(_) => Err(def_error(&format!("DVPlayer 定义 {key} 必须是整数"))),
+    }
+}
+
 pub fn parse_definition(def: &Value) -> Result<DvPlayerDefinition> {
     let obj = def.as_object().ok_or_else(|| def_error("DVPlayer 源定义不是对象"))?;
-    // schema 仅作为定义元数据透传，不按版本号拒绝；实际可用性由必需方法校验决定。
-    let schema = obj.get("schema").and_then(Value::as_i64).unwrap_or(1);
+    // 缺失字段按旧协议默认值处理；显式类型错误不能静默降级。
+    let schema = parse_integer_field(obj, "schema", 1)?;
+    let revision = parse_integer_field(obj, "revision", 1)?;
     let id = required_text(obj.get("id"), "id")?;
     let name = required_text(obj.get("name"), "name")?;
     let version = obj.get("version").and_then(codec::scalar_to_string).unwrap_or_else(|| "0".into());
@@ -79,35 +187,89 @@ pub fn parse_definition(def: &Value) -> Result<DvPlayerDefinition> {
     }
 
     let mut capabilities = Vec::new();
+    let mut optional_capabilities = Vec::new();
     let mut unsupported = Vec::new();
+    let mut required_unsupported = Vec::new();
     if let Some(list) = obj.get("capabilities") {
-        if let Some(array) = list.as_array() {
-            if array.len() > 32 {
-                unsupported.push("能力声明超过 32 项，仅读取前 32 项".into());
-            }
-            for item in array.iter().take(32) {
-                let Some(text) = item.as_str() else { continue };
-                if !matches!(text, "http" | "crypto" | "storage" | "media" | "html" | "live" | "cenc-mp4" | "cenc-dash") {
-                    unsupported.push(format!("未识别的能力：{}", text.chars().take(64).collect::<String>()));
-                    continue;
-                }
-                if !capabilities.iter().any(|c| c == text) {
-                    capabilities.push(text.to_string());
-                }
-            }
-        }
+        parse_capability_list(
+            Some(list),
+            "capabilities",
+            false,
+            &mut capabilities,
+            &mut optional_capabilities,
+            &mut unsupported,
+            &mut required_unsupported,
+        )?;
     }
+    let mut permissions = Permissions::default();
+    let declared_features = if schema == protocol::SCHEMA_V2 {
+        let permission_obj = obj
+            .get("permissions")
+            .and_then(Value::as_object)
+            .ok_or_else(|| def_error("DVPlayer v2 定义必须提供 permissions 对象"))?;
+        permissions.domains = parse_host_list(permission_obj.get("domains"), "permissions.domains")?;
+        permissions.media_domains = parse_host_list(permission_obj.get("mediaDomains"), "permissions.mediaDomains")?;
+        permissions.image_domains = parse_host_list(permission_obj.get("imageDomains"), "permissions.imageDomains")?;
+        parse_capability_list(
+            permission_obj.get("capabilities"),
+            "permissions.capabilities",
+            false,
+            &mut capabilities,
+            &mut optional_capabilities,
+            &mut unsupported,
+            &mut required_unsupported,
+        )?;
+        if let Some(optional) = permission_obj.get("optionalCapabilities") {
+            parse_capability_list(
+                Some(optional),
+                "permissions.optionalCapabilities",
+                true,
+                &mut capabilities,
+                &mut optional_capabilities,
+                &mut unsupported,
+                &mut required_unsupported,
+            )?;
+        }
+        permissions.http = match permission_obj.get("http") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(def_error("permissions.http 必须是布尔值")),
+        };
+        let features = string_array(obj.get("features"), "features", 32)?;
+        if features.is_empty() {
+            return Err(def_error("DVPlayer v2 定义的 features 不能为空"));
+        }
+        features
+    } else {
+        Vec::new()
+    };
     if capabilities.iter().any(|c| c == "cenc-mp4" || c == "cenc-dash") {
         unsupported.push("CENC（cenc-mp4 / cenc-dash）：仅支持源提供 ClearKey 的单密钥媒体".into());
     }
+    let has_home = is_fn(obj.get("home"));
+    let has_filters = is_fn(obj.get("filters"));
+    let has_image = is_fn(obj.get("image"));
     let has_libraries = is_fn(obj.get("libraries"));
     let has_list = is_fn(obj.get("list"));
     let has_detail = is_fn(obj.get("detail"));
     let has_play = is_fn(obj.get("play"));
     let has_search = is_fn(obj.get("search"));
     let has_children = is_fn(obj.get("children"));
-    if !has_libraries || !has_list || !has_detail || !has_play {
+    if schema == protocol::SCHEMA_V2 {
+        if !has_play || !(has_libraries || has_home || has_list) {
+            return Err(def_error("DVPlayer v2 定义必须提供 play，以及 libraries / home / list 之一"));
+        }
+    } else if schema == 1 && (!has_libraries || !has_list || !has_detail || !has_play) {
         return Err(def_error("DVPlayer 定义必须提供 libraries / list / detail / play"));
+    } else if schema != 1 && schema != protocol::SCHEMA_V2 {
+        let message = format!("不支持的协议主版本：{schema}");
+        unsupported.push(message.clone());
+        required_unsupported.push(message);
+    }
+    if schema == protocol::SCHEMA_V2 && revision > protocol::REVISION_V2 {
+        let message = format!("不支持的协议修订版本：{revision}");
+        unsupported.push(message.clone());
+        required_unsupported.push(message);
     }
     if !has_search {
         unsupported.push("脚本未实现 search，搜索不可用".into());
@@ -128,22 +290,65 @@ pub fn parse_definition(def: &Value) -> Result<DvPlayerDefinition> {
     if has_media_playlist != has_media_request && (has_media_playlist || has_media_request) {
         unsupported.push("media.playlist 与 media.request 需要成对提供".into());
     }
+    let mut features = Vec::new();
+    if schema == protocol::SCHEMA_V2 {
+        for feature in declared_features {
+            let implemented = match feature.as_str() {
+                "home" => Some(has_home),
+                "libraries" => Some(has_libraries),
+                "filters" => Some(has_filters),
+                "list" => Some(has_list),
+                "search" => Some(has_search),
+                "detail" => Some(has_detail),
+                "children" => Some(has_children),
+                "play" => Some(has_play),
+                "programmes" => Some(has_programmes),
+                "resolveMeta" => Some(has_resolve_meta),
+                "image" => Some(has_image),
+                "media" => Some(has_media_playlist && has_media_request),
+                _ => None,
+            };
+            match implemented {
+                Some(true) => features.push(feature),
+                Some(false) => {
+                    let message = format!("声明的功能未实现：{feature}");
+                    unsupported.push(message.clone());
+                    required_unsupported.push(message);
+                }
+                None => {
+                    let message = format!("未识别的功能：{feature}");
+                    unsupported.push(message.clone());
+                    required_unsupported.push(message);
+                }
+            }
+        }
+    }
     let settings_fields = if let Some(settings) = obj.get("settings") {
         let fields = settings.get("fields").cloned().unwrap_or(Value::Null);
         parse_settings_fields(&fields)?
     } else {
         Vec::new()
     };
+    permissions.capabilities = capabilities.clone();
+    permissions.optional_capabilities = optional_capabilities.clone();
+    permissions.unsupported = unsupported.clone();
+    permissions.required_unsupported = required_unsupported.clone();
     Ok(DvPlayerDefinition {
         schema,
+        revision,
         id,
         name,
         version,
         publisher,
         description,
+        features,
+        permissions,
         capabilities,
         unsupported,
         settings_fields,
+        has_home,
+        has_filters,
+        has_image,
         has_libraries,
         has_list,
         has_search,
@@ -339,11 +544,9 @@ impl DvPlayerAdapter {
         self.media_policy()
     }
 
-    fn policy_with(&self, public_media_hosts: bool) -> NetworkPolicy {
+    fn policy_with(&self, hosts: Vec<String>, public_media_hosts: bool) -> NetworkPolicy {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let hosts = crate::custom::store::manifest_hosts(&self.manifest);
-        // DVPlayer 源没有 allowHttp 声明；重定向/没有域名声明的请求一律默认 HTTPS，
-        // 明文 HTTP 由用户在实例级别确认后放行（manifest.permissions.http 控制）。
+        // 明文 HTTP 仍需用户在实例级别确认；v2 的域名按用途分别授权。
         let allow_http = state.allow_http_confirmed && self.manifest.permissions.http;
         let policy = NetworkPolicy::new(hosts, allow_http, self.proxy.clone());
         let policy = if public_media_hosts { policy.with_public_hosts() } else { policy };
@@ -353,12 +556,24 @@ impl DvPlayerAdapter {
     }
 
     fn policy(&self) -> NetworkPolicy {
-        self.policy_with(false)
+        self.policy_with(crate::custom::store::manifest_hosts(&self.manifest), false)
     }
 
-    /// 播放清单、分片与海报可能是动态 CDN；仍校验协议、私网/回环与解析地址。
+    /// v1 保留动态 CDN 兼容；v2 只允许显式声明的媒体域名。
     fn media_policy(&self) -> NetworkPolicy {
-        self.policy_with(true)
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            self.policy_with(self.manifest.permissions.media_domains.clone(), false)
+        } else {
+            self.policy_with(crate::custom::store::manifest_hosts(&self.manifest), true)
+        }
+    }
+
+    fn image_policy(&self) -> NetworkPolicy {
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            self.policy_with(self.manifest.permissions.image_domains.clone(), false)
+        } else {
+            self.media_policy()
+        }
     }
 
     #[cfg(test)]
@@ -374,10 +589,23 @@ impl DvPlayerAdapter {
 
     fn capabilities_json(&self) -> Value {
         let mut map = Map::new();
-        for capability in &self.definition.capabilities {
+        for capability in self
+            .definition
+            .capabilities
+            .iter()
+            .chain(self.definition.permissions.optional_capabilities.iter())
+        {
             map.insert(capability.clone(), Value::Bool(true));
         }
         Value::Object(map)
+    }
+
+    fn has_capability(&self, name: &str) -> bool {
+        self.definition
+            .capabilities
+            .iter()
+            .chain(self.definition.permissions.optional_capabilities.iter())
+            .any(|capability| capability == name)
     }
 
     fn call_with_policy(&self, method: &str, req: Value, timeout: Duration, policy: NetworkPolicy) -> Result<Value> {
@@ -386,14 +614,86 @@ impl DvPlayerAdapter {
             req,
             self.settings_json(),
             self.capabilities_json(),
+            self.definition.schema == protocol::SCHEMA_V2,
             policy,
             CancelToken::new(),
             timeout,
         )
     }
 
-    fn call(&self, method: &str, req: Value, timeout: Duration) -> Result<Value> {
-        self.call_with_policy(method, req, timeout, self.policy())
+    fn protocol_policy(&self, method: Method) -> NetworkPolicy {
+        match method {
+            Method::Image => self.image_policy(),
+            // 脚本本身访问 API 域名；返回的媒体 URL 在 play_plan 中另行授权。
+            Method::MediaPlaylist | Method::MediaRequest => self.media_policy(),
+            _ => self.policy(),
+        }
+    }
+
+    /// 以稳定的协议方法名调用源脚本，返回尚未映射为客户端 DTO 的 JSON。
+    /// v2 在脚本调用前后执行共享校验；v1 只做方法分派，保留存量源行为。
+    pub fn call_protocol(&self, method: &str, req: Value) -> Result<Value> {
+        let method = Method::parse(method).ok_or_else(|| unsupported_protocol(method))?;
+        let implemented = match method {
+            Method::Libraries => self.definition.has_libraries,
+            Method::Home => self.definition.has_home,
+            Method::Filters => self.definition.has_filters,
+            Method::List => self.definition.has_list,
+            Method::Search => self.definition.has_search,
+            Method::Detail => self.definition.has_detail,
+            Method::Children => self.definition.has_children,
+            Method::Play => self.definition.has_play,
+            Method::Programmes => self.definition.has_programmes,
+            Method::ResolveMeta => self.definition.has_resolve_meta,
+            Method::Image => self.definition.has_image,
+            Method::MediaPlaylist => self.definition.has_media_playlist,
+            Method::MediaRequest => self.definition.has_media_request,
+        };
+        if !implemented {
+            return Err(unsupported_protocol(method.as_str()));
+        }
+        self.definition.ensure_supported()?;
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            if let Some(capability) = match method {
+                Method::Programmes => Some("live"),
+                Method::MediaPlaylist | Method::MediaRequest => Some("media"),
+                _ => None,
+            } {
+                if !self.has_capability(capability) {
+                    return Err(MediaError::Custom {
+                        code: "NOT_ALLOWED".into(),
+                        message: format!("源未声明 {capability} 能力"),
+                        retryable: false,
+                    });
+                }
+            }
+            protocol::validate_request(method, &req)?;
+        } else if !req.is_object() {
+            return Err(MediaError::Custom {
+                code: "INVALID_REQUEST".into(),
+                message: "协议请求必须是对象".into(),
+                retryable: false,
+            });
+        }
+        let timeout = match method {
+            Method::Play => PLAY_TIMEOUT,
+            Method::MediaPlaylist => PROBE_TIMEOUT,
+            _ => NORMAL_TIMEOUT,
+        };
+        let policy = self.protocol_policy(method);
+        let value = self.call_with_policy(method.as_str(), req, timeout, policy)?;
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            protocol::validate_response(method, &value)?;
+        }
+        Ok(value)
+    }
+
+    fn call_auto(&self, method: Method, req: Value, timeout: Duration, policy: NetworkPolicy) -> Result<Value> {
+        if self.definition.schema == 1 {
+            self.call_with_policy(method.as_str(), req, timeout, policy)
+        } else {
+            self.call_protocol(method.as_str(), req)
+        }
     }
 
     pub fn probe_libraries(&self) -> Result<()> {
@@ -401,7 +701,10 @@ impl DvPlayerAdapter {
     }
 
     pub fn libraries(&self) -> Result<Vec<MediaLibrary>> {
-        let value = self.call("libraries", json!({}), NORMAL_TIMEOUT)?;
+        if self.definition.schema == protocol::SCHEMA_V2 && !self.definition.has_libraries {
+            return self.v2_libraries();
+        }
+        let value = self.call_auto(Method::Libraries, json!({}), NORMAL_TIMEOUT, self.policy())?;
         let list = value.as_array().cloned().unwrap_or_default();
         if list.len() > MAX_LIBRARIES {
             return Err(invalid_response("媒体库数量过多"));
@@ -434,23 +737,319 @@ impl DvPlayerAdapter {
         Ok(out)
     }
 
+    /// v2 不强制 libraries：有首页时把栏目当作目录，只有 list 时给出一个源级默认目录。
+    /// 源的 list 若要求真实的分类 ID，应显式实现 libraries 或保证栏目 ID 可用于 list。
+    fn v2_libraries(&self) -> Result<Vec<MediaLibrary>> {
+        if self.definition.has_home {
+            return Ok(self
+                .home()?
+                .sections
+                .into_iter()
+                .map(|section| MediaLibrary {
+                    id: section.id,
+                    title: section.title,
+                    source_id: self.source_id.clone(),
+                    poster_path: None,
+                    category: "dvplayer".into(),
+                })
+                .collect());
+        }
+        if self.definition.has_list {
+            return Ok(vec![MediaLibrary {
+                id: codec::encode("l", &[]),
+                title: self.definition.name.chars().take(240).collect(),
+                source_id: self.source_id.clone(),
+                poster_path: None,
+                category: "dvplayer".into(),
+            }]);
+        }
+        Err(unsupported_protocol("libraries"))
+    }
+
+    /// v2 首页：栏目 ID 编码成媒体库 ID；moreId 按引用类型编码成库或条目 ID。
+    pub fn home(&self) -> Result<HomeFeed> {
+        if !self.definition.has_home {
+            return Err(unsupported_protocol("home"));
+        }
+        let value = self.call_auto(Method::Home, json!({}), NORMAL_TIMEOUT, self.policy())?;
+        let sections: &[Value] = match &value {
+            Value::Array(sections) => sections,
+            Value::Object(obj) => obj
+                .get("sections")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            _ => return Err(invalid_response("首页响应必须是对象或数组")),
+        };
+        if sections.len() > protocol::MAX_SECTIONS {
+            return Err(invalid_response("首页栏目过多"));
+        }
+        let mut out = Vec::new();
+        for section in sections {
+            let Some(obj) = section.as_object() else { continue };
+            let Some(raw_id) = obj.get("id").and_then(codec::scalar_to_string) else { continue };
+            let title = obj
+                .get("title")
+                .and_then(codec::scalar_to_string)
+                .unwrap_or_else(|| raw_id.clone());
+            let empty = Vec::new();
+            let items = obj
+                .get("items")
+                .and_then(Value::as_array)
+                .unwrap_or(&empty);
+            let mut mapped = Vec::new();
+            for item in items {
+                if let Some(item) = self.map_item(item, None) {
+                    mapped.push(item);
+                }
+            }
+            out.push(HomeSection {
+                id: codec::encode("l", &[raw_id]),
+                title: title.chars().take(240).collect(),
+                kind: obj
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(32)
+                    .collect(),
+                more_id: obj.get("moreId").and_then(|value| {
+                    let raw = codec::ref_to_string(value)?;
+                    match codec::ref_kind(value).as_deref() {
+                        Some("list" | "library" | "section") => Some(codec::encode("l", &[raw])),
+                        _ => encode_ref_id(value, self.definition.schema),
+                    }
+                }),
+                more_target: obj.get("moreId").and_then(|value| {
+                    let kind = codec::ref_kind(value)?;
+                    Some(match kind.as_str() {
+                        "list" | "library" | "section" => "list",
+                        _ => "item",
+                    }.to_string())
+                }),
+                items: mapped,
+            });
+        }
+        Ok(HomeFeed { sections: out })
+    }
+
+    /// 只有 home 没有 list 的源：栏目内容就是首页返回的条目，不存在第二页。
+    fn home_section_items(&self, parts: &[String], page: i32, page_size: i32) -> Result<Paged<MediaItem>> {
+        let Some(raw_id) = parts.first() else {
+            return Err(not_found("媒体库标识无效"));
+        };
+        let library_id = codec::encode("l", &[raw_id.clone()]);
+        let feed = self.home()?;
+        let Some(section) = feed.sections.into_iter().find(|section| section.id == library_id) else {
+            return Err(not_found("栏目不存在"));
+        };
+        let total = section.items.len();
+        let start = (page as usize - 1)
+            .checked_mul(page_size as usize)
+            .unwrap_or(usize::MAX);
+        let items: Vec<_> = section
+            .items
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .collect();
+        let has_more = start.saturating_add(items.len()) < total;
+        Ok(Paged {
+            items,
+            total: total as i64,
+            page,
+            page_size,
+            has_more: Some(has_more),
+            next_cursor: None,
+        })
+    }
+
+    /// v2 动态筛选定义；key/id、label/title、value/id 两种写法都接受。
+    pub fn filters(&self) -> Result<Vec<FilterDefinition>> {
+        self.filters_scoped(None, &ListQuery::default())
+    }
+
+    /// 按浏览范围及已选条件取筛选定义；v1 保持原来的空请求，避免存量源行为变化。
+    pub fn filters_scoped(
+        &self,
+        scope_id: Option<&str>,
+        query: &ListQuery,
+    ) -> Result<Vec<FilterDefinition>> {
+        if !self.definition.has_filters {
+            return Err(unsupported_protocol("filters"));
+        }
+        let mut req = Map::new();
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            if let Some(scope) = scope_id.filter(|scope| !scope.is_empty()) {
+                let (tag, parts) = codec::decode(scope)?;
+                let valid = match tag.as_str() {
+                    "l" => parts.len() <= 1,
+                    "i" => !parts.is_empty() && parts.len() <= 2,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(not_found("筛选范围标识无效"));
+                }
+                if let Some(raw) = parts.first() {
+                    req.insert("scope".into(), json!(raw));
+                    if tag == "l" {
+                        // 列表范围同时保留 list 已有的 libraryId 写法，方便作者复用。
+                        req.insert("libraryId".into(), json!(raw));
+                    }
+                }
+            }
+            let filters = self.query_filters(query);
+            if !filters.is_empty() {
+                req.insert("filters".into(), Value::Object(filters));
+            }
+        }
+        let value = self.call_auto(Method::Filters, Value::Object(req), NORMAL_TIMEOUT, self.policy())?;
+        let list: &[Value] = match &value {
+            Value::Array(list) => list,
+            Value::Object(obj) => obj
+                .get("filters")
+                .or_else(|| obj.get("items"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            _ => return Err(invalid_response("筛选响应必须是对象或数组")),
+        };
+        if list.len() > protocol::MAX_FILTERS {
+            return Err(invalid_response("筛选定义过多"));
+        }
+        let mut out = Vec::new();
+        for filter in list {
+            let Some(obj) = filter.as_object() else { continue };
+            let Some(key) = obj
+                .get("key")
+                .or_else(|| obj.get("id"))
+                .and_then(codec::scalar_to_string)
+            else {
+                continue;
+            };
+            let empty = Vec::new();
+            let options = obj
+                .get("options")
+                .and_then(Value::as_array)
+                .unwrap_or(&empty);
+            if options.len() > protocol::MAX_FILTER_OPTIONS {
+                return Err(invalid_response("筛选选项过多"));
+            }
+            out.push(FilterDefinition {
+                key,
+                label: obj
+                    .get("label")
+                    .or_else(|| obj.get("title"))
+                    .and_then(codec::scalar_to_string)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(240)
+                    .collect(),
+                kind: obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("select")
+                    .chars()
+                    .take(32)
+                    .collect(),
+                options: options
+                    .iter()
+                    .filter_map(|option| {
+                        let obj = option.as_object()?;
+                        Some(FilterOption {
+                            value: obj
+                                .get("value")
+                                .or_else(|| obj.get("id"))
+                                .and_then(codec::scalar_to_string)?,
+                            label: obj
+                                .get("label")
+                                .and_then(codec::scalar_to_string)
+                                .unwrap_or_default()
+                                .chars()
+                                .take(240)
+                                .collect(),
+                        })
+                    })
+                    .collect(),
+                depends_on: obj
+                    .get("dependsOn")
+                    .and_then(Value::as_object)
+                    .and_then(|depends| depends.get("key"))
+                    .and_then(codec::scalar_to_string),
+            });
+        }
+        let mut keys = HashSet::with_capacity(out.len());
+        for filter in &out {
+            if !keys.insert(filter.key.as_str()) {
+                return Err(invalid_response("筛选条件 key 重复"));
+            }
+            let mut path = HashSet::new();
+            let mut current = Some(filter.key.as_str());
+            while let Some(key) = current {
+                if !path.insert(key) {
+                    return Err(invalid_response("筛选依赖存在循环"));
+                }
+                current = out
+                    .iter()
+                    .find(|candidate| candidate.key.as_str() == key)
+                    .and_then(|candidate| candidate.depends_on.as_deref());
+            }
+        }
+        Ok(out)
+    }
+
+    /// 通用查询参数翻译成协议 filters；v1 只传 genre，保持存量源行为不变。
+    fn query_filters(&self, query: &ListQuery) -> Map<String, Value> {
+        let mut filters = Map::new();
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            for (key, value) in &query.filters {
+                filters.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(genre) = query.genre.as_deref().filter(|genre| !genre.is_empty()) {
+            filters.insert("genre".into(), json!(genre));
+        }
+        filters
+    }
+
     pub fn items(&self, library_id: &str, page: i32, page_size: i32, query: &ListQuery) -> Result<Paged<MediaItem>> {
         let (tag, parts) = codec::decode(library_id)?;
-        if tag != "l" || parts.len() != 1 {
+        if tag != "l" || parts.len() > 1 {
             return Err(not_found("媒体库标识无效"));
         }
         let page = page.max(1);
         let page_size = page_size.clamp(1, MAX_ITEMS_PER_PAGE as i32);
+        if !self.definition.has_list {
+            return self.home_section_items(&parts, page, page_size);
+        }
         let mut req = Map::new();
-        req.insert("libraryId".into(), json!(parts[0]));
+        if let Some(raw_id) = parts.first() {
+            req.insert("libraryId".into(), json!(raw_id));
+        }
         req.insert("page".into(), json!(page));
         req.insert("pageSize".into(), json!(page_size));
         req.insert("refresh".into(), json!(false));
-        if let Some(genre) = query.genre.as_deref().filter(|g| !g.is_empty()) {
-            req.insert("filters".into(), json!({ "genre": genre }));
+        let filters = self.query_filters(query);
+        if !filters.is_empty() {
+            req.insert("filters".into(), Value::Object(filters));
         }
-        let value = self.call("list", Value::Object(req), NORMAL_TIMEOUT)?;
-        self.parse_paged(&value, page, page_size, None)
+        if let Some(cursor) = query.cursor.as_deref().filter(|cursor| !cursor.is_empty()) {
+            req.insert("cursor".into(), json!(cursor));
+        }
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            if let Some(sort) = query.sort.as_deref().filter(|sort| !sort.is_empty()) {
+                req.insert("sort".into(), json!(sort));
+            }
+            req.insert("descending".into(), json!(query.descending));
+        }
+        let value = self.call_auto(Method::List, Value::Object(req), NORMAL_TIMEOUT, self.policy())?;
+        self.parse_paged(
+            &value,
+            page,
+            page_size,
+            None,
+            query.cursor.as_deref().filter(|cursor| !cursor.is_empty()),
+        )
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<MediaItem>> {
@@ -466,12 +1065,19 @@ impl DvPlayerAdapter {
             return Ok(Vec::new());
         }
         let req = json!({ "query": query, "page": 1, "pageSize": 60 });
-        let value = self.call("search", req, NORMAL_TIMEOUT)?;
-        let (items, _, _) = self.parse_paged_parts(&value, 1, 60, None)?;
+        let value = self.call_auto(Method::Search, req, NORMAL_TIMEOUT, self.policy())?;
+        let (items, _, _, _) = self.parse_paged_parts(&value, 1, 60, None, None)?;
         Ok(items)
     }
 
-    pub fn search_library(&self, library_id: &str, query: &str, page: i32, page_size: i32) -> Result<Paged<MediaItem>> {
+    pub fn search_library(
+        &self,
+        library_id: &str,
+        query: &str,
+        page: i32,
+        page_size: i32,
+        options: &ListQuery,
+    ) -> Result<Paged<MediaItem>> {
         if !self.definition.has_search {
             return Err(MediaError::Custom {
                 code: "UNSUPPORTED".into(),
@@ -480,35 +1086,69 @@ impl DvPlayerAdapter {
             });
         }
         let (tag, parts) = codec::decode(library_id)?;
-        if tag != "l" || parts.len() != 1 {
+        if tag != "l" || parts.len() > 1 {
             return Err(not_found("媒体库标识无效"));
         }
         let page = page.max(1);
         let page_size = page_size.clamp(1, MAX_ITEMS_PER_PAGE as i32);
-        let req = json!({
-            "libraryId": parts[0],
-            "query": query.trim(),
-            "page": page,
-            "pageSize": page_size,
-        });
-        let value = self.call("search", req, NORMAL_TIMEOUT)?;
-        self.parse_paged(&value, page, page_size, None)
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Paged::empty(page, page_size));
+        }
+        let mut req = Map::new();
+        if let Some(raw_id) = parts.first() {
+            req.insert("libraryId".into(), json!(raw_id));
+        }
+        req.insert("query".into(), json!(query));
+        req.insert("page".into(), json!(page));
+        req.insert("pageSize".into(), json!(page_size));
+        let filters = self.query_filters(options);
+        if !filters.is_empty() {
+            req.insert("filters".into(), Value::Object(filters));
+        }
+        if let Some(cursor) = options.cursor.as_deref().filter(|cursor| !cursor.is_empty()) {
+            req.insert("cursor".into(), json!(cursor));
+        }
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            if let Some(sort) = options.sort.as_deref().filter(|sort| !sort.is_empty()) {
+                req.insert("sort".into(), json!(sort));
+            }
+            req.insert("descending".into(), json!(options.descending));
+        }
+        let value = self.call_auto(Method::Search, Value::Object(req), NORMAL_TIMEOUT, self.policy())?;
+        self.parse_paged(
+            &value,
+            page,
+            page_size,
+            None,
+            options.cursor.as_deref().filter(|cursor| !cursor.is_empty()),
+        )
     }
 
-    fn parse_paged(&self, value: &Value, page: i32, page_size: i32, parent_encoded: Option<String>) -> Result<Paged<MediaItem>> {
-        let (items, has_more, total) = self.parse_paged_parts(value, page, page_size, parent_encoded)?;
+    fn parse_paged(
+        &self,
+        value: &Value,
+        page: i32,
+        page_size: i32,
+        parent_encoded: Option<String>,
+        request_cursor: Option<&str>,
+    ) -> Result<Paged<MediaItem>> {
+        let (items, has_more, total, next_cursor) =
+            self.parse_paged_parts(value, page, page_size, parent_encoded, request_cursor)?;
+        let total = total.unwrap_or_else(|| {
+            if self.definition.schema == protocol::SCHEMA_V2 || has_more {
+                -1
+            } else {
+                (page as i64 - 1) * page_size as i64 + items.len() as i64
+            }
+        });
         Ok(Paged {
             items,
-            total: total.unwrap_or_else(|| {
-                if has_more {
-                    -1
-                } else {
-                    (page as i64 - 1) * page_size as i64 + 0
-                }
-            }),
+            total,
             page,
             page_size,
             has_more: Some(has_more),
+            next_cursor,
         })
     }
 
@@ -518,23 +1158,39 @@ impl DvPlayerAdapter {
         page: i32,
         page_size: i32,
         parent_encoded: Option<String>,
-    ) -> Result<(Vec<MediaItem>, bool, Option<i64>)> {
+        request_cursor: Option<&str>,
+    ) -> Result<(Vec<MediaItem>, bool, Option<i64>, Option<String>)> {
         let obj = value.as_object().ok_or_else(|| invalid_response("分页响应不是对象"))?;
         let list = obj.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
         if list.len() > MAX_ITEMS_PER_PAGE {
             return Err(invalid_response("分页条目过多"));
         }
         let mut items = Vec::new();
-        for item in &list {
-            if let Some(mapped) = self.map_item(item, parent_encoded.as_deref()) {
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            let mut seen = HashSet::with_capacity(list.len());
+            for item in &list {
+                let mapped = self
+                    .map_item(item, parent_encoded.as_deref())
+                    .ok_or_else(|| invalid_response("分页条目无效"))?;
+                if !seen.insert(mapped.id.clone()) {
+                    return Err(invalid_response("分页包含重复条目 ID"));
+                }
                 items.push(mapped);
+            }
+        } else {
+            for item in &list {
+                if let Some(mapped) = self.map_item(item, parent_encoded.as_deref()) {
+                    items.push(mapped);
+                }
             }
         }
         let has_more_explicit = obj.get("hasMore").and_then(Value::as_bool);
-        let has_next_cursor = obj
+        let next_cursor = obj
             .get("nextCursor")
-            .map(|v| !v.is_null())
-            .unwrap_or(false);
+            .and_then(Value::as_str)
+            .filter(|cursor| !cursor.is_empty() && cursor.len() <= protocol::MAX_CURSOR_BYTES)
+            .map(str::to_string);
+        let has_next_cursor = next_cursor.is_some();
         let total_raw = obj.get("total").and_then(Value::as_i64).filter(|n| *n >= 0);
         let has_more = match has_more_explicit {
             Some(flag) => flag || has_next_cursor,
@@ -544,19 +1200,41 @@ impl DvPlayerAdapter {
                 None => false,
             },
         };
-        let total = total_raw.or_else(|| {
-            if has_more {
-                None
-            } else {
-                Some((page as i64 - 1) * page_size as i64 + items.len() as i64)
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            if has_more_explicit == Some(false) && has_next_cursor {
+                return Err(invalid_response("分页结束标记与 nextCursor 矛盾"));
             }
-        });
-        Ok((items, has_more, total))
+            if request_cursor.is_some() && next_cursor.as_deref() == request_cursor {
+                return Err(invalid_response("分页游标没有进展"));
+            }
+            if items.is_empty() && has_more {
+                return Err(invalid_response("分页空页没有进展"));
+            }
+            if request_cursor.is_some() && has_more && !has_next_cursor {
+                return Err(invalid_response("分页游标没有进展"));
+            }
+        }
+        let total = if self.definition.schema == protocol::SCHEMA_V2 {
+            // 游标页可能很短，不能用 page × pageSize 伪造总数；未知就保持未知。
+            total_raw
+        } else {
+            total_raw.or_else(|| {
+                if has_more {
+                    None
+                } else {
+                    Some((page as i64 - 1) * page_size as i64 + items.len() as i64)
+                }
+            })
+        };
+        Ok((items, has_more, total, next_cursor))
     }
 
     fn map_item(&self, value: &Value, parent_encoded: Option<&str>) -> Option<MediaItem> {
         let obj = value.as_object()?;
-        let raw_id = codec::scalar_to_string(obj.get("id")?)?;
+        let raw_id = obj
+            .get("id")
+            .and_then(codec::ref_to_string)
+            .or_else(|| obj.get("ref").and_then(codec::ref_to_string))?;
         if raw_id.len() > 1024 {
             return None;
         }
@@ -564,12 +1242,14 @@ impl DvPlayerAdapter {
             .get("title")
             .and_then(codec::scalar_to_string)
             .filter(|s| !s.is_empty())?;
-        let id = codec::encode("i", &[raw_id]);
         let kind = obj
             .get("kind")
             .and_then(Value::as_str)
-            .map(kind_from_str)
+            .map(|raw| kind_from_str(raw, self.definition.schema))
+            .or_else(|| obj.get("id").and_then(codec::ref_kind).map(|raw| kind_from_str(&raw, self.definition.schema)))
+            .or_else(|| obj.get("ref").and_then(codec::ref_kind).map(|raw| kind_from_str(&raw, self.definition.schema)))
             .unwrap_or(MediaKind::Unknown);
+        let id = encode_item_id(&raw_id, kind, self.definition.schema);
         let poster = obj
             .get("posterPath")
             .and_then(Value::as_str)
@@ -578,10 +1258,9 @@ impl DvPlayerAdapter {
             .get("backdropPath")
             .and_then(Value::as_str)
             .and_then(|raw| self.clean_url(raw));
-        let parent_raw = obj.get("parentId").and_then(codec::scalar_to_string);
         let parent_id = parent_encoded
             .map(|s| s.to_string())
-            .or_else(|| parent_raw.filter(|raw| !raw.is_empty()).map(|raw| codec::encode("i", &[raw])));
+            .or_else(|| obj.get("parentId").and_then(|value| encode_ref_id(value, self.definition.schema)));
         let episode_count = obj.get("episodeCount").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
         let local_episode_count = obj.get("localEpisodeCount").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
         let episode_number = obj.get("episodeNumber").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
@@ -601,8 +1280,7 @@ impl DvPlayerAdapter {
             .or_else(|| parent_meta.as_ref().and_then(|m| m.series_title.clone().or(Some(m.title.clone()))));
         let series_id = obj
             .get("seriesId")
-            .and_then(codec::scalar_to_string)
-            .map(|raw| codec::encode("i", &[raw]))
+            .and_then(|value| encode_ref_id(value, self.definition.schema))
             .or_else(|| parent_meta.as_ref().and_then(|m| m.series_id.clone()))
             .or_else(|| match kind {
                 MediaKind::Season | MediaKind::Episode => parent_id.clone(),
@@ -669,26 +1347,30 @@ impl DvPlayerAdapter {
 
     fn clean_url(&self, raw: &str) -> Option<String> {
         let url = net::clean_web_url(raw.trim(), None)?;
-        let policy = self.media_policy();
+        let policy = self.image_policy();
         net::authorize_url(&policy, &url).ok()?;
         Some(url)
     }
 
     pub fn detail(&self, item_id: &str) -> Result<MediaDetail> {
-        let (tag, parts) = codec::decode(item_id)?;
-        if tag != "i" || parts.len() != 1 {
-            return Err(not_found("条目标识无效，请重新打开"));
-        }
-        let raw_id = &parts[0];
-        let req = json!({ "id": raw_id, "itemId": raw_id, "refresh": false });
-        let value = self.call("detail", req, NORMAL_TIMEOUT)?;
+        let (raw_id, kind) = decode_item_id(item_id, self.definition.schema, "条目标识无效，请重新打开")?;
+        let raw_id = &raw_id;
+        let reference = request_ref(raw_id, kind, self.definition.schema);
+        let req = json!({ "id": reference.clone(), "itemId": reference, "refresh": false });
+        let value = self.call_auto(Method::Detail, req, NORMAL_TIMEOUT, self.policy())?;
         let obj = value.as_object().ok_or_else(|| invalid_response("详情响应不是对象"))?;
         let title = obj
             .get("title")
             .and_then(codec::scalar_to_string)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid_response("详情缺少标题"))?;
-        let kind = obj.get("kind").and_then(Value::as_str).map(kind_from_str).unwrap_or(MediaKind::Unknown);
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|raw| kind_from_str(raw, self.definition.schema))
+            .or_else(|| obj.get("ref").and_then(codec::ref_kind).map(|raw| kind_from_str(&raw, self.definition.schema)))
+            .or_else(|| obj.get("id").and_then(codec::ref_kind).map(|raw| kind_from_str(&raw, self.definition.schema)))
+            .unwrap_or(MediaKind::Unknown);
         let poster = obj.get("posterPath").and_then(Value::as_str).and_then(|raw| self.clean_url(raw));
         let backdrop = obj.get("backdropPath").and_then(Value::as_str).and_then(|raw| self.clean_url(raw));
         let overview = obj.get("overview").and_then(Value::as_str).map(|s| s.chars().take(65536).collect::<String>());
@@ -696,9 +1378,10 @@ impl DvPlayerAdapter {
         let local_episode_count = obj.get("localEpisodeCount").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0);
         let play_item_id = obj
             .get("playItemId")
-            .and_then(codec::scalar_to_string)
-            .map(|raw| codec::encode("i", &[raw]));
-        let parent_id = obj.get("parentId").and_then(codec::scalar_to_string).map(|raw| codec::encode("i", &[raw]));
+            .and_then(|value| encode_ref_id(value, self.definition.schema));
+        let parent_id = obj
+            .get("parentId")
+            .and_then(|value| encode_ref_id(value, self.definition.schema));
         let parent_title = obj.get("parentTitle").and_then(codec::scalar_to_string);
         let series_title = obj.get("seriesTitle").and_then(codec::scalar_to_string);
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -735,7 +1418,7 @@ impl DvPlayerAdapter {
         })
     }
 
-    pub fn children(&self, parent_id: &str, page: i32, page_size: i32, _query: &ListQuery) -> Result<Paged<MediaItem>> {
+    pub fn children(&self, parent_id: &str, page: i32, page_size: i32, query: &ListQuery) -> Result<Paged<MediaItem>> {
         if !self.definition.has_children {
             return Err(MediaError::Custom {
                 code: "UNSUPPORTED".into(),
@@ -743,18 +1426,26 @@ impl DvPlayerAdapter {
                 retryable: false,
             });
         }
-        let (tag, parts) = codec::decode(parent_id)?;
-        if tag != "i" || parts.len() != 1 {
-            return Err(not_found("父级条目标识无效"));
-        }
+        let (raw_parent, decoded_kind) = decode_item_id(parent_id, self.definition.schema, "父级条目标识无效")?;
         let page = page.max(1);
         let page_size = page_size.clamp(1, MAX_ITEMS_PER_PAGE as i32);
-        let req = json!({
-            "parentId": parts[0],
-            "page": page,
-            "pageSize": page_size,
-            "refresh": false,
-        });
+        let parent_reference = request_ref(&raw_parent, decoded_kind, self.definition.schema);
+        let mut req = Map::new();
+        req.insert("parentId".into(), parent_reference.clone());
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            // v2 作者侧统一使用 id／引用；保留 parentId 供既有源平滑过渡。
+            req.insert("id".into(), parent_reference);
+        }
+        req.insert("page".into(), json!(page));
+        req.insert("pageSize".into(), json!(page_size));
+        req.insert("refresh".into(), json!(false));
+        let filters = self.query_filters(query);
+        if !filters.is_empty() {
+            req.insert("filters".into(), Value::Object(filters));
+        }
+        if let Some(cursor) = query.cursor.as_deref().filter(|cursor| !cursor.is_empty()) {
+            req.insert("cursor".into(), json!(cursor));
+        }
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if !state.meta.contains_key(parent_id) {
@@ -762,8 +1453,46 @@ impl DvPlayerAdapter {
                 let _ = self.detail(parent_id);
             }
         }
-        let value = self.call("children", req, NORMAL_TIMEOUT)?;
-        self.parse_paged(&value, page, page_size, Some(parent_id.to_string()))
+        if self.definition.schema == protocol::SCHEMA_V2 {
+            let parent_kind = if decoded_kind != MediaKind::Unknown {
+                Some(decoded_kind)
+            } else {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .meta
+                    .get(parent_id)
+                    .map(|meta| meta.kind)
+            };
+            let relation = match parent_kind {
+                Some(MediaKind::Season) => Some("episodes"),
+                Some(MediaKind::Collection) => Some("members"),
+                Some(MediaKind::Series) | Some(MediaKind::Folder)
+                    if query.recursive || query.kinds.iter().any(|kind| kind == "episode") =>
+                {
+                    Some("episodes")
+                }
+                Some(MediaKind::Series) => Some("seasons"),
+                Some(MediaKind::Folder) => Some("members"),
+                _ => None,
+            };
+            if let Some(relation) = relation {
+                req.insert("relation".into(), json!(relation));
+            }
+            if let Some(sort) = query.sort.as_deref().filter(|sort| !sort.is_empty()) {
+                req.insert("sort".into(), json!(sort));
+            }
+            req.insert("descending".into(), json!(query.descending));
+        }
+        let req = Value::Object(req);
+        let value = self.call_auto(Method::Children, req, NORMAL_TIMEOUT, self.policy())?;
+        self.parse_paged(
+            &value,
+            page,
+            page_size,
+            Some(parent_id.to_string()),
+            query.cursor.as_deref().filter(|cursor| !cursor.is_empty()),
+        )
     }
 
     /// 直播节目单：脚本 `programmes(env, req)` 返回的秒/毫秒时间统一成毫秒，
@@ -776,14 +1505,12 @@ impl DvPlayerAdapter {
                 retryable: false,
             });
         }
-        let (tag, parts) = codec::decode(channel_id)?;
-        if tag != "i" || parts.len() != 1 {
-            return Err(not_found("频道标识无效，请重新打开"));
-        }
-        let raw_channel = &parts[0];
-        let value = self.call_with_policy(
-            "programmes",
-            json!({ "channelId": raw_channel, "id": raw_channel, "refresh": refresh }),
+        let (raw_channel, channel_kind) = decode_item_id(channel_id, self.definition.schema, "频道标识无效，请重新打开")?;
+        let raw_channel = &raw_channel;
+        let channel_ref = request_ref(raw_channel, channel_kind, self.definition.schema);
+        let value = self.call_auto(
+            Method::Programmes,
+            json!({ "channelId": channel_ref.clone(), "id": channel_ref, "refresh": refresh }),
             NORMAL_TIMEOUT,
             self.media_policy(),
         )?;
@@ -818,12 +1545,22 @@ impl DvPlayerAdapter {
                     }
                 })
             });
-            let is_live = obj
-                .get("current")
-                .or_else(|| obj.get("live"))
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| end_ms.map(|end| start_ms <= now && now < end).unwrap_or(false));
-            let ended = end_ms.map(|end| end <= now).unwrap_or(false);
+            let calculated_live = end_ms
+                .map(|end| start_ms < end && start_ms <= now && now < end)
+                .unwrap_or(false);
+            let is_live = if self.definition.schema == protocol::SCHEMA_V2 {
+                calculated_live
+            } else {
+                obj
+                    .get("current")
+                    .or_else(|| obj.get("live"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(calculated_live)
+            };
+            let interval_valid = end_ms.map(|end| end > start_ms).unwrap_or(true);
+            let ended = end_ms
+                .map(|end| end <= now && (self.definition.schema != protocol::SCHEMA_V2 || interval_valid))
+                .unwrap_or(false);
             let can_catchup = obj
                 .get("canCatchup")
                 .or_else(|| obj.get("catchup"))
@@ -831,10 +1568,12 @@ impl DvPlayerAdapter {
                 .unwrap_or(false);
             let raw_play = obj
                 .get("playItemId")
-                .or_else(|| obj.get("playId"))
-                .and_then(codec::scalar_to_string)
-                .filter(|s| !s.is_empty());
-            let play_item_id = raw_play.map(|raw| codec::encode("i", &[raw]));
+                .or_else(|| obj.get("playId"));
+            let play_item_id = if ended && can_catchup {
+                raw_play.and_then(|value| encode_ref_id(value, self.definition.schema))
+            } else {
+                None
+            };
             let raw_id = obj
                 .get("id")
                 .and_then(codec::scalar_to_string)
@@ -849,7 +1588,7 @@ impl DvPlayerAdapter {
                 poster_path,
                 start_ms,
                 end_ms,
-                can_catchup: can_catchup && ended,
+                can_catchup: can_catchup && ended && play_item_id.is_some(),
                 is_live,
                 play_item_id,
             });
@@ -862,14 +1601,14 @@ impl DvPlayerAdapter {
         if !self.definition.has_resolve_meta {
             return Ok(None);
         }
-        let (tag, parts) = codec::decode(item_id)?;
-        if tag != "i" || parts.len() != 1 {
+        let Ok((raw_id, kind)) = decode_item_id(item_id, self.definition.schema, "条目标识无效") else {
             return Ok(None);
-        }
-        let raw_id = &parts[0];
-        let value = self.call_with_policy(
-            "resolveMeta",
-            json!({ "itemId": raw_id, "id": raw_id }),
+        };
+        let raw_id = &raw_id;
+        let reference = request_ref(raw_id, kind, self.definition.schema);
+        let value = self.call_auto(
+            Method::ResolveMeta,
+            json!({ "itemId": reference.clone(), "id": reference }),
             NORMAL_TIMEOUT,
             self.media_policy(),
         )?;
@@ -879,12 +1618,18 @@ impl DvPlayerAdapter {
         };
         let poster_path = obj.get("posterPath").and_then(Value::as_str).and_then(|raw| self.clean_url(raw));
         let backdrop_path = obj.get("backdropPath").and_then(Value::as_str).and_then(|raw| self.clean_url(raw));
-        let series_id = obj.get("seriesId").and_then(codec::scalar_to_string).map(|raw| codec::encode("i", &[raw]));
-        let parent_id = obj.get("parentId").and_then(codec::scalar_to_string).map(|raw| codec::encode("i", &[raw]));
+        let series_id = obj.get("seriesId").and_then(|value| encode_ref_id(value, self.definition.schema));
+        let parent_id = obj.get("parentId").and_then(|value| encode_ref_id(value, self.definition.schema));
         let meta = ItemMeta {
             item_id: item_id.to_string(),
             title,
-            kind: obj.get("kind").and_then(Value::as_str).map(kind_from_str).unwrap_or(MediaKind::Episode),
+            kind: obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|raw| kind_from_str(raw, self.definition.schema))
+                .or_else(|| obj.get("ref").and_then(codec::ref_kind).map(|raw| kind_from_str(&raw, self.definition.schema)))
+                .or_else(|| obj.get("id").and_then(codec::ref_kind).map(|raw| kind_from_str(&raw, self.definition.schema)))
+                .unwrap_or(MediaKind::Unknown),
             poster_path,
             backdrop_path,
             parent_id: parent_id.or_else(|| series_id.clone()),
@@ -901,14 +1646,12 @@ impl DvPlayerAdapter {
     }
 
     pub fn play_plan(&self, item_id: &str) -> Result<PlayPlan> {
-        let (tag, parts) = codec::decode(item_id)?;
-        if tag != "i" || parts.len() != 1 {
-            return Err(not_found("条目标识无效，请重新打开"));
-        }
-        let raw_id = &parts[0];
-        let req = json!({ "itemId": raw_id, "id": raw_id, "purpose": "play" });
+        let (raw_id, kind) = decode_item_id(item_id, self.definition.schema, "条目标识无效，请重新打开")?;
+        let raw_id = &raw_id;
+        let reference = request_ref(raw_id, kind, self.definition.schema);
+        let req = json!({ "itemId": reference.clone(), "id": reference, "purpose": "play" });
         // 播放解析阶段需要访问动态媒体 CDN；仍受媒体策略（HTTPS/私网/回环）约束。
-        let value = self.call_with_policy("play", req, PLAY_TIMEOUT, self.media_policy())?;
+        let value = self.call_auto(Method::Play, req, PLAY_TIMEOUT, self.media_policy())?;
         let sources = value
             .get("sources")
             .and_then(Value::as_array)
@@ -1007,7 +1750,7 @@ impl DvPlayerAdapter {
             });
         }
         let req = json!({ "context": context });
-        self.call_with_policy("media.playlist", req, PROBE_TIMEOUT, self.media_policy())
+        self.call_auto(Method::MediaPlaylist, req, PROBE_TIMEOUT, self.media_policy())
     }
 
     pub fn media_request(&self, context: &Value, url: &str, headers: &BTreeMap<String, String>) -> Result<(String, BTreeMap<String, String>)> {
@@ -1019,9 +1762,10 @@ impl DvPlayerAdapter {
             });
         }
         let req = json!({ "context": context, "url": url, "headers": headers });
-        let value = self.call_with_policy("media.request", req, NORMAL_TIMEOUT, self.media_policy())?;
+        let value = self.call_auto(Method::MediaRequest, req, NORMAL_TIMEOUT, self.media_policy())?;
         let obj = value.as_object().ok_or_else(|| invalid_response("媒体回调响应不是对象"))?;
-        let out_url = obj.get("url").and_then(Value::as_str).unwrap_or(url).to_string();
+        let out_url = obj.get("url").and_then(Value::as_str).unwrap_or(url);
+        let out_url = net::authorize_url(&self.media_policy(), out_url.trim())?;
         let mut out_headers = BTreeMap::new();
         if let Some(map) = obj.get("headers") {
             let parsed = parse_headers(Some(map))?;
@@ -1054,7 +1798,27 @@ impl DvPlayerAdapter {
     }
 
     pub fn image_source(&self, path: &str) -> Result<ImageSource> {
-        let url = net::authorize_url(&self.media_policy(), path.trim())?;
+        if self.definition.schema == protocol::SCHEMA_V2 && self.definition.has_image {
+            let path = net::authorize_url(&self.image_policy(), path.trim())?;
+            let value = self.call_protocol("image", json!({ "url": path }))?;
+            let obj = value.as_object().ok_or_else(|| invalid_response("图片响应不是对象"))?;
+            let raw = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_response("图片响应没有可授权的 url"))?;
+            let url = net::authorize_url(&self.image_policy(), raw.trim())?;
+            let mut headers = parse_headers(obj.get("headers"))?;
+            if !headers.iter().any(|header| header.name.eq_ignore_ascii_case("user-agent")) {
+                headers.extend(net::image_headers(&self.manifest.user_agent));
+            }
+            return Ok(ImageSource {
+                url,
+                headers,
+                proxy: self.proxy.clone(),
+                object_id: None,
+            });
+        }
+        let url = net::authorize_url(&self.image_policy(), path.trim())?;
         Ok(ImageSource {
             url,
             headers: net::image_headers(&self.manifest.user_agent),
@@ -1174,16 +1938,77 @@ fn programme_time(obj: &Map<String, Value>, ms_key: &str, sec_key: &str) -> Opti
     Some(if raw < 100_000_000_000 { raw.saturating_mul(1000) } else { raw })
 }
 
-fn kind_from_str(raw: &str) -> MediaKind {
+fn kind_from_str(raw: &str, schema: i64) -> MediaKind {
     match raw.to_ascii_lowercase().as_str() {
         "movie" => MediaKind::Movie,
         "series" | "tv" => MediaKind::Series,
         "season" => MediaKind::Season,
         "episode" => MediaKind::Episode,
         "folder" | "directory" => MediaKind::Folder,
+        "collection" if schema == protocol::SCHEMA_V2 => MediaKind::Collection,
+        "channel" | "live" if schema == protocol::SCHEMA_V2 => MediaKind::Channel,
+        "programme" | "program" if schema == protocol::SCHEMA_V2 => MediaKind::Programme,
+        // v1 的存量源继续沿用旧视图，避免一次协议升级改写既有页面。
         "video" | "live" | "channel" => MediaKind::Video,
         _ => MediaKind::Unknown,
     }
+}
+
+/// 已知类型的线上名；Unknown 不入 ID，保持旧编码兼容。
+fn kind_wire(kind: MediaKind) -> Option<&'static str> {
+    match kind {
+        MediaKind::Movie => Some("movie"),
+        MediaKind::Series => Some("series"),
+        MediaKind::Season => Some("season"),
+        MediaKind::Episode => Some("episode"),
+        MediaKind::Collection => Some("collection"),
+        MediaKind::Channel => Some("channel"),
+        MediaKind::Programme => Some("programme"),
+        MediaKind::Video => Some("video"),
+        MediaKind::Folder => Some("folder"),
+        MediaKind::Unknown => None,
+    }
+}
+
+/// v2 把对象类型编进条目 ID：~i.[raw, kind]；旧 ID 仍是 ~i.[raw]。
+/// 同一 raw ID 的频道、节目、影片因此不会在收藏、历史和进度里互相覆盖。
+fn encode_item_id(raw: &str, kind: MediaKind, schema: i64) -> String {
+    match kind_wire(kind).filter(|_| schema == protocol::SCHEMA_V2) {
+        Some(wire) => codec::encode("i", &[raw.to_string(), wire.to_string()]),
+        None => codec::encode("i", &[raw.to_string()]),
+    }
+}
+
+/// v2 请求里的条目引用：知道类型时用 `{kind, id}`，旧 ID 或未知类型保持纯字符串。
+fn request_ref(raw: &str, kind: MediaKind, schema: i64) -> Value {
+    match kind_wire(kind).filter(|_| schema == protocol::SCHEMA_V2) {
+        Some(wire) => json!({ "kind": wire, "id": raw }),
+        None => json!(raw),
+    }
+}
+
+/// 解码条目 ID，返回原始 ID 与（v2 新 ID 才有的）对象类型。
+fn decode_item_id(encoded: &str, schema: i64, message: &str) -> Result<(String, MediaKind)> {
+    let (tag, parts) = codec::decode(encoded).map_err(|_| not_found(message))?;
+    if tag != "i" || parts.is_empty() || parts.len() > 2 {
+        return Err(not_found(message));
+    }
+    let mut parts = parts;
+    let raw = parts.remove(0);
+    let kind = parts
+        .pop()
+        .map(|wire| kind_from_str(&wire, schema))
+        .unwrap_or(MediaKind::Unknown);
+    Ok((raw, kind))
+}
+
+/// 按引用对象自带的 kind 字段编码关联 ID；没有类型时沿用旧编码。
+fn encode_ref_id(value: &Value, schema: i64) -> Option<String> {
+    let raw = codec::ref_to_string(value)?;
+    let kind = codec::ref_kind(value)
+        .map(|wire| kind_from_str(&wire, schema))
+        .unwrap_or(MediaKind::Unknown);
+    Some(encode_item_id(&raw, kind, schema))
 }
 
 fn parse_resolution(name: &str) -> Option<String> {
@@ -1212,9 +2037,54 @@ fn not_found(message: &str) -> MediaError {
     }
 }
 
+fn unsupported_protocol(method: &str) -> MediaError {
+    MediaError::Custom {
+        code: "UNSUPPORTED".into(),
+        message: format!("这个自定义源不支持协议方法 {}", method.chars().take(64).collect::<String>()),
+        retryable: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_item_ids_carry_object_kind_and_legacy_ids_still_decode() {
+        let channel = encode_item_id("news", MediaKind::Channel, protocol::SCHEMA_V2);
+        let programme = encode_item_id("news", MediaKind::Programme, protocol::SCHEMA_V2);
+        assert_ne!(channel, programme);
+        assert_eq!(
+            decode_item_id(&channel, protocol::SCHEMA_V2, "x").unwrap(),
+            ("news".to_string(), MediaKind::Channel)
+        );
+        assert_eq!(
+            decode_item_id(&programme, protocol::SCHEMA_V2, "x").unwrap(),
+            ("news".to_string(), MediaKind::Programme)
+        );
+
+        // 旧 ID 与 v1 编码不变，已存的收藏/进度仍可打开。
+        let legacy = codec::encode("i", &["news".into()]);
+        assert_eq!(encode_item_id("news", MediaKind::Channel, 1), legacy);
+        assert_eq!(
+            decode_item_id(&legacy, protocol::SCHEMA_V2, "x").unwrap(),
+            ("news".to_string(), MediaKind::Unknown)
+        );
+        assert!(decode_item_id(&codec::encode("l", &["x".into()]), protocol::SCHEMA_V2, "x").is_err());
+        assert!(decode_item_id(&codec::encode("i", &["a".into(), "b".into(), "c".into()]), protocol::SCHEMA_V2, "x").is_err());
+    }
+
+    #[test]
+    fn v2_kinds_are_distinct_without_changing_v1() {
+        assert_eq!(kind_from_str("collection", protocol::SCHEMA_V2), MediaKind::Collection);
+        assert_eq!(kind_from_str("channel", protocol::SCHEMA_V2), MediaKind::Channel);
+        assert_eq!(kind_from_str("live", protocol::SCHEMA_V2), MediaKind::Channel);
+        assert_eq!(kind_from_str("programme", protocol::SCHEMA_V2), MediaKind::Programme);
+        assert_eq!(kind_from_str("video", protocol::SCHEMA_V2), MediaKind::Video);
+        assert_eq!(kind_from_str("channel", 1), MediaKind::Video);
+        assert_eq!(kind_from_str("live", 1), MediaKind::Video);
+        assert_eq!(kind_from_str("collection", 1), MediaKind::Unknown);
+    }
 
     #[test]
     fn validates_schema_capabilities_and_methods() {
@@ -1226,13 +2096,22 @@ mod tests {
         });
         let parsed = parse_definition(&def).unwrap();
         assert_eq!(parsed.schema, 1);
+        assert_eq!(parsed.revision, 1);
+        assert!(!parsed.has_home);
+        assert!(!parsed.has_filters);
+        assert!(!parsed.has_image);
         assert!(parsed.unsupported.is_empty());
         assert!(parsed.has_media_playlist == false);
 
         let mut newer_schema = def.clone();
         newer_schema["schema"] = json!(2);
+        newer_schema["features"] = json!(["libraries", "list", "detail", "play"]);
+        newer_schema["permissions"] = json!({
+            "domains": [], "mediaDomains": [], "imageDomains": [], "capabilities": ["http"]
+        });
         let parsed_newer = parse_definition(&newer_schema).unwrap();
         assert_eq!(parsed_newer.schema, 2);
+        assert_eq!(parsed_newer.revision, 1);
 
         let mut unknown_cap = def.clone();
         unknown_cap["capabilities"] = json!(["http", "filesystem"]);
@@ -1246,6 +2125,58 @@ mod tests {
         });
         let parsed = parse_definition(&cenc).unwrap();
         assert!(parsed.unsupported.iter().any(|s| s.contains("CENC")));
+    }
+
+    #[test]
+    fn recognizes_optional_v2_methods_and_rejects_unsupported_protocol_calls() {
+        let def = json!({
+            "schema": 2, "revision": 7, "id": "dvplayer.v2", "name": "V2", "version": "1",
+            "features": ["libraries", "list", "detail", "play", "home", "filters", "image"],
+            "permissions": {"domains": [], "mediaDomains": [], "imageDomains": [], "capabilities": ["http"]},
+            "libraries": {"__fn": true}, "list": {"__fn": true},
+            "detail": {"__fn": true}, "play": {"__fn": true},
+            "home": {"__fn": true}, "filters": {"__fn": true}, "image": {"__fn": true}
+        });
+        let parsed = parse_definition(&def).unwrap();
+        assert_eq!(parsed.revision, 7);
+        assert!(parsed.has_home);
+        assert!(parsed.has_filters);
+        assert!(parsed.has_image);
+
+        let state = Arc::new(Mutex::new(InstanceState::default()));
+        let script = JsInstance::new(crate::custom::js::ScriptKind::DvPlayer, Vec::new(), state.clone());
+        // 版本校验先于请求校验：请求形状的断言必须用当前支持的 revision。
+        let mut supported = parsed.clone();
+        supported.revision = protocol::REVISION_V2;
+        supported.permissions.required_unsupported.clear();
+        let adapter = DvPlayerAdapter::new(
+            supported,
+            script,
+            AssetManifest::default(),
+            state,
+            "dvplayer.v2".into(),
+            String::new(),
+            String::new(),
+        );
+        for method in ["search", "children", "programmes", "resolveMeta", "unknown"] {
+            let err = adapter.call_protocol(method, json!({})).unwrap_err();
+            assert!(matches!(&err, MediaError::Custom { code, .. } if code == "UNSUPPORTED"), "{method}: {err}");
+        }
+        let err = adapter.call_protocol("home", Value::Null).unwrap_err();
+        assert!(matches!(&err, MediaError::Custom { code, .. } if code == "INVALID_REQUEST"));
+
+        let future_state = Arc::new(Mutex::new(InstanceState::default()));
+        let future = DvPlayerAdapter::new(
+            parsed,
+            JsInstance::new(crate::custom::js::ScriptKind::DvPlayer, Vec::new(), future_state.clone()),
+            AssetManifest::default(),
+            future_state,
+            "dvplayer.v2".into(),
+            String::new(),
+            String::new(),
+        );
+        let err = future.call_protocol("home", json!({})).unwrap_err();
+        assert!(matches!(&err, MediaError::Custom { code, .. } if code == "UNSUPPORTED"));
     }
 
     #[test]
@@ -1277,5 +2208,743 @@ mod tests {
         });
         let err = cenc_playback(multi.as_object().unwrap(), &policy).unwrap_err();
         assert!(matches!(err, MediaError::Custom { ref code, .. } if code == "UNSUPPORTED"));
+    }
+
+    /// 进程级 JS 运行时上限为 8，低于本机并行单测线程数；本模块用例串行，避免占满全局名额。
+    static RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn v2_adapter(source: &str) -> DvPlayerAdapter {
+        let registered =
+            crate::custom::js::inspect_registration(source.as_bytes(), Duration::from_secs(5)).unwrap();
+        let definition = parse_definition(&registered.definition).unwrap();
+        let state = Arc::new(Mutex::new(InstanceState::default()));
+        let script = JsInstance::new(
+            crate::custom::js::ScriptKind::DvPlayer,
+            source.as_bytes().to_vec(),
+            state.clone(),
+        );
+        script.ensure_started().unwrap();
+        let manifest = AssetManifest {
+            schema: definition.schema,
+            revision: definition.revision,
+            features: definition.features.clone(),
+            permissions: definition.permissions.clone(),
+            allowed_hosts: definition.permissions.domains.clone(),
+            ..AssetManifest::default()
+        };
+        DvPlayerAdapter::new(
+            definition,
+            script,
+            manifest,
+            state,
+            "v2test".into(),
+            String::new(),
+            String::new(),
+        )
+    }
+
+    const V2_SCRIPT: &str = r#"
+const refId = (value) => (value && typeof value === "object" ? String(value.id || "") : String(value || ""));
+
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.v2", name: "合成v2", version: "1",
+  features: ["home", "filters", "list", "detail", "children", "image", "play", "resolveMeta"],
+  permissions: {
+    domains: ["api.example.com"], mediaDomains: ["cdn.example.com"], imageDomains: ["img.example.com"],
+    capabilities: ["http"], optionalCapabilities: ["storage"]
+  },
+  async home(env, req) {
+    return { sections: [
+      { id: "featured", title: "推荐", kind: "row", moreId: { kind: "list", id: "featured" }, items: [
+        { ref: { kind: "movie", id: "m1" }, title: "引用电影", posterPath: "https://img.example.com/a.jpg" },
+        { id: "s1", title: "剧集", kind: "series" }
+      ] },
+      { id: "empty", title: "空栏目", moreId: { kind: "movie", id: "m1" }, items: [] }
+    ] };
+  },
+  async filters(env, req) {
+    if (req.scope === "collection-1") {
+      return [{ key: "collection", label: "合集筛选", type: "select", options: [
+        { value: "one", label: "一" }
+      ] }];
+    }
+    if (req.scope !== undefined) {
+      if (req.scope !== "featured" || req.libraryId !== "featured" ||
+          !req.filters || req.filters.genre !== "drama") {
+        env.fail("INVALID_REQUEST", "筛选范围或条件没有透传");
+      }
+      return [{ key: "scoped", label: "范围筛选", type: "select", options: [
+        { value: "yes", label: "是" }
+      ] }];
+    }
+    return [
+      { key: "genre", label: "题材", type: "select", options: [
+        { value: "drama", label: "剧情" }, { id: "comedy", label: "喜剧" }
+      ] },
+      { id: "year", title: "年份", options: [{ value: "2024", label: "2024" }], dependsOn: { key: "genre" } }
+    ];
+  },
+  async list(env, req) {
+    if (req.cursor === "next") {
+      if (req.sort !== "name" || req.descending !== true) env.fail("INVALID_REQUEST", "列表排序没有透传");
+      return { items: [{ id: "m2", title: "游标第二页", kind: "movie" }], page: 2, pageSize: req.pageSize, total: 2, hasMore: false };
+    }
+    if (req.filters && req.filters.genre === "drama") {
+      return { items: [{ id: "m3", title: "筛选结果", kind: "movie" }], page: 1, pageSize: req.pageSize, total: 2, hasMore: true, nextCursor: "next" };
+    }
+    return { items: [{ id: "m1", title: "第一页", kind: "movie" }], page: req.page, pageSize: req.pageSize, total: 2, hasMore: true, nextCursor: "next" };
+  },
+  async detail(env, req) {
+    if (!req.id || req.id.kind !== "series" || refId(req.id) !== "s1") {
+      env.fail("INVALID_REQUEST", "详情引用缺少类型");
+    }
+    return { id: req.id, title: "详情", kind: "series",
+      playItemId: { kind: "episode", id: "e1" }, parentId: { kind: "series", id: "s1" } };
+  },
+  async resolveMeta(env, req) {
+    if (!req.itemId || req.itemId.kind !== "episode" || refId(req.itemId) !== "e1") {
+      env.fail("INVALID_REQUEST", "元数据引用缺少类型");
+    }
+    return { id: { kind: "episode", id: "e1" }, title: "第1集", kind: "episode" };
+  },
+  async children(env, req) {
+    if (!req.id || req.id.kind !== "series" || !req.parentId || req.parentId.kind !== "series" ||
+        refId(req.id) !== "s1" || refId(req.parentId) !== "s1" || req.relation !== "seasons") {
+      env.fail("INVALID_REQUEST", "分集父引用或关系没有透传");
+    }
+    if (req.filters && req.filters.line === "B") {
+      return { items: [{ id: "eB1", title: "B线第1集", kind: "episode" }], page: 1, pageSize: req.pageSize, total: 1, hasMore: false };
+    }
+    return { items: [{ id: "e1", title: "第1集", kind: "episode", episodeNumber: 1 }], page: 1, pageSize: req.pageSize, total: 1, hasMore: false };
+  },
+  async image(env, req) {
+    return { url: "https://img.example.com/proxied.jpg", headers: { Referer: "https://demo.example.com/" } };
+  },
+  async play(env, req) {
+    return { itemId: req.itemId, sources: [{ id: "main", name: "线路", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    const HOME_ONLY_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.homeonly", name: "仅首页", version: "1",
+  features: ["home", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
+  async home(env, req) {
+    return [{ id: "featured", title: "推荐", items: [
+      { id: "h1", title: "首页条目 1", kind: "movie" },
+      { id: "h2", title: "首页条目 2", kind: "movie" },
+      { id: "h3", title: "首页条目 3", kind: "movie" }
+    ] }];
+  },
+  async play(env, req) {
+    return { itemId: req.itemId, sources: [{ id: "main", name: "线路", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    const LIST_ONLY_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.listonly", name: "仅列表", version: "1",
+  features: ["list", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
+  async list(env, req) {
+    if (req.libraryId !== undefined) env.fail("INVALID_REQUEST", "默认目录不应透传 libraryId");
+    return { items: [{ id: "d1", title: "默认目录条目", kind: "movie" }], page: req.page, pageSize: req.pageSize, total: 1, hasMore: false };
+  },
+  async play(env, req) {
+    return { itemId: req.itemId, sources: [{ id: "main", name: "线路", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    const DEFAULT_SEARCH_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.defaultsearch", name: "默认目录搜索", version: "1",
+  features: ["list", "search", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
+  async list(env, req) {
+    return { items: [], hasMore: false };
+  },
+  async search(env, req) {
+    if (req.libraryId !== undefined) env.fail("INVALID_REQUEST", "默认目录不应透传 libraryId");
+    if (!req.filters || req.filters.genre !== "drama" || req.cursor !== "c1" ||
+        req.sort !== "name" || req.descending !== true) {
+      env.fail("INVALID_REQUEST", "搜索筛选、排序或游标没有透传");
+    }
+    return { items: [{ id: "d1", title: "默认目录搜索", kind: "movie" }], hasMore: false };
+  },
+  async play(env, req) {
+    return { itemId: req.itemId, sources: [{ id: "main", name: "线路", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    const BAD_PAGINATION_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.badpagination", name: "非法分页", version: "1",
+  features: ["list", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
+  async list(env, req) {
+    if (req.cursor === "repeat") {
+      return { items: [{ id: "x", title: "重复游标", kind: "movie" }], hasMore: true, nextCursor: "repeat" };
+    }
+    if (req.cursor === "duplicate") {
+      return { items: [{ id: "x", title: "第一条", kind: "movie" }, { id: "x", title: "重复条目", kind: "movie" }], hasMore: false };
+    }
+    if (req.cursor === "empty") {
+      return { items: [], hasMore: true, nextCursor: "next" };
+    }
+    if (req.cursor === "stalled") {
+      return { items: [{ id: "x", title: "游标丢失", kind: "movie" }], hasMore: true };
+    }
+    if (req.cursor === "contradiction") {
+      return { items: [{ id: "x", title: "状态矛盾", kind: "movie" }], hasMore: false, nextCursor: "next" };
+    }
+    return { items: [], hasMore: false };
+  },
+  async play(env, req) {
+    return { itemId: req.itemId, sources: [{ id: "main", name: "线路", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    const BAD_RESPONSE_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.bad", name: "非法响应", version: "1",
+  features: ["list", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
+  async list(env, req) {
+    return { items: [{ id: "x" }] };
+  },
+  async play(env, req) {
+    return { itemId: req.itemId, sources: [{ id: "main", name: "线路", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    const FUTURE_REVISION_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 99, id: "dvplayer.test.future", name: "未来版本", version: "1",
+  features: ["home", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
+  async home(env, req) {
+    return [{ id: "featured", title: "推荐", items: [] }];
+  },
+  async play(env, req) {
+    if (!req.itemId || req.itemId.kind !== "episode" || refId(req.itemId) !== "e1") {
+      env.fail("INVALID_REQUEST", "播放引用缺少类型");
+    }
+    return { itemId: req.itemId, sources: [{ id: "main", name: "线路", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    #[test]
+    fn v2_home_and_filters_map_sections_and_options() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(V2_SCRIPT);
+        let feed = adapter.home().unwrap();
+        assert_eq!(feed.sections.len(), 2);
+        let featured = &feed.sections[0];
+        assert_eq!(featured.id, codec::encode("l", &["featured".into()]));
+        assert_eq!(featured.title, "推荐");
+        assert_eq!(
+            featured.more_id.as_deref(),
+            Some(codec::encode("l", &["featured".into()]).as_str())
+        );
+        assert_eq!(
+            feed.sections[1].more_id.as_deref(),
+            Some(codec::encode("i", &["m1".into(), "movie".into()]).as_str())
+        );
+        assert_eq!(featured.items.len(), 2);
+        assert_eq!(
+            featured.items[0].id,
+            codec::encode("i", &["m1".into(), "movie".into()])
+        );
+        assert_eq!(featured.items[0].kind, MediaKind::Movie);
+        assert_eq!(
+            featured.items[0].poster_path.as_deref(),
+            Some("https://img.example.com/a.jpg")
+        );
+        assert_eq!(featured.items[1].kind, MediaKind::Series);
+
+        let libraries = adapter.libraries().unwrap();
+        assert_eq!(libraries.len(), 2);
+        assert_eq!(libraries[0].id, featured.id);
+        assert_eq!(libraries[0].title, "推荐");
+
+        let filters = adapter.filters().unwrap();
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0].key, "genre");
+        assert_eq!(filters[0].label, "题材");
+        assert_eq!(filters[0].kind, "select");
+        assert_eq!(filters[0].options.len(), 2);
+        assert_eq!(filters[0].options[1].value, "comedy");
+        assert_eq!(filters[1].key, "year");
+        assert_eq!(filters[1].label, "年份");
+        assert_eq!(filters[1].depends_on.as_deref(), Some("genre"));
+        assert_eq!(featured.more_target.as_deref(), Some("list"));
+        assert_eq!(feed.sections[1].more_target.as_deref(), Some("item"));
+
+        let scoped_query = ListQuery {
+            filters: BTreeMap::from([("genre".to_string(), json!("drama"))]),
+            ..ListQuery::default()
+        };
+        let scoped = adapter.filters_scoped(Some(&featured.id), &scoped_query).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].key, "scoped");
+        assert_eq!(scoped[0].options[0].value, "yes");
+        let collection_scope = codec::encode("i", &["collection-1".into(), "collection".into()]);
+        let collection_filters = adapter
+            .filters_scoped(Some(&collection_scope), &ListQuery::default())
+            .unwrap();
+        assert_eq!(collection_filters[0].key, "collection");
+    }
+
+    #[test]
+    fn v2_items_forward_filters_and_cursor_and_decode_reference_ids() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(V2_SCRIPT);
+        let library = codec::encode("l", &["featured".into()]);
+        let query = ListQuery {
+            filters: BTreeMap::from([("genre".to_string(), json!("drama"))]),
+            ..ListQuery::default()
+        };
+        let paged = adapter.items(&library, 1, 30, &query).unwrap();
+        assert_eq!(paged.items.len(), 1);
+        assert_eq!(paged.items[0].title, "筛选结果");
+        assert!(paged.has_more());
+        assert_eq!(paged.next_cursor.as_deref(), Some("next"));
+
+        let cursor_query = ListQuery {
+            filters: query.filters.clone(),
+            cursor: Some("next".into()),
+            sort: Some("name".into()),
+            descending: true,
+            ..ListQuery::default()
+        };
+        let second = adapter.items(&library, 2, 30, &cursor_query).unwrap();
+        assert_eq!(second.items[0].title, "游标第二页");
+        assert!(!second.has_more());
+        assert_eq!(second.next_cursor, None);
+
+        let parent = codec::encode("i", &["s1".into(), "series".into()]);
+        let line_b = ListQuery {
+            filters: BTreeMap::from([("line".to_string(), json!("B"))]),
+            ..ListQuery::default()
+        };
+        let episodes = adapter.children(&parent, 1, 30, &line_b).unwrap();
+        assert_eq!(episodes.items[0].title, "B线第1集");
+
+        let detail = adapter.detail(&parent).unwrap();
+        assert_eq!(
+            detail.play_item_id.as_deref(),
+            Some(codec::encode("i", &["e1".into(), "episode".into()]).as_str())
+        );
+        assert_eq!(detail.parent_id.as_deref(), Some(parent.as_str()));
+        let metadata = adapter
+            .resolve_meta(detail.play_item_id.as_deref().unwrap())
+            .unwrap()
+            .expect("resolveMeta 应返回条目");
+        assert_eq!(metadata.title, "第1集");
+        let plan = adapter
+            .play_plan(detail.play_item_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(plan.source.url, "https://cdn.example.com/v.m3u8");
+    }
+
+    #[test]
+    fn v2_library_fallbacks_cover_home_only_and_list_only_sources() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home_only = v2_adapter(HOME_ONLY_SCRIPT);
+        let libraries = home_only.libraries().unwrap();
+        assert_eq!(libraries.len(), 1);
+        assert_eq!(libraries[0].title, "推荐");
+        let first = home_only
+            .items(&libraries[0].id, 1, 2, &ListQuery::default())
+            .unwrap();
+        assert_eq!(first.items.len(), 2);
+        assert_eq!(first.items[0].title, "首页条目 1");
+        assert_eq!(first.total, 3);
+        assert!(first.has_more());
+        let second = home_only
+            .items(&libraries[0].id, 2, 2, &ListQuery::default())
+            .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].title, "首页条目 3");
+        assert_eq!(second.total, 3);
+        assert!(!second.has_more());
+        let beyond = home_only
+            .items(&libraries[0].id, 3, 2, &ListQuery::default())
+            .unwrap();
+        assert!(beyond.items.is_empty());
+        assert_eq!(beyond.total, 3);
+        assert!(!beyond.has_more());
+        drop(home_only);
+
+        let list_only = v2_adapter(LIST_ONLY_SCRIPT);
+        let libraries = list_only.libraries().unwrap();
+        assert_eq!(libraries.len(), 1);
+        assert_eq!(libraries[0].id, codec::encode("l", &[]));
+        let paged = list_only
+            .items(&libraries[0].id, 1, 30, &ListQuery::default())
+            .unwrap();
+        assert_eq!(paged.items[0].title, "默认目录条目");
+    }
+
+    #[test]
+    fn v2_default_library_search_forwards_filters_and_cursor() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(DEFAULT_SEARCH_SCRIPT);
+        let library = codec::encode("l", &[]);
+        let options = ListQuery {
+            filters: BTreeMap::from([("genre".to_string(), json!("drama"))]),
+            cursor: Some("c1".into()),
+            sort: Some("name".into()),
+            descending: true,
+            ..ListQuery::default()
+        };
+        let paged = adapter.search_library(&library, " 示例 ", 2, 30, &options).unwrap();
+        assert_eq!(paged.items.len(), 1);
+        assert_eq!(paged.items[0].title, "默认目录搜索");
+
+        let empty = adapter
+            .search_library(&library, " ", 1, 30, &ListQuery::default())
+            .unwrap();
+        assert!(empty.items.is_empty());
+    }
+
+    #[test]
+    fn v2_rejects_pagination_without_progress() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(BAD_PAGINATION_SCRIPT);
+        let library = codec::encode("l", &[]);
+        for cursor in ["repeat", "duplicate", "empty", "stalled", "contradiction"] {
+            let options = ListQuery {
+                cursor: Some(cursor.into()),
+                ..ListQuery::default()
+            };
+            let err = adapter.items(&library, 2, 30, &options).unwrap_err();
+            assert!(
+                matches!(&err, MediaError::Custom { code, .. } if code == "INVALID_RESPONSE"),
+                "{cursor}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_rejects_invalid_responses_and_unsupported_revisions() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(BAD_RESPONSE_SCRIPT);
+        let library = codec::encode("l", &[]);
+        let err = adapter
+            .items(&library, 1, 30, &ListQuery::default())
+            .unwrap_err();
+        assert!(
+            matches!(&err, MediaError::Custom { code, .. } if code == "INVALID_RESPONSE"),
+            "{err}"
+        );
+
+        drop(adapter);
+        let future = v2_adapter(FUTURE_REVISION_SCRIPT);
+        let err = future.home().unwrap_err();
+        assert!(
+            matches!(&err, MediaError::Custom { code, .. } if code == "UNSUPPORTED"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn v2_declarations_separate_permissions_and_required_failures() {
+        let definition = || json!({
+            "schema": 2, "revision": 1, "id": "dvplayer.permissions", "name": "权限", "version": "1",
+            "features": ["libraries", "list", "detail", "play"],
+            "permissions": {
+                "domains": ["api.example.com"], "mediaDomains": ["cdn.example.com"],
+                "imageDomains": ["img.example.com"], "capabilities": ["http"]
+            },
+            "libraries": {"__fn": true}, "list": {"__fn": true},
+            "detail": {"__fn": true}, "play": {"__fn": true}
+        });
+        let parsed = parse_definition(&definition()).unwrap();
+        assert_eq!(parsed.permissions.domains, vec!["api.example.com"]);
+        assert_eq!(parsed.permissions.media_domains, vec!["cdn.example.com"]);
+        assert_eq!(parsed.permissions.image_domains, vec!["img.example.com"]);
+        assert!(parsed.ensure_supported().is_ok());
+
+        let mut optional = definition();
+        optional["permissions"]["optionalCapabilities"] = json!(["future-capability"]);
+        let parsed = parse_definition(&optional).unwrap();
+        assert!(parsed.permissions.required_unsupported.is_empty());
+        assert!(parsed.unsupported.iter().any(|message| message.contains("future-capability")));
+        assert!(parsed.ensure_supported().is_ok());
+
+        let mut required = definition();
+        required["permissions"]["capabilities"] = json!(["filesystem"]);
+        let parsed = parse_definition(&required).unwrap();
+        assert!(!parsed.permissions.required_unsupported.is_empty());
+        assert!(parsed.ensure_supported().is_err());
+
+        let mut missing = definition();
+        missing.as_object_mut().unwrap().remove("permissions");
+        assert!(parse_definition(&missing).is_err());
+        let mut url_host = definition();
+        url_host["permissions"]["domains"] = json!(["https://api.example.com"]);
+        assert!(parse_definition(&url_host).is_err());
+    }
+
+    const MEDIA_SCRIPT: &str = r##"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.media", name: "媒体协议", version: "1",
+  features: ["libraries", "play", "media"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http", "media"] },
+  libraries: async () => [{ id: "all", title: "全部" }],
+  play: async () => ({ sources: [{ id: "main", url: "https://cdn.example.com/v.m3u8" }] }),
+  media: {
+    playlist: async (env, req) => ({ manifest: "#EXTM3U\n", baseUrl: "https://cdn.example.com/" }),
+    request: async (env, req) => ({ url: req.url, headers: { "X-Test": "yes" } })
+  }
+});
+"##;
+
+    #[test]
+    fn v2_media_callbacks_use_protocol_validation_and_media_authorization() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(MEDIA_SCRIPT);
+        let playlist = adapter.media_playlist(&json!({ "session": "one" })).unwrap();
+        assert_eq!(playlist["baseUrl"], "https://cdn.example.com/");
+        let (url, headers) = adapter
+            .media_request(&json!({}), "https://cdn.example.com/a.ts", &BTreeMap::new())
+            .unwrap();
+        assert_eq!(url, "https://cdn.example.com/a.ts");
+        assert_eq!(headers.get("X-Test").map(String::as_str), Some("yes"));
+        assert!(adapter
+            .media_request(&json!({}), "https://evil.example.com/a.ts", &BTreeMap::new())
+            .is_err());
+    }
+
+    #[test]
+    fn v2_image_uses_script_response_and_keeps_url_authorization() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(V2_SCRIPT);
+        let image = adapter.image_source("https://img.example.com/a.jpg").unwrap();
+        assert_eq!(image.url, "https://img.example.com/proxied.jpg");
+        assert!(image
+            .headers
+            .iter()
+            .any(|h| h.name == "Referer" && h.value == "https://demo.example.com/"));
+        assert!(image.headers.iter().any(|h| h.name == "User-Agent"));
+        assert!(adapter.image_source("http://img.example.com/a.jpg").is_err());
+        assert!(adapter.clean_url("https://cdn.example.com/not-an-image.jpg").is_none());
+    }
+
+    #[test]
+    fn v2_runtime_capabilities_are_enforced_per_capability() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let script = r##"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.caps", name: "能力边界", version: "1",
+  features: ["libraries", "home", "filters", "list", "play", "programmes", "media"],
+  permissions: {
+    domains: ["api.example.com"], mediaDomains: ["cdn.example.com"], imageDomains: [],
+    capabilities: [], optionalCapabilities: ["storage"]
+  },
+  libraries: async () => { await dvplayer.store.get("x"); return []; },
+  home: async () => { dvplayer.crypto.random(4); return []; },
+  filters: async (env) => { env.html.load("<html></html>"); return []; },
+  list: async (env) => { await env.http.get("https://api.example.com/"); return { items: [], hasMore: false }; },
+  play: async () => ({ sources: [{ id: "main", url: "https://cdn.example.com/v.m3u8" }] }),
+  programmes: async () => ({ items: [] }),
+  media: {
+    playlist: async () => ({ manifest: "#EXTM3U\n" }),
+    request: async (env, req) => ({ url: req.url })
+  }
+});
+"##;
+        let adapter = v2_adapter(script);
+        assert!(adapter.libraries().is_ok());
+
+        let expect_not_allowed = |label: &str, result: Result<()>| {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, MediaError::Custom { code, .. } if code == "NOT_ALLOWED"),
+                "{label}: {error}"
+            );
+        };
+        expect_not_allowed("crypto", adapter.home().map(|_| ()));
+        expect_not_allowed("html", adapter.filters().map(|_| ()));
+        let library = codec::encode("l", &[]);
+        expect_not_allowed(
+            "http",
+            adapter.items(&library, 1, 30, &ListQuery::default()).map(|_| ()),
+        );
+        let channel = codec::encode("i", &["news".into(), "channel".into()]);
+        expect_not_allowed("live", adapter.live_programmes(&channel, false).map(|_| ()));
+        expect_not_allowed("media", adapter.media_playlist(&json!({})).map(|_| ()));
+    }
+
+    const SHORT_CURSOR_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.shortcursor", name: "短游标页", version: "1",
+  features: ["list", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
+  async list(env, req) {
+    if (req.cursor === "next") {
+      return { items: [{ id: "m3", title: "最后一页", kind: "movie" }], hasMore: false };
+    }
+    return { items: [
+      { id: "m1", title: "第一页一", kind: "movie" },
+      { id: "m2", title: "第一页二", kind: "movie" }
+    ], hasMore: true, nextCursor: "next" };
+  },
+  async play(env, req) {
+    return { sources: [{ id: "main", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    const CYCLE_FILTER_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.cyclefilter", name: "循环筛选", version: "1",
+  features: ["home", "filters", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
+  async home(env, req) { return []; },
+  async filters(env, req) {
+    return [
+      { key: "a", label: "A", dependsOn: { key: "b" }, options: [] },
+      { key: "b", label: "B", dependsOn: { key: "a" }, options: [] }
+    ];
+  },
+  async play(env, req) {
+    return { sources: [{ id: "main", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    const PROGRAMMES_SCRIPT: &str = r#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.programmes", name: "节目边界", version: "1",
+  features: ["home", "programmes", "play"],
+  permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http", "live"] },
+  async home(env, req) { return []; },
+  async programmes(env, req) {
+    if (!req.channelId || req.channelId.kind !== "channel" || req.channelId.id !== "news") {
+      env.fail("INVALID_REQUEST", "频道引用缺少类型");
+    }
+    const now = Date.now();
+    return { items: [
+      { id: "future", title: "未来", startMs: now + 60000, endMs: now + 120000,
+        canCatchup: true, playItemId: { kind: "programme", id: "future" } },
+      { id: "false-current", title: "误标当前", startMs: now + 60000, endMs: now + 120000,
+        current: true, canCatchup: true, playItemId: { kind: "programme", id: "false-current" } },
+      { id: "current", title: "正在播", startMs: now - 1000, endMs: now + 60000,
+        canCatchup: true, playItemId: { kind: "programme", id: "current" } },
+      { id: "ended", title: "可回看", startMs: now - 120000, endMs: now - 60000,
+        canCatchup: true, playItemId: { kind: "programme", id: "ended" } },
+      { id: "no-id", title: "无播放单元", startMs: now - 120000, endMs: now - 60000,
+        canCatchup: true }
+    ] };
+  },
+  async play(env, req) {
+    return { sources: [{ id: "main", url: "https://cdn.example.com/v.m3u8" }] };
+  }
+});
+"#;
+
+    #[test]
+    fn v2_script_calls_use_api_policy_and_media_urls_use_media_policy() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(V2_SCRIPT);
+        for method in [Method::Play, Method::Programmes, Method::ResolveMeta] {
+            let policy = adapter.protocol_policy(method);
+            assert!(policy.allows_host("api.example.com"), "{method:?}</method:>");
+            assert!(!policy.allows_host("cdn.example.com"), "{method:?}");
+        }
+        let media = adapter.media_policy();
+        assert!(media.allows_host("cdn.example.com"));
+        assert!(!media.allows_host("api.example.com"));
+    }
+
+    #[test]
+    fn v2_cursor_pages_do_not_fabricate_total() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(SHORT_CURSOR_SCRIPT);
+        let library = codec::encode("l", &[]);
+        let first = adapter.items(&library, 1, 30, &ListQuery::default()).unwrap();
+        assert_eq!(first.total, -1);
+        assert_eq!(first.items.len(), 2);
+
+        let query = ListQuery { cursor: Some("next".into()), ..ListQuery::default() };
+        let second = adapter.items(&library, 2, 30, &query).unwrap();
+        assert_eq!(second.total, -1);
+        assert_eq!(second.items.len(), 1);
+        assert!(!second.has_more());
+    }
+
+    #[test]
+    fn v2_rejects_cyclic_filter_dependencies() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(CYCLE_FILTER_SCRIPT);
+        let error = adapter.filters().unwrap_err();
+        assert!(
+            matches!(&error, MediaError::Custom { code, .. } if code == "INVALID_RESPONSE"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn v2_programmes_expose_catchup_only_for_ended_playable_items() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(PROGRAMMES_SCRIPT);
+        let channel = encode_item_id("news", MediaKind::Channel, protocol::SCHEMA_V2);
+        let programmes = adapter.live_programmes(&channel, false).unwrap();
+        let by_title = |title: &str| programmes.iter().find(|programme| programme.title == title).unwrap();
+
+        let future = by_title("未来");
+        assert!(!future.can_catchup);
+        assert!(!future.is_live);
+        assert!(future.play_item_id.is_none());
+        let false_current = by_title("误标当前");
+        assert!(!false_current.is_live);
+        assert!(!false_current.can_catchup);
+        assert!(false_current.play_item_id.is_none());
+        let current = by_title("正在播");
+        assert!(current.is_live);
+        assert!(!current.can_catchup);
+        assert!(current.play_item_id.is_none());
+        let ended = by_title("可回看");
+        assert!(!ended.is_live);
+        assert!(ended.can_catchup);
+        assert_eq!(
+            ended.play_item_id.as_deref(),
+            Some(encode_item_id("ended", MediaKind::Programme, protocol::SCHEMA_V2).as_str())
+        );
+        let no_id = by_title("无播放单元");
+        assert!(!no_id.can_catchup);
+        assert!(no_id.play_item_id.is_none());
+    }
+
+    #[test]
+    fn v2_rejects_invalid_version_types_and_unimplemented_declarations() {
+        let definition = || json!({
+            "schema": 2, "revision": 1, "id": "dvplayer.version", "name": "版本", "version": "1",
+            "features": ["home", "play"],
+            "permissions": { "domains": [], "mediaDomains": ["cdn.example.com"], "imageDomains": [], "capabilities": ["http"] },
+            "home": {"__fn": true}, "play": {"__fn": true}
+        });
+        let mut schema = definition();
+        schema["schema"] = json!("2");
+        assert!(parse_definition(&schema).is_err());
+        let mut revision = definition();
+        revision["revision"] = json!("99");
+        assert!(parse_definition(&revision).is_err());
+
+        let mut missing = definition();
+        missing["features"] = json!(["home", "search", "play"]);
+        let parsed = parse_definition(&missing).unwrap();
+        assert!(parsed.permissions.required_unsupported.iter().any(|message| message.contains("search")));
+        assert!(parsed.ensure_supported().is_err());
     }
 }

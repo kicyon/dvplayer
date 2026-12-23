@@ -169,9 +169,10 @@ const HOST_PRELUDE: &str = r#"
   globalThis.dvplayer = dvplayer;
   globalThis.host = dvplayer;
 
-  globalThis.__dv_make_env = function (settingsJson, capsJson) {
+  globalThis.__dv_make_env = function (settingsJson, capsJson, enforceJson) {
     const settings = JSON.parse(String(settingsJson || '{}'));
     const capabilities = JSON.parse(String(capsJson || '{}'));
+    const enforceCaps = enforceJson === true || enforceJson === 'true';
     const signal = {
       get aborted() {
         try { return !!native('signal.aborted', {}).aborted; } catch (_) { return false; }
@@ -205,7 +206,14 @@ const HOST_PRELUDE: &str = r#"
         request: function (req) { return dvplayer.http.request(req || {}); }
       },
       html: {
-        load: function (html) { return globalThis.__dv_html_load(html); }
+        load: function (html) {
+          if (enforceCaps && capabilities.html !== true) {
+            const err = new Error('源未声明 html 能力');
+            err.code = 'NOT_ALLOWED';
+            throw err;
+          }
+          return globalThis.__dv_html_load(html);
+        }
       }
     };
   };
@@ -220,14 +228,26 @@ const HOST_PRELUDE: &str = r#"
     });
   };
 
-  globalThis.__dv_invoke = async function (kind, method, reqJson, settingsJson, capsJson) {
+  globalThis.__dv_invoke = async function (kind, method, reqJson, settingsJson, capsJson, enforceJson) {
     try {
       const req = JSON.parse(String(reqJson || '{}'));
       const def = globalThis.__dv_dvp_def;
       if (!def) throw new Error('源定义尚未注册');
-      const env = globalThis.__dv_make_env(settingsJson, capsJson || '{}');
+      const env = globalThis.__dv_make_env(settingsJson, capsJson || '{}', enforceJson);
       let result;
       if (method === 'libraries') result = def.libraries ? await def.libraries(env, req) : [];
+      else if (method === 'home') {
+        if (typeof def.home !== 'function') throw new Error('源没有 home');
+        result = await def.home(env, req);
+      }
+      else if (method === 'filters') {
+        if (typeof def.filters !== 'function') throw new Error('源没有 filters');
+        result = await def.filters(env, req);
+      }
+      else if (method === 'image') {
+        if (typeof def.image !== 'function') throw new Error('源没有 image');
+        result = await def.image(env, req);
+      }
       else if (method === 'list') result = await def.list(env, req);
       else if (method === 'search') result = def.search ? await def.search(env, req) : { items: [] };
       else if (method === 'detail') result = await def.detail(env, req);
@@ -263,6 +283,8 @@ struct HostState {
     cancel: net::CancelToken,
     deadline: Instant,
     state: Arc<Mutex<InstanceState>>,
+    caps: Value,
+    enforce_caps: bool,
 }
 
 type SharedHost = Rc<RefCell<HostState>>;
@@ -310,7 +332,7 @@ fn install_native(ctx: &rquickjs::Ctx<'_>, shared: SharedHost) -> std::result::R
 }
 
 fn handle_native(shared: &SharedHost, name: &str, payload: Value) -> Result<Value> {
-    let (active, kind, policy, cancel, deadline, state) = {
+    let (active, kind, policy, cancel, deadline, state, caps, enforce_caps) = {
         let host = shared.borrow();
         (
             host.active,
@@ -319,6 +341,8 @@ fn handle_native(shared: &SharedHost, name: &str, payload: Value) -> Result<Valu
             host.cancel.clone(),
             host.deadline,
             host.state.clone(),
+            host.caps.clone(),
+            host.enforce_caps,
         )
     };
     if !active && !matches!(name, "url.resolve" | "url.origin" | "crypto") {
@@ -348,6 +372,7 @@ fn handle_native(shared: &SharedHost, name: &str, payload: Value) -> Result<Valu
             Ok(json!({}))
         }
         "http.get" | "http.request" => {
+            require_capability(enforce_caps, &caps, "http")?;
             let req = build_http_request(name, &payload, deadline)?;
             let ctx = RequestContext { policy: &policy, cancel: &cancel, deadline };
             let response = net::send(&ctx, &req)?;
@@ -381,6 +406,7 @@ fn handle_native(shared: &SharedHost, name: &str, payload: Value) -> Result<Valu
             }
         }
         "crypto" => {
+            require_capability(enforce_caps, &caps, "crypto")?;
             let op = payload.get("op").and_then(Value::as_str).unwrap_or("");
             match op {
                 "random" => {
@@ -414,6 +440,7 @@ fn handle_native(shared: &SharedHost, name: &str, payload: Value) -> Result<Valu
             }
         }
         "store.get" | "store.set" | "store.remove" => {
+            require_capability(enforce_caps, &caps, "storage")?;
             let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
             if key.is_empty() || key.len() > 1024 {
                 return Err(native_error("INVALID_ARGUMENT", "存储键无效"));
@@ -440,6 +467,16 @@ fn handle_native(shared: &SharedHost, name: &str, payload: Value) -> Result<Valu
         }
         other => Err(native_error("UNSUPPORTED", &format!("未知宿主能力：{other}"))),
     }
+}
+
+fn require_capability(enforce: bool, caps: &Value, name: &str) -> Result<()> {
+    if !enforce {
+        return Ok(());
+    }
+    if caps.get(name).and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    Err(native_error("NOT_ALLOWED", &format!("源未声明 {name} 能力")))
 }
 
 fn native_error(code: &str, message: &str) -> MediaError {
@@ -556,6 +593,7 @@ struct Job {
     req: Value,
     settings: Value,
     caps: Value,
+    enforce_caps: bool,
     policy: NetworkPolicy,
     cancel: net::CancelToken,
     deadline: Instant,
@@ -588,6 +626,8 @@ impl Worker {
                     cancel: net::CancelToken::new(),
                     deadline: Instant::now(),
                     state,
+                    caps: Value::Null,
+                    enforce_caps: false,
                 }));
                 let runtime = match Runtime::new() {
                     Ok(runtime) => runtime,
@@ -635,6 +675,8 @@ impl Worker {
                         host.policy = job.policy;
                         host.cancel = job.cancel.clone();
                         host.deadline = job.deadline;
+                        host.caps = job.caps.clone();
+                        host.enforce_caps = job.enforce_caps;
                     }
                     interrupt_for_thread.deadline_ms.store(
                         now_ms().saturating_add(job.deadline.saturating_duration_since(Instant::now()).as_millis() as u64),
@@ -643,13 +685,15 @@ impl Worker {
                     let req_json = serde_json::to_string(&job.req).unwrap_or_else(|_| "{}".into());
                     let settings_json = serde_json::to_string(&job.settings).unwrap_or_else(|_| "{}".into());
                     let caps_json = serde_json::to_string(&job.caps).unwrap_or_else(|_| "{}".into());
+                    let enforce_json = if job.enforce_caps { "true" } else { "false" };
                     let script = format!(
-                        "globalThis.__dv_invoke({}, {}, {}, {}, {})",
+                        "globalThis.__dv_invoke({}, {}, {}, {}, {}, {})",
                         json_str(kind.as_str()),
                         json_str(&job.method),
                         json_str(&req_json),
                         json_str(&settings_json),
                         json_str(&caps_json),
+                        enforce_json,
                     );
                     let outcome = context.with(|ctx| -> std::result::Result<String, String> {
                         let promise: Promise = ctx
@@ -791,6 +835,8 @@ pub fn inspect_registration(bytes: &[u8], timeout: Duration) -> Result<Registere
         cancel: net::CancelToken::new(),
         deadline,
         state,
+        caps: Value::Null,
+        enforce_caps: false,
     }));
     let outcome = context.with(|ctx| -> std::result::Result<Value, String> {
         install_native(&ctx, shared.clone()).map_err(|e| format!("安装宿主桥接失败：{e}"))?;
@@ -887,6 +933,7 @@ impl JsInstance {
         req: Value,
         settings: Value,
         caps: Value,
+        enforce_caps: bool,
         policy: NetworkPolicy,
         cancel: net::CancelToken,
         timeout: Duration,
@@ -901,7 +948,7 @@ impl JsInstance {
         };
         let deadline = Instant::now() + timeout;
         let (reply_tx, reply_rx) = mpsc::channel();
-        let job = Job { method: method.to_string(), req, settings, caps, policy, cancel: cancel.clone(), deadline, reply: reply_tx };
+        let job = Job { method: method.to_string(), req, settings, caps, enforce_caps, policy, cancel: cancel.clone(), deadline, reply: reply_tx };
         if tx.send(job).is_err() {
             self.reset_worker();
             return Err(MediaError::Custom {
@@ -973,6 +1020,7 @@ dvplayer.registerSource({
                 json!({ "slow": true }),
                 json!({}),
                 json!({}),
+                false,
                 policy.clone(),
                 net::CancelToken::new(),
                 Duration::from_millis(200),
@@ -985,6 +1033,7 @@ dvplayer.registerSource({
                 json!({ "slow": false }),
                 json!({}),
                 json!({}),
+                false,
                 policy,
                 net::CancelToken::new(),
                 Duration::from_secs(2),
@@ -1011,6 +1060,7 @@ dvplayer.registerSource({
                 json!({ "slow": true }),
                 json!({}),
                 json!({}),
+                false,
                 policy,
                 cancel,
                 Duration::from_secs(5),
@@ -1033,7 +1083,7 @@ dvplayer.registerSource({
         instance.ensure_started().unwrap();
         let policy = NetworkPolicy::new(Vec::new(), false, String::new());
         let err = instance
-            .call("list", json!({}), json!({}), json!({}), policy.clone(), net::CancelToken::new(), Duration::from_secs(2))
+            .call("list", json!({}), json!({}), json!({}), false, policy.clone(), net::CancelToken::new(), Duration::from_secs(2))
             .unwrap_err();
         assert!(err.to_string().contains("隔离浏览器会话"), "{err}");
 
@@ -1051,7 +1101,7 @@ dvplayer.registerSource({
         let instance = JsInstance::new(ScriptKind::DvPlayer, prompt_script, state);
         instance.ensure_started().unwrap();
         let err = instance
-            .call("search", json!({ "query": "x" }), json!({}), json!({}), policy, net::CancelToken::new(), Duration::from_secs(2))
+            .call("search", json!({ "query": "x" }), json!({}), json!({}), false, policy, net::CancelToken::new(), Duration::from_secs(2))
             .unwrap_err();
         match err {
             MediaError::Custom { code, message, retryable } => {
@@ -1061,5 +1111,39 @@ dvplayer.registerSource({
             }
             other => panic!("unexpected error {other:?}"),
         }
+    }
+
+    #[test]
+    fn v2_optional_methods_dispatch_and_unknown_methods_fail() {
+        let script = br#"
+dvplayer.registerSource({
+  schema: 2, revision: 1, id: "dvplayer.test.v2", name: "V2", version: "1",
+  home: async (env, req) => ({ items: [{ id: req.id }] }),
+  filters: async () => [{ id: "genre", title: "Genre" }],
+  image: async (env, req) => ({ url: req.url, headers: { "X-Test": "yes" } }),
+  libraries: async () => [], list: async () => ({ items: [] }),
+  detail: async () => ({}), play: async () => ({ sources: [] })
+});
+"#;
+        let state = Arc::new(Mutex::new(InstanceState::default()));
+        let instance = JsInstance::new(ScriptKind::DvPlayer, script.to_vec(), state);
+        instance.ensure_started().unwrap();
+        let policy = NetworkPolicy::new(Vec::new(), false, String::new());
+        let call = |method: &str, req: Value| {
+            instance.call(
+                method,
+                req,
+                json!({}),
+                json!({}),
+                false,
+                policy.clone(),
+                net::CancelToken::new(),
+                Duration::from_secs(2),
+            )
+        };
+        assert_eq!(call("home", json!({ "id": "home-1" })).unwrap()["items"][0]["id"], "home-1");
+        assert_eq!(call("filters", json!({})).unwrap()[0]["id"], "genre");
+        assert_eq!(call("image", json!({ "url": "https://img.example/x.png" })).unwrap()["headers"]["X-Test"], "yes");
+        assert!(call("unknown", json!({})).is_err());
     }
 }

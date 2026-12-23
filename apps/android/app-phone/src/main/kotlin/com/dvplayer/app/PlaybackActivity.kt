@@ -1659,6 +1659,9 @@ class PlaybackActivity : ComponentActivity() {
         detail: MediaDetail?,
         itemId: String,
     ): EpisodeList {
+        if (detail?.kind?.equals("channel", ignoreCase = true) == true) {
+            return EpisodeList(emptyList(), null)
+        }
         // 单集的 detail 自己没有子节点：上溯一级（parentId = 季 / 剧）再取分集，
         // 不然切集后选集面板会空着（「这部片没有分集」）。
         val first = seriesId
@@ -1671,7 +1674,8 @@ class PlaybackActivity : ComponentActivity() {
         val firstDetail = runCatching { media.detail(first) }.getOrNull()
         val seriesTitle = firstDetail?.title ?: detail?.title
         val containerKind = firstDetail?.kind
-        val kids = media.children(first, pageSize = 200).items
+        // 统一走 childrenAll 分批取全：游标源第一页可能不足 200 条但仍有下一页。
+        val kids = media.childrenAll(first, pageSize = 200)
         val list = if (kids.any { it.kind == "season" }) {
             // 分批取全（合并按 Id 去重）：单季可能超一页，以前一次取 500 会截断丢集。
             media.childrenAll(kids.first().id)
