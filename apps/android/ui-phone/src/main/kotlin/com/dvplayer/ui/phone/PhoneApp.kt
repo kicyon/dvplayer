@@ -688,7 +688,7 @@ private fun MediaHost(
                         onOpenWatch = onOpenWatch,
                     )
                 } else if (liveOnly) {
-                    // 只有直播库的自定义源（如央视频）直接进入直播指南，
+                    // 仅含直播库的自定义源直接进入直播指南，
                     // 不再先铺一层无意义的频道海报首页 / 通用详情页。
                     val first = repo.libraryOf(current.sourceId).firstOrNull {
                         it.category == "live" && it.id.isNotBlank()
