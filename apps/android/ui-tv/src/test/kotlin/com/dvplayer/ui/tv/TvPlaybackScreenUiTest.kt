@@ -49,6 +49,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
     private val audioPassCalls = mutableListOf<Boolean>()
     private val autoNextCalls = mutableListOf<Boolean>()
     private val decodeCalls = mutableListOf<Boolean>()
+    private val discTitleCalls = mutableListOf<Int>()
 
     @Before
     fun setUp() {
@@ -66,6 +67,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         audioPassCalls.clear()
         autoNextCalls.clear()
         decodeCalls.clear()
+        discTitleCalls.clear()
     }
 
     /** 新键位：控制层初始隐藏，测控制条 / 面板时把控制条唤出来（controlsVisible = true）。 */
@@ -112,6 +114,7 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
                         onPlayEpisode = { playedEpisodeCalls += it },
                         spec = spec,
                         onSelectTrack = { kind, id -> trackCalls += kind to id },
+                        onSelectDiscTitle = { index -> discTitleCalls += index },
                         onSetSpeed = { speedCalls += it },
                         onSetAspect = { aspectCalls += it },
                         settings = settingsState?.value ?: settings,
@@ -221,6 +224,60 @@ class TvPlaybackScreenUiTest : TvScreenTestBase() {
         settle()
         assertTrue(ui.panelOpen)
         assertEquals(TvPlaybackTab.AUDIO, ui.activeTab)
+    }
+
+    // ------------------------------------------------------------ 光盘标题面板
+
+    private fun discUi() = visibleUi().apply {
+        discTitles = listOf(
+            TvDiscTitle(index = 0, label = "标题 1 · 1:42:00", current = true),
+            TvDiscTitle(index = 1, label = "标题 2 · 00:05:00"),
+            TvDiscTitle(index = 2, label = "盘内菜单", isMenu = true),
+        )
+    }
+
+    @Test
+    fun `titles tab is absent without a disc title list`() {
+        // 非盘片源（标题表为空）：标签行不摆死标签。
+        render()
+        compose.onNodeWithText("标题").assertDoesNotExist()
+    }
+
+    @Test
+    fun `titles tab appears for discs`() {
+        render(ui = discUi())
+        compose.onNodeWithText("标题").assertExists()
+    }
+
+    @Test
+    fun `titles tab opens the disc title panel and selecting switches title`() {
+        val ui = discUi()
+        render(ui = ui)
+        compose.onNodeWithText("标题").performClick()
+        settle()
+        assertEquals(TvPlaybackTab.TITLES, ui.activeTab)
+        assertTrue(ui.panelOpen)
+        // 面板内容：标题行 + 盘内菜单项都在。
+        compose.onNodeWithText("标题 1 · 1:42:00").assertExists()
+        compose.onNodeWithText("标题 2 · 00:05:00").assertExists()
+        compose.onNodeWithText("盘内菜单").assertExists()
+        // 选行：回调带标题索引；选完面板保持展开（同选轨口径）。
+        compose.onNodeWithText("标题 2 · 00:05:00").performClick()
+        assertEquals(listOf(1), discTitleCalls)
+        settle()
+        assertTrue(ui.panelOpen)
+        assertEquals(TvPlaybackTab.TITLES, ui.activeTab)
+    }
+
+    @Test
+    fun `disc menu row selects the menu entry index`() {
+        val ui = discUi()
+        render(ui = ui)
+        compose.onNodeWithText("标题").performClick()
+        settle()
+        compose.onNodeWithText("盘内菜单").performClick()
+        // 菜单项的索引也在标题表里（内核 edition 合成项），选中即进盘菜单。
+        assertEquals(listOf(2), discTitleCalls)
     }
 
     @Test

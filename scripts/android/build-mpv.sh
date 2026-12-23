@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # 构建 Android 版 libmpv。
 #
-# 许可：FFmpeg 关 GPL（--disable-gpl / --disable-version3），mpv 用 -Dgpl=false，
-#       不链 libsmbclient；产物按 ADR-0014 的 LGPL 口径。
+# 许可：FFmpeg / mpv 走 GPL 构建。mpv 的 DVD 导航组件（stream_dvdnav /
+#       stream_dvda）在 meson 里受 GPL 开关门控，FFmpeg 的 dvdvideo demuxer
+#       依赖 libdvdnav / libdvdread；不链 libsmbclient。
 #
 # 形态：所有依赖编成静态库，只产出一个共享 libmpv.so（不出现 libavcodec.so.62
 #       这种 Android 装不进 APK 的版本化 soname）。FFmpeg 的静态库带 -fPIC。
 #
 # 依赖：FFmpeg n9.0.2 / libplacebo v7.387.0 / libass 0.17.4 / freetype 2.15.0 /
 #       fribidi 1.0.18 / harfbuzz 15.2.0 / libunibreak 8.0.1 / fontconfig 2.18.4 /
-#       libxml2 2.15.4 / libbluray 1.5.0 / libudfread 1.2.0 /
+#       libxml2 2.15.4 / libbluray 1.5.0 / libudfread 1.2.0 / libdvdread 7.1.1 /
+#       libdvdnav 7.0.0（DVD 导航，mpv stream_dvdnav 与 FFmpeg dvdvideo 依赖）/
 #       libdovi 3.4.0（Dolby Vision RPU 解析，libplacebo 的 DOVI 依赖）/
 #       lcms2 2.20（LittleCMS，libplacebo 的 ICC 分支依赖，静态）/
 #       mbedTLS 3.6.4（FFmpeg 的 https / TLS 后端，静态）
@@ -134,6 +136,13 @@ ensure_tar libudfread libudfread-1.2.0.tar.xz \
     https://download.videolan.org/pub/videolan/libudfread/libudfread-1.2.0.tar.xz
 ensure_tar libbluray libbluray-1.5.0.tar.xz \
     https://download.videolan.org/pub/videolan/libbluray/1.5.0/libbluray-1.5.0.tar.xz
+# DVD 导航：libdvdread（ISO 镜像 / 物理盘读取）+ libdvdnav（HDMV 式按钮导航）。
+# mpv 的 stream_dvdnav / stream_dvda 与 FFmpeg 的 dvdvideo demuxer 都靠它们；
+# meson 里 dvdnav/dvda 特征受 GPL 开关门控（见 build_mpv）。
+ensure_tar libdvdread libdvdread-7.1.1.tar.xz \
+    https://download.videolan.org/pub/videolan/libdvdread/7.1.1/libdvdread-7.1.1.tar.xz
+ensure_tar libdvdnav libdvdnav-7.0.0.tar.xz \
+    https://download.videolan.org/pub/videolan/libdvdnav/7.0.0/libdvdnav-7.0.0.tar.xz
 
 # lcms2（LittleCMS 2）：libplacebo 的 ICC 分支。没有它 libplacebo 编出
 # PL_HAVE_LCMS 未定义，运行期任何 pl_icc_update 调用都打一条 ERROR「libplacebo
@@ -532,11 +541,13 @@ build_mbedtls() {
 }
 
 build_ffmpeg() {
-    if is_done ffmpeg; then
+    # 配方进标记：GPL / DVD 参数变了旧产物必须失效（老标记只记 API 会短路复用）。
+    local recipe="ffmpeg n9.0.2 gpl dvdnav pkgstatic"
+    if is_done ffmpeg "$recipe"; then
         log "[$ARCH] ffmpeg 已构建"
         return 0
     fi
-    log "[$ARCH] 构建 ffmpeg（LGPL，静态）"
+    log "[$ARCH] 构建 ffmpeg（GPL，静态）"
     rm -rf "$BUILD/ffmpeg"
     mkdir -p "$BUILD/ffmpeg"
     (
@@ -544,12 +555,21 @@ build_ffmpeg() {
         # macOS 自带 bash 3.2：空数组展开会撞 set -u，用普通字符串。
         x86asm_flag=
         if [ "$ARCH" = "x86_64" ]; then x86asm_flag=--disable-x86asm; fi
-        # Android 的 https 依赖 mbedTLS（Apache-2.0）。FFmpeg 把它归为
-        # version3，所以这份构建按 LGPLv3 分发；桌面端用 securetransport /
-        # schannel，仍是 LGPLv2.1。
+        # Android 的 https 依赖 mbedTLS（Apache-2.0，归 version3）。
+        # GPL 构建解锁 dvdvideo demuxer（依赖 libdvdnav / libdvdread，
+        # DVD ISO 的导航播放路径）。
         #
         # 不要加 --enable-small：包体从 28.0 降到 22.8 MiB，但 -Os 让 4K HEVC
         # 软解跑不动——P5 必须软解，实测 17.5 秒掉 314 帧（-O3 是 1 帧）。
+        #
+        # 交叉模式下 configure 默认找 <cross_prefix>pkg-config（目标平台
+        # wrapper），找不到就把整套 pkg-config 检测置 false；.pc 都在目标
+        # prefix（PKG_CONFIG_LIBDIR 已指），宿主 pkg-config 读目标 .pc 是
+        # 交叉惯例，显式指定。
+        # 静态链接必须给 pkg-config 传 --static：否则 Requires.private 被忽略，
+        # mbedtls 只链到 tls 层（libmbedtls.a），crypto / x509 两个静态库缺失，
+        # libmpv 链接后留 mbedtls_ctr_drbg_random 等未定义符号，运行期 dlopen
+        # 直接失败（configure 的 static 构建提示就是这条）。
         "$FFMPEG_SRC/configure" \
             --prefix="$PREFIX" \
             --target-os=android \
@@ -568,12 +588,16 @@ build_ffmpeg() {
             --disable-shared \
             --enable-pic \
             --disable-autodetect \
+            --pkg-config=pkg-config \
+            --pkg-config-flags=--static \
             --enable-zlib \
             --enable-mbedtls \
+            --enable-libdvdnav \
+            --enable-libdvdread \
             --enable-jni \
             --enable-mediacodec \
             --disable-vulkan \
-            --disable-gpl \
+            --enable-gpl \
             --enable-version3 \
             --disable-nonfree \
             --disable-doc \
@@ -591,14 +615,18 @@ build_ffmpeg() {
         make -j"$JOBS"
         make install
     )
-    mark_done ffmpeg
+    mark_done ffmpeg "$recipe"
 }
 
 build_mpv() {
     local -a opts=(
         -Dcplayer=false
         -Dlibmpv=true
-        -Dgpl=false
+        # GPL 构建：meson 里 dvdnav / dvda 特征受 GPL 开关门控
+        # （require(get_option('gpl'))），关掉就没有 DVD 导航路径。
+        -Dgpl=true
+        -Ddvdnav=enabled
+        -Ddvda=enabled
         -Dlibbluray=enabled
         -Dlibcurl=disabled
         -Dlua=disabled
@@ -635,7 +663,7 @@ build_mpv() {
         log "[$ARCH] mpv 已构建"
         return 0
     fi
-    log "[$ARCH] 构建 mpv（libmpv.so，LGPL）"
+    log "[$ARCH] 构建 mpv（libmpv.so，GPL）"
     rm -rf "$BUILD/mpv"
     # 只在 mpv 这一个工程上挂 libc++ 静态库，避免给 freetype/XML 那些小工具也塞进去。
     # 用 cross file 是因为 meson 的 -D 参数不会把逗号拆成数组。
@@ -677,6 +705,15 @@ verify() {
     grep -q '^#define PL_HAVE_LCMS 1' "$PREFIX/include/libplacebo/config.h" ||
         die "[$ARCH] libplacebo 没开 lcms2（ICC 分支被编掉，运行期刷 LittleCMS 报错）"
     printf '  libplacebo lcms2 已开启\n'
+    # DVD 导航硬查：libmpv.so 里必须有 libdvdnav 的符号（dvdnav_open2），
+    # 配置漂了不会报错，只是 DVD ISO 静默走不了导航路径。不用 grep -q 管道：
+    # set -o pipefail 下 grep 命中提前关管道会让 nm 吃 SIGPIPE 误判缺符号。
+    nm_symbols=$("$TOOLCHAIN/bin/llvm-nm" --defined-only "$so" 2>/dev/null)
+    case "$nm_symbols" in
+        *dvdnav_open2*) ;;
+        *) die "[$ARCH] libmpv.so 里没有 dvdnav 符号（DVD 导航被编掉）" ;;
+    esac
+    printf '  dvdnav 符号已链入\n'
     # FFmpeg 默认带 -g，静态链进来后 .so 有 29MB 调试信息；先剥掉再校验。
     "$STRIP" --strip-unneeded "$so"
     log "[$ARCH] 校验 $so"
@@ -754,6 +791,14 @@ for arch in $ARCHES; do
         -Dfuzz=false -Dlcms=enabled -Ddovi=enabled -Dlibdovi=enabled
 
     build_mbedtls
+
+    # DVD 导航栈：libdvdread 先装（libdvdnav 按 pkg-config 找它）。
+    # libdvdcss 关掉：ISO 镜像不走 CSS 解密。
+    meson_dep libdvdread "$SRC/libdvdread" \
+        -Dlibdvdcss=disabled -Denable_docs=false
+    meson_dep libdvdnav "$SRC/libdvdnav" \
+        -Denable_docs=false -Denable_examples=false
+
     build_ffmpeg
     build_mpv
     verify

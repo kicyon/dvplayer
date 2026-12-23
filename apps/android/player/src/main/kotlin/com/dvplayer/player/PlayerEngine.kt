@@ -51,6 +51,31 @@ interface PlayerEngine : AutoCloseable {
     fun chapters(): List<ChapterInfo>
 
     /**
+     * 光盘标题表（原盘）：mpv `edition-list` 经 [DiscEditions] 解析的结果；
+     * 非盘片源、内核还没解析出标题表时返回空列表。
+     */
+    fun discTitles(): List<DiscTitle> = emptyList()
+
+    /** 当前标题在 [discTitles] 里的索引；-1 = 未知 / 非盘片源。 */
+    fun currentDiscEdition(): Int = -1
+
+    /** 切到光盘标题 [index]（[discTitles] 里的索引；菜单项也在表里）。 */
+    fun switchDiscTitle(index: Int) {}
+
+    /**
+     * 盘内菜单模式：开启后光盘按「进盘菜单」打开（对齐桌面端 HDMV 语义）；
+     * 只对 load 之前的设置生效（内核打开光盘时读它）。无菜单 / BD-J 无 Java
+     * 环境时内核自动回落直接播正片。
+     */
+    fun setDiscMenuMode(enabled: Boolean) {}
+
+    /** 盘内菜单当前是否可见（键转发与进度抑制用；非盘片源恒 false）。 */
+    fun discMenuActive(): Boolean = false
+
+    /** 盘内菜单导航（HDMV 按钮）：up / down / left / right / select / prev。 */
+    fun discNav(action: String) {}
+
+    /**
      * 内核报的视频尺寸（宽 x 高，解码帧尺寸）；还没解出来时返回 null。
      * 播放页拿它决定横屏 / 竖屏，Media3 自己会报，mpv 读容器属性。
      */

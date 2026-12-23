@@ -121,6 +121,8 @@ fun TvPlaybackScreen(
     onPlayEpisode: (String) -> Unit,
     spec: TvSpec?,
     onSelectTrack: (TvTrackPanelKind, String?) -> Unit,
+    /** 光盘标题选择回调（「标题」标签页，只有原盘有）：参数是标题索引。 */
+    onSelectDiscTitle: (Int) -> Unit = {},
     /** 倍速选择回调（1.0× / 1.25× / 1.5× / 2.0× / 0.5×）。 */
     onSetSpeed: (Float) -> Unit = {},
     /** 画面比例选择回调（「原画」标签页）：空串 = 适应（默认）。 */
@@ -480,6 +482,7 @@ fun TvPlaybackScreen(
                                     aspectMode = aspectMode,
                                     subtitleNote = subtitleNote,
                                     onSelectTrack = onSelectTrack,
+                                    onSelectDiscTitle = onSelectDiscTitle,
                                     onSetSpeed = onSetSpeed,
                                     onSetAspect = onSetAspect,
                                     onToggleHdrPassthrough = onToggleHdrPassthrough,
@@ -760,18 +763,19 @@ private fun TvBufferingSpinner(
 }
 
 /**
- * 底部横向标签行：选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息。
+ * 底部横向标签行：选集 / 标题 / 原画 / 字幕 / 音轨 / 倍速 / 设置 / 信息。
  * 焦点落在标签上即自动展开对应内容（[TvPlaybackUi.focusTag] / [TvPlaybackUi.focusInfoTag]），
  * 不需要按 OK 确认；←→ 移焦即切内容。活动标签是白底深字胶囊，焦点环 2dp 主色。
- * 「选集」标签只在有选集且非直播时出现。
+ * 「选集」标签只在有选集且非直播时出现；「标题」标签只在有光盘标题表时出现。
  */
 @Composable
 private fun TvTabRow(
     ui: TvPlaybackUi,
 ) {
-    val tabs = remember(ui.live, ui.episodesAvailable) {
+    val tabs = remember(ui.live, ui.episodesAvailable, ui.discTitles) {
         buildList {
             if (!ui.live && ui.episodesAvailable) add(TvPlaybackTab.EPISODES)
+            if (ui.discTitles.isNotEmpty()) add(TvPlaybackTab.TITLES)
             add(TvPlaybackTab.ORIGINAL)
             add(TvPlaybackTab.SUBTITLE)
             add(TvPlaybackTab.AUDIO)
@@ -862,6 +866,7 @@ private fun TvControlPanel(
     aspectMode: String,
     subtitleNote: String? = null,
     onSelectTrack: (TvTrackPanelKind, String?) -> Unit,
+    onSelectDiscTitle: (Int) -> Unit,
     onSetSpeed: (Float) -> Unit,
     onSetAspect: (String) -> Unit,
     onToggleHdrPassthrough: (Boolean) -> Unit,
@@ -871,6 +876,11 @@ private fun TvControlPanel(
 ) {
     when (ui.activeTab) {
         TvPlaybackTab.EPISODES -> Unit
+        TvPlaybackTab.TITLES -> DiscTitlePanel(
+            ui = ui,
+            titles = ui.discTitles,
+            onSelect = onSelectDiscTitle,
+        )
         TvPlaybackTab.ORIGINAL -> VideoQualityPanel(
             ui = ui,
             state = state,
@@ -995,6 +1005,35 @@ private fun TrackListPanel(
                     onSelect(track.id)
                 }
                 pending = false
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ 光盘标题面板
+
+/**
+ * 光盘标题面板（只有原盘出现「标题」标签）：一行一个标题，OK 直接切过去
+ * （内核跳标题不重载）；当前标题高亮。菜单可用时标题表末尾有「盘内菜单」
+ * 项（内核的合成 edition），选中它进盘菜单。
+ */
+@Composable
+private fun DiscTitlePanel(
+    ui: TvPlaybackUi,
+    titles: List<TvDiscTitle>,
+    onSelect: (Int) -> Unit,
+) {
+    val first = ui.panelFirstRequesters[TvPlaybackTab.TITLES]
+    PanelColumn {
+        if (titles.isEmpty()) {
+            PanelHintText("光盘标题表还没解析出来")
+        } else {
+            titles.forEachIndexed { index, title ->
+                PanelOptionRow(
+                    label = title.label,
+                    selected = title.current,
+                    firstFocusRequester = first.takeIf { index == 0 },
+                ) { onSelect(title.index) }
             }
         }
     }

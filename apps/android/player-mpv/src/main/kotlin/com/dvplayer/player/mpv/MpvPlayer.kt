@@ -7,6 +7,8 @@ import com.dvplayer.player.AudioPassthrough
 import com.dvplayer.player.CacheBudget
 import com.dvplayer.player.ChapterInfo
 import com.dvplayer.player.DisplayHdr
+import com.dvplayer.player.DiscEditions
+import com.dvplayer.player.DiscTitle
 import com.dvplayer.player.DvProfileWindow
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.HdrOutputPolicy
@@ -867,6 +869,39 @@ class MpvPlayer(
                 startMs = (propSeconds("chapter-list/$i/time") * 1000).toLong(),
             )
         }
+    }
+
+    // ---- 原盘（光盘标题 / 盘内菜单）----
+    //
+    // mpv 侧的能力（本仓 build/android-mpv 源码核对过）：
+    // - `edition-list`：盘 demuxer 把每个标题变成一个 edition，TITLE 元数据
+    //   形如 `title: 1 (01:42:00.000) (00000.mpls)`；菜单可用时末尾追加合成项
+    //   「Disc Menu」。GET_STRING 读回是 JSON 数组（解析见 [DiscEditions]）。
+    // - `edition` SET：盘流上直接切标题（运行中不重载）；索引等于标题数时
+    //   进盘菜单。
+    // - `disc-menu` 选项：打开光盘时进 HDMV 菜单模式（load 之前设）；BD-J
+    //   无 Java 环境时内核自动回落默认标题。
+    // - `disc-menu-active` + `discnav` 命令：菜单可见性与按钮导航。
+
+    override fun discTitles(): List<DiscTitle> =
+        DiscEditions.parseEditionList(getProperty("edition-list"))
+
+    override fun currentDiscEdition(): Int =
+        getProperty("current-edition")?.trim()?.toIntOrNull() ?: -1
+
+    override fun switchDiscTitle(index: Int) {
+        setProperty("edition", index.toString())
+    }
+
+    override fun setDiscMenuMode(enabled: Boolean) {
+        setProperty("disc-menu", if (enabled) "yes" else "no")
+    }
+
+    override fun discMenuActive(): Boolean =
+        getProperty("disc-menu-active")?.trim() == "yes"
+
+    override fun discNav(action: String) {
+        command("discnav", action)
     }
 
     override fun setListener(listener: PlayerEngine.Listener?) {

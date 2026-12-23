@@ -36,6 +36,7 @@ class TvKeyRoutingTest {
         }
 
         override fun stop() { calls += "stop" }
+        override fun discNav(action: String) { calls += "discNav:$action" }
     }
 
     private val down = KeyEvent.ACTION_DOWN
@@ -926,5 +927,80 @@ class TvKeyRoutingTest {
                 focusProbe = { false },
             ),
         )
+    }
+
+    // ------------------------------------------------------------ 盘内菜单转发
+
+    @Test
+    fun `菜单显示且控制层隐藏时方向键与 OK 转发 discnav`() {
+        val ui = TvPlaybackUi().apply { discMenuActive = true }
+        val controls = FakeControls()
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, controls))
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, controls))
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_LEFT, ui, controls))
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_RIGHT, ui, controls))
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_CENTER, ui, controls))
+        assertEquals(
+            listOf("discNav:up", "discNav:down", "discNav:left", "discNav:right", "discNav:select"),
+            controls.calls,
+        )
+        // 菜单转发不碰 seek / 暂停，也不唤出控制层。
+        assertFalse(ui.controlsVisible)
+    }
+
+    @Test
+    fun `菜单显示但控制层可见时方向键归焦点系统`() {
+        // 用户 MENU 唤出了控制层（标题面板是直达标题的出口）：按键不再转发菜单，
+        // 按控制层的既有语义走（标签行聚焦时进内容第一项）。
+        val ui = TvPlaybackUi().apply {
+            discMenuActive = true
+            controlsVisible = true
+            barFocused = true
+            tagRowFocused = true
+        }
+        val controls = FakeControls()
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_DOWN, ui, controls))
+        // 进内容后 OK 键放行进焦点系统（选值），不转发菜单。
+        assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_CENTER, ui, controls))
+        assertTrue(controls.calls.isEmpty())
+    }
+
+    @Test
+    fun `菜单显示时 MENU 照常唤出控制层`() {
+        val ui = TvPlaybackUi().apply { discMenuActive = true }
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_MENU, ui, FakeControls()))
+        assertTrue(ui.controlsVisible)
+        assertTrue(ui.focusBarRequested)
+    }
+
+    @Test
+    fun `菜单显示时媒体键保持原语义`() {
+        val ui = TvPlaybackUi().apply { discMenuActive = true }
+        val controls = FakeControls()
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, ui, controls))
+        assertEquals(listOf("togglePause"), controls.calls)
+        // 停止键 = 退出播放，不被菜单截获。
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_MEDIA_STOP, ui, controls))
+        assertEquals(listOf("togglePause", "stop"), controls.calls)
+    }
+
+    @Test
+    fun `菜单隐藏时方向键照常 seek 不转发`() {
+        val ui = TvPlaybackUi()
+        val controls = FakeControls(positionMs = 60_000)
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_RIGHT, ui, controls))
+        assertEquals(listOf("seekTo:70000"), controls.calls)
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_CENTER, ui, controls))
+        assertEquals(listOf("seekTo:70000", "togglePause"), controls.calls)
+    }
+
+    @Test
+    fun `菜单标志在但会话缺失时不转发菜单`() {
+        // 防御：discMenuActive 只会由会话翻起来，会话缺失说明状态残留。
+        // 方向键按隐藏态原语义消费（↑ 非控制态什么都不做），不转发 discnav。
+        val ui = TvPlaybackUi().apply { discMenuActive = true }
+        assertTrue(routeTvKey(down, KeyEvent.KEYCODE_DPAD_UP, ui, null))
+        // OK 在没有会话也没有重试入口时放行。
+        assertFalse(routeTvKey(down, KeyEvent.KEYCODE_DPAD_CENTER, ui, null))
     }
 }

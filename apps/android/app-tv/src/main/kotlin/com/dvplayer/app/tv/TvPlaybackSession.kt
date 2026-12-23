@@ -14,10 +14,13 @@ import com.dvplayer.data.PlaybackPrefs
 import com.dvplayer.data.TrackLabels
 import com.dvplayer.player.AudioOutputProbe
 import com.dvplayer.player.DisplayHdrProbe
+import com.dvplayer.player.DiscMenuGate
+import com.dvplayer.player.DiscTitle
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.PlayerEngine
 import com.dvplayer.player.PlayerEvent
+import java.io.File
 import com.dvplayer.player.TrackInfo
 import com.dvplayer.player.TrackKind
 import com.dvplayer.player.UserSeekGate
@@ -75,6 +78,9 @@ class TvPlaybackSession(
         const val TAG = "DvTvPlayback"
         const val REPORT_EVERY_MS = 10_000L
 
+        /** 盘片状态轮询间隔（毫秒）：标题表 / 当前标题 / 菜单可见性都从这里读。 */
+        const val DISC_POLL_INTERVAL_MS = 400L
+
         /** 命令线程的退出信号（FIFO 里排到它才退）。 */
         val POISON = Runnable { }
     }
@@ -87,6 +93,17 @@ class TvPlaybackSession(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs = PlaybackPrefs(appContext)
     private val memory = PlaybackMemory(appContext)
+    /** 盘会话按标题进度（独立存储；非盘源不用）。 */
+    private val discProgress = DiscProgressStore.forContext(appContext)
+
+    /** 盘名（按标题进度键的盘标识段；目录 / ISO 口径见 [DiscProgressStore.discName]）。 */
+    private val discName: String by lazy {
+        DiscProgressStore.discName(source.url, File(source.url).isDirectory)
+    }
+
+    /** 盘续播点：按标题存储的默认标题入口（main）；没有记录 = 从头播。 */
+    private fun discResumeStart(): Long =
+        discProgress.get(DiscProgressStore.mainKey(discName))?.get(0) ?: 0
     private val reportScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
@@ -225,6 +242,20 @@ class TvPlaybackSession(
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
 
+    // ---- 原盘（光盘标题 / 盘内菜单）状态 ----
+
+    /** 光盘标题表（mpv `edition-list` 解析；非盘片源 / 未解析出时为空）。 */
+    private val _discTitles = MutableStateFlow<List<DiscTitle>>(emptyList())
+    val discTitles: StateFlow<List<DiscTitle>> = _discTitles
+
+    /** 当前标题索引（标题面板高亮用）；-1 = 未知。 */
+    private val _currentDiscEdition = MutableStateFlow(-1)
+    val currentDiscEdition: StateFlow<Int> = _currentDiscEdition
+
+    /** 盘内菜单当前可见（[DiscMenuGate] 防抖后的状态）。 */
+    private val _discMenuActive = MutableStateFlow(false)
+    val discMenuActive: StateFlow<Boolean> = _discMenuActive
+
     /** [TvPlaybackControls] 的实现：当前错误文案，null = 没有错误。 */
     override val errorText: String? get() = _error.value
 
@@ -246,6 +277,12 @@ class TvPlaybackSession(
     }
 
     init {
+        // 盘会话起播续播：pendingSeekMs 默认就是 startPositionMs（Activity 对
+        // disc 读按标题存储的 main 入口）。盘内菜单显示期间不消费（菜单没时间
+        // 轴语义），菜单收起后由 onEvent 的续播路径落地；进度写回仍受菜单门控。
+        if (source.disc) {
+            Log.i(TAG, "盘会话：起播续播点=$startPositionMs ms（按标题存储 main 入口）")
+        }
         if (engine is Media3Player) {
             // 鉴权头：Media3 走自己 DataSource 的默认头（mpv 走 http-header-fields）。
             engine.setHttpHeaders(source.headers.map { it.name to it.value })
@@ -348,6 +385,12 @@ class TvPlaybackSession(
                 }.onFailure { Log.w(TAG, "内置 CA 包不可用，退回不校验", it) }.getOrNull()
                 if (ca != null) engine.setTlsVerification(true, ca)
             }
+            if (source.disc && !embedMpv) {
+                // 对齐桌面端 HDMV 语义：光盘默认进盘内菜单（标题面板选正片可
+                // 直达）；BD-J 无 Java 环境的盘内核自动回落直接播正片。embed
+                // 路由不渲染 OSD（盘内菜单 / PGS 字幕都看不见），不开菜单模式。
+                engine.setDiscMenuMode(true)
+            }
         }
         // 起播 stall 兜底（硬解活锁）：活锁时 mpv-state 轮询线程攥在 libmpv 锁上
         // 永挂（属性读回不来），黑屏看门狗的出帧信号也取不到，都不能当触发器。
@@ -386,9 +429,47 @@ class TvPlaybackSession(
                 }
             }
         }
+        if (source.disc && engine is MpvPlayer) {
+            // 盘片状态轮询：标题表 / 当前标题 / 菜单可见性（都从内核属性读，
+            // 与输出轮询同一口径：IO 线程直读，不占命令队列）。
+            startDiscPolling(engine)
+        }
         engine.setListener(::onEvent)
         engine.load(source.url)
         engine.play()
+    }
+
+    /**
+     * 盘片状态轮询（原盘会话专用）：
+     * - `edition-list` → 标题表（菜单可用时末尾有「Disc Menu」合成项，随导航
+     *   状态增减，所以持续轮询而不是读到一次就停）；
+     * - `current-edition` → 当前标题索引（面板高亮）；
+     * - `disc-menu-active` → 菜单可见性，经 [DiscMenuGate] 防抖（换页瞬间的
+     *   false 不翻状态）。
+     * 内核活锁时这里会攥在 libmpv 锁上（与既有输出轮询相同），stall 兜底看
+     * 的是零锁心跳，不受影响。
+     */
+    private fun startDiscPolling(mpv: MpvPlayer) {
+        reportScope.launch {
+            val gate = DiscMenuGate()
+            while (!closed) {
+                val rawMenu = runCatching { mpv.discMenuActive() }.getOrDefault(false)
+                val menu = gate.observe(rawMenu)
+                if (menu != _discMenuActive.value) {
+                    _discMenuActive.value = menu
+                    Log.i(TAG, "盘内菜单：active=$menu")
+                }
+                val titles = runCatching { mpv.discTitles() }.getOrNull()
+                if (!titles.isNullOrEmpty() && titles != _discTitles.value) {
+                    _discTitles.value = titles
+                }
+                val current = runCatching { mpv.currentDiscEdition() }.getOrNull() ?: -1
+                if (current != _currentDiscEdition.value) {
+                    _currentDiscEdition.value = current
+                }
+                delay(DISC_POLL_INTERVAL_MS)
+            }
+        }
     }
 
     // attach 与 detach 同走命令队列：mpv 的 attach 是攥核心锁的同步 native 调用，
@@ -472,7 +553,8 @@ class TvPlaybackSession(
     override fun retry() {
         if (_error.value == null) return
         _error.value = null
-        pendingSeekMs = lastPositionMs
+        // 原盘重开按按标题续播点重定位（main 入口），非盘沿用上次位置。
+        pendingSeekMs = if (source.disc) discResumeStart() else lastPositionMs
         // 重试按续播点重定位，用户挂起的 seek 作废（续播接管）。
         pendingUserSeekMs = null
         // loadfile 重置轨表，sub-add 进去的外挂字幕跟着没了（同手机端 retry 口径）。
@@ -564,6 +646,12 @@ class TvPlaybackSession(
         }
     }
 
+    /** [TvPlaybackControls] 实现：盘内菜单导航（菜单显示且控制层隐藏时由键路由转发）。 */
+    override fun discNav(action: String) = postCommand { engine.discNav(action) }
+
+    /** 切到光盘标题（标题面板 OK）：内核直接跳标题不重载；菜单项 = 进盘内菜单。 */
+    fun switchDiscTitle(index: Int) = postCommand { engine.switchDiscTitle(index) }
+
     /**
      * 设置面板切解码方式：软解用 mpv 的 forceSoftDecode（起播前切 hwdec=no），
      * 硬件解码则重新 load 让内核按默认硬解起播。Media3 不支持热切：返回 false
@@ -576,7 +664,8 @@ class TvPlaybackSession(
         if (mpvEmbed && software) return false
         postCommand {
             val mpv = engine as? MpvPlayer ?: return@postCommand
-            val resumeMs = lastPositionMs
+            // 原盘热切重开按按标题续播点重定位（同 retry 口径）。
+            val resumeMs = if (source.disc) discResumeStart() else lastPositionMs
             mpv.forceSoftDecode = software
             // 重开时沿用 retry 的续播口径：把上次位置记成 pendingSeekMs，等首帧事件后由
             // onEvent 的 pendingSeek 路径定位（直接在这里 seekTo 会被 load 的异步起播冲掉）。
@@ -614,11 +703,14 @@ class TvPlaybackSession(
 
     /** 退出 / 进后台写回本地续播位置（直播不写：实时流没有续播语义）。 */
     fun save() {
-        if (closed || live) return
+        // 盘内菜单期间不写：菜单的位置不是正片进度（桌面端同口径，避免菜单
+        // 时间污染续播点）。
+        if (closed || live || _discMenuActive.value) return
         postCommand {
             runCatching {
                 val (position, duration) = snapshot()
                 if (duration > 0) memory.save(source.url, position, duration)
+                writeDiscProgress(position, duration)
             }
         }
     }
@@ -640,12 +732,14 @@ class TvPlaybackSession(
         // 线程收尾——内核冻住时主线程会跟着死（2026-12 实测换集 ANR + 杀进程）。
         // 绕过 postCommand 的 closed 守卫，直接入队。
         val finish = Runnable {
-            // 直播不写续播、不上报（itemId 是 "live:" 占位，进媒体库是脏数据）。
-            if (!live) {
+            // 直播不写续播、不上报（itemId 是 "live:" 占位，进媒体库是脏数据）；
+            // 盘内菜单期间同理（菜单位置不是正片进度）。
+            if (!live && !_discMenuActive.value) {
                 runCatching {
                     val (position, duration) = snapshot()
                     if (duration > 0) {
                         memory.save(source.url, position, duration)
+                        writeDiscProgress(position, duration)
                         // 退出时的最后一次上报用独立 scope：reportStopped 是 suspend。
                         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                             runCatchingNoCancellation { repo.reportStopped(source.itemId, position / 1000, duration / 1000) }
@@ -666,6 +760,8 @@ class TvPlaybackSession(
 
     private fun reportProgress(positionMs: Long, durationMs: Long) {
         if (live) return
+        // 盘内菜单期间不上报：菜单的时间轴不是正片进度（同 save 的门控）。
+        if (_discMenuActive.value) return
         if (positionMs <= 0 || durationMs <= 0) return
         if (pendingSeekMs > 0) return
         val now = SystemClock.elapsedRealtime()
@@ -673,8 +769,36 @@ class TvPlaybackSession(
         if (lastReportedMs >= 0 && kotlin.math.abs(positionMs - lastReportedMs) < 1_000) return
         lastReportAtMs = now
         lastReportedMs = positionMs
+        writeDiscProgress(positionMs, durationMs)
         reportScope.launch {
             runCatchingNoCancellation { repo.reportProgress(source.itemId, positionMs / 1000, durationMs / 1000) }
+        }
+    }
+
+    /**
+     * 盘会话按标题进度写回：当前标题 id 一条；当前是默认标题时同步写 main
+     * 入口（起播续播读它）。菜单门控在调用方（save / reportProgress / close
+     * 都已有 _discMenuActive 门），这里只负责写。
+     */
+    private fun writeDiscProgress(positionMs: Long, durationMs: Long) {
+        if (!source.disc || positionMs <= 0 || durationMs <= 0) return
+        // 内核没报 edition（标题表还没出来 / 内核走 lavf 回落）时记 title 0：
+        // 单标题盘与回落场景也留得住续播点，好过整条不记。
+        val current = if (_currentDiscEdition.value >= 0) _currentDiscEdition.value else 0
+        runCatching {
+            discProgress.save(
+                DiscProgressStore.titleKey(discName, current),
+                positionMs,
+                durationMs,
+            )
+            // main 入口 = 默认标题的记录；标题表没出来时只有一条记录，即默认。
+            val titles = _discTitles.value
+            val isDefaultEntry = titles.any { it.index == current && it.isDefault } ||
+                (titles.isEmpty() && current == 0)
+            if (isDefaultEntry) {
+                discProgress.save(DiscProgressStore.mainKey(discName), positionMs, durationMs)
+            }
+            Log.d(TAG, "盘按标题进度写回：title=$current pos=${positionMs}ms dur=${durationMs}ms main=$isDefaultEntry")
         }
     }
 
@@ -682,10 +806,13 @@ class TvPlaybackSession(
         when (event) {
             is PlayerEvent.State -> {
                 val s = event.state
-                val resumeTarget = resumeSeekTarget(
+                val resumeTarget = resumeLanding(
                     pendingMs = pendingSeekMs,
                     positionMs = s.positionMs,
                     durationMs = s.durationMs,
+                    // 盘内菜单显示时不消费续播：菜单段没时间轴语义，seek 落不
+                    // 进去；菜单收起（门控防抖后）下一帧事件自然落地。
+                    menuBlocked = source.disc && _discMenuActive.value,
                 )
                 if (resumeTarget != null) {
                     engine.seekTo(resumeTarget)
@@ -835,4 +962,18 @@ internal fun resumeSeekTarget(pendingMs: Long, positionMs: Long, durationMs: Lon
         return null
     }
     return target
+}
+
+/**
+ * 续播落点 + 盘内菜单门控：菜单显示时不消费（seek 进菜单段无意义），菜单
+ * 收起后照常走 [resumeSeekTarget] 的「新实例位置回到续播点之前」判定。
+ */
+internal fun resumeLanding(
+    pendingMs: Long,
+    positionMs: Long,
+    durationMs: Long,
+    menuBlocked: Boolean,
+): Long? {
+    if (menuBlocked) return null
+    return resumeSeekTarget(pendingMs, positionMs, durationMs)
 }

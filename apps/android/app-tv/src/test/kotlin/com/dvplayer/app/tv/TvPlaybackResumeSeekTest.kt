@@ -39,4 +39,31 @@ class TvPlaybackResumeSeekTest {
     fun `距片尾 5s 内按从头播处理`() {
         assertEquals(0L, resumeSeekTarget(pendingMs = 5_313_000, positionMs = 0, durationMs = 5_316_000))
     }
+
+    @Test
+    fun `盘内菜单显示时不消费续播`() {
+        // HDMV 盘起播默认进菜单：菜单段没时间轴语义，seek 不落地；
+        // pending 保留，菜单收起后下一帧事件再消费。
+        assertNull(
+            resumeLanding(
+                pendingMs = 1_745_000,
+                positionMs = 0,
+                durationMs = 5_316_000,
+                menuBlocked = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `菜单收起后续播照常落地`() {
+        assertEquals(
+            1_745_000L,
+            resumeLanding(
+                pendingMs = 1_745_000,
+                positionMs = 0,
+                durationMs = 5_316_000,
+                menuBlocked = false,
+            ),
+        )
+    }
 }

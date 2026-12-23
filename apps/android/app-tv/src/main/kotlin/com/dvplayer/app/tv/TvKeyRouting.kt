@@ -24,6 +24,12 @@ interface TvPlaybackControls {
 
     /** 物理停止键：停止并退出播放。会话释放内核；页面退出由 Activity 收尾。 */
     fun stop()
+
+    /**
+     * 盘内菜单导航：菜单显示且控制层隐藏时，方向键 / OK 由 [routeTvKey] 转发
+     * 到这里（mpv `discnav`，HDMV 按钮导航）；非盘片源忽略不报错。
+     */
+    fun discNav(action: String)
 }
 
 /**
@@ -49,7 +55,10 @@ interface TvPlaybackControls {
  * - ←→：控制层焦点里交给焦点系统（标签行里移焦切标签、内容随之切换）；
  *   非控制态 seek ±10s，长按阶梯加速（[seekStepMs]）；直播直链禁用；
  * - 物理媒体键始终有效（不让位 UI 状态）：播放 / 暂停、快进 / 快退（±10s，直播禁用）、
- *   停止（= 退出播放）、下一集 / 上一集（无选集忽略不报错）。
+ *   停止（= 退出播放）、下一集 / 上一集（无选集忽略不报错）；
+ * - 原盘盘内菜单（[TvPlaybackUi.discMenuActive] 且控制层隐藏）：方向四向 + OK
+ *   转发给 mpv 的 `discnav`（HDMV 按钮导航）；MENU 照常唤出控制层（标题面板
+ *   是直达标题的出口），BACK / 媒体键保持原语义。
  *
  * 死状态防御守卫（[focusProbe]）：控制层隐藏但焦点标志残留（隐藏过渡窗口没清
  * 干净）时，OK / ↓ / ←→ 的「交给焦点系统」透传分支会把按键吞掉——焦点已不在
@@ -82,6 +91,24 @@ internal fun routeTvKey(
     if (action != KeyEvent.ACTION_DOWN) return false
     // 任何按键只重置已可见控制层的 4.5s 淡出计时，不再唤出控制层。
     ui.controlsTick++
+    // 盘内菜单接管画面：菜单显示且控制层隐藏时，方向四向 + OK 转发给 mpv 的
+    // discnav（HDMV 按钮导航），不进 seek / 暂停语义。MENU 照常唤出控制层
+    // （标题面板是直达标题的出口）；BACK / 媒体键保持原语义；控制层可见时
+    // 按键归焦点系统（菜单里的面板操作）。
+    if (ui.discMenuActive && !ui.controlsVisible && controls != null) {
+        val nav = when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> "up"
+            KeyEvent.KEYCODE_DPAD_DOWN -> "down"
+            KeyEvent.KEYCODE_DPAD_LEFT -> "left"
+            KeyEvent.KEYCODE_DPAD_RIGHT -> "right"
+            KeyEvent.KEYCODE_DPAD_CENTER -> "select"
+            else -> null
+        }
+        if (nav != null) {
+            controls.discNav(nav)
+            return true
+        }
+    }
     when (keyCode) {
         KeyEvent.KEYCODE_MENU -> {
             // MENU = 唤出底部标签行（同 ↓）；已可见且标签行聚焦 / 内容聚焦时进内容。

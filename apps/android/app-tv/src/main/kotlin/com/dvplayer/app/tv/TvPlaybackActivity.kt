@@ -66,6 +66,7 @@ import com.dvplayer.player.VideoDecoderProbe
 import com.dvplayer.ui.tv.LocalDvRepo
 import com.dvplayer.ui.tv.TvBackExitGate
 import com.dvplayer.ui.tv.TvDensityScale
+import com.dvplayer.ui.tv.TvDiscTitle
 import com.dvplayer.ui.tv.TvEpisode
 import com.dvplayer.ui.tv.TvExitHint
 import com.dvplayer.ui.tv.TvPlaybackLoadingScreen
@@ -630,6 +631,24 @@ private fun ReadyPlayback(
     LaunchedEffect(load.play.url, softDecode) {
         ui.softwareDecode = softDecode
     }
+    // 盘续播：按标题存储的默认标题入口（main）优先于核心的 itemId 进度——
+    // 核心进度是整盘维度，切过标题会被最近标题覆盖；main 是默认标题的准确
+    // 记录。没有记录（老会话升级）时沿用核心给的起播点。
+    val discStartMs = remember(load.play.url) {
+        if (load.play.disc) {
+            val store = DiscProgressStore.forContext(context)
+            store.get(
+                DiscProgressStore.mainKey(
+                    DiscProgressStore.discName(
+                        load.play.url,
+                        java.io.File(load.play.url).isDirectory,
+                    ),
+                ),
+            )?.get(0) ?: 0
+        } else {
+            0
+        }
+    }
     val session = remember(load.play.url, softRetry, engineFallback) {
         TvPlaybackSession(
             context = context,
@@ -637,7 +656,7 @@ private fun ReadyPlayback(
             source = load.play,
             engineId = actualEngineId,
             dvProfile = load.dvProfile,
-            startPositionMs = load.startMs,
+            startPositionMs = if (load.play.disc && discStartMs > 0) discStartMs else load.startMs,
             proxy = load.proxy,
             mediaInfo = load.info,
             allowSelfSigned = load.allowSelfSigned,
@@ -666,6 +685,40 @@ private fun ReadyPlayback(
 
     val state by session.state.collectAsState()
     val error by session.error.collectAsState()
+
+    // ---- 原盘：标题表 / 菜单状态镜像到界面状态 ----
+    val discTitles by session.discTitles.collectAsState()
+    val currentDiscEdition by session.currentDiscEdition.collectAsState()
+    val discMenuActive by session.discMenuActive.collectAsState()
+
+    // 标题行 → UI 模型（当前标题高亮）。新会话的标题表从空起步：换到非盘片
+    // 源时旧行自动清掉，「标题」标签不会残留。
+    LaunchedEffect(session, discTitles, currentDiscEdition) {
+        ui.discTitles = discTitles.map {
+            TvDiscTitle(
+                index = it.index,
+                label = it.label,
+                current = it.index == currentDiscEdition,
+                isMenu = it.isMenu,
+            )
+        }
+    }
+    LaunchedEffect(discMenuActive) {
+        ui.discMenuActive = discMenuActive
+    }
+    // 菜单接管画面：出现时收掉控制层，收起后恢复控制层（桌面端 ShowChrome
+    // 语义）。只恢复「自己收掉的」：菜单显示期间用户自己唤出的控制层不重复动作。
+    var hidControlsForMenu by remember { mutableStateOf(false) }
+    LaunchedEffect(discMenuActive) {
+        if (discMenuActive) {
+            hidControlsForMenu = ui.controlsVisible
+            if (ui.controlsVisible) ui.closeControls()
+        } else if (hidControlsForMenu) {
+            hidControlsForMenu = false
+            ui.controlsVisible = true
+            ui.focusBarRequested = true
+        }
+    }
 
     // 播放中保持常亮（UI-DESIGN §5 TV 行「保持常亮」）；暂停 / 播完就放开，
     // 别让用户放着不动也耗电——与手机侧 PlaybackActivity 同语义（手机投屏时
@@ -863,6 +916,7 @@ private fun ReadyPlayback(
                         session.selectTrack(TrackKind.SUB, id ?: "no")
                 }
             },
+            onSelectDiscTitle = { index -> session.switchDiscTitle(index) },
             onSetSpeed = { speed ->
                 ui.speed = speed
                 onSetSpeed(speed)
@@ -1127,10 +1181,11 @@ private suspend fun load(repo: DvRepository, context: Context, itemId: String): 
         val prefs = PlaybackPrefs(context)
         // 本地文件起播前探 DV profile；网络源用核心 play_source 带出来的 profile
         // （拿不到为 null），再由下面的 dvForRoute 决定是否 HTTP 探测兜底路由。
-        val dvProfile = if (play.url.contains("://")) {
-            play.dvProfile
-        } else {
-            runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
+        // 原盘（ISO / BDMV 目录）不是容器格式，DV 探测无意义，跳过。
+        val dvProfile = when {
+            play.disc -> null
+            play.url.contains("://") -> play.dvProfile
+            else -> runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
         }
         // TV 侧路由（2026-12 定，见 TvRoutePolicy）：
         // - 设备真能输出 DV（显示端 DV + 平台 DV 解码器，无代理）且 HDR 直出开：

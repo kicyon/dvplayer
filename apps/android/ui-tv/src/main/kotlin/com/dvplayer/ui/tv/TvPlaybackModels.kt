@@ -60,6 +60,19 @@ class TvPlaybackUi {
     var episodesAvailable by mutableStateOf(false)
 
     /**
+     * 盘内菜单当前是否显示（会话轮询内核翻过来；Activity 镜像到界面状态）。
+     * 显示且控制层隐藏时，方向四向 + OK 由键路由转发给盘菜单（见 [TvKeyRouting]
+     * 的 routeTvKey）；控制层可见时按键归焦点系统。
+     */
+    var discMenuActive by mutableStateOf(false)
+
+    /**
+     * 光盘标题行（只有原盘非空；会话解析内核标题表后由 Activity 镜像）。
+     * 非空时标签行出现「标题」标签（直选标题 / 进盘内菜单）。
+     */
+    var discTitles: List<TvDiscTitle> by mutableStateOf(emptyList())
+
+    /**
      * 物理下一集 / 上一集键入口：±1 换邻集。播放层组合时注册（回调里读最新
      * 选集列表 / 当前集），离场时清掉；null = 当前条目没有选集（忽略不报错）。
      */
@@ -263,10 +276,12 @@ class TvPlaybackUi {
     }
 }
 
-/** 控制面板标签页（底部标签行：选集 / 原画 / 字幕 / 音轨 / 倍速 / 设置）。 */
+/** 控制面板标签页（底部标签行：选集 / 标题 / 原画 / 字幕 / 音轨 / 倍速 / 设置）。 */
 enum class TvPlaybackTab(val label: String) {
     /** 选集（有剧集才出现；底部剧集横滑抽屉）。 */
     EPISODES("选集"),
+    /** 光盘标题（只有原盘出现；直选标题 / 进盘内菜单）。 */
+    TITLES("标题"),
     /** 原画：画面比例 / 画质。 */
     ORIGINAL("原画"),
     SUBTITLE("字幕"),
@@ -277,6 +292,18 @@ enum class TvPlaybackTab(val label: String) {
 
 /** 界面用的一条轨道（app-tv 的会话翻好递过来）。 */
 data class TvTrack(val id: String, val title: String, val selected: Boolean)
+
+/** 光盘标题面板的一行（app-tv 的会话解析 mpv 标题表后递过来）。 */
+data class TvDiscTitle(
+    /** 标题索引（切标题回调的参数；与内核 `edition` 属性同一口径）。 */
+    val index: Int,
+    /** 展示文案，如 `标题 1 · 1:42:00` / `盘内菜单`。 */
+    val label: String,
+    /** 是否当前正在播的标题（面板高亮）。 */
+    val current: Boolean = false,
+    /** 盘内菜单项（选中 = 进盘菜单，而不是播某个标题）。 */
+    val isMenu: Boolean = false,
+)
 
 /** 轨道 / 字幕面板的种类（选轨回调的 kind 参数；与 [TvPlaybackTab] 对应）。 */
 enum class TvTrackPanelKind { AUDIO, SUBTITLE }
