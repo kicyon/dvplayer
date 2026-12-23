@@ -27,6 +27,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,6 +55,7 @@ import com.dvplayer.core.LineInfo
 import com.dvplayer.core.LineProbeReport
 import com.dvplayer.core.ProbedLine
 import com.dvplayer.core.SourceConfig
+import com.dvplayer.data.awaitBlockingOnDaemon
 import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
@@ -62,6 +64,13 @@ import com.dvplayer.design.clickableNoRipple
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/**
+ * 线路清单读取的超时预算。清单是纯解析（不联网），正常毫秒级返回；
+ * 超过这个预算只可能是取数链路卡住（调度 / 原生调用不返回），给明确
+ * 错误态而不是永久转圈。
+ */
+const val LINE_READ_TIMEOUT_MS = 10_000L
 
 /**
  * 线路选择器（底部弹层）。
@@ -79,6 +88,10 @@ fun LineSheet(
     config: SourceConfig,
     onDismiss: () -> Unit,
     onSwitch: (String) -> Unit,
+    /** 线路清单读取；默认走共享核心。测试注入用，语义与 [DvCore.inspectLines] 一致。 */
+    readLines: (SourceConfig) -> List<LineInfo> = { DvCore.inspectLines(it) },
+    /** 清单读取的超时预算，见 [LINE_READ_TIMEOUT_MS]；测试可缩短。 */
+    readTimeoutMs: Long = LINE_READ_TIMEOUT_MS,
 ) {
     val p = DvTheme.palette
     val scope = rememberCoroutineScope()
@@ -87,7 +100,11 @@ fun LineSheet(
     var lines by remember(config.id, config.base) { mutableStateOf<List<LineInfo>>(emptyList()) }
     var probed by remember(config.id, config.base) { mutableStateOf<Map<String, ProbedLine>>(emptyMap()) }
     var best by remember(config.id) { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    // 读取态跟着 (id, base) 走：换源 / 切线后重开弹层，状态从头算，
+    // 不残留上一个实例的 loading / 失败标记。
+    var loading by remember(config.id, config.base) { mutableStateOf(true) }
+    var loadFailed by remember(config.id, config.base) { mutableStateOf(false) }
+    var reloadTick by remember { mutableIntStateOf(0) }
     var probing by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
 
@@ -109,9 +126,20 @@ fun LineSheet(
         return report
     }
 
-    LaunchedEffect(config.id, config.base) {
-        lines = withContext(Dispatchers.IO) {
-            runCatching { DvCore.inspectLines(config) }.getOrElse { emptyList() }
+    LaunchedEffect(config.id, config.base, reloadTick) {
+        loading = true
+        loadFailed = false
+        // 读取放独立线程 + 可取消等待：清单取数卡住时预算到点给错误态，
+        // 不永久转圈（见 awaitBlockingOnDaemon 的注释）。
+        val result = awaitBlockingOnDaemon(
+            block = { readLines(config) },
+            timeoutMs = readTimeoutMs,
+            threadName = "dv-line-read",
+        )
+        when {
+            // 超时 / 异常都落明确错误态：读取卡住时给重试入口，不永久转圈。
+            result == null || result.isFailure -> loadFailed = true
+            else -> lines = result.getOrNull().orEmpty()
         }
         loading = false
         if (lines.size > 1) probe()
@@ -180,6 +208,31 @@ fun LineSheet(
                     color = p.faint,
                     modifier = Modifier.padding(vertical = 24.dp),
                 )
+
+                loadFailed -> Column(
+                    Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        "线路读取失败",
+                        style = DvType.Caption,
+                        color = p.faint,
+                        modifier = Modifier.padding(top = 16.dp, bottom = 4.dp),
+                    )
+                    Text(
+                        "稍后再试一次，或重开弹层",
+                        style = DvType.Micro,
+                        color = p.faint,
+                    )
+                    Spacer(Modifier.size(10.dp))
+                    LineActionButton(
+                        text = "重试",
+                        primary = true,
+                        dark = p.isDark,
+                        icon = DvGlyph.Refresh,
+                        onClick = { reloadTick++ },
+                    )
+                }
 
                 lines.isEmpty() -> Text(
                     "这个源没有可用的线路。",

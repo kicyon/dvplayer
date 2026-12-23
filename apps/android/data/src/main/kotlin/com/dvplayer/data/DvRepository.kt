@@ -501,26 +501,33 @@ open class DvRepository(context: Context) {
         attemptedBase: Map<String, String>,
     ): Boolean {
         val h = ensureHub() ?: return false
+        val padded = cfg.copy(dataDir = cfg.dataDir.ifBlank { appContext.filesDir.absolutePath })
+        // 建连是阻塞 JNI：进了原生栈之后协程取消打断不了它，直接在协程里等
+        // 会让 [reconnect] 的超时预算形同虚设（busy 一直占着）。丢到独立守护
+        // 线程上跑、这里只挂可取消的等待：预算到点立刻取消、解除 busy；原生
+        // 线程随核心自身的超时结束，迟到结果丢弃，下一轮重连再给真相。
+        // 用 addMany 而不是 add：多线路源要拿回这次实际连上的线路（`base`），
+        // 单条 add 只回 id / name / kind，没法把新线路写回设置。
+        val conn = awaitBlockingOnDaemon(
+            block = { h.addMany(listOf(padded)).firstOrNull() },
+            threadName = "dv-reconnect",
+        ).fold(
+            onSuccess = {
+                it ?: SourceConnection(
+                    id = cfg.id,
+                    name = cfg.name,
+                    kind = cfg.kind,
+                    ok = false,
+                    error = "未返回连接结果",
+                )
+            },
+            onFailure = { err ->
+                // 界面只显示一句人话，原始错误留给 logcat 排查。
+                Log.w("DvSource", "重连 ${cfg.name} 失败", err)
+                SourceConnection(cfg.id, cfg.name, cfg.kind, ok = false, error = err.message)
+            },
+        )
         withContext(Dispatchers.IO) {
-            val padded = cfg.copy(dataDir = cfg.dataDir.ifBlank { appContext.filesDir.absolutePath })
-            // 用 addMany 而不是 add：多线路源要拿回这次实际连上的线路（`base`），
-            // 单条 add 只回 id / name / kind，没法把新线路写回设置。
-            val conn = runCatching { h.addMany(listOf(padded)).firstOrNull() }.fold(
-                onSuccess = {
-                    it ?: SourceConnection(
-                        id = cfg.id,
-                        name = cfg.name,
-                        kind = cfg.kind,
-                        ok = false,
-                        error = "未返回连接结果",
-                    )
-                },
-                onFailure = { err ->
-                    // 界面只显示一句人话，原始错误留给 logcat 排查。
-                    Log.w("DvSource", "重连 ${cfg.name} 失败", err)
-                    SourceConnection(cfg.id, cfg.name, cfg.kind, ok = false, error = err.message)
-                },
-            )
             connections[cfg.id] = conn
             adoptNames(listOf(conn))
             libraries = runCatching { h.libraries() }.getOrDefault(emptyList())
