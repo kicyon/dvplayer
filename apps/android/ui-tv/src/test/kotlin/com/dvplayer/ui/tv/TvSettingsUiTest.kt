@@ -68,6 +68,11 @@ class TvSettingsUiTest : TvScreenTestBase() {
     @Before
     fun setUp() {
         blockNetworkFast()
+        // 更新检查缓存是 JVM 级单例（Robolectric 同配置类共享类加载器）：套件里
+        // 别的用例泄漏到还原窗口之外的真实检查会把结果缓存 TTL 分钟——命中
+        // Available 时点「检查更新」被更新弹层劫持（只开弹层不再检查），「检查
+        // 失败」永远不出现，断网断言失效。先清空，保证本类状态只由断网夹具决定。
+        UpdateChecker.clearResultCache()
         clearTvTestState(context)
         listOf("dv_playback", "dv_appearance", "dv_update", "dv_tv_keyboard").forEach { name ->
             context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()

@@ -135,6 +135,24 @@ object UpdateChecker {
     }
 
     /**
+     * 清空进程内结果缓存。
+     *
+     * 缓存是 JVM 级单例状态：同一进程里任何一次成功检查都会在 TTL 内被后续
+     * 同参数检查命中。测试套件（Robolectric 同配置类共享类加载器）里某个用例
+     * 的检查结果可能经缓存影响别的用例，需要「状态只由本用例夹具决定」的用例
+     * 应先清空再跑。
+     */
+    @Synchronized
+    fun clearResultCache() {
+        cachedAt = 0L
+        cachedVersion = ""
+        cachedAbis = null
+        cachedTarget = null
+        cachedProxy = ""
+        cachedResult = null
+    }
+
+    /**
      * 与桌面端同一套语义：先直连，失败（网络异常或 GitHub 返回非 200）
      * 再走代理重试。国内网络下 api.github.com 经常先超时，代理是兜底路径。
      */
