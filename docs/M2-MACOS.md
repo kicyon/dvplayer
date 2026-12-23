@@ -176,12 +176,15 @@
 - Trakt（观看记录）：「设置」里用设备码登录自己的 Trakt 账号，播放时上报进度、
   详情页可评分 / 加入收藏 / 加入待看；匹配优先 TMDB / IMDb id，没有才按片名 +
   年份；发布包内置 Client ID，用户不用申请（详见 §4.6）。
-- 设置页：续播、预加载下一集、分辨率角标、自动连接、「打开时显示」（服务器 / 每日推荐 /
-  记录 / 搜索 / 上次打开的媒体库）、播放缓冲、核心版本与配置路径；「关于」显示
-  应用 / 共享核心版本、项目地址（点开浏览器）和更新检查（GitHub Releases 的 latest，
-  10 分钟缓存），发现新版本时按钮变成「下载更新」。应用启动时后台查一次，有新版就在
-  侧栏左下角版本号下面加一行「可更新 vX」，点开「设置 → 关于」。侧栏显示应用版本
-  （悬停提示里是共享核心版本）。
+- 设置页：与 Windows 同一套分组（通用 / 列表 / 播放 / 内容与同步 / 弹幕 / 字幕 /
+  Trakt / 关于，标签行切换，两端同名同序）：通用 = 外观、启动（自动连接、
+  「打开时显示」）、服务器摘要；列表 = 显示分辨率角标；播放 = 续播、预加载下一集、
+  随机播放、缓冲大小、默认音量、HDR 亮度参考与进度回写说明；内容与同步 = 刮削设置
+  （TMDB）、每日推荐（MoviePilot）、WebDAV 同步、搜索范围；弹幕 / 字幕 = 字幕样式、
+  弹幕、在线字幕；关于 = 应用 / 共享核心版本、项目地址（点开浏览器）和更新检查
+  （GitHub Releases 的 latest，10 分钟缓存），发现新版本时按钮变成「下载更新」。
+  应用启动时后台查一次，有新版就在侧栏左下角版本号下面加一行「可更新 vX」，
+  点开直接落在「设置 → 关于」。侧栏显示应用版本（悬停提示里是共享核心版本）。
 - Emby 源播放实测（2026-11-21）：一台 Emby 4.9.3 实例（https + openresty 反代、
   HTTP 代理）直链 `Static=true` 在 mac 上正常出画，mpv 解出 4K HEVC + 2 条音轨；
   每 10 秒 `Progress`、关窗 `Stopped` 都能落盘（服务器 `PlaybackPositionTicks`
@@ -417,6 +420,7 @@ core.playSource() ──► PlaySource(url, headers, position, duration, 轨道)
 | 环境变量 | 作用 |
 | --- | --- |
 | `DVPLAYER_PAGE=sources\|daily\|records\|search\|settings` | 启动直接落在某一页；切页在自动连接**之前**执行，慢源不会拖到截图（见 `AppState`） |
+| `DVPLAYER_SETTINGS_TAB=general\|list\|play\|content\|extras\|trakt\|about` | 设置页直接落到某个分组（配 `DVPLAYER_PAGE=settings` 截图，和 Windows `--settings-tab` 对应） |
 | `DVPLAYER_WINDOW=1080x700` | 启动换成指定窗口尺寸（不写回设置），验证自适应网格的列数 |
 | `DVPLAYER_APPEARANCE=light\|dark\|system` | 这次运行强制用某个外观（不写回设置），深浅两套截图用 |
 | `DVPLAYER_APPEARANCE_SWITCH=light@8` | 启动 8 秒后切到指定外观，验证运行中换色板整窗即时重绘 |
@@ -479,7 +483,7 @@ mpv 自己的日志**总是**写在 `NSTemporaryDirectory()/dvplayer-mpv-<时间
   浮层宽度 < 640 时底部只留传输 + 进度 + 「更多」（静音 / 音量 ±10 / 音轨 / 字幕 /
   倍速作为子菜单进「更多」），不做第二行；chips 横向可滚动。
 - **顶栏状态**：右上角显示倍速（非 1×）和静音图标，和 Windows 顶栏对齐。
-- **字幕样式**：设置 →「字幕」或播放页「字幕 → 字幕样式…」调主 / 辅字幕字号与
+- **字幕样式**：设置 →「弹幕 / 字幕」→「字幕样式」或播放页「字幕 → 字幕样式…」调主 / 辅字幕字号与
   位置。`PlayerSession` 的四个 setter 推 `MpvEngine.setSubtitleStyle`，改完立刻
   生效；400ms 去抖落 `AppSettings`，关窗补存。位置 0–100（0 最上、100 默认
   底部），默认主字幕 100% / 100、辅字幕 80% / 90；辅字幕字号 = 主字号 × 比例。字号用 `sub-scale`，内嵌 ASS 也生效；
@@ -503,7 +507,7 @@ mpv 自己的日志**总是**写在 `NSTemporaryDirectory()/dvplayer-mpv-<时间
   再用同样请求头 / 代理的 `Range: 0-512KB` 请求预热连接；`begin` 先 `take` 缓存，
   命中就不再查核心。播完自动接下一集也走同一条缓存。只预热、不预解码，失败退回
   普通切集；日志 `[Prefetch] trigger` / `ready` / `use cached`。
-- **缓冲大小可配**：设置 → 播放 →「播放缓冲」，`AppSettings.bufferSizeMb`
+- **缓冲大小可配**：设置 → 播放 →「缓冲大小」，`AppSettings.bufferSizeMb`
   （可选，缺省 512）映射成 `--demuxer-max-bytes`，回看缓冲取一半；
   `DVPLAYER_BUFFER_MB` 可临时覆盖（自检压到 8 看未缓冲段）。
   这个字段必须是可选值：老配置没有这个键，非可选会让整个 settings.json 解不出来。

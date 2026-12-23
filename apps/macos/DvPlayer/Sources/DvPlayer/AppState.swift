@@ -144,6 +144,10 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 进入设置页时想直接落在的分组（`SettingsSection.rawValue`，如「about」）。
+    /// 由外部入口（侧栏「可更新」等）在切到设置页前写入，设置页消费后清空。
+    var settingsSectionRequest: String?
+
     /// 「添加」弹框是否打开。服务器页的添加入口走它；直播页直接展开自己的表单。
     @Published var addPickerOpen = false
 

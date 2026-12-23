@@ -242,7 +242,7 @@ public partial class DailyPage : Page
         if (string.IsNullOrWhiteSpace(settings.MoviePilotUrl))
         {
             lines.Add("没配 MoviePilot：资料页里的「添加订阅」会提示先配置。"
-                      + "在「设置 → 通用 → 每日推荐」里填地址和 API Token。");
+                      + "在「设置 → 内容与同步 → 每日推荐」里填地址和 API Token。");
         }
 
         NotesText.Text = string.Join("\n", lines);

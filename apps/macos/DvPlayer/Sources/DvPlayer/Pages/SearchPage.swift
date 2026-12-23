@@ -685,7 +685,33 @@ private struct ScopeAggregateEditor: View {
     }
 }
 
-/// 「设置」页：播放偏好 + 核心信息。
+/// 设置页分组：与 Windows 设置页的分段一一对应，每组是一批卡片。
+/// 两端保持同名同序；平台专属参数只落在有它的那端。
+enum SettingsSection: String, CaseIterable, Identifiable {
+    case general
+    case list
+    case play
+    case content
+    case extras
+    case trakt
+    case about
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: return "通用"
+        case .list: return "列表"
+        case .play: return "播放"
+        case .content: return "内容与同步"
+        case .extras: return "弹幕 / 字幕"
+        case .trakt: return "Trakt"
+        case .about: return "关于"
+        }
+    }
+}
+
+/// 「设置」页：按分组摆放的偏好与核心信息。
 struct SettingsPage: View {
     @EnvironmentObject private var state: AppState
 
@@ -706,6 +732,12 @@ struct SettingsPage: View {
     @State private var subtitleStyleDirty = false
     @State private var showScrapePrefs = false
 
+    /// 当前分组。自检：`DVPLAYER_SETTINGS_TAB=about` 等直接落到对应分组。
+    @State private var section: SettingsSection = {
+        let raw = ProcessInfo.processInfo.environment["DVPLAYER_SETTINGS_TAB"] ?? ""
+        return SettingsSection(rawValue: raw) ?? .general
+    }()
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             PageTitle(text: "设置")
@@ -713,517 +745,14 @@ struct SettingsPage: View {
                 .padding(.trailing, Theme.pageMargin)
                 .padding(.top, 20)
 
+            sectionTabs
+                .padding(.leading, state.contentLeading)
+                .padding(.trailing, Theme.pageMargin)
+                .padding(.top, 14)
+
             PageScroll {
                 VStack(alignment: .leading, spacing: 16) {
-                    SurfaceCard() {
-                        VStack(alignment: .leading, spacing: Tokens.rowGap) {
-                            SectionTitle(text: "外观")
-
-                            Text("跟随系统，或固定深色 / 浅色。播放窗始终深色——视频是暗场，"
-                                 + "浅色界面不该让控制条变白。")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Theme.faint)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            // 不用系统分段控件：浅色下它的选中块是白/浅灰，
-                            // 和卡片底几乎融在一起，看着像禁用。这里和媒体库顶栏
-                            // 的分段同一套：容器亮一档，选中块用琥珀淡底 + 深琥珀字。
-                            HStack(spacing: 2) {
-                                ForEach(Appearance.allCases) { mode in
-                                    Button {
-                                        appearanceRaw = mode.rawValue
-                                        mode.apply()
-                                    } label: {
-                                        Text(mode.title)
-                                            .font(.system(size: Tokens.control,
-                                                          weight: appearanceRaw == mode.rawValue
-                                                              ? .semibold : .regular))
-                                            .foregroundStyle(appearanceRaw == mode.rawValue
-                                                             ? Theme.accentInk : Theme.muted)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: Theme.radiusControl)
-                                                    .fill(appearanceRaw == mode.rawValue
-                                                          ? Theme.accentSoft : .clear)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(2)
-                            .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
-
-                            HStack(spacing: 10) {
-                                Text("主题色")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(Theme.muted)
-
-                                HStack(spacing: 2) {
-                                    ForEach(AccentTheme.allCases) { theme in
-                                        presetSwatch(theme)
-                                    }
-                                }
-                                // 打勾读的是 UserDefaults，不经过 SwiftUI 的绑定；
-                                // 重建这一行让勾跟着当前色走。`.id` 只套色块，
-                                // 别把系统取色器一起重建——正在拖色时弹层会被关掉。
-                                .id(accentRevision)
-
-                                Rectangle()
-                                    .fill(Theme.line)
-                                    .frame(width: 1, height: 16)
-                                    .padding(.leading, 4)
-
-                                // 自定义：系统取色器，选完立刻生效。
-                                Text("自定义")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(Theme.faint)
-
-                                ColorPicker("自定义主题色",
-                                            selection: customAccent,
-                                            supportsOpacity: false)
-                                    .labelsHidden()
-                                    .controlSize(.small)
-                                    .help("自定义主题色")
-                            }
-                        }
-                    }
-
-                    SyncSettingsCard()
-
-                    SurfaceCard() {
-                        VStack(alignment: .leading, spacing: Tokens.rowGap) {
-                            SectionTitle(text: "播放")
-
-                            Toggle("从上次停下的位置继续", isOn: $state.settings.resumePlayback)
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-                                .toggleStyle(DvSwitchStyle())
-
-                            Toggle("预加载下一集", isOn: $state.settings.prefetchNextEpisode)
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-                                .toggleStyle(DvSwitchStyle())
-                                .help("本集快播完时提前取好下一集的地址并预热连接，连播时衔接更快")
-
-                            Toggle("媒体库随机播放", isOn: $state.settings.libraryShuffle)
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-                                .toggleStyle(DvSwitchStyle())
-                                .help("开了首页库封面右下角出随机播放按钮，点一下从库里随机挑一条直接起播")
-
-                            Toggle("卡片上显示分辨率角标", isOn: $state.settings.showResolution)
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-                                .toggleStyle(DvSwitchStyle())
-
-                            Toggle("启动时自动连接所有源", isOn: $state.settings.autoConnect)
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-                                .toggleStyle(DvSwitchStyle())
-
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("打开时显示")
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(Theme.text)
-                                    Text("启动后先看到哪一页")
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(Theme.faint)
-                                }
-                                Spacer()
-                                ThemedMenu(
-                                    options: [
-                                        ThemedMenuOption(value: "sources", label: "服务器"),
-                                        ThemedMenuOption(value: "daily", label: "每日推荐"),
-                                        ThemedMenuOption(value: "records", label: "记录"),
-                                        ThemedMenuOption(value: "search", label: "搜索"),
-                                        ThemedMenuOption(value: "lastLibrary", label: "上次打开的媒体库"),
-                                    ],
-                                    selection: $state.settings.startPage,
-                                    width: 160)
-                            }
-
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("播放缓冲")
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(Theme.text)
-                                    Text("mpv 最多预读多少；默认 512 MB，原盘可以调到 2 GB / 4 GB")
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(Theme.faint)
-                                }
-                                Spacer()
-                                ThemedMenu(
-                                    options: [
-                                        ThemedMenuOption(value: 256, label: "256 MB"),
-                                        ThemedMenuOption(value: 512, label: "512 MB"),
-                                        ThemedMenuOption(value: 1024, label: "1 GB"),
-                                        ThemedMenuOption(value: 2048, label: "2 GB"),
-                                        ThemedMenuOption(value: 4096, label: "4 GB"),
-                                    ],
-                                    selection: Binding(
-                                        get: { state.settings.bufferSizeMb ?? 512 },
-                                        set: { state.settings.bufferSizeMb = $0 }),
-                                    width: 160)
-                            }
-
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("默认音量")
-                                            .font(.system(size: 14))
-                                            .foregroundStyle(Theme.text)
-                                        Text("新打开的播放从这里开始；在播放窗口里调音量也会存回这里。")
-                                            .font(.system(size: 12.5))
-                                            .foregroundStyle(Theme.faint)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    Spacer()
-                                    Text(playerVolumeText)
-                                        .font(.system(size: 12.5, design: .monospaced))
-                                        .foregroundStyle(Theme.faint)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: 54, alignment: .trailing)
-                                }
-
-                                ThemedSlider(value: playerVolumeBinding, in: 0...100, step: 1)
-                            }
-
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("HDR 亮度参考")
-                                            .font(.system(size: 14))
-                                            .foregroundStyle(Theme.text)
-                                        Text("HDR 片转 SDR 时的目标白点。默认自动（100 nit）。"
-                                             + "觉得 HDR 片偏暗就把数值调小（画面更亮），偏亮就调大；"
-                                             + "SDR 内容不受影响。")
-                                            .font(.system(size: 12.5))
-                                            .foregroundStyle(Theme.faint)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    Spacer()
-                                    Toggle("自动", isOn: hdrPeakAuto)
-                                        .toggleStyle(DvSwitchStyle())
-                                        .font(.system(size: 12.5))
-                                        // 样式里的 Spacer 会把标签撑到整行左边，
-                                        // 这里只想要紧凑的「自动 + 开关」。
-                                        .fixedSize()
-                                }
-
-                                HStack(spacing: 10) {
-                                    ThemedSlider(value: hdrPeakSlider, in: 60...200, step: 5,
-                                                 onEditingChanged: { editing in
-                                                     if !editing { applyHdrPeakToPlayer() }
-                                                 },
-                                                 isEnabled: !hdrPeakAuto.wrappedValue)
-                                    Text(hdrPeakText)
-                                        .font(.system(size: 12.5, design: .monospaced))
-                                        .foregroundStyle(Theme.faint)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .frame(width: 104, alignment: .trailing)
-                                }
-                            }
-                        }
-                    }
-
-                    SurfaceCard() {
-                        VStack(alignment: .leading, spacing: Tokens.rowGap) {
-                            SectionTitle(text: "字幕")
-                            Text("预设只改描边 / 阴影；字体、字号、粗体和透明度会保留。"
-                                 + "位置 0 在最上、100 在底部（默认）。"
-                                 + "内嵌 ASS 默认尊重脚本样式，打开「覆盖 ASS 样式」后才套用下面设置。")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Theme.faint)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            HStack(spacing: 8) {
-                                Text("预设")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(Theme.text)
-                                Spacer()
-                                HStack(spacing: 6) {
-                                    ForEach(SubtitlePreset.allCases, id: \.self) { preset in
-                                        subtitlePresetChip(preset)
-                                    }
-                                }
-                            }
-
-                            HStack(spacing: 12) {
-                                Text("字体")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(Theme.text)
-                                Spacer()
-                                ThemedMenu(
-                                    options: SubtitleStyle.fontOptions.map {
-                                        ThemedMenuOption(value: $0.id, label: $0.label)
-                                    },
-                                    selection: subtitleFontBinding,
-                                    width: 160)
-                            }
-
-                            Toggle("粗体", isOn: subtitleBoldBinding)
-                                .toggleStyle(DvSwitchStyle())
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-
-                            subtitleSlider(
-                                title: "字号",
-                                value: subtitleSizeBinding,
-                                range: SubtitleStyle.sizeRange, step: 0.05,
-                                valueText: "\(Int((subtitleSizeBinding.wrappedValue * 100).rounded()))%")
-
-                            subtitleSlider(
-                                title: "不透明度",
-                                value: subtitleOpacityBinding,
-                                range: SubtitleStyle.opacityRange, step: 0.05,
-                                valueText: "\(Int((subtitleOpacityBinding.wrappedValue * 100).rounded()))%")
-
-                            subtitleSlider(
-                                title: "位置",
-                                value: subtitlePositionBinding,
-                                range: SubtitleStyle.positionRange, step: 1,
-                                valueText: "\(Int(subtitlePositionBinding.wrappedValue.rounded()))")
-
-                            SettingsDivider()
-
-                            Text("描边")
-                                .font(.system(size: Tokens.caption, weight: .semibold))
-                                .foregroundStyle(Theme.text)
-
-                            subtitleSlider(
-                                title: "描边大小",
-                                value: subtitleOutlineSizeBinding,
-                                range: SubtitleStyle.outlineSizeRange, step: 0.25,
-                                valueText: subtitleDecimalText(subtitleOutlineSizeBinding.wrappedValue))
-
-                            subtitleColorRow(
-                                title: "描边颜色",
-                                colors: SubtitlePalette.outline,
-                                selected: subtitleOutlineColorBinding.wrappedValue,
-                                pick: { subtitleOutlineColorBinding.wrappedValue = $0 })
-
-                            SettingsDivider()
-
-                            Text("阴影")
-                                .font(.system(size: Tokens.caption, weight: .semibold))
-                                .foregroundStyle(Theme.text)
-
-                            subtitleSlider(
-                                title: "阴影位置",
-                                value: subtitleShadowOffsetBinding,
-                                range: SubtitleStyle.shadowOffsetRange, step: 0.5,
-                                valueText: subtitleDecimalText(subtitleShadowOffsetBinding.wrappedValue))
-
-                            subtitleSlider(
-                                title: "阴影柔和度",
-                                value: subtitleShadowSizeBinding,
-                                range: SubtitleStyle.shadowSizeRange, step: 0.5,
-                                valueText: subtitleDecimalText(subtitleShadowSizeBinding.wrappedValue))
-
-                            subtitleColorRow(
-                                title: "阴影颜色",
-                                colors: SubtitlePalette.shadow,
-                                selected: subtitleShadowColorBinding.wrappedValue,
-                                pick: { subtitleShadowColorBinding.wrappedValue = $0 })
-
-                            Toggle("覆盖 ASS 样式", isOn: subtitleAssOverrideBinding)
-                                .toggleStyle(DvSwitchStyle())
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-                            Text("关闭时只缩放内嵌 ASS；打开后字体、粗体、颜色、描边和阴影也会强制套用，"
-                                 + "少数复杂特效字幕可能变形。")
-                                .font(.system(size: Tokens.caption))
-                                .foregroundStyle(Theme.faint)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            SettingsDivider()
-
-                            Text("辅字幕")
-                                .font(.system(size: Tokens.caption, weight: .semibold))
-                                .foregroundStyle(Theme.text)
-
-                            subtitleSlider(
-                                title: "辅字幕字号",
-                                value: secondarySubtitleRatioBinding,
-                                range: SubtitleStyle.secondaryRatioRange, step: 0.05,
-                                valueText: "\(Int((secondarySubtitleRatioBinding.wrappedValue * 100).rounded()))%")
-
-                            subtitleSlider(
-                                title: "辅字幕位置",
-                                value: secondarySubtitlePositionBinding,
-                                range: SubtitleStyle.positionRange, step: 1,
-                                valueText: "\(Int(secondarySubtitlePositionBinding.wrappedValue.rounded()))")
-
-                            HStack {
-                                Spacer()
-                                Button("恢复默认") { resetSubtitleStyle() }
-                                    .buttonStyle(.plain)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(Theme.accentInk)
-                            }
-                        }
-                    }
-
-                    SurfaceCard() {
-                        DanmakuSettingsCard()
-                    }
-
-                    SurfaceCard() {
-                        VStack(alignment: .leading, spacing: Tokens.rowGap) {
-                            SectionTitle(text: "搜索范围与网盘刮削")
-                            Toggle("关闭跨源聚合搜索", isOn: $state.settings.disableCrossSource)
-                                .font(.system(size: 14))
-                                .foregroundStyle(Theme.text)
-                                .toggleStyle(DvSwitchStyle())
-                                .help("关闭后全局搜索只查一个源，聚合与「全部」不再跨源；单源与单库范围仍可用")
-                            Text("搜索页范围的库清单同时来自服务端库与网盘自建媒体库；聚合范围只存本机引用。")
-                                .font(.system(size: Tokens.caption))
-                                .foregroundStyle(Theme.faint)
-                                .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 10) {
-                                Button("网盘刮削偏好…") { showScrapePrefs = true }
-                                    .buttonStyle(SecondaryButtonStyle())
-                                Text("自动刮削、语言、海报尺寸与读取范围")
-                                    .font(.system(size: Tokens.caption))
-                                    .foregroundStyle(Theme.faint)
-                            }
-                        }
-                    }
-
-                    DailySettingsCard()
-
-                    TraktSettingsCard()
-
-                    SurfaceCard() {
-                        VStack(alignment: .leading, spacing: Tokens.rowGap) {
-                            SectionTitle(text: "在线字幕（OpenSubtitles）")
-                            Text("注册 OpenSubtitles 后就能拿到 API Key；用户名 / 密码可以不填，"
-                                 + "填了下载更稳。")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Theme.faint)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                FieldLabel(text: "API Key")
-                                SecretInputField(placeholder: "OpenSubtitles API Key",
-                                                 text: textBinding(\.openSubtitlesApiKey))
-                            }
-
-                            HStack(alignment: .top, spacing: 12) {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    FieldLabel(text: "用户名（可选）")
-                                    InputField(placeholder: "用户名",
-                                               text: textBinding(\.openSubtitlesUsername))
-                                }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    FieldLabel(text: "密码（可选）")
-                                    SecretInputField(placeholder: "密码",
-                                                     text: textBinding(\.openSubtitlesPassword))
-                                }
-                            }
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                FieldLabel(text: "搜索语言（逗号分隔）")
-                                InputField(placeholder: "zh-cn,zh-tw,en",
-                                           text: textBinding(\.subtitleLanguages))
-                            }
-
-                            Text(subtitleHint)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Theme.faint)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-
-                    SurfaceCard() {
-                        VStack(alignment: .leading, spacing: Tokens.rowGap) {
-                            SectionTitle(text: "关于")
-
-                            KeyValueRow(key: "共享核心", value: state.coreVersion)
-                            KeyValueRow(key: "应用", value: "DV Player for macOS \(appVersion)")
-
-                            // 项目地址：点开默认浏览器，地址本身也完整显示。
-                            HStack(alignment: .top, spacing: 12) {
-                                Text("项目")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(Theme.faint)
-                                    .frame(width: 72, alignment: .leading)
-
-                                Button {
-                                    NSWorkspace.shared.open(ProjectInfo.repoURL)
-                                } label: {
-                                    Text("github.com/\(ProjectInfo.repo)")
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(Theme.accentInk)
-                                        .underline()
-                                }
-                                .buttonStyle(.plain)
-                                .help("在浏览器中打开项目主页")
-
-                                Spacer(minLength: 0)
-                            }
-
-                            HStack(alignment: .top, spacing: 12) {
-                                Text("下载加速")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(Theme.faint)
-                                    .frame(width: 72, alignment: .leading)
-
-                                VStack(alignment: .leading, spacing: 6) {
-                                    InputField(placeholder: UpdateProxy.defaultValue,
-                                               text: githubProxyBinding)
-                                    Text("更新包下载走这个 GitHub 加速代理；留空则直连。")
-                                        .font(.system(size: Tokens.caption))
-                                        .foregroundStyle(Theme.faint)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-
-                            HStack(alignment: .center, spacing: 12) {
-                                Text("更新")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(Theme.faint)
-                                    .frame(width: 72, alignment: .leading)
-
-                                HStack(spacing: 7) {
-                                    if installer.phase == .downloading, let fraction = installer.fraction {
-                                        // 下载阶段有真实进度：显示确定进度条。
-                                        ProgressView(value: fraction)
-                                            .frame(width: 72)
-                                            .tint(Theme.accent)
-                                    } else if checkingUpdate || installerBusy {
-                                        // 检查 / 安装阶段没有可换算的进度，保持不定量。
-                                        ProgressView()
-                                            .controlSize(.small)
-                                            .tint(Theme.accentInk)
-                                    }
-                                    Text(updateText)
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(updateTextColor)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-
-                                Spacer(minLength: 0)
-
-                                Button(updateButtonTitle) {
-                                    if availableAsset != nil {
-                                        Task { @MainActor in await startInAppUpdate() }
-                                    } else if case .available(_, let url, _) = updateState {
-                                        NSWorkspace.shared.open(url)
-                                    } else {
-                                        Task { @MainActor in await checkUpdates(force: true) }
-                                    }
-                                }
-                                .buttonStyle(SecondaryButtonStyle())
-                                .disabled(checkingUpdate || installerBusy)
-                            }
-
-                            KeyValueRow(key: "配置",
-                                        value: AppSettings.fileURL.path)
-                        }
-                    }
+                    sectionContent
 
                     Spacer(minLength: 20)
                 }
@@ -1255,6 +784,737 @@ struct SettingsPage: View {
         .sheet(isPresented: $showScrapePrefs) {
             CatalogScrapePreferencesSheet(libraryId: nil)
                 .environmentObject(state)
+        }
+        // 外部跳转（侧栏「可更新」等）：指定了分组就进页面后直接落过去。
+        .onAppear {
+            if let request = state.settingsSectionRequest,
+               let wanted = SettingsSection(rawValue: request) {
+                section = wanted
+            }
+            state.settingsSectionRequest = nil
+        }
+    }
+
+    // MARK: - 分组切换
+
+    /// 分组标签行：容器垫一档浅灰、选中块主题色淡底，和每日推荐页的分栏同一套。
+    private var sectionTabs: some View {
+        HStack(spacing: 2) {
+            ForEach(SettingsSection.allCases) { item in
+                Button {
+                    section = item
+                } label: {
+                    Text(item.title)
+                        .font(.system(size: 13.5,
+                                      weight: section == item ? .semibold : .regular))
+                        .foregroundStyle(section == item ? Theme.accentInk : Theme.muted)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9)
+                                .fill(section == item ? Theme.accentSoft : .clear)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    @ViewBuilder
+    private var sectionContent: some View {
+        switch section {
+        case .general:
+            appearanceCard
+            launchCard
+            serversCard
+        case .list:
+            libraryCard
+        case .play:
+            playerCard
+            progressWritebackCard
+        case .content:
+            scrapeSettingsCard
+            DailySettingsCard()
+            SyncSettingsCard()
+            searchScopeCard
+        case .extras:
+            subtitleStyleCard
+            SurfaceCard() {
+                DanmakuSettingsCard()
+            }
+            onlineSubtitlesCard
+        case .trakt:
+            TraktSettingsCard()
+        case .about:
+            aboutCard
+        }
+    }
+
+    // MARK: - 通用
+
+    /// 通用 → 外观。
+    private var appearanceCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "外观")
+
+                Text("跟随系统，或固定深色 / 浅色。播放窗始终深色——视频是暗场，"
+                     + "浅色界面不该让控制条变白。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                // 不用系统分段控件：浅色下它的选中块是白/浅灰，
+                // 和卡片底几乎融在一起，看着像禁用。这里和媒体库顶栏
+                // 的分段同一套：容器亮一档，选中块用琥珀淡底 + 深琥珀字。
+                HStack(spacing: 2) {
+                    ForEach(Appearance.allCases) { mode in
+                        Button {
+                            appearanceRaw = mode.rawValue
+                            mode.apply()
+                        } label: {
+                            Text(mode.title)
+                                .font(.system(size: Tokens.control,
+                                              weight: appearanceRaw == mode.rawValue
+                                                  ? .semibold : .regular))
+                                .foregroundStyle(appearanceRaw == mode.rawValue
+                                                 ? Theme.accentInk : Theme.muted)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: Theme.radiusControl)
+                                        .fill(appearanceRaw == mode.rawValue
+                                              ? Theme.accentSoft : .clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(Theme.surfaceHover, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+
+                HStack(spacing: 10) {
+                    Text("主题色")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Theme.muted)
+
+                    HStack(spacing: 2) {
+                        ForEach(AccentTheme.allCases) { theme in
+                            presetSwatch(theme)
+                        }
+                    }
+                    // 打勾读的是 UserDefaults，不经过 SwiftUI 的绑定；
+                    // 重建这一行让勾跟着当前色走。`.id` 只套色块，
+                    // 别把系统取色器一起重建——正在拖色时弹层会被关掉。
+                    .id(accentRevision)
+
+                    Rectangle()
+                        .fill(Theme.line)
+                        .frame(width: 1, height: 16)
+                        .padding(.leading, 4)
+
+                    // 自定义：系统取色器，选完立刻生效。
+                    Text("自定义")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.faint)
+
+                    ColorPicker("自定义主题色",
+                                selection: customAccent,
+                                supportsOpacity: false)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .help("自定义主题色")
+                }
+            }
+        }
+    }
+
+    /// 通用 → 启动：自动连接与启动落地页。
+    private var launchCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "启动")
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("启动时自动连接")
+                            .font(.system(size: 14))
+                            .foregroundStyle(Theme.text)
+                        Text("打开 DV Player 后连接所有已配置的服务器")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.faint)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $state.settings.autoConnect)
+                        .labelsHidden()
+                        .toggleStyle(DvSwitchStyle())
+                }
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("打开时显示")
+                            .font(.system(size: 14))
+                            .foregroundStyle(Theme.text)
+                        Text("启动后先看到哪一页")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.faint)
+                    }
+                    Spacer()
+                    ThemedMenu(
+                        options: [
+                            ThemedMenuOption(value: "sources", label: "服务器"),
+                            ThemedMenuOption(value: "daily", label: "每日推荐"),
+                            ThemedMenuOption(value: "records", label: "记录"),
+                            ThemedMenuOption(value: "search", label: "搜索"),
+                            ThemedMenuOption(value: "lastLibrary", label: "上次打开的媒体库"),
+                        ],
+                        selection: $state.settings.startPage,
+                        width: 160)
+                }
+            }
+        }
+    }
+
+    /// 通用 → 服务器：连接情况摘要 + 管理入口（源列表本身在「服务器」页维护）。
+    private var serversCard: some View {
+        SurfaceCard() {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    SectionTitle(text: "服务器")
+                    Text(sourceSummaryText)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.faint)
+                }
+                Spacer()
+                Button("管理服务器") {
+                    state.page = .sources
+                }
+                .buttonStyle(SecondaryButtonStyle())
+            }
+        }
+    }
+
+    /// 服务器卡摘要，与 Windows「服务器」卡同一口径。
+    private var sourceSummaryText: String {
+        let total = state.settings.sources.count
+        let ok = state.connections.filter(\.ok).count
+        if total == 0 {
+            return "还没有配置媒体源"
+        }
+        return ok == total
+            ? "\(total) 个源，全部已连接"
+            : "\(total) 个源，\(ok) 个已连接"
+    }
+
+    // MARK: - 列表
+
+    /// 列表 → 媒体库：卡片显示选项。
+    private var libraryCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "媒体库")
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("显示分辨率角标")
+                            .font(.system(size: 14))
+                            .foregroundStyle(Theme.text)
+                        Text("在卡片右上角标出 1080P / 4K")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.faint)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $state.settings.showResolution)
+                        .labelsHidden()
+                        .toggleStyle(DvSwitchStyle())
+                }
+            }
+        }
+    }
+
+    // MARK: - 播放
+
+    /// 播放 → 播放器。
+    private var playerCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "播放器")
+
+                Toggle("从上次位置继续", isOn: $state.settings.resumePlayback)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.text)
+                    .toggleStyle(DvSwitchStyle())
+
+                Toggle("预加载下一集", isOn: $state.settings.prefetchNextEpisode)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.text)
+                    .toggleStyle(DvSwitchStyle())
+                    .help("本集快播完时提前取好下一集的地址并预热连接，连播时衔接更快")
+
+                Toggle("媒体库随机播放", isOn: $state.settings.libraryShuffle)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.text)
+                    .toggleStyle(DvSwitchStyle())
+                    .help("开了首页库封面右下角出随机播放按钮，点一下从库里随机挑一条直接起播")
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("缓冲大小")
+                            .font(.system(size: 14))
+                            .foregroundStyle(Theme.text)
+                        Text("mpv 最多预读多少；默认 512 MB，原盘可以调到 2 GB / 4 GB")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.faint)
+                    }
+                    Spacer()
+                    ThemedMenu(
+                        options: [
+                            ThemedMenuOption(value: 256, label: "256 MB"),
+                            ThemedMenuOption(value: 512, label: "512 MB"),
+                            ThemedMenuOption(value: 1024, label: "1 GB"),
+                            ThemedMenuOption(value: 2048, label: "2 GB"),
+                            ThemedMenuOption(value: 4096, label: "4 GB"),
+                        ],
+                        selection: Binding(
+                            get: { state.settings.bufferSizeMb ?? 512 },
+                            set: { state.settings.bufferSizeMb = $0 }),
+                        width: 160)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("默认音量")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.text)
+                            Text("新打开的播放从这里开始；在播放窗口里调音量也会存回这里。")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Theme.faint)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Text(playerVolumeText)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(Theme.faint)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(width: 54, alignment: .trailing)
+                    }
+
+                    ThemedSlider(value: playerVolumeBinding, in: 0...100, step: 1)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("HDR 亮度参考")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Theme.text)
+                            Text("HDR 片转 SDR 时的目标白点。默认自动（100 nit）。"
+                                 + "觉得 HDR 片偏暗就把数值调小（画面更亮），偏亮就调大；"
+                                 + "SDR 内容不受影响。")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Theme.faint)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        Toggle("自动", isOn: hdrPeakAuto)
+                            .toggleStyle(DvSwitchStyle())
+                            .font(.system(size: 12.5))
+                            // 样式里的 Spacer 会把标签撑到整行左边，
+                            // 这里只想要紧凑的「自动 + 开关」。
+                            .fixedSize()
+                    }
+
+                    HStack(spacing: 10) {
+                        ThemedSlider(value: hdrPeakSlider, in: 60...200, step: 5,
+                                     onEditingChanged: { editing in
+                                         if !editing { applyHdrPeakToPlayer() }
+                                     },
+                                     isEnabled: !hdrPeakAuto.wrappedValue)
+                        Text(hdrPeakText)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(Theme.faint)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(width: 104, alignment: .trailing)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 播放 → 进度回写：只作说明——回写是核心行为，没有开关。
+    private var progressWritebackCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "进度回写")
+                Text("播放中每 10 秒把位置写回源，关闭播放器时再写一次。飞牛与 Emby 各自用自己的接口。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: - 内容与同步
+
+    /// 内容与同步 → 刮削设置：TMDB 连接与全局刮削偏好。
+    private var scrapeSettingsCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "刮削设置")
+                Text("网盘媒体库与每日推荐共用 TMDB 连接。只在启用联网刮削时发送片名、年份或作品 ID。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    FieldLabel(text: "TMDB API Key（可选）")
+                    SecretInputField(placeholder: "留空则只显示豆瓣热门",
+                                     text: tmdbKeyBinding)
+                    Text("在 themoviedb.org 免费申请 v3 API Key。填了才会显示 TMDB 趋势榜。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.faint)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    FieldLabel(text: "TMDB 代理（可选）")
+                    InputField(placeholder: "http://127.0.0.1:7897",
+                               text: textBinding(\.tmdbProxy))
+                    Text("留空跟随系统代理。只影响 TMDB 的 API 和海报，豆瓣 / MoviePilot 不走。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.faint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 10) {
+                    Button("自动刮削与图片偏好…") { showScrapePrefs = true }
+                        .buttonStyle(SecondaryButtonStyle())
+                    Text("自动刮削、语言、海报尺寸与读取范围")
+                        .font(.system(size: Tokens.caption))
+                        .foregroundStyle(Theme.faint)
+                }
+            }
+        }
+    }
+
+    /// 内容与同步 → 搜索范围：全局搜索的聚合范围（搜索页的范围菜单里也能切）。
+    private var searchScopeCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "搜索范围")
+                Toggle("关闭跨源聚合搜索", isOn: $state.settings.disableCrossSource)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.text)
+                    .toggleStyle(DvSwitchStyle())
+                    .help("关闭后全局搜索只查一个源，聚合与「全部」不再跨源；单源与单库范围仍可用")
+                Text("搜索页范围的库清单同时来自服务端库与网盘自建媒体库；聚合范围只存本机引用。")
+                    .font(.system(size: Tokens.caption))
+                    .foregroundStyle(Theme.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// TMDB Key 填 / 清空时重抓一次：当天缓存里可能只有豆瓣，
+    /// 不重抓的话用户回到推荐页会以为 Key 没生效。
+    private var tmdbKeyBinding: Binding<String> {
+        Binding(
+            get: { state.settings.tmdbApiKey ?? "" },
+            set: { value in
+                let old = (state.settings.tmdbApiKey ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.settings.tmdbApiKey = trimmed.isEmpty ? nil : trimmed
+                state.settings.save()
+                SyncAutoRunner.scheduleLocalChange(state: state)
+
+                if old.isEmpty != trimmed.isEmpty {
+                    DailyStore.shared.refresh(core: state.core,
+                                              settings: state.settings,
+                                              force: true)
+                }
+            })
+    }
+
+    // MARK: - 弹幕 / 字幕
+
+    /// 弹幕 / 字幕 → 字幕样式。
+    private var subtitleStyleCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "字幕样式")
+                Text("预设只改描边 / 阴影；字体、字号、粗体和透明度会保留。"
+                     + "位置 0 在最上、100 在底部（默认）。"
+                     + "内嵌 ASS 默认尊重脚本样式，打开「覆盖 ASS 样式」后才套用下面设置。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Text("预设")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Theme.text)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        ForEach(SubtitlePreset.allCases, id: \.self) { preset in
+                            subtitlePresetChip(preset)
+                        }
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Text("字体")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Theme.text)
+                    Spacer()
+                    ThemedMenu(
+                        options: SubtitleStyle.fontOptions.map {
+                            ThemedMenuOption(value: $0.id, label: $0.label)
+                        },
+                        selection: subtitleFontBinding,
+                        width: 160)
+                }
+
+                Toggle("粗体", isOn: subtitleBoldBinding)
+                    .toggleStyle(DvSwitchStyle())
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.text)
+
+                subtitleSlider(
+                    title: "字号",
+                    value: subtitleSizeBinding,
+                    range: SubtitleStyle.sizeRange, step: 0.05,
+                    valueText: "\(Int((subtitleSizeBinding.wrappedValue * 100).rounded()))%")
+
+                subtitleSlider(
+                    title: "不透明度",
+                    value: subtitleOpacityBinding,
+                    range: SubtitleStyle.opacityRange, step: 0.05,
+                    valueText: "\(Int((subtitleOpacityBinding.wrappedValue * 100).rounded()))%")
+
+                subtitleSlider(
+                    title: "主字幕位置",
+                    value: subtitlePositionBinding,
+                    range: SubtitleStyle.positionRange, step: 1,
+                    valueText: "\(Int(subtitlePositionBinding.wrappedValue.rounded()))")
+
+                SettingsDivider()
+
+                Text("描边")
+                    .font(.system(size: Tokens.caption, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+
+                subtitleSlider(
+                    title: "描边大小",
+                    value: subtitleOutlineSizeBinding,
+                    range: SubtitleStyle.outlineSizeRange, step: 0.25,
+                    valueText: subtitleDecimalText(subtitleOutlineSizeBinding.wrappedValue))
+
+                subtitleColorRow(
+                    title: "描边颜色",
+                    colors: SubtitlePalette.outline,
+                    selected: subtitleOutlineColorBinding.wrappedValue,
+                    pick: { subtitleOutlineColorBinding.wrappedValue = $0 })
+
+                SettingsDivider()
+
+                Text("阴影")
+                    .font(.system(size: Tokens.caption, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+
+                subtitleSlider(
+                    title: "阴影位置",
+                    value: subtitleShadowOffsetBinding,
+                    range: SubtitleStyle.shadowOffsetRange, step: 0.5,
+                    valueText: subtitleDecimalText(subtitleShadowOffsetBinding.wrappedValue))
+
+                subtitleSlider(
+                    title: "阴影柔和度",
+                    value: subtitleShadowSizeBinding,
+                    range: SubtitleStyle.shadowSizeRange, step: 0.5,
+                    valueText: subtitleDecimalText(subtitleShadowSizeBinding.wrappedValue))
+
+                subtitleColorRow(
+                    title: "阴影颜色",
+                    colors: SubtitlePalette.shadow,
+                    selected: subtitleShadowColorBinding.wrappedValue,
+                    pick: { subtitleShadowColorBinding.wrappedValue = $0 })
+
+                Toggle("覆盖 ASS 样式", isOn: subtitleAssOverrideBinding)
+                    .toggleStyle(DvSwitchStyle())
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.text)
+                Text("关闭时只缩放内嵌 ASS；打开后字体、粗体、颜色、描边和阴影也会强制套用，"
+                     + "少数复杂特效字幕可能变形。")
+                    .font(.system(size: Tokens.caption))
+                    .foregroundStyle(Theme.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                SettingsDivider()
+
+                Text("辅字幕")
+                    .font(.system(size: Tokens.caption, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+
+                subtitleSlider(
+                    title: "辅字幕字号",
+                    value: secondarySubtitleRatioBinding,
+                    range: SubtitleStyle.secondaryRatioRange, step: 0.05,
+                    valueText: "\(Int((secondarySubtitleRatioBinding.wrappedValue * 100).rounded()))%")
+
+                subtitleSlider(
+                    title: "辅字幕位置",
+                    value: secondarySubtitlePositionBinding,
+                    range: SubtitleStyle.positionRange, step: 1,
+                    valueText: "\(Int(secondarySubtitlePositionBinding.wrappedValue.rounded()))")
+
+                HStack {
+                    Spacer()
+                    Button("恢复默认") { resetSubtitleStyle() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.accentInk)
+                }
+            }
+        }
+    }
+
+    /// 弹幕 / 字幕 → 在线字幕。
+    private var onlineSubtitlesCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "在线字幕（OpenSubtitles）")
+                Text("注册 OpenSubtitles 后就能拿到 API Key；用户名 / 密码可以不填，"
+                     + "填了下载更稳。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    FieldLabel(text: "API Key")
+                    SecretInputField(placeholder: "OpenSubtitles API Key",
+                                     text: textBinding(\.openSubtitlesApiKey))
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        FieldLabel(text: "用户名（可选）")
+                        InputField(placeholder: "用户名",
+                                   text: textBinding(\.openSubtitlesUsername))
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        FieldLabel(text: "密码（可选）")
+                        SecretInputField(placeholder: "密码",
+                                         text: textBinding(\.openSubtitlesPassword))
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    FieldLabel(text: "搜索语言（逗号分隔）")
+                    InputField(placeholder: "zh-cn,zh-tw,en",
+                               text: textBinding(\.subtitleLanguages))
+                }
+
+                Text(subtitleHint)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: - 关于
+
+    /// 关于 → 版本。
+    private var aboutCard: some View {
+        SurfaceCard() {
+            VStack(alignment: .leading, spacing: Tokens.rowGap) {
+                SectionTitle(text: "版本")
+
+                KeyValueRow(key: "共享核心", value: state.coreVersion)
+                KeyValueRow(key: "应用", value: "DV Player for macOS \(appVersion)")
+
+                // 项目地址：点开默认浏览器，地址本身也完整显示。
+                HStack(alignment: .top, spacing: 12) {
+                    Text("项目")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.faint)
+                        .frame(width: 72, alignment: .leading)
+
+                    Button {
+                        NSWorkspace.shared.open(ProjectInfo.repoURL)
+                    } label: {
+                        Text("github.com/\(ProjectInfo.repo)")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.accentInk)
+                            .underline()
+                    }
+                    .buttonStyle(.plain)
+                    .help("在浏览器中打开项目主页")
+
+                    Spacer(minLength: 0)
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    Text("下载加速")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.faint)
+                        .frame(width: 72, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        InputField(placeholder: UpdateProxy.defaultValue,
+                                   text: githubProxyBinding)
+                        Text("更新包下载走这个 GitHub 加速代理；留空则直连。")
+                            .font(.system(size: Tokens.caption))
+                            .foregroundStyle(Theme.faint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack(alignment: .center, spacing: 12) {
+                    Text("更新")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Theme.faint)
+                        .frame(width: 72, alignment: .leading)
+
+                    HStack(spacing: 7) {
+                        if installer.phase == .downloading, let fraction = installer.fraction {
+                            // 下载阶段有真实进度：显示确定进度条。
+                            ProgressView(value: fraction)
+                                .frame(width: 72)
+                                .tint(Theme.accent)
+                        } else if checkingUpdate || installerBusy {
+                            // 检查 / 安装阶段没有可换算的进度，保持不定量。
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(Theme.accentInk)
+                        }
+                        Text(updateText)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(updateTextColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Button(updateButtonTitle) {
+                        if availableAsset != nil {
+                            Task { @MainActor in await startInAppUpdate() }
+                        } else if case .available(_, let url, _) = updateState {
+                            NSWorkspace.shared.open(url)
+                        } else {
+                            Task { @MainActor in await checkUpdates(force: true) }
+                        }
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                    .disabled(checkingUpdate || installerBusy)
+                }
+
+                KeyValueRow(key: "配置",
+                            value: AppSettings.fileURL.path)
+            }
         }
     }
 

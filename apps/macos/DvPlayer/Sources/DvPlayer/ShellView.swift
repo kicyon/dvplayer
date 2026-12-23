@@ -526,6 +526,8 @@ private struct RailView: View {
 
             if let update = state.availableUpdate {
                 Button {
+                    // 和 Windows 一致：点「可更新」直接落在「关于」分组。
+                    state.settingsSectionRequest = SettingsSection.about.rawValue
                     state.page = .settings
                 } label: {
                     Text("可更新 v\(update.version)")

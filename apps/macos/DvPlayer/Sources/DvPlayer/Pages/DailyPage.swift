@@ -207,7 +207,7 @@ struct DailyPage: View {
 
             if (state.settings.moviePilotUrl ?? "").isEmpty {
                 note("没配 MoviePilot：详情页里的「添加订阅」会提示先配置。"
-                     + "在「设置 → 每日推荐」里填地址和 API Token。", tint: Theme.faint)
+                     + "在「设置 → 内容与同步 → 每日推荐」里填地址和 API Token。", tint: Theme.faint)
             }
         }
     }

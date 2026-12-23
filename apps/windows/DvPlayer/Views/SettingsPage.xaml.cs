@@ -11,7 +11,7 @@ using DvPlayer.Services;
 namespace DvPlayer.Views;
 
 /// <summary>
-/// 设置页。顶栏下面是分段（通用 / 列表 / 播放 / 关于），
+/// 设置页。顶栏下面是分段（通用 / 列表 / 播放 / 内容与同步 / 弹幕 / 字幕 / Trakt / 关于），
 /// 每一项是分组卡片里的一行「标题 + 说明 + 右侧控件」。
 /// 媒体源不再混在这里，单独的「媒体源」页管。
 /// </summary>
@@ -793,6 +793,9 @@ public partial class SettingsPage : Page
             case "play":
                 PlaySegment.IsChecked = true;
                 break;
+            case "content":
+                ContentSegment.IsChecked = true;
+                break;
             case "extras":
                 ExtrasSegment.IsChecked = true;
                 break;
@@ -821,6 +824,7 @@ public partial class SettingsPage : Page
         GeneralPanel.Visibility = Visible(GeneralSegment);
         ListPanel.Visibility = Visible(ListSegment);
         PlayPanel.Visibility = Visible(PlaySegment);
+        ContentPanel.Visibility = Visible(ContentSegment);
         ExtrasPanel.Visibility = Visible(ExtrasSegment);
         TraktPanel.Visibility = Visible(TraktSegment);
         AboutPanel.Visibility = Visible(AboutSegment);

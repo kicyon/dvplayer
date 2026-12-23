@@ -18,7 +18,7 @@ Windows 壳是 WPF（`apps/windows/DvPlayer`），视频交给官方 mpv 子进�
 | 弹幕 | `Player/Danmaku.cs` | 弹弹play v2 签名（`Base64(SHA256(AppId+Timestamp+Path+AppSecret))`）→ JSON / XML 解析 → 写 ASS → `sub-add` + `secondary-sid`；电影没有集号时按片名找 `type == "movie"` 的条目 |
 | 在线字幕 | `Player/OpenSubtitles.cs` | OpenSubtitles REST v1：搜索 → `/downloads` 取临时链接 → 存缓存 → `sub-add select` |
 | 搜索历史 | `Views/SearchPage.xaml(.cs)`、`Services/AppSettings.cs` | `searchHistory` 存最近 10 条（最新在前、忽略大小写去重）；输入框为空（空态）时贴在标题下方、左对齐（和 macOS 同位置），点标签回到搜索框重搜，「清空」清掉记录 |
-| 每日推荐 | `Services/DailyService.cs`、`Views/DailyPage.xaml`、`Views/DailyDetailPage.xaml` | 启动时抓 TMDB（要 API Key）/ 豆瓣热门，按天缓存 `daily.json`；电影 / 剧集两个 tab（只有一类时不出 tab），卡片只留「已订阅」和「在库」（在库为亮绿）；`MediaCore.Search` + 标题归一化匹配本地源，命中的点开进 `SeriesPage`，没命中的打开 `DailyDetailPage`（豆瓣 / TMDB 资料），在页内点「添加订阅」推到 MoviePilot（`POST /api/v1/subscribe/?apikey=`；不要带 Bearer，会被当成登录令牌校验）。TMDB 可单独填代理（只影响 TMDB），设置页在「通用 → 每日推荐」，详见 [DAILY.md](DAILY.md) |
+| 每日推荐 | `Services/DailyService.cs`、`Views/DailyPage.xaml`、`Views/DailyDetailPage.xaml` | 启动时抓 TMDB（要 API Key）/ 豆瓣热门，按天缓存 `daily.json`；电影 / 剧集两个 tab（只有一类时不出 tab），卡片只留「已订阅」和「在库」（在库为亮绿）；`MediaCore.Search` + 标题归一化匹配本地源，命中的点开进 `SeriesPage`，没命中的打开 `DailyDetailPage`（豆瓣 / TMDB 资料），在页内点「添加订阅」推到 MoviePilot（`POST /api/v1/subscribe/?apikey=`；不要带 Bearer，会被当成登录令牌校验）。TMDB 可单独填代理（只影响 TMDB），设置页在「内容与同步 → 刮削设置」，详见 [DAILY.md](DAILY.md) |
 | Trakt | `Player/TraktClient.cs`、`Views/SettingsPage.xaml` | 设备码登录；token 存 `traktAccessToken` / `traktRefreshToken` / `traktExpiresAt`（DPAPI）；scrobble 挂 `time-pos` / `pause` / EOF / 关窗，串行发送；匹配优先 `TmdbId` / `ImdbId`（Emby 的 `ProviderIds`），没有才回落标题 + 年份；详情页「Trakt」菜单做评分 / 收藏 / 待看；打包内置 Client ID |
 
 配置项都在 `Services/AppSettings.cs`：`videoAspect`、`danmakuEnabled`、
@@ -568,8 +568,8 @@ DvPlayer.exe --play <itemId> --play-series <剧容器 id> \
 - `audioout` / `audiotoggle`：打开音频输出菜单、切一次直通 / HDR 并写日志（无桌面自检用）。
 - `frame`：让 mpv 把当前解码帧写到 `<目录>\video-frame.png`，锁屏 / 无桌面也能验真实画面。
 - `--screenshot <目录> settings --settings-tab play`：设置页直接停在「播放」分组，
-  核对缓冲大小这类项；`--settings-tab about` 停在「关于」，核对版本 / 项目地址 /
-  更新状态（更新检查是异步的，切换后要等结果回来再截）。
+  核对缓冲大小这类项；`--settings-tab content` 停在「内容与同步」，`--settings-tab about`
+  停在「关于」，核对版本 / 项目地址 / 更新状态（更新检查是异步的，切换后要等结果回来再截）。
 - `--appearance light|dark|system`：这次运行强制用某个外观（不写回设置），
   配合 `--screenshot` 每页截深浅两套；设置页「通用 → 外观」里改会当场写入
   `settings.json` 并立刻换色板。

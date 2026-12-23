@@ -321,7 +321,7 @@ struct DailyDetailPage: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if !hasPilot {
-                Text("还没配 MoviePilot：到「设置 → 每日推荐」填地址和 API Token 后，"
+                Text("还没配 MoviePilot：到「设置 → 内容与同步 → 每日推荐」填地址和 API Token 后，"
                      + "这里的「添加订阅」才能用。")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.accentInk.opacity(0.9))

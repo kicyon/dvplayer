@@ -1,10 +1,10 @@
 import SwiftUI
 import DvCore
 
-/// 设置页的「每日推荐」卡片：TMDB API Key 与 MoviePilot 地址 / Token。
+/// 设置页「内容与同步 → 每日推荐」卡片：MoviePilot 地址 / Token。
 ///
-/// 两项都是可选的：没填 TMDB 就只显示豆瓣热门；没填 MoviePilot 时
-/// 媒体源里没有的条目只能看，不能订阅。
+/// 两项都是可选的：没填 MoviePilot 时媒体源里没有的条目只能看，不能订阅。
+/// TMDB 连接（API Key / 代理）在同分组的「刮削设置」卡片里。
 struct DailySettingsCard: View {
     @EnvironmentObject private var state: AppState
 
@@ -21,27 +21,6 @@ struct DailySettingsCard: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(Theme.faint)
                     .fixedSize(horizontal: false, vertical: true)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    FieldLabel(text: "TMDB API Key（可选）")
-                    SecretInputField(placeholder: "留空则只显示豆瓣热门",
-                                     text: tmdbBinding)
-                    Text("在 themoviedb.org 免费申请 v3 API Key。填了才会显示 TMDB 趋势榜。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.faint)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    FieldLabel(text: "TMDB 代理（可选）")
-                    InputField(placeholder: "http://127.0.0.1:7897",
-                               text: binding(\.tmdbProxy))
-                    Text("留空跟随系统代理。只影响 TMDB 的 API 和海报，豆瓣 / MoviePilot 不走。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Theme.faint)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                SettingsDivider()
 
                 VStack(alignment: .leading, spacing: 6) {
                     FieldLabel(text: "MoviePilot 地址")
@@ -78,28 +57,6 @@ struct DailySettingsCard: View {
     }
 
     // MARK: - 绑定与动作
-
-    /// TMDB Key 填 / 清空时重抓一次：当天缓存里可能只有豆瓣，
-    /// 不重抓的话用户回到推荐页会以为 Key 没生效。
-    private var tmdbBinding: Binding<String> {
-        Binding(
-            get: { state.settings.tmdbApiKey ?? "" },
-            set: { value in
-                let old = (state.settings.tmdbApiKey ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                state.settings.tmdbApiKey = trimmed.isEmpty ? nil : trimmed
-                state.settings.save()
-                SyncAutoRunner.scheduleLocalChange(state: state)
-                testStatus = nil
-
-                if old.isEmpty != trimmed.isEmpty {
-                    DailyStore.shared.refresh(core: state.core,
-                                              settings: state.settings,
-                                              force: true)
-                }
-            })
-    }
 
     /// 边输入边写回设置，清空就当作没填。
     private func binding(_ keyPath: WritableKeyPath<AppSettings, String?>) -> Binding<String> {

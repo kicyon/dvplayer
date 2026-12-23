@@ -345,7 +345,7 @@ public partial class DailyDetailPage : Page, ITopBarScrollAware
         if (string.IsNullOrWhiteSpace(settings.MoviePilotUrl)
             || string.IsNullOrWhiteSpace(settings.MoviePilotToken))
         {
-            text += "\n还没配 MoviePilot：到「设置 → 通用 → 每日推荐」填地址和 API Token "
+            text += "\n还没配 MoviePilot：到「设置 → 内容与同步 → 每日推荐」填地址和 API Token "
                     + "后，这里的「添加订阅」才能用。";
         }
 
