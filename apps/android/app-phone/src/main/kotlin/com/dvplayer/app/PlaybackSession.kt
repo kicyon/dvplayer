@@ -12,6 +12,7 @@ import com.dvplayer.core.HttpHeader
 import com.dvplayer.core.PlaySource
 import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.player.CacheBudget
+import com.dvplayer.player.DecodeIndicator
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.PlaybackMemory
 import com.dvplayer.player.PlayerEngine
@@ -288,6 +289,9 @@ class PlaybackSession(
     /** 章节拉过了没有：duration 首次报出时拉一次（章节不可变，不重复读）。 */
     @Volatile private var chaptersLoaded = false
 
+    /** load 的时刻（elapsedRealtime）：解码指示日志的耗时基准。0 = 还没 load。 */
+    @Volatile private var loadAtMs = 0L
+
     /**
      * 用户选的画面比例。内核属性才是真正生效的那个，这里留一份让播放页在
      * Activity 重建后能恢复，并在换集 / 重试后重套。
@@ -449,6 +453,7 @@ class PlaybackSession(
             }
         }
         engine.setListener(::onEvent)
+        loadAtMs = SystemClock.elapsedRealtime()
         engine.load(source.url)
         audioControl.start()
         engine.play()
@@ -1068,11 +1073,21 @@ class PlaybackSession(
                 // 每 10 秒回写一次服务端进度（暂停时位置不动，不重复报）。
                 reportProgress(position, duration)
 
-                // 解码方式一般不中途变：还没报过就问一次，拿到就写进状态（规格行 HW/SW）。
-                if (_state.value.hardwareDecode == null) {
-                    engine.hardwareDecode()?.let { hw ->
-                        _state.value = _state.value.copy(hardwareDecode = hw)
-                    }
+                // 解码指示跟随实际解码状态（规格行 HW/SW）：内核报出的解码器会
+                // 中途变——DV P5 补判可能把硬解切成软解并重建视频链，指示必须跟
+                // 上，否则切了软解规格行还挂着 HW。读不到（解码器还没起 / 视频
+                // 链重建中）保持上一个值，避免指示闪没；只在值变化时写状态。
+                val observedDecode = engine.hardwareDecode()
+                val nextDecode = DecodeIndicator.updated(_state.value.hardwareDecode, observedDecode)
+                if (nextDecode != _state.value.hardwareDecode) {
+                    val settled = (engine as? MpvPlayer)?.dvDecisionSettled == true
+                    val elapsedMs = SystemClock.elapsedRealtime() - loadAtMs
+                    Log.i(
+                        TAG,
+                        "解码指示更新：${if (nextDecode == true) "HW" else "SW"}" +
+                            " · load 后 ${elapsedMs}ms · DV 判定${if (settled) "已出结果" else "未出结果"}",
+                    )
+                    _state.value = _state.value.copy(hardwareDecode = nextDecode)
                 }
 
                 // mpv 不像 Media3 那样主动报视频尺寸：解出画面后补一次，播放页用它选方向。

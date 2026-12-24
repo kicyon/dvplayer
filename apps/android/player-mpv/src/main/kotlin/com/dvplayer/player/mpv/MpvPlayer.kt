@@ -336,6 +336,14 @@ class MpvPlayer(
     private var dvChecked = false
 
     /**
+     * DV 判定是否已有结果：起播前已知 profile（本地探测 / 服务器元数据 / 远端
+     * 探测命中），或文件打开后的补判已出结果（命中或放弃）。播放页的解码指示
+     * 日志用它区分「指示还可能随补判切换变化」与「判定已有结果」。
+     */
+    val dvDecisionSettled: Boolean
+        get() = dvProfile != null || dvChecked
+
+    /**
      * mpv 真正打开当前文件的时刻（elapsedRealtime）；0 = 还没打开。
      * DV 补判窗的锚：loadfile 要等 GL 就绪 / 暂存释放 / HTTP open，从 load()
      * 起算 5 秒余量太少（实测 0.47s）；FILE_LOADED 事件起算才贴着容器头解析。
