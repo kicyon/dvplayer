@@ -43,6 +43,9 @@ class FakeDvRepo(context: Context) : DvRepository(context) {
     var searchError: Throwable? = null
     val searchQueries = CopyOnWriteArrayList<String>()
 
+    /** discover 的调用参数记录（范围切换契约断言用；IO 线程写，用并发容器）。 */
+    val discoverCalls = CopyOnWriteArrayList<String>()
+
     /**
      * 空词浏览的返回（首字母索引的拉取数据源）：discover 只在 query 为空时
      * 改用它（含 [DiscoveryResult.more] 分页语义）；非空查询仍走 [searchResult]。
@@ -90,6 +93,7 @@ class FakeDvRepo(context: Context) : DvRepository(context) {
         limit: Int,
     ): DiscoveryResult {
         searchQueries += query
+        discoverCalls += "q=$query|sources=$sources|libs=$libraries"
         gate?.await()
         searchError?.let { throw it }
         // 空词浏览（索引拉取）走独立注入点，保留其 more 分页语义。

@@ -72,7 +72,8 @@ import kotlinx.coroutines.launch
  * - **服务端通道**（原有管线）：300ms 防抖 → [com.dvplayer.data.DvRepository.discover]，
  *   范围取值（全部 / 单个源 / 单个库 / 自定义聚合）与关闭跨源开关复用
  *   [com.dvplayer.data.SearchScopePrefs] 落盘；部分源失败通过 [DiscoveryResult.errors]
- *   明示，空词只在范围不是「全部」时浏览该范围（避免空词全库扫）。
+ *   明示——只作行内提示，不顶替空态的「没有找到」主消息（顶替会让「全部零命中」
+ *   与「范围停在旧单源」无法区分）；空词只在范围不是「全部」时浏览该范围（避免空词全库扫）。
  * - **本地首字母通道**：hub 就绪后按范围分页拉标题建首字母索引（[TvInitialIndexCache]
  *   进程级缓存，大库到 [INITIAL_INDEX_ITEM_LIMIT] 即停、不全量硬扫）；查询词为纯字母
  *   （[isInitialQuery]）时立即按子序列规则（[matchesInitials]）本地过滤，不等防抖。
@@ -97,6 +98,10 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
     var searching by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 部分源失败的行内提示（计数文案）。与 [error]（整轮失败）分开存：
+    // 空态主消息只讲搜索结论，失败提示不得顶替它——否则「搜遍了全部但
+    // 零命中」与「范围还停在旧单源」在屏幕上无法区分。
+    var failureNote by remember { mutableStateOf<String?>(null) }
     var inputOpen by remember { mutableStateOf(true) }
     var scopeOpen by remember { mutableStateOf(false) }
     var editingAggregate by remember { mutableStateOf<SearchAggregate?>(null) }
@@ -176,6 +181,7 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
             searching = false
             searched = false
             error = null
+            failureNote = null
             return@LaunchedEffect
         }
         if (plan.empty) {
@@ -183,6 +189,7 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
             searching = false
             searched = true
             error = "这个范围里还没有可用的媒体库"
+            failureNote = null
             return@LaunchedEffect
         }
         serverResults = emptyList()
@@ -194,12 +201,16 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
         }.onSuccess { result ->
             // 服务端结果也按 id 去重：同页重复条目会让结果网格 key 冲突崩页。
             serverResults = result.items.distinctBy { it.id }
-            error = if (result.errors.isNotEmpty()) {
+            error = null
+            failureNote = if (result.errors.isNotEmpty()) {
                 if (result.errors.size == 1) "有 1 个源没响应" else "有 ${result.errors.size} 个源没响应"
             } else {
                 null
             }
-        }.onFailure { error = it.message }
+        }.onFailure {
+            error = it.message
+            failureNote = null
+        }
         searching = false
         searched = true
         if (q.isNotEmpty()) search.remember(q)
@@ -290,13 +301,32 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
                     )
                     // 有结果直接上网格：本地首字母结果不等防抖 / 服务端（双通道
                     // 里本地先出），服务端还在跑也不挡结果展示。
-                    results.isNotEmpty() -> SearchResultsGrid(results, error, onOpenDetail, landingFocus)
+                    results.isNotEmpty() -> SearchResultsGrid(results, failureNote, onOpenDetail, landingFocus)
                     searching -> CenterText("搜索中…")
-                    searched -> CenterText(
-                        error ?: if (query.isBlank()) "该范围暂无内容" else "没有找到「$query」",
-                        color = if (error != null) palette.danger else palette.faint,
-                    )
-                    else -> SearchResultsGrid(results, error, onOpenDetail, landingFocus)
+                    // 空态主消息只讲搜索结论；部分源失败降级成下方行内提示，
+                    // 不顶替主消息（顶替会让「全部零命中」与「范围停在旧单源」
+                    // 在屏幕上无法区分，与手机搜索页同口径）。
+                    searched -> Box(
+                        Modifier.fillMaxSize().padding(top = 40.dp),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                error ?: if (query.isBlank()) "该范围暂无内容" else "没有找到「$query」",
+                                color = if (error != null) palette.danger else palette.faint,
+                                fontSize = 14.sp,
+                            )
+                            failureNote?.let { note ->
+                                Text(
+                                    note,
+                                    color = palette.warning,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                    else -> SearchResultsGrid(results, failureNote, onOpenDetail, landingFocus)
                 }
             }
         }
@@ -359,13 +389,13 @@ fun TvSearchScreen(search: SearchPrefs, onOpenDetail: (String) -> Unit) {
 }
 
 /**
- * 搜索结果网格：计数行（+ 部分源失败提示）+ 海报卡网格。首张卡接落焦
+ * 搜索结果网格：计数行（+ 部分源失败的行内提示）+ 海报卡网格。首张卡接落焦
  * 请求器（收键盘后的初始焦点）。
  */
 @Composable
 private fun SearchResultsGrid(
     results: List<MediaItem>,
-    error: String?,
+    failureNote: String?,
     onOpenDetail: (String) -> Unit,
     landingFocus: FocusRequester,
 ) {
@@ -378,9 +408,9 @@ private fun SearchResultsGrid(
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
             )
-            if (error != null) {
+            if (failureNote != null) {
                 Spacer(Modifier.width(8.dp))
-                Text(error!!, color = palette.warning, fontSize = 13.sp)
+                Text(failureNote!!, color = palette.warning, fontSize = 13.sp)
             }
         }
         Spacer(Modifier.height(12.dp))

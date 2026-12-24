@@ -360,12 +360,22 @@ fun SearchScreen(
             }
         } else if (searched && results.isEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }) {
-                val text = when {
-                    failures.isNotEmpty() -> failures.joinToString(" · ")
-                    error != null -> error!!
-                    else -> "没有找到「$query」"
+                // 主消息只讲搜索结论：整体失败报错误，否则「没有找到」。单源失败
+                // 不再顶替主消息——全部范围零命中又恰有一个源失败时，整屏只剩该源
+                // 报错会和「范围仍停在旧单源」无法区分；降级成行内提示后，
+                // 「搜遍了全部」与「哪个源没响应」同屏可见。
+                CloudNotice(
+                    if (error != null) error!! else "没有找到「$query」",
+                    error = error != null,
+                )
+                if (failures.isNotEmpty()) {
+                    Text(
+                        failures.joinToString(" · "),
+                        style = DvType.Micro,
+                        color = p.warning,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
                 }
-                CloudNotice(text, error = error != null || failures.isNotEmpty())
             }
         }
 

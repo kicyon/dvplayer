@@ -27,6 +27,12 @@ import org.robolectric.annotation.GraphicsMode
  * 搜索页的搜索状态机与键盘收合覆盖：防抖（加载态 / 只记最终词 / 空词清空）、
  * 部分源失败与全失败的错误文案、结果卡路由、历史词块、BACK 先收键盘。
  *
+ * 范围切换契约（与手机搜索页同口径）：
+ * - 选单源 → 切回「所有媒体库」：重新发起 sources / libraries 都为空的全量
+ *   搜索，chip 与实际参数严格一致；
+ * - 全部范围零命中且单源失败：主消息仍是「没有找到」，失败源只出行内提示，
+ *   不得顶替主消息。
+ *
  * 协程时序口径：**自动时钟（默认）+ 显式推进**。敲键与点击后
  * `waitForIdle()` 收敛渲染；防抖窗口用 `mainClock.advanceTimeBy(300)` 精确
  * 跨过。实测 waitForIdle 不会吃掉挂起的 delay（防抖在两次敲键之间不会误触发），
@@ -172,6 +178,60 @@ class TvSearchUiTest {
         // 无结果 + 全失败：错误文案顶替「没有找到」。
         compose.onNodeWithText("源全部超时").assertExists()
         compose.onNodeWithText("没有找到「x」").assertDoesNotExist()
+    }
+
+    @Test
+    fun `zero hits with one source failing keeps the not-found message`() {
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "主源")
+            // 全部范围零命中、恰有一个源失败：主消息必须仍是「没有找到」，
+            // 失败源只出行内提示——顶替主消息会让「全部零命中」与
+            // 「范围停在旧单源」在屏幕上无法区分。
+            searchResult = SearchResult(
+                items = emptyList(),
+                failed = listOf(SourceFailure(sourceId = "s2", sourceName = "源二", error = "timeout")),
+            )
+        }
+        render(repo)
+        type("x")
+        compose.mainClock.advanceTimeBy(300)
+        settle()
+        clickKey("搜索")
+        settle()
+        compose.onNodeWithText("没有找到「x」").assertExists()
+        compose.onNodeWithText("有 1 个源没响应").assertExists()
+    }
+
+    @Test
+    fun `switching scope back to all re-issues the full search`() {
+        val repo = FakeDvRepo(context).apply {
+            seedSource("s1", "源一")
+            seedSource("s2", "源二")
+        }
+        render(repo)
+        type("s", "a")
+        compose.mainClock.advanceTimeBy(300)
+        settle()
+        // 默认全部范围：sources / libraries 都为空。
+        assertEquals(listOf("q=sa|sources=[]|libs=[]"), repo.discoverCalls.toList())
+        // 选单源：只搜该源，chip 同步。
+        compose.onNodeWithText("范围：", substring = true).performClick()
+        settle()
+        clickKey("整个源 · 源一")
+        settle()
+        compose.mainClock.advanceTimeBy(300)
+        settle()
+        assertEquals("q=sa|sources=[s1]|libs=[]", repo.discoverCalls.last())
+        compose.onNodeWithText("范围：源一").assertExists()
+        // 切回「所有媒体库」：必须重新发起全量搜索，chip 回到全部。
+        compose.onNodeWithText("范围：", substring = true).performClick()
+        settle()
+        clickKey("所有媒体库")
+        settle()
+        compose.mainClock.advanceTimeBy(300)
+        settle()
+        assertEquals("q=sa|sources=[]|libs=[]", repo.discoverCalls.last())
+        compose.onNodeWithText("范围：所有媒体库").assertExists()
     }
 
     @Test
