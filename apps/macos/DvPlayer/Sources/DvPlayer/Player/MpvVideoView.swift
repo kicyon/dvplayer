@@ -1,6 +1,18 @@
 import AppKit
 import OpenGL.GL3
 
+/// 进程级 GL 串行锁。
+///
+/// Apple 的 OpenGL-on-Metal 在多个 NSOpenGLContext 被不同线程同时使用、
+/// 或其中一个正在销毁时，内部资源表会被踩坏：崩溃栈落在
+/// AppleMetalOpenGLRenderer GLRResourceList::addResource（SIGSEGV）。
+/// 换集时旧会话淡出关窗、新会话立刻起播，正好是「两个上下文并存 + 一个在拆」。
+/// 这里把建上下文 / 渲染 / 截图 / 拆上下文串成一条；正常只有一个画布在画，
+/// 代价可以忽略。
+enum GLRuntime {
+    static let lock = NSRecursiveLock()
+}
+
 /// 视频画布：mpv 通过 render API 把画面直接画进这个视图。
 ///
 /// 和 Windows 的 `MpvHost` 同构——视频和控件在**同一个窗口**里，
@@ -36,6 +48,9 @@ final class MpvVideoView: NSOpenGLView {
     /// 窗口换了屏幕（多显示器 / 拔插屏）。
     var onScreenChanged: ((NSScreen?) -> Void)?
     private var screenObserver: NSObjectProtocol?
+    /// 窗口要关：立刻停渲染。关窗后 drawable 正在回收，mpv 仍会送出帧回调，
+    /// 硬画会踩到已释放的 IOSurface（崩溃栈的另一种触发路径）。
+    private var closeObserver: NSObjectProtocol?
 
     init(client: MpvClient) {
         self.client = client
@@ -74,6 +89,14 @@ final class MpvVideoView: NSOpenGLView {
                 self?.onScreenChanged?(window?.screen)
             }
         }
+        if closeObserver == nil {
+            closeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window, queue: .main
+            ) { [weak self] _ in
+                self?.shutdownRenderContext()
+            }
+        }
         onScreenChanged?(window.screen)
         scheduleRender()
     }
@@ -81,6 +104,9 @@ final class MpvVideoView: NSOpenGLView {
     deinit {
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
         }
     }
 
@@ -96,6 +122,8 @@ final class MpvVideoView: NSOpenGLView {
         // GL 上下文不是线程绑定的，但每个线程调用前都要自己 makeCurrent。
         glQueue.async { [weak self] in
             guard let self else { return }
+            GLRuntime.lock.lock()
+            defer { GLRuntime.lock.unlock() }
             self.stateLock.lock()
             defer { self.stateLock.unlock() }
             self.openGLContext?.makeCurrentContext()
@@ -136,7 +164,7 @@ final class MpvVideoView: NSOpenGLView {
     }
 
     private func scheduleRenderLocked() {
-        guard renderReady else { return }
+        guard renderReady, window != nil else { return }
         guard !rendering else {
             pendingRender = true
             return
@@ -148,8 +176,13 @@ final class MpvVideoView: NSOpenGLView {
     }
 
     private func renderOnce() {
+        // 和建 / 拆上下文串到同一条 GL 锁上：换集时新旧两个画布会短暂并存。
+        GLRuntime.lock.lock()
+        defer { GLRuntime.lock.unlock() }
         stateLock.lock()
-        guard let context = openGLContext, renderReady else {
+        // 窗口已经摘掉（淡出关窗）就别再画：drawable 没了以后 mpv 还会送
+        // 出帧回调，硬画会踩到已经释放的 IOSurface。
+        guard let context = openGLContext, renderReady, window != nil else {
             rendering = false
             stateLock.unlock()
             return
@@ -193,12 +226,39 @@ final class MpvVideoView: NSOpenGLView {
     func shutdownRenderContext() {
         glQueue.sync { [weak self] in
             guard let self else { return }
+            GLRuntime.lock.lock()
+            defer { GLRuntime.lock.unlock() }
             self.stateLock.lock()
             defer { self.stateLock.unlock() }
             guard self.renderReady else { return }
             self.renderReady = false
             self.openGLContext?.makeCurrentContext()
             self.client.destroyRenderContext()
+        }
+    }
+
+    /// 彻底释放这个画布的 GL 上下文（换会话前，渲染上下文已销毁之后）。
+    ///
+    /// 只销毁 mpv 渲染上下文不够：NSOpenGLContext 本身还活着，Apple 的
+    /// OpenGL-on-Metal 在「一个上下文正在释放、另一个已经在建 render pass」时
+    /// 会踩坏内部资源表：先是 GLRResourceList::addResource 段错误，
+    /// 再是 AGX 的 renderCommandEncoder 断言（SIGABRT）。
+    /// 换片 / 换集实测 4/6 与 2/6 崩。
+    func releaseGLContext() {
+        glQueue.sync { [weak self] in
+            guard let self else { return }
+            GLRuntime.lock.lock()
+            defer { GLRuntime.lock.unlock() }
+            self.stateLock.lock()
+            self.renderReady = false
+            self.stateLock.unlock()
+            if let context = self.openGLContext {
+                context.makeCurrentContext()
+                self.client.destroyRenderContext()
+                context.clearDrawable()
+                NSOpenGLContext.clearCurrentContext()
+            }
+            self.clearGLContext()
         }
     }
 
@@ -210,6 +270,8 @@ final class MpvVideoView: NSOpenGLView {
         var ok = false
         glQueue.sync { [weak self] in
             guard let self, let context = self.openGLContext else { return }
+            GLRuntime.lock.lock()
+            defer { GLRuntime.lock.unlock() }
             context.makeCurrentContext()
             let backing = self.convertToBacking(self.bounds)
             let width = Int(backing.width)

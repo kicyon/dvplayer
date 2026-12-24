@@ -383,10 +383,11 @@ final class PlayerSession: ObservableObject {
 
     // —— Trakt 观看记录 ——
     /// 剧名对应的首播年份（详情页带下来），同名重拍版靠它区分。
-    private let seriesYear: Int?
+    /// 换片复用同一个会话，这几项跟着新的播放目标一起更新。
+    private var seriesYear: Int?
     /// 整部片 / 整部剧的 TMDB、IMDb id：Trakt 用 id 精确匹配，不受译名影响。
-    private let seriesTmdbId: String?
-    private let seriesImdbId: String?
+    private var seriesTmdbId: String?
+    private var seriesImdbId: String?
     private let traktEnabled: Bool
     /// idle / playing / paused / stopped
     private var traktState = "idle"
@@ -1030,6 +1031,53 @@ final class PlayerSession: ObservableObject {
 
     func playEpisode(_ episode: PlayerEpisode) {
         switchTo(itemId: episode.id)
+    }
+
+    /// 能不能在这个会话里原地换片：本地文件和原盘各有自己的播放源，
+    /// 换片得走各自的入口（原盘还要重新生成 EDL）。
+    var canLoadInPlace: Bool { localSource == nil && discSource == nil }
+
+    /// 同一个窗口换片：复用现有 mpv 核心与 NSOpenGLContext，只把新条目
+    /// loadfile 进去。
+    ///
+    /// 不新建第二个画布。Apple 的 OpenGL-on-Metal 在「新上下文开始出帧、
+    /// 旧上下文正在销毁」时会踩坏内部资源表（崩溃栈固定落在
+    /// GLRResourceList::addResource），换集实测 4/6 崩；就算换会话前先同步
+    /// 销毁核心并释放上下文，8 轮里仍会复发一次。复用后全程只有一个上下文。
+    func loadNewItem(itemId: String,
+                     startSeconds: Double?,
+                     playlist: [PlayerEpisode],
+                     seriesTitle: String?,
+                     seriesYear: Int?,
+                     seriesTmdbId: String?,
+                     seriesImdbId: String?,
+                     hintTitle: String?) {
+        guard canLoadInPlace, itemId != self.itemId || error != nil else { return }
+
+        // 切走前把这一集的进度收掉，否则「看到哪」停在最后一次周期上报。
+        if !eof, position > 0 {
+            report(position, stopped: true)
+        }
+        traktResetForNextItem()
+
+        self.playlist = playlist
+        self.seriesTitle = Self.cleanSeries(seriesTitle)
+        self.seriesYear = seriesYear
+        self.seriesTmdbId = Self.cleanId(seriesTmdbId)
+        self.seriesImdbId = Self.cleanId(seriesImdbId)
+        self.hintTitle = hintTitle ?? ""
+        // itemId / 标题 / 起播点由 begin 统一落，和 switchTo 同一条路径。
+        Task { await begin(itemId: itemId, startSeconds: startSeconds) }
+    }
+
+    /// 换会话（换片 / 详情页点另一集）前彻底收掉旧播放器：
+    /// 销毁渲染上下文 + 销毁 mpv 核心，同步等它做完（最多 0.6s）。
+    ///
+    /// 只拆渲染上下文不够：旧核心在别的线程销毁 vo / libplacebo 的 GL 对象时，
+    /// 新画布的上下文已经建好并在出帧，Apple 的 OpenGL-on-Metal 会在
+    /// GLRResourceList::addResource 段错误（实测 2/6）。必须先让它彻底消失。
+    func teardownForHandoff() {
+        mpv?.teardownForHandoff()
     }
 
     func setPlaylist(_ episodes: [PlayerEpisode], seriesTitle: String?) {

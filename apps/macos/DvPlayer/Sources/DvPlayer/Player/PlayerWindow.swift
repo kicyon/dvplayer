@@ -295,7 +295,32 @@ final class PlayerLauncher {
                 }
                 return
             }
-            // 换一部片：关掉旧的（会回写进度），再开新的。
+            // 换片 / 换集：复用同一个播放窗、同一个 mpv 核心和 GL 上下文，
+            // 只换 loadfile 的目标。
+            //
+            // 不建第二个 NSOpenGLContext 是根治办法：Apple 的 OpenGL-on-Metal
+            // 在「新上下文出帧、旧上下文销毁」时会踩坏资源表，崩溃栈固定落在
+            // GLRResourceList::addResource（换集实测 4/6 崩；就算换会话前先同步
+            // 销毁核心并释放上下文，8 轮里仍会复发一次）。
+            if existing.session.canLoadInPlace {
+                existing.cancelPendingClose()
+                existing.showWindow(nil)
+                existing.window?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                existing.session.showChrome()
+                existing.session.loadNewItem(itemId: itemId,
+                                             startSeconds: startSeconds,
+                                             playlist: playlist,
+                                             seriesTitle: seriesTitle,
+                                             seriesYear: seriesYear,
+                                             seriesTmdbId: seriesTmdbId,
+                                             seriesImdbId: seriesImdbId,
+                                             hintTitle: hintTitle)
+                NSLog("[Play] reuse session for \(itemId)")
+                return
+            }
+            // 本地文件 / 原盘会话不能原地换片：先同步收掉旧播放器再开新窗口。
+            existing.session.teardownForHandoff()
             existing.close()
             controller = nil
         }
