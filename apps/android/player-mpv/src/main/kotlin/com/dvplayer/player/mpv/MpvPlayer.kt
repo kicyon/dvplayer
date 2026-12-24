@@ -10,6 +10,7 @@ import com.dvplayer.player.DisplayHdr
 import com.dvplayer.player.DiscEditions
 import com.dvplayer.player.DiscTitle
 import com.dvplayer.player.DvProfileWindow
+import com.dvplayer.player.DvSupplement
 import com.dvplayer.player.EngineId
 import com.dvplayer.player.HdrOutputPolicy
 import com.dvplayer.player.HdrType
@@ -629,21 +630,27 @@ class MpvPlayer(
         // 顺带把 dvProfile 置上：maybeDecideHdrOutput 见到非 null 就不会在峰值
         // ≥ 1000 nit 的设备上把 DV 翻回直出。
         setDolbyVisionProfile(profile)
-        if (profile != 5 || getProperty("hwdec") == "no") {
-            Log.i(
+        val hwdec = getProperty("hwdec")
+        when (DvSupplement.decide(profile, hwdec)) {
+            DvSupplement.Action.KEEP_HWDEC -> Log.i(
                 TAG,
                 "DV P$profile：保持硬解（BL 是 HDR10 兼容层；没有 MaxCLL 的静态元数据不写）" +
-                    " · hwdec ${getProperty("hwdec") ?: "?"}",
+                    " · hwdec ${hwdec ?: "?"}",
             )
-            return
+            DvSupplement.Action.KEEP_SOFT -> Log.i(
+                TAG,
+                "DV P$profile：保持软解（补判前已是软解，无需重建视频链） · hwdec $hwdec",
+            )
+            DvSupplement.Action.SWITCH_SOFT -> {
+                // P5 是 IPTPQc2，硬解少了 RPU 会发绿紫。只改 hwdec 不够：实测整屏发绿
+                // （解码格式变成 dolbyvision，但 filter / VO 还是硬解那套）。把视频轨
+                // 关掉再打开，等于重建整条链，与「起播前就设软解」等价。
+                val err = setProperty("hwdec", "no")
+                setProperty("vid", "no")
+                rebuildVideoPending = true
+                Log.i(TAG, "DV P5：切软解 + 重建视频链 -> ${err ?: "ok"}")
+            }
         }
-        // P5 是 IPTPQc2，硬解少了 RPU 会发绿紫。只改 hwdec 不够：实测整屏发绿
-        // （解码格式变成 dolbyvision，但 filter / VO 还是硬解那套）。把视频轨
-        // 关掉再打开，等于重建整条链，与「起播前就设软解」等价。
-        val err = setProperty("hwdec", "no")
-        setProperty("vid", "no")
-        rebuildVideoPending = true
-        Log.i(TAG, "DV P5：切软解 + 重建视频链 -> ${err ?: "ok"}")
     }
 
     private fun fail(fallback: String) {

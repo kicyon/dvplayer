@@ -8,6 +8,7 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceView
 import androidx.media3.common.text.CueGroup
+import com.dvplayer.core.HttpHeader
 import com.dvplayer.core.PlaySource
 import com.dvplayer.core.SubtitleStyle
 import com.dvplayer.player.CacheBudget
@@ -436,9 +437,16 @@ class PlaybackSession(
                 if (ca != null) engine.setTlsVerification(true, ca)
             }
         }
-        // ExoPlayer 必须拿到 View 才能把解码帧送进 Surface；mpv 用 attach(surface)。
-        (engine as? Media3Player)?.onVideoSize = { w, h ->
-            if (w > 0 && h > 0) _videoAspect.value = w.toFloat() / h
+        if (engine is Media3Player) {
+            // 鉴权头：Media3 走自己 DataSource 的默认头（mpv 走 http-header-fields，
+            // 已在上面设过）。Emby 这类源要 X-Emby-Token，缺头源站回 401 起不了播。
+            // setHttpHeaders 整体替换默认请求头、与 Basic 凭据互斥，必须一次传全、
+            // 且在 load 之前（见 Media3Player.setHttpHeaders）。
+            engine.setHttpHeaders(media3AuthHeaders(source.headers))
+            // ExoPlayer 必须拿到 View 才能把解码帧送进 Surface；mpv 用 attach(surface)。
+            engine.onVideoSize = { w, h ->
+                if (w > 0 && h > 0) _videoAspect.value = w.toFloat() / h
+            }
         }
         engine.setListener(::onEvent)
         engine.load(source.url)
@@ -1477,3 +1485,12 @@ class PlaybackSession(
         )
     }
 }
+
+/**
+ * Media3 的源鉴权头：请求头按 name → value 成对透传（Emby 的 X-Emby-Token 等）。
+ * [Media3Player.setHttpHeaders] 整体替换数据源的默认请求头、与 Basic 凭据互斥，
+ * 所以要一次传全；空列表原样返回（调用方照传，[Media3Player.setHttpHeaders]
+ * 对空列表是 no-op，保持数据源默认行为）。
+ */
+internal fun media3AuthHeaders(headers: List<HttpHeader>): List<Pair<String, String>> =
+    headers.map { it.name to it.value }
