@@ -100,6 +100,7 @@ import com.dvplayer.design.clickableNoRipple
 import com.dvplayer.design.DvOnImage
 import com.dvplayer.data.DvRepository
 import com.dvplayer.data.SourceHomeSnapshot
+import com.dvplayer.data.continueDetailId
 import com.dvplayer.data.homePosterFetchWidthPx
 import com.dvplayer.data.libraryFallbackArts
 import com.dvplayer.data.randomizeHeroOrder
@@ -836,10 +837,10 @@ fun SourceHomeScreen(
                                     record = record,
                                     width = wideCardWidth,
                                     modifier = Modifier.appearStagger(index, maxIndex = 4),
-                                    // 和桌面一致：点卡进详情，并把记录里的当前集带过去
-                                    // （详情自己上溯到整部剧）。只带 parentId（季）会丢掉
-                                    // 具体是哪一集，详情只能按「第一条看到一半的集」猜。
-                                    onClick = { onOpenDetail(record.itemId) },
+                                    // 和桌面一致：单集记录取它所在的季 / 剧进详情
+                                    // （详情上溯整部剧后按播放记录选中当集）。直接带单集
+                                    // id 会让只认剧 id 的自定义源报「剧集 ID 无效」。
+                                    onClick = { onOpenDetail(record.continueDetailId()) },
                                 )
                             }
                         }

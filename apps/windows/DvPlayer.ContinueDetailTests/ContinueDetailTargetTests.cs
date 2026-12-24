@@ -110,6 +110,17 @@ public class ContinueDetailTargetTests
     }
 
     [Fact]
+    public void BlankParentFallsBackToSeries()
+    {
+        // 自定义源 meta 缺字段时可能给出空串：按「没带父级」处理，退到剧 id。
+        var episode = Record($"{Source}:59",
+            parentId: "",
+            seriesId: $"{Source}:41",
+            seasonNumber: 1, episodeNumber: 3);
+        Assert.Equal($"{Source}:41", ContinueDetailTarget.For(episode));
+    }
+
+    [Fact]
     public void EpisodeWithoutAnyParentOpensItself()
     {
         // 单集记录什么父级都没带：取自己（详情页照样能从单集上溯到剧）。
