@@ -18,6 +18,35 @@ object PlayerUiModelFactory {
     /** 字段缺失占位：服务端与内核探测都没有值时面板原样显示。 */
     const val NOT_PROVIDED = "未提供"
 
+    /**
+     * 准备中的占位模型：单屏状态机下点播放立刻进播放页，此时播放数据
+     * （直链 / 选集 / 轨道表）还没取到，先用 intent 带来的标题撑起顶栏，
+     * 进度 / 时长 / 规格全部为空（控制条交互门控态，中央浮轻量转圈）。
+     * 数据就绪后由 [from] 的真模型整体替换。
+     */
+    fun placeholder(title: String?): PlayerUiModel = PlayerUiModel(
+        title = title?.takeIf { it.isNotBlank() } ?: "正在播放",
+        positionMs = 0,
+        durationMs = 0,
+        video = VideoSheet(
+            codec = NOT_PROVIDED,
+            resolution = NOT_PROVIDED,
+            colorRange = NOT_PROVIDED,
+            frameRate = NOT_PROVIDED,
+            bitRate = NOT_PROVIDED,
+            bitDepth = NOT_PROVIDED,
+            engine = NOT_PROVIDED,
+        ),
+        audios = emptyList(),
+        subtitles = emptyList(),
+        source = SourceSheet(
+            name = NOT_PROVIDED,
+            kind = "",
+            direct = false,
+            headers = 0,
+        ),
+    )
+
     fun from(
         detail: MediaDetail?,
         play: PlaySource,
@@ -183,7 +212,7 @@ object PlayerUiModelFactory {
 
     /**
      * 切集时目标集的顶栏标题：切集意图一确定就用当前模型的选集表现拼，
-     * 加载壳顶栏立刻显示新集名，不必等新集 load 完成——否则切换期间顶栏
+     * 准备态顶栏立刻显示新集名，不必等新集 load 完成——否则切换期间顶栏
      * 一直顶着起播时的标题（从第 1 集放、切 2/3 集时仍显示第 1 集）。
      *
      * 与 [displayTitle] 同口径：有剧名拼「剧名 + 两空格 + 集标签」，没有剧名

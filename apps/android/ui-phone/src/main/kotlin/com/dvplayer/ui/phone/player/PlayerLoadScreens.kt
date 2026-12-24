@@ -11,7 +11,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -48,7 +47,6 @@ import com.dvplayer.design.DvType
 import com.dvplayer.design.DvOnImage
 import com.dvplayer.design.dvSafeTopPadding
 
-private val titleColor = Color(0xFFF5F5F8)
 private val bodyColor = DvOnImage.Secondary
 
 /**
@@ -97,40 +95,15 @@ fun PlayerBufferingSpinner(
     }
 }
 
-/** 播放页的缓冲 / 加载胶囊：深色玻璃底 + 转圈 + 文案。 */
-@Composable
-fun PlayerBufferingPill(
-    text: String,
-    modifier: Modifier = Modifier,
-    large: Boolean = false,
-) {
-    val shape = RoundedCornerShape(DvRadius.Capsule)
-    Row(
-        modifier = modifier
-            .clip(shape)
-            .background(Color(0xCC101014))
-            .border(1.dp, Color.White.copy(alpha = 0.12f), shape)
-            .padding(
-                horizontal = if (large) 20.dp else 18.dp,
-                vertical = if (large) 14.dp else 11.dp,
-            ),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PlayerBufferingSpinner(size = if (large) 22.dp else 18.dp)
-        Text(
-            text = text,
-            color = Color.White.copy(alpha = 0.92f),
-            fontSize = if (large) DvType.CardTitle.fontSize else DvType.Caption.fontSize,
-            fontWeight = FontWeight.Medium,
-        )
-    }
-}
-
 /**
- * 播放层的加载 / 缓冲状态（淡入淡出）：
- * - 打开阶段 / 切内核：压暗底下的旧画面，中间是大胶囊；
- * - 播放中等缓存：只浮小胶囊，不盖画面也不藏控制条。
+ * 播放层的加载 / 缓冲状态（淡入淡出）：轻量转圈形态——中央一圈细环 +
+ * 一行小字，不套玻璃胶囊（2026-12 调整：大胶囊块头大、太抢眼，观感像
+ * 补丁，改成贴近主流播放器的轻量转圈）。
+ * - 打开阶段 / 切内核：[dim] 压暗底下的旧画面；
+ * - 准备 / 起播 / 播放中缓冲：三态同一组件，观感一致。
+ *
+ * [retry] 非空时在小字下方露一枚轻量「重试」文字钮（无胶囊底）：起播
+ * 加载超慢（软提示）时用，用户不必干等——重跑取数，不退出播放页。
  */
 @Composable
 fun PlayerBufferingOverlay(
@@ -139,6 +112,7 @@ fun PlayerBufferingOverlay(
     modifier: Modifier = Modifier,
     dim: Boolean = false,
     dimAlpha: Float = 0.78f,
+    retry: (() -> Unit)? = null,
 ) {
     AnimatedVisibility(
         visible = visible,
@@ -155,77 +129,38 @@ fun PlayerBufferingOverlay(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            PlayerBufferingPill(text = text, large = dim)
-        }
-    }
-}
-
-/**
- * 真实条目打开阶段：直接进播放器壳（黑底 + 顶栏 + 上下压暗），中间是带转圈的
- * 加载胶囊。等 `Load.Ready` 后交叉淡入真正的播放页；界面不再是单独的
- * 「正在连接源」页，加载也不会有硬切。
- */
-@Composable
-fun PlayerLoadingScreen(
-    text: String = "正在加载…",
-    title: String? = null,
-    onBack: (() -> Unit)? = null,
-) {
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        PlayerScrim(top = true, modifier = Modifier.align(Alignment.TopCenter))
-        PlayerScrim(top = false, modifier = Modifier.align(Alignment.BottomCenter))
-        if (onBack != null) {
-            PlayerTopBar(
-                title = title?.takeIf { it.isNotBlank() } ?: "正在播放",
-                onBack = onBack,
-                onPip = {},
-                onSettings = {},
-                showActions = false,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .dvSafeTopPadding(),
-            )
-        }
-        PlayerBufferingPill(
-            text = text,
-            large = true,
-            modifier = Modifier.align(Alignment.Center),
-        )
-    }
-}
-
-/**
- * 打开失败。
- *
- * 播放页是壳层最深处出错的地方，这里必须把**原始错误**露出来（源没连上、
- * 路径过期、解码器不支持），否则只能去翻 logcat。
- */
-@Composable
-fun PlayerErrorScreen(message: String, onBack: () -> Unit) {
-    Box(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF141419)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = "无法打开播放页",
-                color = titleColor,
-                fontSize = DvType.SectionTitle.fontSize,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(text = message, color = bodyColor, fontSize = DvType.Caption.fontSize, lineHeight = 18.sp)
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "返回",
-                color = DvTheme.palette.accentInk,
-                fontSize = DvType.CardTitle.fontSize,
-                modifier = Modifier
-                    .clickable(onClick = onBack)
-                    .padding(vertical = 8.dp),
-            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // 转圈收进规格档：底栏图标 22、主播放钮 24，这里 28 只大
+                // 一档；stroke 2dp 细环，颜色走 OnImage 白族（轨道更淡）。
+                PlayerBufferingSpinner(
+                    size = 28.dp,
+                    strokeWidth = 2.dp,
+                    color = DvOnImage.Icon,
+                )
+                Text(
+                    text = text,
+                    color = DvOnImage.Secondary,
+                    fontSize = DvType.Micro.fontSize,
+                    lineHeight = 12.sp,
+                )
+                if (retry != null) {
+                    // 轻量重试：纯文字钮，命中区靠 padding 补（Micro 档小字
+                    // 本身偏小）；波纹裁进胶囊圆角，不带玻璃底。
+                    Text(
+                        text = "重试",
+                        color = DvOnImage.Primary,
+                        fontSize = DvType.Micro.fontSize,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(DvRadius.Capsule))
+                            .clickable(onClick = retry)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -233,9 +168,9 @@ fun PlayerErrorScreen(message: String, onBack: () -> Unit) {
 /**
  * 播放中失败（起播失败、流断了、解码不了）时盖在画面上的提示。
  *
- * 和 [PlayerErrorScreen] 的区别：那一个是「播放页都没打开」，这个是
- * 「页在、内核打不开这个片」。所以不整页换掉，只压一层深色蒙层，下面还留着
- * 上一帧画面；给「重试」和「返回」两条路，retry 不会退出播放页。
+ * 播放页是单屏状态机：打开失败 / 加载失败也盖这一层，不整页换页——底下
+ * 始终留着播放器壳（顶栏关闭可点），给「重试」和「返回」两条路，retry
+ * 不会退出播放页。
  */
 @Composable
 fun PlayerPlaybackErrorOverlay(
@@ -264,7 +199,7 @@ fun PlayerPlaybackErrorOverlay(
         ) {
             Text(
                 text = "播放失败",
-                color = titleColor,
+                color = DvOnImage.Primary,
                 fontSize = DvType.SectionTitle.fontSize,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -290,7 +225,7 @@ fun PlayerPlaybackErrorOverlay(
                 )
                 Text(
                     text = "返回",
-                    color = titleColor,
+                    color = DvOnImage.Primary,
                     fontSize = DvType.CardTitle.fontSize,
                     modifier = Modifier
                         .clip(RoundedCornerShape(DvRadius.Poster))

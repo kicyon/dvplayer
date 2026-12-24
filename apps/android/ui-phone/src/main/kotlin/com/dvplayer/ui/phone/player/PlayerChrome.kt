@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,29 +53,51 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dvplayer.design.DvRadius
+import com.dvplayer.design.DvSpace
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
 import com.dvplayer.design.DvOnImage
 import com.dvplayer.ui.phone.ui.LocalStillLoader
 import com.dvplayer.ui.phone.ui.WatchedBadge
 
-/** 播放页的固定尺寸（UI-DESIGN §5：顶栏 40dp / 底栏 48dp）。 */
+/**
+ * 播放页的固定尺寸。
+ *
+ * 顶栏高走 [DvSpace.ChromeTopHeight]（48，UI-DESIGN §6.6「顶栏高 48 裁决写死，
+ * 三端统一」）；底栏 40 维持（§6.6 未裁底栏高）；边距单值 [Edge]（顶 / 底 /
+ * 侧钮统一，2026-12 播放页审计）。
+ */
 object PlayerDimens {
-    val TopBar = 40.dp
+    val TopBar = DvSpace.ChromeTopHeight
     val BottomBar = 40.dp
     val Edge = 12.dp
 }
 
-private val white90 = Color(0xFFF5F5F8)
 private val white70 = DvOnImage.Secondary
 private val white55 = DvOnImage.Tertiary
 private val white22 = Color(0x38FFFFFF)
+
+/**
+ * 播放页浮层的黑玻璃底（侧钮 / 提示气泡 / 玻璃胶囊）。
+ *
+ * 与内容页的白玻璃族（[DvPalette.glass]）并存是有意裁决：播放页浮在视频
+ * （SurfaceView）上，拿不到底下像素做背景模糊，黑玻璃在任意亮度的画面上都
+ * 托得住白字；内容页浮在页面底色上，用白玻璃族与页面统一。裁决详见
+ * `docs/UI-DESIGN.md` §6.6。
+ */
 private val glass = Color(0xCC000000)
+
+/**
+ * 播放页图标统一线宽（dp，绝对值）：光学归一化后同簇图标粗细不随盒缩放，
+ * 线性字形全部用这一档；与 DvIcon 默认 0.075u 旧口径的区别见其 KDoc。
+ */
+private const val ICON_STROKE_DP = 2.4f
 
 /** 无涟漪的图标按钮；视觉 40dp，命中区用布局扩到 ≥48（docs §5 触控规格）。 */
 @Composable
@@ -83,8 +106,14 @@ fun IconAction(
     iconSize: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    tint: Color = Color.White,
+    tint: Color = DvOnImage.Icon,
     contentDescription: String? = null,
+    /** false：视觉保持正常、只不响应点击（准备中交互门控，禁用态不置灰）。 */
+    enabled: Boolean = true,
+    /** 目标视觉高度（dp）：透传 [DvIcon]，同簇统一后图标「看着一样大」。 */
+    visualDp: Float? = null,
+    /** 线宽（dp）绝对值：透传 [DvIcon]，线性字形同簇粗细一致。 */
+    strokeDp: Float? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     Box(
@@ -93,6 +122,7 @@ fun IconAction(
                 interactionSource = interaction,
                 indication = null,
                 onClickLabel = contentDescription,
+                enabled = enabled,
                 onClick = onClick,
             )
             // A6：视觉保留 40dp、命中区 ≥48——minimumInteractiveComponentSize 是
@@ -102,7 +132,13 @@ fun IconAction(
             .size(40.dp),
         contentAlignment = Alignment.Center,
     ) {
-        DvIcon(icon, tint = tint, sizeDp = iconSize)
+        DvIcon(
+            icon,
+            tint = tint,
+            sizeDp = iconSize,
+            visualDp = visualDp,
+            strokeDp = strokeDp,
+        )
     }
 }
 
@@ -152,58 +188,106 @@ fun PlayerTopBar(
     bufferSpeedBps: Long = 0,
     /** 打开 / 加载阶段的壳顶栏只留关闭 + 片名（其余入口还没接上）。 */
     showActions: Boolean = true,
+    /**
+     * false（准备中，数据还没取到）：右侧入口视觉正常但点击不响应；关闭钮保持可用
+     * ——任何时候用户都能退出播放页。
+     */
+    enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
             .height(PlayerDimens.TopBar)
-            // 透明：只留图标，不铺底色。
-            .padding(start = 6.dp, end = 6.dp),
+            // 透明：只留图标，不铺底色。边距与底栏 / 侧钮统一（[PlayerDimens.Edge]）。
+            .padding(horizontal = PlayerDimens.Edge),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconAction(DvIcon.Close, 22, onBack, contentDescription = "关闭")
-        Spacer(Modifier.width(4.dp))
+        // 顶栏簇光学归一（docs §6.6）：统一盒 36 + 统一视觉高度 18dp
+        // （屏高 4.06%，字形对字形对照参照 cast 4.13% / gear 4.58% 全达标），
+        // 线宽统一 2.4dp——关闭 / 投屏 / 画中画 / 齿轮「看着一样大」。
+        IconAction(
+            DvIcon.Close, 36, onBack,
+            contentDescription = "关闭",
+            visualDp = 18f,
+            strokeDp = ICON_STROKE_DP,
+        )
+        // 片名在关闭钮与右侧入口之间的空间里居中（UI-DESIGN §6.6「顶栏片名
+        // 三端统一居中」）：手机窄屏上整条绝对居中会压到右侧入口（443dp 屏
+        // 上右侧入口组最宽约 190dp，居中标题的可用半宽不够），居中裁决在
+        // 手机按「两簇之间居中」落地，见 §6.6 手机注。超长省略。
         Text(
             text = title,
-            color = Color.White,
-            fontSize = DvType.CardTitle.fontSize,
+            color = DvOnImage.Primary,
+            // 顶栏片名 18sp：第三方播放器参照图实测片名字高占屏高 3.9%，
+            // 16sp 只有 3.5%；18sp ≈ 4.0% 对齐参照。播放页浮层标题专用档，
+            // 不占全局令牌（§6.6 未钉播放页标题档）。
+            fontSize = 18.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 8.dp),
         )
         if (showActions) {
             // 缓冲 / 下载速度放在顶栏右侧（和桌面端一致），不和底部的规格 chip 抢位置：
             // 竖屏短剧的规格行本来就排满了。
-            bufferSpeedLabel(bufferSpeedBps)?.let { speed ->
-                Text(
-                    text = speed,
-                    color = Color.White,
-                    fontSize = DvType.Micro.fontSize,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    modifier = Modifier.padding(end = 6.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                bufferSpeedLabel(bufferSpeedBps)?.let { speed ->
+                    Text(
+                        text = speed,
+                        color = DvOnImage.Secondary,
+                        fontSize = DvType.Micro.fontSize,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        modifier = Modifier.padding(end = 4.dp),
+                    )
+                }
+                onCast?.let { cast ->
+                    IconAction(
+                        DvIcon.Cast, 36, cast,
+                        contentDescription = "投屏", enabled = enabled,
+                        visualDp = 18f,
+                        strokeDp = ICON_STROKE_DP,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                }
+                IconAction(
+                    DvIcon.Pip, 36, onPip,
+                    contentDescription = "画中画", enabled = enabled,
+                    visualDp = 18f,
+                    strokeDp = ICON_STROKE_DP,
+                )
+                Spacer(Modifier.width(4.dp))
+                onDanmaku?.let { danmaku ->
+                    DanmakuAction(danmaku, enabled = enabled)
+                    Spacer(Modifier.width(4.dp))
+                }
+                IconAction(
+                    DvIcon.Gear, 36, onSettings,
+                    // 齿轮字形近满幅（0.72u），归一化按视觉高度 18dp 缩放，
+                    // 盒与同簇统一 36（旧 28 特殊盒随归一化退役）。
+                    contentDescription = "设置", enabled = enabled,
+                    visualDp = 18f,
+                    strokeDp = ICON_STROKE_DP,
                 )
             }
-            onCast?.let { cast ->
-                IconAction(DvIcon.Cast, 22, cast, contentDescription = "投屏")
-                Spacer(Modifier.width(2.dp))
-            }
-            IconAction(DvIcon.Pip, 22, onPip, contentDescription = "画中画")
-            Spacer(Modifier.width(2.dp))
-            onDanmaku?.let { danmaku ->
-                DanmakuAction(danmaku)
-                Spacer(Modifier.width(2.dp))
-            }
-            IconAction(DvIcon.Gear, 22, onSettings, contentDescription = "设置")
         }
     }
 }
 
-/** 顶栏的弹幕入口：一个「弹」字，点开弹幕面板。 */
+/**
+ * 顶栏的弹幕入口：圆底「弹」字，点开弹幕面板。
+ * 圆圈直径 20dp（屏高 4.51%，参照带圈入口 4.80% 差 -6%）：圆形容器
+ * 自带视觉重量，比同簇线性图标（视觉 18dp）略大属正常层级——参照图
+ * 同款格局（带圈入口比线性图标大一档）。圈内线宽 1.6dp、字 Micro 11.5sp。
+ */
 @Composable
-private fun DanmakuAction(onClick: () -> Unit) {
+private fun DanmakuAction(onClick: () -> Unit, enabled: Boolean = true) {
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
@@ -211,6 +295,7 @@ private fun DanmakuAction(onClick: () -> Unit) {
                 interactionSource = interaction,
                 indication = null,
                 onClickLabel = "弹幕",
+                enabled = enabled,
                 onClick = onClick,
             )
             // A6：同 [IconAction]——视觉 40dp、命中 ≥48。
@@ -218,12 +303,24 @@ private fun DanmakuAction(onClick: () -> Unit) {
             .size(40.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = "弹",
-            color = Color.White,
-            fontSize = DvType.SectionTitle.fontSize,
-            fontWeight = FontWeight.SemiBold,
-        )
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .border(width = 1.6.dp, color = DvOnImage.Icon, shape = CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "弹",
+                color = DvOnImage.Icon,
+                // Micro 11.5：20dp 圈内（内径 ~16.8dp）放得下的最大阶梯档。
+                fontSize = DvType.Micro.fontSize,
+                fontWeight = FontWeight.Medium,
+                // CJK 字体 ascent/descent 不对称，默认字体度量把字面压到
+                // 圆心下方（真机实测偏 3.5px）；上移 2dp 光学回正。
+                // （新版 Compose 已移除 includeFontPadding 开关，只能光学补。）
+                modifier = Modifier.offset(y = (-2).dp),
+            )
+        }
     }
 }
 
@@ -243,31 +340,48 @@ fun PlayerBottomBar(
     onSpeed: () -> Unit,
     onAudio: () -> Unit,
     onSubtitle: () -> Unit,
+    /** false（准备中）：整条视觉正常但点击不响应（主播放钮也禁——还没有可播的流）。 */
+    enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
             .height(PlayerDimens.BottomBar)
-            .padding(start = 8.dp, end = 8.dp),
+            .padding(horizontal = PlayerDimens.Edge),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconAction(DvIcon.Rewind, 26, onRewind, contentDescription = "快退 10 秒")
+        // 底栏簇光学归一（docs §6.6）：快退 / 主播放 / 快进整行统一盒 40 +
+        // 视觉高度 24dp（屏高 5.42%，对照参照主控件 5.69% 差 -4.7%）。
+        // 参照的快进快退均匀行来自白圆形态（不搬），对应目标取控件视觉
+        // 高度而非圆内字形——取舍记录见 impl6 CHECKLIST。命中区照旧 ≥48。
+        IconAction(
+            DvIcon.Rewind, 40, onRewind,
+            contentDescription = "快退 10 秒", enabled = enabled,
+            visualDp = 24f,
+        )
         Spacer(Modifier.width(8.dp))
         IconAction(
             if (paused) DvIcon.Play else DvIcon.Pause,
-            if (paused) 28 else 26,
+            40,
             onToggle,
             contentDescription = if (paused) "播放" else "暂停",
+            enabled = enabled,
+            visualDp = 24f,
         )
         Spacer(Modifier.width(8.dp))
-        IconAction(DvIcon.Forward, 26, onForward, contentDescription = "快进 10 秒")
+        IconAction(
+            DvIcon.Forward, 40, onForward,
+            contentDescription = "快进 10 秒", enabled = enabled,
+            visualDp = 24f,
+        )
 
         Spacer(Modifier.weight(1f))
 
         PlayerToolActions(
             speed, hasEpisodes, hasChapters, chaptersCount,
             onEpisodes, onChapters, onSpeed, onAudio, onSubtitle,
+            enabled = enabled,
         )
     }
 }
@@ -289,21 +403,38 @@ private fun PlayerToolActions(
     onSpeed: () -> Unit,
     onAudio: () -> Unit,
     onSubtitle: () -> Unit,
+    enabled: Boolean = true,
 ) {
+    // 工具簇光学归一（docs §6.6）：统一盒 40 + 视觉高度 20dp（屏高 4.51%，
+    // 对照参照工具控件 4.7-4.8% 差 -6% 内），线宽统一 2.4dp。
     if (hasEpisodes) {
-        IconAction(DvIcon.Episodes, 22, onEpisodes, contentDescription = "选集")
+        IconAction(
+            DvIcon.Episodes, 40, onEpisodes,
+            contentDescription = "选集", enabled = enabled,
+            visualDp = 20f,
+            strokeDp = ICON_STROKE_DP,
+        )
     }
     if (hasChapters) {
-        ChaptersAction(chaptersCount, onChapters)
+        ChaptersAction(chaptersCount, onChapters, enabled = enabled)
     }
-    SpeedAction(speed, onSpeed)
-    IconAction(DvIcon.Audio, 22, onAudio, contentDescription = "音轨")
-    IconAction(DvIcon.Subtitle, 24, onSubtitle, contentDescription = "字幕")
+    SpeedAction(speed, onSpeed, enabled = enabled)
+    IconAction(
+        DvIcon.Audio, 40, onAudio,
+        contentDescription = "音轨", enabled = enabled,
+        visualDp = 20f,
+    )
+    IconAction(
+        DvIcon.Subtitle, 40, onSubtitle,
+        contentDescription = "字幕", enabled = enabled,
+        visualDp = 20f,
+        strokeDp = ICON_STROKE_DP,
+    )
 }
 
 /** 章节用「章节 N」文字按钮（和倍速按钮同款式）：章数一眼可见，点开章节列表面板。 */
 @Composable
-private fun ChaptersAction(count: Int, onClick: () -> Unit) {
+private fun ChaptersAction(count: Int, onClick: () -> Unit, enabled: Boolean = true) {
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
@@ -311,6 +442,7 @@ private fun ChaptersAction(count: Int, onClick: () -> Unit) {
                 interactionSource = interaction,
                 indication = null,
                 onClickLabel = "章节",
+                enabled = enabled,
                 onClick = onClick,
             )
             // A6：同 [IconAction]——视觉 40dp、命中 ≥48。
@@ -321,8 +453,8 @@ private fun ChaptersAction(count: Int, onClick: () -> Unit) {
     ) {
         Text(
             text = "章节 $count",
-            color = Color.White,
-            fontSize = DvType.Micro.fontSize,
+            color = DvOnImage.Icon,
+            fontSize = DvType.Caption.fontSize,
             fontWeight = FontWeight.SemiBold,
         )
     }
@@ -330,11 +462,11 @@ private fun ChaptersAction(count: Int, onClick: () -> Unit) {
 
 /** 倍速用「1.0×」而不是时钟图标：一眼能看出当前是不是非 1 倍。 */
 @Composable
-private fun SpeedAction(speed: Float, onClick: () -> Unit) {
+private fun SpeedAction(speed: Float, onClick: () -> Unit, enabled: Boolean = true) {
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
             // A6：同 [IconAction]——视觉 40dp、命中 ≥48。
             .minimumInteractiveComponentSize()
             .height(40.dp)
@@ -349,8 +481,8 @@ private fun SpeedAction(speed: Float, onClick: () -> Unit) {
         }
         Text(
             text = text,
-            color = Color.White,
-            fontSize = DvType.Micro.fontSize,
+            color = DvOnImage.Icon,
+            fontSize = DvType.Caption.fontSize,
             fontWeight = FontWeight.SemiBold,
         )
     }
@@ -366,28 +498,31 @@ private fun bufferSpeedLabel(bytesPerSecond: Long): String? {
  * 规格行的一格。
  *
  * 字号必须显式给：不写就继承 Material 的 16sp，比下面的时间码还大，
- * HEVC / 1080p 这行会喧宾夺主。这里走 [DvType.Micro] 11.5sp
- * （v4 审计 A3：播放浮层状态文字 ≥10.5，9sp 仅留给缩略图角标）。
+ * HEVC / 1080p 这行会喧宾夺主。这里走 [DvType.Caption] 12.5sp：参照
+ * 图实测底部信息行字高档与进度行时间码接近，11.5 明显小一档
+ * （v4 审计 A3 下限 ≥10.5 仍在约束内）。
  */
 @Composable
 fun SpecChip(text: String, accent: Boolean = false) {
     Text(
         text = text,
-        color = Color.White,
-        fontSize = DvType.Micro.fontSize,
-        lineHeight = 12.sp,
+        color = DvOnImage.Primary,
+        fontSize = DvType.Caption.fontSize,
+        lineHeight = 14.sp,
         fontWeight = FontWeight.Medium,
         modifier = Modifier
             .background(
-                if (accent) DvTheme.palette.accent.copy(alpha = 0.24f) else Color(0x66000000),
+                // 底色收进令牌：强调档走调色板 accentSoft，中性档走
+                // OnImagePillBg（黑 40%）——不再硬编码 hex。
+                if (accent) DvTheme.palette.accentSoft else DvOnImage.Pill,
                 RoundedCornerShape(DvRadius.Badge),
             )
             .padding(horizontal = 5.dp, vertical = 2.dp),
     )
 }
 
-/** 进度条圆点（小白色点）视觉半径（dp）。 */
-private const val PROGRESS_KNOB_RADIUS_DP = 4.5f
+/** 进度条圆点（小白色点）视觉半径（dp）：与 4dp 轨道配套（12dp 点）。 */
+private const val PROGRESS_KNOB_RADIUS_DP = 6f
 
 /** 圆点中心距轨道两端的最小间距（dp）：已看比例接近 0 / 1 时圆点不出画。 */
 private const val PROGRESS_KNOB_EDGE_INSET_DP = 5f
@@ -395,8 +530,8 @@ private const val PROGRESS_KNOB_EDGE_INSET_DP = 5f
 /**
  * 三层进度条：已看（主色）/ 已缓冲（亮白）/ 未看（暗白）。
  *
- * 18dp 的命中区，线只有 2dp；按住拖动预览、松手提交；点按（总移动小于
- * [ChapterRules.TAP_MOVEMENT_THRESHOLD_DP]）直接回调 [onTap] 跳到触点比例
+ * 20dp 的命中区、4dp 轨道（圆点 12dp 配套）；按住拖动预览、松手提交；
+ * 点按（总移动小于 [ChapterRules.TAP_MOVEMENT_THRESHOLD_DP]）直接回调 [onTap] 跳到触点比例
  * （和桌面两端的点按口径一致）。
  *
  * 拖动口径：按下后移动超过点按阈值即进拖动——轨道任意位置按下都有反馈，
@@ -416,6 +551,8 @@ fun PlayerProgress(
     onSeekEnd: () -> Unit = {},
     /** 点按轨道：回调触点比例（0..1），调用方换算成位置提交。 */
     onTap: (Float) -> Unit = {},
+    /** false（准备中）：不响应拖动 / 点按（还没有可 seek 的流）。 */
+    enabled: Boolean = true,
     modifier: Modifier = Modifier,
     height: Int = 20,
 ) {
@@ -429,7 +566,8 @@ fun PlayerProgress(
         modifier = modifier
             .fillMaxWidth()
             .height(height.dp)
-            .pointerInput(total) {
+            .pointerInput(total, enabled) {
+                if (!enabled) return@pointerInput
                 // 不用 detectDragGestures：它要等位移超过系统 touch slop 才启动，
                 // 纯点按（手指没怎么动）一次回调都没有，点按 seek 就落不了地。
                 // 这里自己走一遍手势：总移动小于点按阈值、松手时算点按（跳触点）；
@@ -477,9 +615,12 @@ fun PlayerProgress(
                 }
             },
     ) {
-        // 命中区留高，线画在靠下：视觉上贴近按钮，手指也好点。
-        val cy = size.height * 0.7f
-        val line = 2.dp.toPx()
+        // 线画在命中区垂直中心：和两侧时间码光学居中（旧版画在 0.7 高度，
+        // 进度线比两侧文字低一截，观感「没对齐」）。
+        val cy = size.height * 0.5f
+        // 轨道 4dp：2dp 在高密度屏上只有 3px 上下、存在感弱（用户反馈
+        // 太细），4dp 取主流播放器控制条 2–4dp 档的上沿。
+        val line = 4.dp.toPx()
         // 三段要一眼分得开：已播 = 强调色，已缓冲 = 亮白，未缓冲 = 中性深灰。
         // 用不透明色而不是白色半透：半透会和底下的画面混色，亮画面上「已缓冲」
         // 和「未缓冲」会挤成同一个灰度。压在底部渐变压暗层上时，固定色反而更稳。
@@ -527,6 +668,8 @@ fun PlayerBottomChrome(
     compact: Boolean = false,
     /** 章节快照；空 = 无章节，按钮行不出章节按钮。 */
     chapters: List<PlayerChapter> = emptyList(),
+    /** false（准备中）：进度条与全部按钮视觉正常但点击不响应。 */
+    enabled: Boolean = true,
     onSeeking: (Float) -> Unit,
     onSeekStart: () -> Unit,
     onSeekEnd: () -> Unit,
@@ -543,7 +686,9 @@ fun PlayerBottomChrome(
     modifier: Modifier = Modifier,
 ) {
     val titleSize = if (overlay) DvType.Caption.fontSize else DvType.CardTitle.fontSize
-    val timeSize = DvType.Micro.fontSize
+    // 时间码走 15 档（Body）：第三方播放器参照图实测时间码字高占屏高
+    // 2.46%，12.5 只有 1.94%；15sp ≈ 2.4% 对齐参照。
+    val timeSize = DvType.Body.fontSize
 
     // 透明：叠在画面上，不铺底色。
     Column(
@@ -576,7 +721,7 @@ fun PlayerBottomChrome(
         ) {
             Text(
                 text = formatTime(positionMs),
-                color = Color.White,
+                color = DvOnImage.Primary,
                 fontSize = timeSize,
                 fontWeight = FontWeight.Medium,
             )
@@ -588,11 +733,12 @@ fun PlayerBottomChrome(
                 onSeekStart = onSeekStart,
                 onSeekEnd = onSeekEnd,
                 onTap = onTap,
+                enabled = enabled,
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
             )
             Text(
                 text = formatTime(model.durationMs),
-                color = Color.White,
+                color = DvOnImage.Primary,
                 fontSize = timeSize,
             )
         }
@@ -602,19 +748,29 @@ fun PlayerBottomChrome(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(PlayerDimens.BottomBar)
-                    .padding(horizontal = 8.dp),
+                    .padding(horizontal = PlayerDimens.Edge),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconAction(DvIcon.Rewind, 26, onRewind, contentDescription = "快退 10 秒")
+                IconAction(
+                    DvIcon.Rewind, 40, onRewind,
+                    contentDescription = "快退 10 秒", enabled = enabled,
+                    visualDp = 24f,
+                )
                 Spacer(Modifier.width(8.dp))
                 IconAction(
                     if (paused) DvIcon.Play else DvIcon.Pause,
-                    if (paused) 28 else 26,
+                    40,
                     onToggle,
                     contentDescription = if (paused) "播放" else "暂停",
+                    enabled = enabled,
+                    visualDp = 24f,
                 )
                 Spacer(Modifier.width(8.dp))
-                IconAction(DvIcon.Forward, 26, onForward, contentDescription = "快进 10 秒")
+                IconAction(
+                    DvIcon.Forward, 40, onForward,
+                    contentDescription = "快进 10 秒", enabled = enabled,
+                    visualDp = 24f,
+                )
                 Spacer(Modifier.weight(1f))
                 PlayerToolActions(
                     speed = model.speed,
@@ -626,6 +782,7 @@ fun PlayerBottomChrome(
                     onSpeed = onSpeed,
                     onAudio = onAudio,
                     onSubtitle = onSubtitle,
+                    enabled = enabled,
                 )
             }
         } else {
@@ -643,6 +800,7 @@ fun PlayerBottomChrome(
                 onSpeed = onSpeed,
                 onAudio = onAudio,
                 onSubtitle = onSubtitle,
+                enabled = enabled,
             )
         }
     }
@@ -769,7 +927,7 @@ private fun EpisodeCard(
             if (current) {
                 Text(
                     text = "播放中",
-                    color = Color.White,
+                    color = DvOnImage.Primary,
                     fontSize = DvType.Badge.fontSize,
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -785,7 +943,7 @@ private fun EpisodeCard(
         Spacer(Modifier.height(6.dp))
         Text(
             text = episode.title,
-            color = if (current) Color.White else white90,
+            color = if (current) Color.White else DvOnImage.Primary,
             fontSize = DvType.Caption.fontSize,
             fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
@@ -794,6 +952,9 @@ private fun EpisodeCard(
         Text(
             text = episode.subtitle ?: episode.duration,
             color = if (current) white70 else white55,
+            // 副行必须显式给字号：不写继承 Material 默认 16sp，比上面
+            // 12.5 的集名还大，倒挂（竖排列表同语义行已走 Micro）。
+            fontSize = DvType.Micro.fontSize,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -917,7 +1078,7 @@ private fun EpisodeRecordRow(
             if (current) {
                 Text(
                     text = "播放中",
-                    color = Color.White,
+                    color = DvOnImage.Primary,
                     fontSize = DvType.Badge.fontSize,
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -953,7 +1114,7 @@ private fun EpisodeRecordRow(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = episode.title,
-                    color = if (current) Color.White else white90,
+                    color = if (current) Color.White else DvOnImage.Primary,
                     fontSize = DvType.Caption.fontSize,
                     fontWeight = if (current) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
@@ -973,7 +1134,9 @@ private fun EpisodeRecordRow(
             Text(
                 text = episode.subtitle ?: episode.duration,
                 color = if (current) white70 else white55,
-                fontSize = DvType.Badge.fontSize,
+                // 列表副行语义是说明文字，走 Micro（11.5）；Badge（9sp）是
+                // 缩略图角标专用档，不再挪用到列表行。
+                fontSize = DvType.Micro.fontSize,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1033,7 +1196,7 @@ fun PlayerPortraitDetails(
             ) {
                 Text(
                     text = "选集",
-                    color = white90,
+                    color = DvOnImage.Primary,
                     fontSize = DvType.Caption.fontSize,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -1041,6 +1204,9 @@ fun PlayerPortraitDetails(
                 Text(
                     text = "共 ${model.episodes.size} 集",
                     color = white55,
+                    // 副信息走 Micro：不写字号会继承 Material 默认 16sp，
+                    // 比左边 12.5 的「选集」标题还大。
+                    fontSize = DvType.Micro.fontSize,
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -1054,20 +1220,29 @@ fun PlayerPortraitDetails(
     }
 }
 
-/** 画面两侧的常驻小按钮：锁屏 / 横竖屏切换。 */
+/**
+ * 画面两侧的常驻小按钮：锁屏 / 横竖屏切换。
+ *
+ * 两枚按钮都按状态换字形（不是同一图形变色）：锁定态实心锁梁 / 未锁定态
+ * 脱开锁梁；旋转钮按当前方向显示「点一下要去的方向」（竖屏显横手机、
+ * 横屏显竖手机）。
+ */
 @Composable
 fun PlayerSideActions(
     locked: Boolean,
     onToggleLock: () -> Unit,
     onRotate: () -> Unit,
+    /** 当前是否横屏：决定旋转钮显示哪个目标方向的字形。 */
+    landscape: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier.fillMaxWidth().height(64.dp)) {
         // A7：同栏两枚圆钮统一 40dp；A6：命中区 ≥48（视觉 40 居中）。
+        // 边距与顶 / 底栏统一（[PlayerDimens.Edge]）。
         Box(
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = 10.dp)
+                .padding(start = PlayerDimens.Edge)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -1079,15 +1254,19 @@ fun PlayerSideActions(
             contentAlignment = Alignment.Center,
         ) {
             DvIcon(
-                DvIcon.Lock,
-                tint = if (locked) DvTheme.palette.accentInk else Color.White,
-                sizeDp = 18,
+                if (locked) DvIcon.Lock else DvIcon.Unlock,
+                tint = if (locked) DvTheme.palette.accentInk else DvOnImage.Icon,
+                // 侧钮簇光学归一（docs §6.6）：统一盒 32 + 视觉高度 23.5dp
+                // （屏高 5.31%，锁 +1.2% / 旋转 -7.0% 对参照达标），线宽统一。
+                sizeDp = 32,
+                visualDp = 23.5f,
+                strokeDp = ICON_STROKE_DP,
             )
         }
         Box(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 10.dp)
+                .padding(end = PlayerDimens.Edge)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -1099,9 +1278,12 @@ fun PlayerSideActions(
             contentAlignment = Alignment.Center,
         ) {
             DvIcon(
-                DvIcon.Rotate,
-                tint = Color.White,
-                sizeDp = 22,
+                if (landscape) DvIcon.RotateToPortrait else DvIcon.RotateToLandscape,
+                tint = DvOnImage.Icon,
+                // 侧钮簇光学归一：盒与锁统一 32，视觉高度同 23.5dp。
+                sizeDp = 32,
+                visualDp = 23.5f,
+                strokeDp = ICON_STROKE_DP,
             )
         }
     }
@@ -1112,7 +1294,7 @@ fun PlayerSideActions(
 fun PlayerHintBubble(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
-        color = Color.White,
+        color = DvOnImage.Primary,
         fontSize = DvType.Micro.fontSize,
         modifier = modifier
             .background(glass, RoundedCornerShape(DvRadius.Badge))
@@ -1145,7 +1327,7 @@ fun PlayerPillButton(
             text = text,
             // 填充上的文字要用 onAccent：accentInk 是「强调色当文字」的色，
             // 放在 accent 填充上会糊成一片（截图里就是一块没有字的橙色胶囊）。
-            color = if (accent) p.onAccent else Color.White,
+            color = if (accent) p.onAccent else DvOnImage.Primary,
             fontSize = DvType.Caption.fontSize,
             fontWeight = FontWeight.Medium,
         )

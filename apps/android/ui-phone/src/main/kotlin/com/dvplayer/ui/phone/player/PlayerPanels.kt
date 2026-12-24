@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.dvplayer.design.DvColors
 import com.dvplayer.design.DvGlassSurface
+import com.dvplayer.design.DvOnImage
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
@@ -63,22 +64,18 @@ import com.kyant.backdrop.Backdrop
 
 enum class PlayerPanel { None, Audio, Subtitle, Episodes, Chapters, Ratio, Info, Markers, Danmaku, SubtitleStyle }
 
-private val card = Color(0xFF1F1F27)
-private val divider = Color(0xFF3B3B49)
+private val divider = DvColors.PanelDivider
 private val text = DvColors.Text
 private val subtle = DvColors.Subtle
 private val muted = DvColors.Muted
 
 // 播放页的弹出层都压在视频上，所以底色是「深色雾」而不是实心色：玻璃取景
 // 把底下的画面模糊后透上来，雾负责压暗到能看清白字。
+// 雾底走 OnImagePanelBg 令牌档（DvOnImage.Panel，#141419 @96%）：比旧值
+// （95% / 97% 两档私有 hex）统一收成一档，肉眼无差，来源只剩一处。
 // 小面板（齿轮 / 比例 / 音轨列表）也要压得住画面：之前只压到 65%，
 // 菜单文字和视频里的高光、人物脸部叠在一起（用户反馈「太透」）。现在留
 // 5% 透光，只够看出底下是画面，不再影响读字。
-// 媒体信息这种大段文字的面板雾再厚一档。
-private val glassFog = Color(0xF2141419)
-private val glassFogDense = Color(0xF8141419)
-private val glassFallback = Color(0xF2141419)
-/** 设置面板：接近不透明（留一点画面透光），比毛玻璃清楚，又不像纯色那么死。 */
 private val solidFog = Color(0xF21C1C20)
 
 /**
@@ -90,8 +87,6 @@ private fun PlayerGlass(
     backdrop: Backdrop?,
     shape: Shape,
     modifier: Modifier = Modifier,
-    /** 大段文字的面板传 true：雾更厚，保证可读性。 */
-    dense: Boolean = false,
     /** 不透明面板（跳过片头片尾这类要「清楚、不糊」的设置页）。 */
     solid: Boolean = false,
     content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit,
@@ -100,13 +95,9 @@ private fun PlayerGlass(
         backdrop = backdrop,
         shape = shape,
         modifier = modifier,
-        fog = when {
-            solid -> solidFog
-            dense -> glassFogDense
-            else -> glassFog
-        },
+        fog = if (solid) solidFog else DvOnImage.Panel,
         edge = Color.White.copy(alpha = 0.22f),
-        fallback = glassFallback,
+        fallback = DvOnImage.Panel,
         content = content,
     )
 }
@@ -954,8 +945,7 @@ private fun HorizontalDivider() {
  *
  * 里面也有音轨 / 字幕可选，所以不是整页。横屏宽度按屏宽收（≤ 38%），高度吃满
  * 可视区；内容超出就内部滚动，抽屉本身不铺满画面。
- * 雾用 dense 一档：这里是大段文字，玻璃底下会透出画面。控制层（顶栏 / 进度条）
- * 在抽屉打开时由 PlayerScreen 收起来，免得再叠一层重影。
+ * 控制层（顶栏 / 进度条）在抽屉打开时由 PlayerScreen 收起来，免得再叠一层重影。
  */
 @Composable
 fun PlayerInfoPanel(
@@ -976,7 +966,6 @@ fun PlayerInfoPanel(
             } else {
                 RoundedCornerShape(topStart = DvRadius.Panel, topEnd = DvRadius.Panel)
             },
-            dense = true,
             modifier = Modifier
                 .width(drawerWidth)
                 // 横屏贴满高度，像个从右侧拉出来的抽屉；竖屏是底部 sheet，按内容收。

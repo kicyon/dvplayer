@@ -10,6 +10,7 @@ import com.dvplayer.core.VideoInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -113,7 +114,7 @@ class PlayerUiModelFactoryTest {
 
     // —— 切集标题：切集意图确定即更新，不等 load ——
     //
-    // 回归背景：切集时旧会话即关、加载壳立即顶上来，壳标题原来用起播时
+    // 回归背景：切集时旧会话即关、准备态立即顶上来，顶栏标题原来用起播时
     // intent 带入的旧集标题，新集名要等 load() 完成才到——从第 1 集放、
     // 自动切 2/3 集，切的瞬间顶栏一直显示第 1 集。现在切集意图一确定就用
     // 当前选集表现拼新标题。
@@ -155,7 +156,7 @@ class PlayerUiModelFactoryTest {
     @Test
     fun `切集标题与新集load完成后的标题一致`() {
         // 时序断言：切集瞬间拼出的标题 == 新集 load 完成后 Ready 页的标题。
-        // 提前更新不丢信息，加载壳 → 播放页的交接处顶栏也不会二次跳变。
+        // 提前更新不丢信息，准备态 → 播放页的交接处顶栏也不会二次跳变。
         val switching = PlayerUiModelFactory.episodeSwitchTitle(seriesModel("e1"), "e2")
         val readyEp2 = PlayerUiModelFactory.from(
             detail = MediaDetail(id = "e2", title = "旧案重提", kind = "episode"),
@@ -195,7 +196,7 @@ class PlayerUiModelFactoryTest {
 
     @Test
     fun `目标集不在列表或无模型时拼不出返回null`() {
-        // 拼不出由调用方退回原标题（加载壳维持原行为），不摆错集名。
+        // 拼不出由调用方退回原标题（准备态维持原标题），不摆错集名。
         assertNull(PlayerUiModelFactory.episodeSwitchTitle(seriesModel(), "e9"))
         assertNull(PlayerUiModelFactory.episodeSwitchTitle(null, "e2"))
         // 电影 / 单集没有选集表：本来也不会切集，拼不出。
@@ -391,5 +392,31 @@ class PlayerUiModelFactoryTest {
         )
         assertEquals("HLG", merged.colorRange)
         assertNull(merged.warning)
+    }
+
+    // —— 准备态占位模型（单屏状态机） ——
+
+    @Test
+    fun `占位模型用传入标题`() {
+        val model = PlayerUiModelFactory.placeholder("漫长的季节  第 2 集")
+        assertEquals("漫长的季节  第 2 集", model.title)
+    }
+
+    @Test
+    fun `占位模型无标题退正在播放`() {
+        // 首次打开 intent 还没带标题 / 空白标题：兜底文案与桌面端一致。
+        assertEquals("正在播放", PlayerUiModelFactory.placeholder(null).title)
+        assertEquals("正在播放", PlayerUiModelFactory.placeholder("  ").title)
+    }
+
+    @Test
+    fun `占位模型进度时长为零且无选集`() {
+        // 控制条禁用态的判据：时长 0（时间码 0:00）、无选集（选集按钮不出）。
+        val model = PlayerUiModelFactory.placeholder("某片")
+        assertEquals(0L, model.positionMs)
+        assertEquals(0L, model.durationMs)
+        assertEquals(0f, model.progress)
+        assertTrue(model.episodes.isEmpty())
+        assertTrue(model.chips.isEmpty())
     }
 }

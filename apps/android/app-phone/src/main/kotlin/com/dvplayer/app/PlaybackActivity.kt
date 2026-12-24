@@ -19,8 +19,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -76,8 +74,6 @@ import com.dvplayer.ui.phone.cast.CastUiState
 import com.dvplayer.ui.phone.cast.CastingScreen
 import com.dvplayer.ui.phone.player.PlaybackBrightnessCache
 import com.dvplayer.ui.phone.player.PlayerDemo
-import com.dvplayer.ui.phone.player.PlayerErrorScreen
-import com.dvplayer.ui.phone.player.PlayerLoadingScreen
 import com.dvplayer.ui.phone.player.PlayerEpisode
 import com.dvplayer.ui.phone.player.PlayerPanel
 import com.dvplayer.ui.phone.player.PlayerUiModelFactory
@@ -96,6 +92,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.dvplayer.data.runCatchingNoCancellation
@@ -130,6 +129,13 @@ class PlaybackActivity : ComponentActivity() {
 
         /** 续播门槛，和桌面版 `PlayerSession.resumeThreshold` 一致（5 秒）。 */
         const val RESUME_MIN_MS = 5_000L
+
+        /**
+         * 慢加载软提示阈值：起播取数超过这么久还没就绪，转圈下方小字改
+         * 「网络较慢，仍在加载…」并露出轻量「重试」入口。不做硬超时自动
+         * 失败——慢源可能只是慢，等不等由用户定。
+         */
+        const val SlowLoadHintMs = 12_000L
 
         /**
          * 「点小窗 × 关闭」的确认宽限：退出 PiP 后这么久仍没回到前台，就判定用户点了 ×。
@@ -662,14 +668,29 @@ class PlaybackActivity : ComponentActivity() {
         // 选集：点了另一集就换 itemId 重新取播放源，不用退出播放页。
         var playingItemId by remember(itemId) { mutableStateOf(itemId) }
         // 切集期间显示的标题：切集意图一确定就用当前选集表现拼新集名（见
-        // [PlayerUiModelFactory.episodeSwitchTitle]），加载壳顶栏立刻换新——
+        // [PlayerUiModelFactory.episodeSwitchTitle]），准备态顶栏立刻换新——
         // 不等新集 load 完成，否则切换期间顶栏一直顶着起播时的旧集标题。
         var switchingTitle by remember(itemId) { mutableStateOf<String?>(null) }
-        val state by produceState<Load>(Load.Loading, playingItemId) {
+        // 重跑取数次数：慢加载软提示的「重试」与加载失败蒙层的「重试」都靠它。
+        var retryNonce by remember(itemId) { mutableStateOf(0) }
+        val state by produceState<Load>(Load.Loading, playingItemId, retryNonce) {
             // produceState 换 key 只重启 producer、不会把 state 重置回 initialValue；
             // 不先清回 Loading 的话，整段取地址期间旧播放页会残留（旧会话已关）。
             value = Load.Loading
             value = withContext(Dispatchers.IO) { load(playingItemId) }
+        }
+
+        // 慢加载软提示：取数超过 [SlowLoadHintMs] 还没就绪，胶囊文案改「网络较
+        // 慢，仍在加载…」并露出「重试」入口。不做硬超时自动失败——慢源可能
+        // 只是慢，用户自己决定等还是重试。key 带 retryNonce：点了重试后取数
+        // 重跑（state 还是同一个 Loading 对象、key 不变），计时要重新起。
+        var slowLoad by remember(playingItemId, retryNonce) { mutableStateOf(false) }
+        LaunchedEffect(state, retryNonce) {
+            slowLoad = false
+            if (state is Load.Loading) {
+                delay(SlowLoadHintMs)
+                slowLoad = true
+            }
         }
 
         // 选集面板的观看记录：和「观看」页继续观看同源（核心 records()）。
@@ -694,68 +715,104 @@ class PlaybackActivity : ComponentActivity() {
             if (hasEpisodes) refreshEpisodeRecords()
         }
 
-        // 加载壳 / 失败页的返回也要先释放可能仍活着的会话（例如 Activity 重建时
+        // 准备态 / 失败页的返回也要先释放可能仍活着的会话（例如 Activity 重建时
         // 旧会话还在 PlaybackHolder 里播放），不能只 finish()。
         val closeAndBack: () -> Unit = {
             PlaybackHolder.close()
             onBack()
         }
 
-        // 打开阶段直接进播放器壳（顶栏 + 加载胶囊），拿齐数据后淡入真正的
-        // 播放页；换集也是 Loading 壳淡入，避免黑屏 / 连接页硬切。
-        Crossfade(
-            targetState = state,
-            animationSpec = tween(240),
-            label = "playbackLoad",
-        ) { current ->
-            when (current) {
-                Load.Loading -> PlayerLoadingScreen(
-                    title = switchingTitle ?: initialTitle,
-                    onBack = closeAndBack,
-                )
-                is Load.Failed -> PlayerErrorScreen(current.message, closeAndBack)
-                is Load.Ready -> RealPlayerScreen(
-                    model = current.model,
-                    fromStart = fromStart,
-                    play = current.play,
-                    engineId = current.engine,
-                    dvProfile = current.dvProfile,
-                    proxy = current.proxy,
-                    allowSelfSigned = current.allowSelfSigned,
-                    mediaInfo = current.info,
-                    mediaHub = current.mediaHub,
-                    ownsMediaHub = current.ownsMediaHub,
-                    markerKey = current.markerKey,
-                    danmakuTitle = current.danmakuTitle,
-                    danmakuEpisode = current.danmakuEpisode,
-                    danmakuYear = current.danmakuYear,
-                    danmakuEpisodeTitle = current.danmakuEpisodeTitle,
-                    danmakuEpisodeCount = current.danmakuEpisodeCount,
-                    episodeRecords = episodeRecords,
-                    onEpisodePanelOpened = refreshEpisodeRecords,
-                    panel = panel,
-                    menuOpen = menuOpen,
-                    autoHide = autoHide,
-                    onBack = closeAndBack,
-                    onRotate = onRotate,
-                    onPip = ::enterPip,
-                    onPlayEpisode = { id ->
-                        if (id != playingItemId) {
-                            // 先停旧会话：新的一集要重新登录取直链，别让上一集继续响。
-                            PlaybackHolder.close()
-                            // 新集标题先拼好：切集意图一确定，加载壳顶栏立刻显示
-                            // 新集名，不等 load 完成（拼不出时保持 null，壳退回原
-                            // 标题，与修复前一致）。
-                            switchingTitle = PlayerUiModelFactory.episodeSwitchTitle(
-                                (state as? Load.Ready)?.model,
-                                id,
-                            )
-                            playingItemId = id
-                        }
-                    },
-                )
-            }
+        // 单屏状态机：点播放 / 切集都留在播放页里——取数期间是准备态壳
+        // （顶栏 + 交互门控控制条 + 轻量转圈），失败盖页内错误蒙层；数据就绪后
+        // 同一屏换成带内核的播放页。不再有「加载壳 → 播放页」的整页换页。
+        val ready = state as? Load.Ready
+        if (ready != null) {
+            RealPlayerScreen(
+                model = ready.model,
+                fromStart = fromStart,
+                play = ready.play,
+                engineId = ready.engine,
+                dvProfile = ready.dvProfile,
+                proxy = ready.proxy,
+                allowSelfSigned = ready.allowSelfSigned,
+                mediaInfo = ready.info,
+                mediaHub = ready.mediaHub,
+                ownsMediaHub = ready.ownsMediaHub,
+                markerKey = ready.markerKey,
+                danmakuTitle = ready.danmakuTitle,
+                danmakuEpisode = ready.danmakuEpisode,
+                danmakuYear = ready.danmakuYear,
+                danmakuEpisodeTitle = ready.danmakuEpisodeTitle,
+                danmakuEpisodeCount = ready.danmakuEpisodeCount,
+                episodeRecords = episodeRecords,
+                onEpisodePanelOpened = refreshEpisodeRecords,
+                panel = panel,
+                menuOpen = menuOpen,
+                autoHide = autoHide,
+                onBack = closeAndBack,
+                onRotate = onRotate,
+                onPip = ::enterPip,
+                onPlayEpisode = { id ->
+                    if (id != playingItemId) {
+                        // 先停旧会话：新的一集要重新登录取直链，别让上一集继续响。
+                        PlaybackHolder.close()
+                        // 旧会话关了就不再是「可进 PiP」的状态：重置就绪标记并
+                        // 撤销 auto-enter 注册，避免准备期按 Home 把黑屏缩成小窗。
+                        playbackReady = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) syncAutoEnterPip()
+                        // 新集标题先拼好：切集意图一确定，准备态顶栏立刻显示
+                        // 新集名，不等 load 完成（拼不出时保持 null，退回原
+                        // 标题，与修复前一致）。
+                        switchingTitle = PlayerUiModelFactory.episodeSwitchTitle(
+                            (state as? Load.Ready)?.model,
+                            id,
+                        )
+                        playingItemId = id
+                    }
+                },
+            )
+        } else {
+            PlayerPreparingShell(
+                title = switchingTitle ?: initialTitle,
+                slow = slowLoad && state is Load.Loading,
+                error = (state as? Load.Failed)?.message,
+                onRetry = { retryNonce++ },
+                onBack = closeAndBack,
+                onRotate = onRotate,
+                autoHide = autoHide,
+            )
         }
+    }
+
+    /**
+     * 准备中 / 加载失败的壳：单屏状态机的一半。界面始终是播放页（顶栏 + 交互
+     * 门控控制条 + 黑视频区），中间浮轻量转圈；超过慢阈值露出「重试」，失败盖
+     * 页内错误蒙层。顶栏关闭钮任何时候可点。
+     */
+    @Composable
+    private fun PlayerPreparingShell(
+        title: String?,
+        slow: Boolean,
+        error: String?,
+        onRetry: () -> Unit,
+        onBack: () -> Unit,
+        onRotate: () -> Unit,
+        autoHide: Boolean,
+    ) {
+        val model = remember(title) { PlayerUiModelFactory.placeholder(title) }
+        PlayerScreen(
+            model = model,
+            onBack = onBack,
+            onRotate = onRotate,
+            autoHide = autoHide,
+            preparing = true,
+            slowLoad = slow,
+            onRetryLoad = onRetry,
+            loadError = error,
+            // 根节点透明，黑底由窗口提供；准备期没有视频 surface，就是黑底。
+            background = androidx.compose.ui.graphics.Color.Transparent,
+            video = {},
+        )
     }
 
     /** 带真内核的播放页：SurfaceView 出画，进度 / 暂停 / 倍速 / 轨道都走内核。 */
@@ -894,7 +951,8 @@ class PlaybackActivity : ComponentActivity() {
         }
 
         // Activity 销毁只断开画面，播放继续（音频不断）。
-        // 带上会话身份：切集 Crossfade 退场时旧层不能 detach 掉新会话。
+        // 带上会话身份：切集瞬间新旧会话可能重叠，旧层 dispose 时不能误摘
+        // 新会话（detachSurface 只在目标仍是当前会话时才摘）。
         DisposableEffect(session) {
             onDispose { PlaybackHolder.detachSurface(session) }
         }
@@ -1059,7 +1117,7 @@ class PlaybackActivity : ComponentActivity() {
         }
         DisposableEffect(activityWindow, session) {
             onDispose {
-                // 切集 Crossfade 新旧两层重叠时，旧层的 onDispose 不能把新会话刚
+                // 切集瞬间新旧会话可能重叠，旧层的 onDispose 不能把新会话刚
                 // 挂上的常亮标志清掉；只有没有别的活跃会话时才清。
                 if (!PlaybackHolder.hasOtherSession(session)) {
                     activityWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1334,6 +1392,7 @@ class PlaybackActivity : ComponentActivity() {
     }
 
     private suspend fun load(itemId: String): Load {
+        val startedAt = System.currentTimeMillis()
         val sourceId = itemId.substringBefore(':', "")
         // 命令行临时源 / 没有长期仓库时，播放页才自建临时 hub；其余情况复用
         // 主界面的长期 hub：既省掉重复登录全部源，也让自定义源的原生媒体
@@ -1391,19 +1450,84 @@ class PlaybackActivity : ComponentActivity() {
                 }
             }
 
-                val play = media.playSource(itemId)
-                val detail = runCatching { media.detail(itemId) }.getOrNull()
-                val info = runCatching { media.mediaInfo(itemId) }.getOrNull()
-                // 剧集播放时 itemId 是某一集，父级（整部剧）由详情页随 intent 带进来；
-                // 没有父级就是电影 / 单集视频，选集为空。
+            coroutineScope {
+                // —— 起播放数据并行取 ——
+                // 所有请求互不依赖，一起起跑：playSource 是起播必需（直链 / 续播点），
+                // 但 detail / mediaInfo / sources 不依赖它，不必排在它后面。选集链
+                // 依赖 detail，观看记录链依赖 detail + 选集，串在依赖后面；DV 探测
+                // 与引擎路由依赖 playSource，在各自协程里 await。引擎 / DV 的定案
+                // 在返回前完成（会话在 [Load.Ready] 之后才打开，起播前定案不变）。
                 val seriesId = intent.getStringExtra("series")?.takeIf { it.isNotBlank() }
-                val episodeList = runCatching {
-                    loadEpisodes(media, seriesId, detail, itemId)
-                }.getOrDefault(EpisodeList(emptyList(), null))
-                val episodes = episodeList.items
-                val sources = runCatching { media.sources() }.getOrDefault(emptyList())
-                val source = sources.firstOrNull { it.id == sourceId }
+                val playDeferred = async {
+                    timed { media.playSource(itemId) }
+                }
+                val detailDeferred = async {
+                    timed { runCatching { media.detail(itemId) }.getOrNull() }
+                }
+                val infoDeferred = async {
+                    timed { runCatching { media.mediaInfo(itemId) }.getOrNull() }
+                }
+                val sourcesDeferred = async {
+                    timed { runCatching { media.sources() }.getOrDefault(emptyList()) }
+                }
+                val episodesDeferred = async {
+                    val detail = detailDeferred.await().value
+                    timed {
+                        runCatching { loadEpisodes(media, seriesId, detail, itemId) }
+                            .getOrDefault(EpisodeList(emptyList(), null))
+                    }
+                }
                 val config = configs.firstOrNull { it.id == sourceId }
+                val dvDeferred = async {
+                    val play = playDeferred.await().value
+                    timed {
+                        // DV 的 profile 决定解码方式：P5（IPTPQc2）必须软解，P7 / P8 走硬解。
+                        // 本地文件起播前探一次；网络源用核心 play_source 带出来的 profile
+                        // （飞牛 dv_profile / Emby / Jellyfin 的 dolby_vision_profile）：拿得到
+                        // 就在 load 前定下软解 / SDR 呈现，不再等起播后的补判闪窗口。
+                        // 拿不到（null）分两种：有 DV 嫌疑（条目级 DV 标志，或 HEVC 家族
+                        // 编码——服务器元数据缺失或把 DV 报成 SDR 时标志会撒谎）→ 起播前远端探测码流
+                        // 头尾定案（只这一类源付探测延迟）；连嫌疑都没有 → 不额外读码流，
+                        // 由 mpv 打开文件后从容器头里报补判兜住。
+                        if (play.url.contains("://")) {
+                            play.dvProfile ?: remoteProbeDv(play, config?.allowSelfSigned ?: true)
+                        } else {
+                            runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
+                        }
+                    }
+                }
+                // 设置里的「HDR10+ 切 Media3」关掉时直接给 mpv，省掉解码探测。
+                val hdr10PlusToMedia3 = PlaybackPrefs(this@PlaybackActivity).hdr10PlusToMedia3
+                val engineHint = intent.getStringExtra("engine")
+                    ?.takeIf { it == "mpv" || it == "Media3" }
+                val engineDeferred = async {
+                    val play = playDeferred.await().value
+                    timed {
+                        when {
+                            engineHint == "mpv" -> EngineId.MPV
+                            engineHint == "Media3" -> EngineId.MEDIA3
+                            // 原盘 / 受保护媒体只有 mpv 认识；其余走路由（HDR10+ → Media3）。
+                            play.disc || !play.decryptionKey.isNullOrEmpty() || !play.audioUrl.isNullOrEmpty() -> EngineId.MPV
+                            else -> runCatching {
+                                EngineRouter(this@PlaybackActivity)
+                                    .choose(play.url, hdr10PlusToMedia3 = hdr10PlusToMedia3).engine
+                            }.getOrDefault(EngineId.MPV)
+                        }
+                    }
+                }
+
+                val playT = playDeferred.await()
+                val play = playT.value
+                val detailT = detailDeferred.await()
+                val detail = detailT.value
+                val infoT = infoDeferred.await()
+                val info = infoT.value
+                val episodesT = episodesDeferred.await()
+                val episodeList = episodesT.value
+                val episodes = episodeList.items
+                val sourcesT = sourcesDeferred.await()
+                val sources = sourcesT.value
+                val source = sources.firstOrNull { it.id == sourceId }
                 // 源配置里的代理（设置页 / 抽屉里填的）；没配就是空串，直连。
                 val proxy = config?.proxy.orEmpty()
                 // 片头片尾按剧名记（和桌面端一致）。播放记录的 parentId 只到季，
@@ -1411,11 +1535,12 @@ class PlaybackActivity : ComponentActivity() {
                 // seriesTitle；当前集没记录时用同季任一记录补，最后才退回选集标题
                 // （剧 id 入口就是剧名）和条目 id。从剧 id 进来时选集标题已经是
                 // 剧名，不用再拉一次记录。
-                val episodeRecords = if (detail?.kind == "episode" && episodeList.containerKind != "series") {
-                    runCatching { media.records() }.getOrDefault(emptyList())
+                val recordsT = if (detail?.kind == "episode" && episodeList.containerKind != "series") {
+                    timed { runCatching { media.records() }.getOrDefault(emptyList()) }
                 } else {
-                    emptyList()
+                    Timed(emptyList(), 0)
                 }
+                val episodeRecords = recordsT.value
                 val currentRecord = episodeRecords.firstOrNull { it.itemId == itemId }
                 val recordSeriesTitle = recordSeriesTitleFor(episodeRecords, itemId, seriesId)
                 val markerKey = skipMarkerKey(
@@ -1424,34 +1549,20 @@ class PlaybackActivity : ComponentActivity() {
                     recordSeriesTitle = recordSeriesTitle,
                     recordTitle = currentRecord?.title?.takeIf { currentRecord?.episodeNumber != null },
                 )
-                // 设置里的「HDR10+ 切 Media3」关掉时直接给 mpv，省掉解码探测。
-                val hdr10PlusToMedia3 = PlaybackPrefs(this@PlaybackActivity).hdr10PlusToMedia3
+                val engineT = engineDeferred.await()
+                val engineId = engineT.value
+                val dvT = dvDeferred.await()
+                val dvProfile = dvT.value
 
-                val engineHint = intent.getStringExtra("engine")
-                    ?.takeIf { it == "mpv" || it == "Media3" }
-                val engineId = when {
-                    engineHint == "mpv" -> EngineId.MPV
-                    engineHint == "Media3" -> EngineId.MEDIA3
-                    // 原盘 / 受保护媒体只有 mpv 认识；其余走路由（HDR10+ → Media3）。
-                    play.disc || !play.decryptionKey.isNullOrEmpty() || !play.audioUrl.isNullOrEmpty() -> EngineId.MPV
-                    else -> runCatching {
-                        EngineRouter(this@PlaybackActivity)
-                            .choose(play.url, hdr10PlusToMedia3 = hdr10PlusToMedia3).engine
-                    }.getOrDefault(EngineId.MPV)
-                }
-                // DV 的 profile 决定解码方式：P5（IPTPQc2）必须软解，P7 / P8 走硬解。
-                // 本地文件起播前探一次；网络源用核心 play_source 带出来的 profile
-                // （飞牛 dv_profile / Emby / Jellyfin 的 dolby_vision_profile）：拿得到
-                // 就在 load 前定下软解 / SDR 呈现，不再等起播后的补判闪窗口。
-                // 拿不到（null）分两种：有 DV 嫌疑（条目级 DV 标志，或 HEVC 家族
-                // 编码——服务器元数据缺失或把 DV 报成 SDR 时标志会撒谎）→ 起播前远端探测码流
-                // 头尾定案（只这一类源付探测延迟）；连嫌疑都没有 → 不额外读码流，
-                // 由 mpv 打开文件后从容器头里报补判兜住。
-                val dvProfile = if (play.url.contains("://")) {
-                    play.dvProfile ?: remoteProbeDv(play, config?.allowSelfSigned ?: true)
-                } else {
-                    runCatching { DolbyVisionProbe.probe(play.url)?.profile }.getOrNull()
-                }
+                // 起播链路汇总打点：各阶段耗时 + 总耗时。「转半天」类反馈从
+                // 这一条日志就能读出慢在哪段（服务器请求 / DV 探测 / 路由）。
+                android.util.Log.i(
+                    TAG,
+                    "起播链路共 ${System.currentTimeMillis() - startedAt}ms | " +
+                        "playSource=${playT.ms} detail=${detailT.ms} info=${infoT.ms} " +
+                        "episodes=${episodesT.ms} sources=${sourcesT.ms} records=${recordsT.ms} " +
+                        "dv=${dvProfile ?: "无"}(${dvT.ms}) engine=$engineId(${engineT.ms})",
+                )
 
                 Load.Ready(
                     model = PlayerUiModelFactory.from(
@@ -1496,6 +1607,7 @@ class PlaybackActivity : ComponentActivity() {
                 ).also {
                     if (!useRepo) handOff = true
                 }
+            }
         } catch (err: Exception) {
             Load.Failed("${err.javaClass.simpleName}：${err.message ?: "未知错误"}")
         } finally {
@@ -1503,6 +1615,16 @@ class PlaybackActivity : ComponentActivity() {
             // 借用的仓库 hub 永远不在这里关闭。
             if (!useRepo && !handOff) runCatching { hub.close() }
         }
+    }
+
+    /** 打点包装：一段取数 / 探测的结果 + 耗时毫秒。 */
+    private data class Timed<T>(val value: T, val ms: Long)
+
+    /** 跑一段并记耗时（起播链路汇总打点用）；块里可以调挂起函数。 */
+    private suspend fun <T> timed(block: suspend () -> T): Timed<T> {
+        val t = System.currentTimeMillis()
+        val value = block()
+        return Timed(value, System.currentTimeMillis() - t)
     }
 
     /** 选集加载结果：集列表，以及它们所属的剧名（电影 / 单集为 null）。 */
@@ -1537,8 +1659,11 @@ class PlaybackActivity : ComponentActivity() {
         detail: MediaDetail?,
         itemId: String,
     ): EpisodeList {
+        // 单集的 detail 自己没有子节点：上溯一级（parentId = 季 / 剧）再取分集，
+        // 不然切集后选集面板会空着（「这部片没有分集」）。
         val first = seriesId
             ?: detail?.singleChildId
+            ?: detail?.parentId
             ?: detail?.id
             ?: return EpisodeList(emptyList(), null)
         // 剧名用来判断「分集名」是不是只是把剧名重复了一遍（飞牛这些源就是这么给的）。

@@ -12,8 +12,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.unit.dp
 
 /**
@@ -24,9 +24,47 @@ import androidx.compose.ui.unit.dp
  * 尺寸、线宽和参考图一致，也不多带几百 KB。
  */
 enum class DvIcon {
-    Close, Play, Pause, Rewind, Forward, Next, Lock, Volume, Pip,
-    Fullscreen, Subtitle, Audio, Speed, Gear, More, Check, Rotate, Episodes, Cast, Stop,
+    Close, Play, Pause, Rewind, Forward, Next, Lock, Unlock, Volume, Pip,
+    Fullscreen, Subtitle, Audio, Speed, Gear, More, Check,
+    RotateToLandscape, RotateToPortrait, Episodes, Cast, Stop,
 }
+
+/**
+ * 字形几何（光学归一化常数，来源=绘制坐标推演 + 真机截图回修）：
+ * - pathRatio：字形主体纵向占 u 的比例，按墨迹范围计（含端点/圆点半径，
+ *   不是线心距——Episodes 0.55、Cast 0.555 同此口径）；
+ * - stroked：是否线性描边（实心字形视觉高度不含线宽贡献）；
+ * - strokeFactor：线宽对视觉高度的贡献系数。圆形端帽/描边两端各扩
+ *   w/2 → 1.0；只有单侧描边 → 0.5。
+ * 视觉高度 = pathRatio×u + strokeFactor×线宽；表外字形不做归一。
+ */
+private data class GlyphGeom(
+    val pathRatio: Float,
+    val stroked: Boolean,
+    val strokeFactor: Float = 1f,
+)
+
+private val GLYPH_GEOM = mapOf(
+    DvIcon.Close to GlyphGeom(0.40f, true),
+    DvIcon.Play to GlyphGeom(0.56f, false),
+    DvIcon.Pause to GlyphGeom(0.60f, false),
+    DvIcon.Rewind to GlyphGeom(0.48f, false),
+    DvIcon.Forward to GlyphGeom(0.48f, false),
+    DvIcon.Lock to GlyphGeom(0.67f, true),
+    DvIcon.Unlock to GlyphGeom(0.71f, true),
+    DvIcon.Cast to GlyphGeom(0.555f, true, 0.5f),
+    DvIcon.Pip to GlyphGeom(0.50f, true),
+    // 齿轮 strokeFactor 取 1.0（齿描边真几何是 1.5w）：密集字形同 bbox
+    // 下显小，归一化有意多给半.lineWidth 光学补偿，对齐参照齿轮 4.58%。
+    DvIcon.Gear to GlyphGeom(0.72f, true, 1.0f),
+    DvIcon.RotateToLandscape to GlyphGeom(0.864f, true),
+    DvIcon.RotateToPortrait to GlyphGeom(0.864f, true),
+    // 0.55 = 三条线 + 圆点的墨迹范围（旧 0.44 只算了线心距，低估会让
+    // u 顶满盒上限——异常信号；修正后 u=(20−2.4)/0.55=32dp < 40 盒）。
+    DvIcon.Episodes to GlyphGeom(0.55f, true),
+    DvIcon.Audio to GlyphGeom(0.64f, false),
+    DvIcon.Subtitle to GlyphGeom(0.48f, true),
+)
 
 @Composable
 fun DvIcon(
@@ -34,15 +72,51 @@ fun DvIcon(
     modifier: Modifier = Modifier,
     tint: Color = Color.White,
     sizeDp: Int = 24,
+    /**
+     * 目标视觉高度（dp，含线宽）：非空时做光学归一化——字形路径按
+     * [GLYPH_GEOM] 的几何比例缩放并居中，使同簇图标的视觉高度一致。
+     * 各字形路径占盒比例差近一倍（Close 0.40 vs Gear 0.72），只统一盒
+     * 尺寸会让相邻图标视觉大小参差；按视觉高度归一才是「一样大」。
+     */
+    visualDp: Float? = null,
+    /** 线宽（dp）绝对值：非空时不随盒缩放（同簇粗细一致）；空 = 旧口径 0.075u。 */
+    strokeDp: Float? = null,
 ) {
     Canvas(modifier = modifier.size(sizeDp.dp)) {
-        val u = this.size.minDimension
+        val box = this.size.minDimension
+        val strokePx = strokeDp?.let { it.dp.toPx() }
+        var u = box
+        var offsetX = 0f
+        var offsetY = 0f
+        if (visualDp != null) {
+            val geom = GLYPH_GEOM[icon]
+            if (geom != null) {
+                val target = visualDp.dp.toPx()
+                // 线性字形视觉高度 = 路径段 + 线宽贡献（逐字形系数见
+                // [GlyphGeom]）；实心字形无描边贡献，整盒给路径。
+                val pathPx = if (geom.stroked && strokePx != null) {
+                    (target - geom.strokeFactor * strokePx).coerceAtLeast(target * 0.4f)
+                } else {
+                    target
+                }
+                u = pathPx / geom.pathRatio
+                offsetX = (box - u) / 2f
+                offsetY = (box - u) / 2f
+            }
+        }
+        val resolvedStroke = strokePx ?: (u * 0.075f)
+        // 线宽 0.075u（默认）与内容页 DvGlyph 同一档；归一化调用给绝对
+        // dp，同簇粗细不随盒变。
         val stroke = Stroke(
-            width = u * 0.07f,
+            width = resolvedStroke,
             cap = StrokeCap.Round,
             join = StrokeJoin.Round,
         )
-        when (icon) {
+        // 归一化后 u < 盒，画布 center（盒/2）不再是字形中心；凡以中心为
+        // 基准的绘制（齿轮圆、旋转 pivot）必须用 u 基中心，否则错位。
+        val glyphCenter = Offset(u * 0.5f, u * 0.5f)
+        translate(left = offsetX, top = offsetY) {
+            when (icon) {
             DvIcon.Close -> {
                 line(tint, u, 0.3f, 0.3f, 0.7f, 0.7f, stroke)
                 line(tint, u, 0.7f, 0.3f, 0.3f, 0.7f, stroke)
@@ -110,6 +184,26 @@ fun DvIcon(
                     sweepAngle = 180f,
                     useCenter = false,
                     topLeft = Offset(u * 0.35f, u * 0.19f),
+                    size = Size(u * 0.30f, u * 0.30f),
+                    style = stroke,
+                )
+            }
+            // 未锁定：锁体同 [DvIcon.Lock]，锁梁右上移且右腿脱开锁体
+            // （Material lock_open 的读法——一眼区分锁住 / 没锁住）。
+            DvIcon.Unlock -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(u * 0.28f, u * 0.45f),
+                    size = Size(u * 0.44f, u * 0.41f),
+                    cornerRadius = CornerRadius(u * 0.07f),
+                    style = stroke,
+                )
+                drawArc(
+                    color = tint,
+                    startAngle = 180f,
+                    sweepAngle = 210f,
+                    useCenter = false,
+                    topLeft = Offset(u * 0.39f, u * 0.15f),
                     size = Size(u * 0.30f, u * 0.30f),
                     style = stroke,
                 )
@@ -217,14 +311,14 @@ fun DvIcon(
                 }
             }
             DvIcon.Speed -> {
-                drawCircle(color = tint, radius = u * 0.30f, style = stroke)
+                drawCircle(color = tint, radius = u * 0.30f, center = glyphCenter, style = stroke)
                 line(tint, u, 0.5f, 0.5f, 0.5f, 0.30f, stroke)
                 line(tint, u, 0.5f, 0.5f, 0.66f, 0.56f, stroke)
             }
             DvIcon.Gear -> {
                 // 外圈 + 内孔 + 8 个短齿；只画辐条会变成「太阳」。
-                drawCircle(color = tint, radius = u * 0.26f, style = stroke)
-                drawCircle(color = tint, radius = u * 0.085f)
+                drawCircle(color = tint, radius = u * 0.26f, center = glyphCenter, style = stroke)
+                drawCircle(color = tint, radius = u * 0.085f, center = glyphCenter)
                 for (i in 0 until 8) {
                     val a = Math.toRadians(i * 45.0)
                     val c = Math.cos(a).toFloat()
@@ -243,64 +337,28 @@ fun DvIcon(
                     drawCircle(color = tint, radius = u * 0.055f, center = Offset(u * x, u * 0.5f))
                 }
             }
-            DvIcon.Rotate -> {
-                // 倾斜的手机 + 对角双箭头：横竖屏切换（Material screen_rotation 风格）。
-                // 小尺寸下“弧线 + 箭头”容易糊成锁或刷新，加一部手机兜住语义。
-                val thin = Stroke(
-                    width = u * 0.075f,
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round,
-                )
-                rotate(degrees = 40f, pivot = center) {
-                    drawRoundRect(
-                        color = tint,
-                        topLeft = Offset(u * 0.39f, u * 0.28f),
-                        size = Size(u * 0.22f, u * 0.44f),
-                        cornerRadius = CornerRadius(u * 0.055f),
-                        style = thin,
-                    )
-                }
-                val r = 0.42f
-                drawArc(
+            // 横竖屏切换两态：手机矩形表「点一下转到哪个方向」，
+            // 斜双箭头弧共用 [rotateArcs]。当前竖屏 → 横手机（转到横屏）；
+            // 当前横屏 → 竖手机（转回竖屏）。
+            DvIcon.RotateToLandscape -> {
+                drawRoundRect(
                     color = tint,
-                    startAngle = 196f,
-                    sweepAngle = 56f,
-                    useCenter = false,
-                    topLeft = Offset(u * (0.5f - r), u * (0.5f - r)),
-                    size = Size(u * 2 * r, u * 2 * r),
-                    style = thin,
+                    topLeft = Offset(u * 0.28f, u * 0.39f),
+                    size = Size(u * 0.44f, u * 0.22f),
+                    cornerRadius = CornerRadius(u * 0.055f),
+                    style = stroke,
                 )
-                drawArc(
+                rotateArcs(tint, u, stroke)
+            }
+            DvIcon.RotateToPortrait -> {
+                drawRoundRect(
                     color = tint,
-                    startAngle = 16f,
-                    sweepAngle = 56f,
-                    useCenter = false,
-                    topLeft = Offset(u * (0.5f - r), u * (0.5f - r)),
-                    size = Size(u * 2 * r, u * 2 * r),
-                    style = thin,
+                    topLeft = Offset(u * 0.39f, u * 0.28f),
+                    size = Size(u * 0.22f, u * 0.44f),
+                    cornerRadius = CornerRadius(u * 0.055f),
+                    style = stroke,
                 )
-                // 弧末端的实心箭头，沿切线方向。
-                fun head(deg: Float) {
-                    val a = Math.toRadians(deg.toDouble())
-                    val cx = u * (0.5f + r * Math.cos(a).toFloat())
-                    val cy = u * (0.5f + r * Math.sin(a).toFloat())
-                    val t = Math.toRadians((deg + 90f).toDouble())
-                    val dx = Math.cos(t).toFloat()
-                    val dy = Math.sin(t).toFloat()
-                    val half = u * 0.095f
-                    val len = u * 0.20f
-                    drawPath(
-                        Path().apply {
-                            moveTo(cx + dx * len, cy + dy * len)
-                            lineTo(cx - dy * half, cy + dx * half)
-                            lineTo(cx + dy * half, cy - dx * half)
-                            close()
-                        },
-                        tint,
-                    )
-                }
-                head(252f)
-                head(72f)
+                rotateArcs(tint, u, stroke)
             }
             // 列表：每行一个点 + 一条线。
             DvIcon.Episodes -> {
@@ -332,6 +390,7 @@ fun DvIcon(
                     cornerRadius = CornerRadius(u * 0.08f),
                 )
             }
+            }
         }
     }
 }
@@ -355,6 +414,54 @@ private fun DrawScope.line(
 private fun DrawScope.fill(color: Color, u: Float, build: Path.() -> Unit) {
     val path = Path().apply(build)
     drawPath(path, color)
+}
+
+/**
+ * 横竖屏切换图标的对角双箭头弧 + 弧末实心箭头（两态共用）。
+ * 小尺寸下「弧线 + 箭头」容易糊成锁或刷新，配合各态的手机矩形兜住语义。
+ */
+private fun DrawScope.rotateArcs(color: Color, u: Float, style: Stroke) {
+    val r = 0.42f
+    drawArc(
+        color = color,
+        startAngle = 196f,
+        sweepAngle = 56f,
+        useCenter = false,
+        topLeft = Offset(u * (0.5f - r), u * (0.5f - r)),
+        size = Size(u * 2 * r, u * 2 * r),
+        style = style,
+    )
+    drawArc(
+        color = color,
+        startAngle = 16f,
+        sweepAngle = 56f,
+        useCenter = false,
+        topLeft = Offset(u * (0.5f - r), u * (0.5f - r)),
+        size = Size(u * 2 * r, u * 2 * r),
+        style = style,
+    )
+    // 弧末端的实心箭头，沿切线方向。
+    fun head(deg: Float) {
+        val a = Math.toRadians(deg.toDouble())
+        val cx = u * (0.5f + r * Math.cos(a).toFloat())
+        val cy = u * (0.5f + r * Math.sin(a).toFloat())
+        val t = Math.toRadians((deg + 90f).toDouble())
+        val dx = Math.cos(t).toFloat()
+        val dy = Math.sin(t).toFloat()
+        val half = u * 0.095f
+        val len = u * 0.20f
+        drawPath(
+            Path().apply {
+                moveTo(cx + dx * len, cy + dy * len)
+                lineTo(cx - dy * half, cy + dx * half)
+                lineTo(cx + dy * half, cy - dx * half)
+                close()
+            },
+            color,
+        )
+    }
+    head(252f)
+    head(72f)
 }
 
 private fun DrawScope.roundBar(

@@ -49,8 +49,10 @@ class MpvPlayer(
         /**
          * 起播宽限。网络源（尤其是加了代理的 NAS）打开流可能要几秒，
          * 超过这个时间还没有时长 / 位置 / 轨道，就当打不开。
+         * 15 秒会误伤慢源：有些外网源建连就要十几秒，在这儿掐断用户
+         * 反而看到失败蒙层；放宽到 30 秒，代价只是真死流的报错晚一点。
          */
-        const val StartupTimeoutMs = 15_000L
+        const val StartupTimeoutMs = 30_000L
 
         /** 打开失败时 mpv 会退回 idle；刚提交 loadfile 的短暂 idle 不算。 */
         const val IdleGraceMs = 1_500L
@@ -581,7 +583,7 @@ class MpvPlayer(
             return
         }
         if (elapsed >= StartupTimeoutMs) {
-            fail("起播超时：15 秒内没有画面，检查网络、代理或播放地址")
+            fail("起播超时：30 秒内没有画面，检查网络、代理或播放地址")
         }
     }
 

@@ -91,6 +91,21 @@ fun PlayerScreen(
      */
     playbackError: String? = null,
     onRetry: () -> Unit = {},
+    /**
+     * 准备中：播放数据还没取到（取直链 / 选集 / 轨道表）。界面已经是完整
+     * 播放页——控制条视觉正常但点击不响应（进度 0:00 / 0:00 展示不变），
+     * 中间浮轻量转圈，控制条不自动淡出。顶栏关闭钮保持可用。
+     */
+    preparing: Boolean = false,
+    /** 准备中加载超过慢阈值：转圈小字改慢提示，并露出轻量「重试」入口。 */
+    slowLoad: Boolean = false,
+    /** 慢加载时点「重试」：上层重跑取数（不退出播放页）。 */
+    onRetryLoad: () -> Unit = {},
+    /**
+     * 打开 / 加载失败的原因。非空时盖页内错误蒙层（重试 / 返回），
+     * 不再整页换成错误页——底下始终是播放器壳。
+     */
+    loadError: String? = null,
     onSeek: (Long) -> Unit = {},
     /**
      * 当前文件的章节快照（引擎 `chapters()`）。空 = 无章节：按钮行不出
@@ -383,10 +398,10 @@ fun PlayerScreen(
         }
     }
 
-    // 3 秒无操作淡出；面板 / 菜单 / 拖动 / 起播加载期间不淡出。
-    LaunchedEffect(chromeVisible, panel, menuOpen, locked, scrubbing, autoHide, startupLoading) {
+    // 3 秒无操作淡出；面板 / 菜单 / 拖动 / 起播加载 / 准备中期间不淡出。
+    LaunchedEffect(chromeVisible, panel, menuOpen, locked, scrubbing, autoHide, startupLoading, preparing) {
         if (autoHide && chromeVisible && panel == PlayerPanel.None && !menuOpen &&
-            !locked && !scrubbing && !startupLoading
+            !locked && !scrubbing && !startupLoading && !preparing
         ) {
             delay(3000)
             chromeVisible = false
@@ -728,6 +743,8 @@ fun PlayerScreen(
                     menuOpen = true
                 },
                 bufferSpeedBps = shownModel.bufferSpeedBps,
+                // 准备中右侧入口交互门控：视觉正常、点击不响应（关闭钮保持可用，见 PlayerTopBar）。
+                enabled = !preparing,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     // 只让顶部，不让左右。
@@ -745,6 +762,7 @@ fun PlayerScreen(
                     chromeVisible = false
                 },
                 onRotate = onRotate,
+                landscape = landscape,
                 modifier = Modifier.align(Alignment.Center),
             )
             PlayerBottomChrome(
@@ -755,6 +773,9 @@ fun PlayerScreen(
                 // 竖屏只留进度 + 按钮：片名在顶栏，规格收在媒体信息里。
                 compact = !landscape,
                 chapters = chapters,
+                // 准备中整条交互门控：还没有可播的流，按钮点了也没有意义；
+                // 视觉保持正常态（禁用态不置灰）。
+                enabled = !preparing,
                 onSeeking = { ratio -> seekPreviewMs = (ratio * durationMs).toLong() },
                 onSeekStart = {
                     seekPreviewMs = shownPosition
@@ -1246,33 +1267,50 @@ fun PlayerScreen(
             }
         }
 
-        // 切内核 / 起播加载 / 播放中缓冲：淡入淡出，不硬切。
-        if (!inPip && playbackError == null) {
+        // 切内核 / 起播加载 / 准备中 / 播放中缓冲：淡入淡出，不硬切。
+        if (!inPip && playbackError == null && loadError == null) {
             val dimText = when {
                 engineSwitching -> "正在切换内核…"
                 else -> null
             }
-            // 切内核时旧画面还在，压暗盖住它；起播阶段底下是黑底，只浮胶囊，
-            // 顶栏 / 底栏（播放器壳）保持可见。
+            // 切内核时旧画面还在，压暗盖住它；起播 / 准备阶段底下是黑底，
+            // 只浮轻量转圈，顶栏 / 底栏（播放器壳）保持可见。
             PlayerBufferingOverlay(
                 visible = dimText != null,
                 text = dimText.orEmpty(),
                 dim = true,
             )
+            // 起播加载与准备中共用同一个轻量转圈：准备中超过慢阈值改慢提示
+            // 文案，并露出轻量「重试」入口（不做硬超时——慢源可能只是慢）。
+            val loadingVisible = dimText == null && (startupLoading || preparing)
+            val loadingText = when {
+                preparing && slowLoad -> "网络较慢，仍在加载…"
+                else -> "正在加载…"
+            }
             PlayerBufferingOverlay(
-                visible = dimText == null && startupLoading,
-                text = "正在加载…",
+                visible = loadingVisible,
+                text = loadingText,
                 dim = false,
+                retry = if (preparing && slowLoad) onRetryLoad else null,
             )
             PlayerBufferingOverlay(
-                visible = dimText == null && !startupLoading && showBuffering &&
-                    panel == PlayerPanel.None && !menuOpen,
+                visible = dimText == null && !startupLoading && !preparing &&
+                    showBuffering && panel == PlayerPanel.None && !menuOpen,
                 text = "正在缓冲…",
                 dim = false,
             )
         }
 
         // 失败提示放最后：盖住控制层和面板，重试 / 返回是唯一可点的两个。
+        // 打开 / 加载失败（loadError）与内核播放失败（playbackError）共用
+        // 同一层蒙层：播放页是单屏状态机，失败不整页换页。
+        if (loadError != null && !inPip) {
+            PlayerPlaybackErrorOverlay(
+                message = loadError,
+                onRetry = onRetryLoad,
+                onBack = onBack,
+            )
+        }
         if (playbackError != null && !inPip) {
             PlayerPlaybackErrorOverlay(
                 message = playbackError,

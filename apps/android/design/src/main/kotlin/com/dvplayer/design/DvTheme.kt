@@ -153,6 +153,14 @@ object DvOnImage {
     val Tertiary = Color.White.copy(alpha = 0.50f)
     /** 压在图片上的图标（返回、工具）。 */
     val Icon = Color.White.copy(alpha = 0.92f)
+    /**
+     * 播放面板底：`OnImagePanelBg` 令牌值（UI-DESIGN §2 令牌表，
+     * `#141419` @96%）。播放页的深雾、错误层底色都引这一档，
+     * 不再各自硬编码 hex。（加载指示 2026-12 起改轻量转圈，不再用玻璃胶囊底。）
+     */
+    val Panel = Color(0xF5141419)
+    /** 图上半透明胶囊底（规格 chip / 源名）：`OnImagePillBg` 令牌值（黑 40%）。 */
+    val Pill = Color(0x66000000)
 }
 
 /** 页面调色板的快捷入口：`val p = DvTheme.palette`。 */
@@ -172,6 +180,11 @@ object DvColors {
     val Card = Color(0xFF141926)
     val CardHover = Color(0xFF1C2433)
     val Divider = Color(0x12FFFFFF)
+    /**
+     * 播放页弹出面板里的分隔线：面板底是 [DvOnImage.Panel] 深雾，页面级
+     * [Divider]（白 7%）压在上面太淡，面板分隔线单独亮一档。
+     */
+    val PanelDivider = Color(0xFF3B3B49)
     val Text = Color(0xFFEEF2F9)
     val Subtle = Color(0xFFC3CBD9)
     val Muted = Color(0xFF8A93A6)
