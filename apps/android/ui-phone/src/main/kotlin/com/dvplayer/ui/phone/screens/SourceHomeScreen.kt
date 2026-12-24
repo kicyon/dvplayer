@@ -157,6 +157,9 @@ fun SourceHomeScreen(
     // Hero 和桌面一样是一组（跨库挑带图的条目），底部圆点切换 + 定时轮播。
     // 状态按源缓存在页面外面：进详情再返回时不用重新拉一遍。
     val state = rememberSourceHomeState(sourceId)
+    // 滚动状态两个画面各用各的：首页与库清单是两段不同画面，过渡期间若共用
+    // 一个 LazyListState 会互相污染排版账目，见 SourceHomeState.wallList。
+    val listState = if (myMediaMode) state.wallList else state.list
     val heroes = state.heroes
     val heroIndex = state.heroIndex
     val libRows = state.libRows
@@ -386,7 +389,7 @@ fun SourceHomeScreen(
         },
     ) {
         LazyColumn(
-            state = state.list,
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = TabReserve),
         ) {
@@ -441,11 +444,11 @@ fun SourceHomeScreen(
                 // 视差进度：hero 是列表第一项，它被滚走多少 / 自身高度。
                 // derivedStateOf 只在这个值变化时才触发重组，滚下面的列表不重算。
                 val density = LocalDensity.current.density
-                val heroProgress by remember(state.list) {
+                val heroProgress by remember(listState) {
                     derivedStateOf {
                         heroScrollProgress(
-                            firstVisibleIndex = state.list.firstVisibleItemIndex,
-                            scrollOffsetPx = state.list.firstVisibleItemScrollOffset,
+                            firstVisibleIndex = listState.firstVisibleItemIndex,
+                            scrollOffsetPx = listState.firstVisibleItemScrollOffset,
                             heroHeightPx = heroSlotHeight.value * density,
                         )
                     }
@@ -1756,6 +1759,16 @@ internal class SourceHomeState {
     /** 已经处理过的 refreshTick，防止从详情返回时把同一 tick 再刷一遍。 */
     var consumedTick by mutableIntStateOf(0)
     val list = LazyListState()
+    /**
+     * 库清单页（myMediaMode）的滚动状态，与首页 [list] 分开持有。
+     *
+     * 首页和库清单是栈上两段不同画面，页面过渡（AnimatedContent）期间两个
+     * LazyColumn 会同时挂在 state 上；共用一个 LazyListState 时退场画面的
+     * 排版 / 滚动账目会污染回到场的画面——回到首页后滚动链一直断到下一次
+     * 数据驱动重排版为止，表现为短暂不能上下滑动（点击不受影响）。各持各的
+     * 状态后互不干扰，首页滚动位置也能在进出清单页时保住。
+     */
+    val wallList = LazyListState()
 }
 
 private val sourceHomeStates = mutableMapOf<String, SourceHomeState>()
