@@ -382,9 +382,10 @@ class MpvPlayer(
      */
     fun setDolbyVisionProfile(profile: Int?) {
         dvProfile = profile
-        // 先告诉 native 是不是 DV，再切 SDR：native 按这个标志决定要不要套
-        // BL-only 补偿（普通 HDR10 套上去会把暗部压死）。
-        if (handle != 0L) MpvNative.setDolbyVision(handle, profile != null)
+        // 先告诉 native 是不是 DV 及 profile，再切 SDR：native 只对硬解 BL-only
+        // （P7/P8，无 RPU）套 BL-only 补偿；软解 P5（带 RPU，libplacebo 已 reshape）
+        // 不套补偿（普通 HDR10 套上去会把暗部压死）。
+        if (handle != 0L) MpvNative.setDolbyVision(handle, profile != null, profile ?: -1)
         if (profile != null) applyDolbyVisionRendering(profile)
     }
 
@@ -543,7 +544,7 @@ class MpvPlayer(
         // 会串到这部普通 HDR10 上（暗部被 gamma=-13 压死）。
         dvRenderingApplied = false
         dvProfile = null
-        if (handle != 0L) MpvNative.setDolbyVision(handle, false)
+        if (handle != 0L) MpvNative.setDolbyVision(handle, false, -1)
         if (pendingDvProfile != null) setDolbyVisionProfile(pendingDvProfile)
         loadAtMs = SystemClock.elapsedRealtime()
         loadStarted = false
@@ -1044,7 +1045,7 @@ internal object MpvNative {
 
     external fun setHdrPassthrough(handle: Long, enabled: Boolean)
 
-    external fun setDolbyVision(handle: Long, enabled: Boolean)
+    external fun setDolbyVision(handle: Long, enabled: Boolean, profile: Int)
 
     external fun destroy(handle: Long)
 }
