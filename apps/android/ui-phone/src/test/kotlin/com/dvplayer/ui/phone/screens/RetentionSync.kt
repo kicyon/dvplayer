@@ -10,16 +10,24 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 取数等待的兜底超时。正常路径是毫秒级事件驱动等待；这里只防「请求永远
- * 没发出」的硬故障。取值要大于高负载下取数链路的最坏延迟（实测多 worker
- * 争抢时首请求前可达 20s+），又远小于 CI job 的 30 分钟上限。
+ * 没发出」的硬故障。取值依据：高负载下单次 waitForIdle 可被空闲策略占用
+ * 近 60s（Espresso 主空闲策略上限），同一用例全链路墙钟实测可从秒级漂移
+ * 到 60s+；预算必须大于单次 pump 的上限，否则等待预算会被一次 pump 整体
+ * 吃掉、条件还没落地就误判超时。又须远小于 CI job 的 30 分钟上限。
  */
-internal const val RETENTION_TIMEOUT_MS = 60_000L
+internal const val RETENTION_TIMEOUT_MS = 120_000L
 
 /**
  * 信号等待的单轮片上限：没有新事件时最多阻塞这么久就回去 pump 一次，
  * 保证 effect 协程在高负载下也持续获得推进机会。
  */
 private const val RETENTION_SIGNAL_SLICE_MS = 50L
+
+/**
+ * [awaitText] 场景已空闲但条件未达成时的单轮暂停：waitForIdle 空闲时秒回，
+ * 不暂停就会裸 spin，高负载下与取数链路抢 CPU 反而拖慢它。
+ */
+private const val RETENTION_PUMP_SLICE_MS = 10L
 
 /**
  * retention 套件共享的取数同步件。
@@ -106,6 +114,9 @@ internal fun RequestGate.awaitPayload(
  * 数据事件（请求发出 / 响应落账）应先由 [RequestGate] 等到；这里只等
  * 「IO 续体回主线程写状态 → 重组 → 节点可见」这段主线程内的收尾。
  * waitForIdle 在场景忙时会阻塞（天然节流），每轮循环头复查 deadline。
+ * 高负载下单次 waitForIdle 可被占用近 60s（见 [RETENTION_TIMEOUT_MS] 的
+ * 取值依据），预算须覆盖多次 pump；场景空闲而条件未达成时短暂停一拍，
+ * 避免裸 spin 与取数链路抢 CPU。
  */
 internal fun awaitText(
     rule: ComposeContentTestRule,
@@ -121,5 +132,6 @@ internal fun awaitText(
             // 超时兜底：走原生断言，失败信息里带语义树，便于定位。
             rule.onNodeWithText(text, substring = substring).assertExists()
         }
+        Thread.sleep(RETENTION_PUMP_SLICE_MS)
     }
 }

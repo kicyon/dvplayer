@@ -11,6 +11,7 @@ import com.dvplayer.core.CatalogNode
 import com.dvplayer.data.DvRepository
 import com.dvplayer.design.DvTheme
 import com.dvplayer.ui.phone.screens.RequestGate
+import com.dvplayer.ui.phone.screens.RETENTION_TIMEOUT_MS
 import com.dvplayer.ui.phone.screens.awaitAtLeast
 import com.dvplayer.ui.phone.screens.awaitPayload
 import com.dvplayer.ui.phone.screens.awaitText
@@ -121,12 +122,19 @@ class CloudFolderRetentionUiTest {
         awaitText(compose, "文件1")
 
         // 切「日期」排序：照常重拉，且请求带上新排序。
+        // 高负载下首组合的两个请求在两个 IO 线程上乱序到达，迟到的首轮
+        // 请求会把「最后一条记录」挤回旧排序，不能按记录队尾断言；改为
+        // 断言切换之后记到的请求里存在带新排序的。
+        val preSwitch = gate.count()
         compose.onNodeWithText("日期").performClick()
         assertTrue(
             "切排序后应出现带新排序的 page 请求",
             gate.awaitPayload(compose, { it.contains("\"sort\":\"modified\"") }),
         )
-        assertTrue(gate.recorded().last().contains("\"sort\":\"modified\""))
+        assertTrue(
+            "带新排序的请求应记在切换之后",
+            gate.recorded().drop(preSwitch).any { it.contains("\"sort\":\"modified\"") },
+        )
     }
 
     @Test
@@ -144,7 +152,10 @@ class CloudFolderRetentionUiTest {
             when {
                 payload.contains("\"op\":\"page\"") -> {
                     gate.record()
-                    if (gate.count() > 2) release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    // 扣住时长的上限与等待预算一致：主线程在 awaitAtLeast(3)
+                    // 返回后必然走到 countDown，高负载下固定短超时会让「在飞」
+                    // 窗口提前塌缩，构造失真。
+                    if (gate.count() > 2) release.await(RETENTION_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
                     pageJson(sourceId)
                 }
                 else -> """{"ok":true,"data":{"shortcuts":[],"libraries":[]}}"""
