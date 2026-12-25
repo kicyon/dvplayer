@@ -1107,44 +1107,15 @@ public partial class SourcesPage : Page
 
     private static string BuildCustomSubtitle(CustomManifest manifest, SourceConnection? connection)
     {
-        var format = manifest.Format switch
-        {
-            "dvplayer" => "DVPlayer 脚本",
-            "tvbox" => "TVBox",
-            "playlist" => "直播清单",
-            _ => "自定义源",
-        };
         if (!string.IsNullOrWhiteSpace(manifest.Version))
         {
-            var ver = manifest.Version.StartsWith('v') ? manifest.Version : "v" + manifest.Version;
-            format += " · " + ver;
+            var ver = manifest.Version.Trim();
+            return ver.StartsWith('v') ? ver : "v" + ver;
         }
-        if (connection?.LatencyMs is long ms && ms > 0)
-        {
-            format += $" · {ms} ms";
-        }
-        return format;
+        return "自定义源";
     }
 
-    private static string? BuildCustomMeta(CustomManifest? manifest, SourceConnection? connection)
-    {
-        if (manifest is null) return null;
-        var parts = new List<string>();
-        if (!string.IsNullOrWhiteSpace(manifest.Api))
-        {
-            var api = manifest.Api.Trim();
-            parts.Add($"协议 {(api.StartsWith('v') ? api : "v" + api)}");
-        }
-        if (manifest.Encrypted)
-        {
-            parts.Add("加密包");
-        }
-        if (parts.Count == 0 && connection is { Ok: true })
-        {
-            parts.Add("已连接");
-        }
-        return parts.Count > 0 ? string.Join(" · ", parts) : null;
-    }
+    private static string? BuildCustomMeta(CustomManifest? manifest, SourceConnection? connection) => null;
 
     /// <summary>「媒体服务器」分组：HTTP 服务器与自定义源（自定义源不走线路 / 统计）。</summary>
     private static readonly HashSet<string> MediaKinds = new(StringComparer.Ordinal)

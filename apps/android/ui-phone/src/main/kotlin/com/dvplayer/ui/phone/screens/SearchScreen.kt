@@ -101,6 +101,8 @@ fun SearchScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var failures by remember { mutableStateOf<List<String>>(emptyList()) }
     var coverage by remember { mutableStateOf<String?>(null) }
+    var lastMeta by remember { mutableStateOf<SearchMeta?>(null) }
+    var indexStalled by remember { mutableStateOf(false) }
     var hasMore by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
     var searchOffset by remember { mutableStateOf(0) }
@@ -165,14 +167,14 @@ fun SearchScreen(
         if (scopeDialog) runCatching { loadLibrariesIfNeeded() }
     }
 
-    fun SearchMeta.coverageLabel(): String? {
+    fun SearchMeta.coverageLabel(stalled: Boolean = false): String? {
         val indexed = indexedCount?.takeIf { it >= 0 }
         val total = totalCount?.takeIf { it >= 0 }
         return buildList {
             if (indexed != null) {
                 add(if (total != null) "已索引 $indexed / $total" else "已索引 $indexed 条")
             }
-            if (indexing == true) add("正在更新索引")
+            if (indexing == true) add(if (stalled) "索引未完成" else "正在更新索引")
             if (degraded == true) add("搜索结果可能不完整")
         }.joinToString(" · ").ifEmpty { null }
     }
@@ -189,6 +191,8 @@ fun SearchScreen(
         if (reset) {
             nextCursor = null
             coverage = null
+            lastMeta = null
+            indexStalled = false
         }
         val requestCursor = if (reset) null else nextCursor
         val requestOffset = if (reset || requestCursor != null) 0 else searchOffset
@@ -245,7 +249,10 @@ fun SearchScreen(
             searchOffset = requestOffset + SEARCH_LIMIT
             nextCursor = result.nextCursor
             failures = result.errors
-            if (result.meta != null) coverage = result.meta?.coverageLabel()
+            if (result.meta != null) {
+                lastMeta = result.meta
+                coverage = result.meta?.coverageLabel(stalled = false)
+            }
             error = null
             hasMore = result.more && result.items.isNotEmpty()
         }.onFailure { err ->
@@ -268,6 +275,53 @@ fun SearchScreen(
 
     LaunchedEffect(query, plan, selectTick, repo.catalogRevision) {
         runSearch(reset = true)
+    }
+
+    LaunchedEffect(lastMeta?.indexing, indexStalled, query, plan, searchGeneration) {
+        val q = query.trim()
+        if (q.isEmpty() || lastMeta?.indexing != true || indexStalled) return@LaunchedEffect
+        val generation = searchGeneration
+        var prev = lastMeta?.indexedCount
+        repeat(30) {
+            delay(1200)
+            if (generation != searchGeneration) return@LaunchedEffect
+            val resp = runCatchingNoCancellation {
+                repo.discover(
+                    query = q,
+                    sources = plan.sources,
+                    libraries = plan.libraries,
+                    offset = 0,
+                    limit = SEARCH_LIMIT,
+                    cursor = null,
+                )
+            }.getOrNull()
+            if (generation != searchGeneration) return@LaunchedEffect
+            if (resp == null) {
+                indexStalled = true
+                coverage = lastMeta?.coverageLabel(stalled = true)
+                return@LaunchedEffect
+            }
+            if (resp.items.isNotEmpty()) {
+                results = resp.items.distinctBy { it.id }
+            }
+            failures = resp.errors
+            nextCursor = resp.nextCursor
+            hasMore = resp.more && resp.items.isNotEmpty()
+            val meta = resp.meta ?: return@LaunchedEffect
+            lastMeta = meta
+            val stalled = meta.indexing == true && prev != null && meta.indexedCount != null &&
+                meta.indexedCount!! <= prev!!
+            coverage = meta.coverageLabel(stalled = stalled)
+            if (meta.indexing != true || stalled) {
+                indexStalled = stalled
+                return@LaunchedEffect
+            }
+            prev = meta.indexedCount
+        }
+        if (generation == searchGeneration) {
+            indexStalled = true
+            coverage = lastMeta?.coverageLabel(stalled = true)
+        }
     }
 
     LazyVerticalGrid(

@@ -845,6 +845,20 @@ fun SourceConfigIcon(config: SourceConfig, size: Dp, modifier: Modifier = Modifi
     SourceIcon(kind = config.kind, size = size, modifier = modifier, iconPng = iconPng)
 }
 
+@Composable
+fun rememberCustomSourceVersion(config: SourceConfig): String? {
+    val context = LocalContext.current
+    return remember(config.id, config.base, config.kind) {
+        if (config.kind != "custom") null
+        else runCatching {
+            val dir = config.dataDir.ifBlank { context.filesDir.absolutePath }
+            val file = java.io.File(dir, "custom-sources/assets/${config.base}/manifest.json")
+            val raw = org.json.JSONObject(file.readText()).optString("version").trim()
+            raw.takeIf { it.isNotEmpty() }?.let { if (it.startsWith('v')) it else "v$it" }
+        }.getOrNull()
+    }
+}
+
 // ------------------------------------------------------------------ 空态
 
 @Composable
