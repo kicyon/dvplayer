@@ -7,6 +7,8 @@
 //!   文件系统、系统命令、宿主密钥或其它实例；
 //! - JS 引擎不是系统沙箱：超时后中断执行，异常后继续使用（必要时重建上下文）。
 
+mod cache;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,6 +22,8 @@ use crate::custom::crypto;
 use crate::custom::net::{self, HttpRequestSpec, NetworkPolicy, RequestContext};
 use crate::custom::store::{self, InstanceState, MAX_STORE_BYTES};
 use crate::error::{MediaError, Result};
+
+mod batch;
 
 /// 单个源脚本的堆上限。
 ///
@@ -188,6 +192,14 @@ const HOST_PRELUDE: &str = r#"
     };
     return {
       settings: settings,
+      store: dvplayer.store,
+      cache: {
+        get: async key => (await globalThis.__dv_native_async('cache.get', { key })).value ?? undefined,
+        set: (key, value, ttlMs) => globalThis.__dv_native_async('cache.set', { key, value, ttlMs }).then(() => undefined),
+        remove: key => globalThis.__dv_native_async('cache.remove', { key }).then(() => undefined),
+        clear: (key = '') => globalThis.__dv_native_async('cache.clear', { key }),
+        stats: (key = '') => globalThis.__dv_native_async('cache.stats', { key })
+      },
       capabilities: capabilities,
       signal: signal,
       url: globalThis.__dv_url,
@@ -208,7 +220,10 @@ const HOST_PRELUDE: &str = r#"
             maxResponseBytes: opts.maxResponseBytes };
           return globalThis.__dv_native_async('http.get', request);
         },
-        request: function (req) { return dvplayer.http.request(req || {}); }
+        request: function (req) { return dvplayer.http.request(req || {}); },
+        batch: function (requests, options) {
+          return globalThis.__dv_native_async('http.batch', { requests: requests, options: options });
+        }
       },
       html: {
         load: function (html) {
@@ -282,6 +297,7 @@ const HOST_PRELUDE: &str = r#"
 "#;
 
 struct HostState {
+    cache: cache::Cache,
     active: bool,
     kind: ScriptKind,
     policy: NetworkPolicy,
@@ -316,8 +332,12 @@ fn now_ms() -> u64 {
 
 fn install_native(ctx: &rquickjs::Ctx<'_>, shared: SharedHost) -> std::result::Result<(), rquickjs::Error> {
     let func = Function::new(ctx.clone(), move |name: String, payload: String| -> String {
-        let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        let result = handle_native(&shared, &name, value);
+        let result = if name == "http.batch" && payload.len() > batch::MAX_PAYLOAD_BYTES {
+            Err(native_error("INVALID_ARGUMENT", "批量请求超过 1 MiB 上限"))
+        } else {
+            let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+            handle_native(&shared, &name, value)
+        };
         match result {
             Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| "null".into()),
             Err(err) => {
@@ -376,39 +396,13 @@ fn handle_native(shared: &SharedHost, name: &str, payload: Value) -> Result<Valu
             let _ = payload.get("message");
             Ok(json!({}))
         }
-        "http.get" | "http.request" => {
+        "http.get" | "http.request" | "http.batch" => {
             require_capability(enforce_caps, &caps, "http")?;
-            let req = build_http_request(name, &payload, deadline)?;
             let ctx = RequestContext { policy: &policy, cancel: &cancel, deadline };
-            let response = net::send(&ctx, &req)?;
-            let headers: serde_json::Map<String, Value> = response
-                .headers
-                .iter()
-                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-                .collect();
-            let url = response.url.clone();
-            let status = response.status;
-            if name == "http.get" {
-                let response_type = payload.get("responseType").and_then(Value::as_str).unwrap_or("text");
-                let data = match response_type {
-                    "base64" => crypto::encode_b64(&response.body),
-                    _ => {
-                        let body = response.body.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&response.body);
-                        let text = std::str::from_utf8(body).map_err(|_| {
-                            native_error("INVALID_RESPONSE", "响应不是有效的 UTF-8 文本")
-                        })?;
-                        text.to_string()
-                    }
-                };
-                Ok(json!({ "status": status, "url": url, "headers": headers, "data": data }))
-            } else {
-                Ok(json!({
-                    "status": status,
-                    "url": url,
-                    "headers": headers,
-                    "body": crypto::encode_b64(&response.body)
-                }))
+            if name == "http.batch" {
+                return batch::run(&ctx, &payload);
             }
+            send_http(&ctx, name, &payload, net::MAX_RESPONSE_BYTES)
         }
         "crypto" => {
             require_capability(enforce_caps, &caps, "crypto")?;
@@ -443,6 +437,10 @@ fn handle_native(shared: &SharedHost, name: &str, payload: Value) -> Result<Valu
                 }
                 _ => Err(native_error("UNSUPPORTED", "不支持的 crypto 操作")),
             }
+        }
+        "cache.get" | "cache.set" | "cache.remove" | "cache.clear" | "cache.stats" => {
+            require_capability(enforce_caps, &caps, "storage")?;
+            shared.borrow_mut().cache.call(name, &payload, &cancel, deadline)
         }
         "store.get" | "store.set" | "store.remove" => {
             require_capability(enforce_caps, &caps, "storage")?;
@@ -492,6 +490,29 @@ fn native_error(code: &str, message: &str) -> MediaError {
     }
 }
 
+fn send_http(ctx: &RequestContext<'_>, name: &str, payload: &Value, limit: usize) -> Result<Value> {
+    let mut req = build_http_request(name, payload, ctx.deadline)?;
+    req.max_bytes = req.max_bytes.min(limit);
+    let response = net::send(ctx, &req)?;
+    let headers = response.headers.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+    let binary = name == "http.request";
+    let data = if binary || payload.get("responseType").and_then(Value::as_str) == Some("base64") {
+        crypto::encode_b64(&response.body)
+    } else {
+        let mut body = response.body;
+        if body.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            body.drain(..3);
+        }
+        String::from_utf8(body).map_err(|_| native_error("INVALID_RESPONSE", "响应不是有效的 UTF-8 文本"))?
+    };
+    Ok(Value::Object(serde_json::Map::from_iter([
+        ("status".into(), Value::from(response.status)),
+        ("url".into(), Value::String(response.url)),
+        ("headers".into(), Value::Object(headers)),
+        (if binary { "body" } else { "data" }.into(), Value::String(data)),
+    ])))
+}
+
 fn build_http_request(name: &str, payload: &Value, deadline: Instant) -> Result<HttpRequestSpec> {
     let raw_url = payload.get("url").and_then(Value::as_str).unwrap_or("").trim();
     if raw_url.is_empty() {
@@ -506,6 +527,7 @@ fn build_http_request(name: &str, payload: &Value, deadline: Instant) -> Result<
         if let Value::Object(map) = query {
             {
                 let mut pairs = url.query_pairs_mut();
+                let mut repeated_key_budget = batch::MAX_PAYLOAD_BYTES;
                 for (key, value) in map {
                     match value {
                         Value::Null => continue,
@@ -521,6 +543,12 @@ fn build_http_request(name: &str, payload: &Value, deadline: Instant) -> Result<
                         Value::Array(list) => {
                             for item in list {
                                 if let Some(s) = item.as_str() {
+                                    // 数组会为每个值重写键名，避免短 JSON 展开成超大 URL。
+                                    if name == "http.batch" {
+                                        repeated_key_budget = repeated_key_budget.checked_sub(key.len()).ok_or_else(|| {
+                                            native_error("INVALID_ARGUMENT", "批量请求展开后的查询参数过长")
+                                        })?;
+                                    }
                                     pairs.append_pair(key, s);
                                 }
                             }
@@ -567,7 +595,7 @@ fn build_http_request(name: &str, payload: &Value, deadline: Instant) -> Result<
     let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
     let requested = payload.get("timeoutMs").and_then(Value::as_u64).unwrap_or(15_000).clamp(1, 15_000);
     let timeout_ms = requested.min(remaining_ms.max(1));
-    let max_key = if name == "http.get" { "maxResponseBytes" } else { "maxBytes" };
+    let max_key = if name == "http.request" { "maxBytes" } else { "maxResponseBytes" };
     let max_bytes = payload
         .get(max_key)
         .or_else(|| payload.get("maxBytes"))
@@ -606,7 +634,7 @@ struct Job {
 }
 
 impl Worker {
-    fn spawn(kind: ScriptKind, source: Arc<Vec<u8>>, state: Arc<Mutex<InstanceState>>, initial_timeout: Duration) -> Result<Self> {
+    fn spawn(kind: ScriptKind, source: Arc<Vec<u8>>, state: Arc<Mutex<InstanceState>>, cache_path: Option<std::path::PathBuf>, initial_timeout: Duration) -> Result<Self> {
         // 槽位随线程生命周期释放；spawn 失败时局部值在返回前释放。
         let slot = WorkerSlot::acquire()?;
         let (tx, rx) = mpsc::channel::<Job>();
@@ -625,6 +653,7 @@ impl Worker {
             .spawn(move || {
                 let _slot = slot;
                 let shared: SharedHost = Rc::new(RefCell::new(HostState {
+                    cache: cache::Cache::new(cache_path),
                     active: false,
                     kind,
                     policy: NetworkPolicy::new(Vec::new(), false, String::new()),
@@ -886,6 +915,7 @@ pub fn inspect_registration(bytes: &[u8], timeout: Duration) -> Result<Registere
     let context = Context::full(&runtime).map_err(|err| MediaError::Other(format!("JS 上下文创建失败：{err}")))?;
     let state = Arc::new(Mutex::new(InstanceState::default()));
     let shared: SharedHost = Rc::new(RefCell::new(HostState {
+        cache: cache::Cache::default(),
         active: false,
         kind: ScriptKind::DvPlayer,
         policy: NetworkPolicy::new(Vec::new(), false, String::new()),
@@ -944,6 +974,7 @@ pub fn inspect_registration(bytes: &[u8], timeout: Duration) -> Result<Registere
 
 /// 单实例脚本运行时。方法调用串行走一个专属线程；超时后取消并换新线程。
 pub struct JsInstance {
+    cache_path: Option<std::path::PathBuf>,
     kind: ScriptKind,
     source: Arc<Vec<u8>>,
     state: Arc<Mutex<InstanceState>>,
@@ -956,10 +987,16 @@ impl JsInstance {
         Self {
             kind,
             source: Arc::new(source),
+            cache_path: None,
             state,
             worker: Mutex::new(None),
             initialized: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn with_cache(mut self, path: std::path::PathBuf) -> Self {
+        self.cache_path = Some(path);
+        self
     }
 
     pub fn kind(&self) -> ScriptKind {
@@ -968,7 +1005,8 @@ impl JsInstance {
 
     /// 同实例的有界并行读 worker：共享实例状态，但独立 QuickJS 上下文。
     pub fn fork(&self) -> Result<Self> {
-        let peer = Self::new(self.kind, (*self.source).clone(), self.state.clone());
+        let mut peer = Self::new(self.kind, (*self.source).clone(), self.state.clone());
+        peer.cache_path = self.cache_path.clone();
         peer.ensure_started()?;
         Ok(peer)
     }
@@ -978,7 +1016,7 @@ impl JsInstance {
         if guard.is_some() {
             return Ok(());
         }
-        let worker = Worker::spawn(self.kind, self.source.clone(), self.state.clone(), REGISTER_TIMEOUT)?;
+        let worker = Worker::spawn(self.kind, self.source.clone(), self.state.clone(), self.cache_path.clone(), REGISTER_TIMEOUT)?;
         *guard = Some(worker);
         self.initialized.store(true, Ordering::Relaxed);
         Ok(())

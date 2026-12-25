@@ -750,7 +750,7 @@ fn is_sensitive_header(name: &str) -> bool {
     )
 }
 
-fn check_cancel(ctx: &RequestContext<'_>) -> Result<()> {
+pub(super) fn check_cancel(ctx: &RequestContext<'_>) -> Result<()> {
     if ctx.cancel.is_cancelled() {
         return Err(cancelled_error());
     }
