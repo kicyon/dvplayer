@@ -2,7 +2,7 @@
 
 本文是作者侧契约，对应 `schema: 2`、`revision: 1` 和 DVENC 容器 v3。协议版本、源作品版本、封装容器版本是三个独立版本轴；升级其中一个不自动升级另外两个。
 
-配套文件：`samples/custom-source/v2/dvplayer.d.ts`、`vod.js`、`live.js` 及各自的 `.test.json`。样例只使用保留的 `example.com` 域名和合成数据。
+配套文件：`samples/custom-source/v2/dvplayer.d.ts`、`vod.js`、`live.js`、`decode.js`、`lines.js` 及各自的 `.test.json`。样例只使用保留的 `example.com` 域名和合成数据。
 
 ## 1. 分层与交付物
 
@@ -168,7 +168,7 @@ dvplayer.registerSource({
 
 ## 9. 批量请求与本机缓存
 
-`await env.http.batch(requests, {concurrency: 6})` 需要 `http`。每批最多 16 个 `DvHttpRequest`，并发数 1–6，默认 6。请求 JSON 最多 1 MiB，解压后的 8 MiB 预算按请求数均分。结果按输入顺序返回 `{ok:true, value}` 或 `{ok:false, error:{code,message,retryable}}`。收到 HTTP 响应仍需检查 `value.status`。取消或超时会终止整批。普通 `get`、`request` 不会因 `Promise.all` 自动并行。
+`await env.http.batch(requests, {concurrency: 6})` 需要 `http`。每批最多 16 个 `DvHttpRequest`，并发数 1–6，默认 6。`POST` 等带请求体的调用只读取 `bodyBase64`，不读取 `body`。请求 JSON 最多 1 MiB，解压后的 8 MiB 预算按请求数均分。结果按输入顺序返回 `{ok:true, value}` 或 `{ok:false, error:{code,message,retryable}}`。收到 HTTP 响应仍需检查 `value.status`。取消或超时会终止整批。普通 `get`、`request` 不会因 `Promise.all` 自动并行。
 
 `env.cache` 与 `env.store` 均需 `storage`，只在运行时使用。兼容旧宿主时先检查 `env.cache` 和 `env.http.batch` 是否存在。
 
@@ -179,3 +179,10 @@ dvplayer.registerSource({
 - 存储属于实例状态：跨重启保留，删除实例时清除；开启自定义源同步时会随实例状态一并同步，因此不要把大体积列表或敏感数据当缓存长期囤积。
 - 缓存只削减重复请求，不改变服务端拒绝。`RATE_LIMITED`、`403`、站点返回的空响应等仍按错误处理，不能用过期缓存冒充新结果；只缓存成功响应，并让键包含方法与参数（如 `search:<query>:<page>`）。
 - 同一查询的并发调用应在脚本内合并为一次请求（模块级 Promise 去重），避免多个页面同时击穿上游。
+
+## 10. 客户端导入与升级
+
+- **可选图标**：`pack` 可传 `--icon <icon.png>`，建议 256×256 透明 RGBA PNG（≤ 128 KiB）。未嵌图标时三端会退回默认自定义源图标。
+- **首次导入**：在服务器/媒体库页选择「添加 → 自定义源」，选中打包后的 `.enc` 并确认。公共包（打包时未设 `DVPLAYER_SOURCE_KEY`）可直接解开。
+- **后续升级**：在对应源的管理弹窗选择「替换内容 / 替换文件」并选中新版 `.enc`。升级保留原实例、观看记录与收藏。
+- **搜索索引续爬**：搜索结果返回 `meta.indexing: true` 时，三端搜索页会在后台定时续查并原地更新进度与结果；若 `indexedCount` 停止增长或达到上限，会自动停止并提示「索引未完成」。

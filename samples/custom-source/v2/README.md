@@ -11,6 +11,10 @@
 | `live.js` | 频道、频道游标、节目单、直播与回看播放单元 |
 | `vod.test.json` | 14 个点播用例和 12 个固定 HTTP 响应 |
 | `live.test.json` | 10 个直播用例和 8 个固定 HTTP 响应 |
+| `decode.js` | 图片解密 `decode` 描述样例（`aes-cbc` / `pkcs7` 占位测试密钥） |
+| `decode.test.json` | 4 个图片解密与域授权拒绝用例 |
+| `lines.js` | 详情 `lines` 列表与按 `lineId` 选择播放线路样例 |
+| `lines.test.json` | 5 个多线路与不存在线路用例 |
 
 完整契约见 `../../../docs/CUSTOM-SOURCE-V2.md`。
 
@@ -27,9 +31,13 @@ $bin check $samples/vod.js
 $bin test $samples/vod.js $samples/vod.test.json
 $bin check $samples/live.js
 $bin test $samples/live.js $samples/live.test.json
+$bin check $samples/decode.js
+$bin test $samples/decode.js $samples/decode.test.json
+$bin check $samples/lines.js
+$bin test $samples/lines.js $samples/lines.test.json
 ```
 
-预期结果分别为 `passed: 14 / total: 14` 和 `passed: 10 / total: 10`，且 `network: "disabled"`。夹具未命中会返回 `FIXTURE_MISS`，不会访问真实网络。
+预期结果分别为 `passed: 14 / total: 14`、`passed: 10 / total: 10`、`passed: 4 / total: 4` 和 `passed: 5 / total: 5`，且 `network: "disabled"`。夹具未命中会返回 `FIXTURE_MISS`，不会访问真实网络。
 
 ## 全新目录制包与回读
 
