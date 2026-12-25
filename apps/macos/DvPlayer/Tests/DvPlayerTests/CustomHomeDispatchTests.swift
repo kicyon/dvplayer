@@ -43,7 +43,7 @@ final class CustomHomeDispatchTests: XCTestCase {
         {"items":[],"errors":[],"total":0,"more":false,
          "meta":{"indexedCount":4,"totalCount":20,"indexing":true}}
         """.utf8))
-        XCTAssertEqual(discovery.meta?.coverageText, "已索引 4 / 20 · 正在建立索引")
+        XCTAssertEqual(discovery.meta?.coverageText, "已索引 4 / 20 · 正在更新索引")
         let page = try JSONDecoder().decode(Paged<MediaItem>.self, from: Data("""
         {"items":[],"total":-1,"page":1,"pageSize":20,
          "meta":{"indexedCount":4,"totalCount":-1,"degraded":true}}
