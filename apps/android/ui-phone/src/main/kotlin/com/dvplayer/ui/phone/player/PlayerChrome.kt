@@ -99,6 +99,24 @@ private val glass = Color(0xCC000000)
  */
 private const val ICON_STROKE_DP = 2.4f
 
+/**
+ * 控制层图标视觉高度的全局光学下调系数：真机观感控制层图标整体偏大，
+ * 统一比例下调——不逐项改盒，GLYPH_GEOM 归一结构不动，簇内一致性不变。
+ * 降幅取 3.5% 封顶：对参考图最负的字形已有 -6.4%（subtitle），再深会把
+ * 字形推出对外偏差 10% 的验收带。
+ */
+private const val VISUAL_SCALE = 0.965f
+
+/**
+ * 底栏簇基准视觉高度（dp）：全局下调后顶栏观感已认可、主控件行仍偏大，
+ * 在全局下调后的基准（24×VISUAL_SCALE≈23.2dp）上再降 8%，即
+ * 24×VISUAL_SCALE×0.92≈21.3dp（屏高 4.81%）；顶栏 / 工具行 / 侧钮不动，
+ * GLYPH_GEOM 与统一盒不变，簇内一致性不变。
+ * 8% 取 5–10% 区间中上：QS 实测 37→34px，步进可感知；仍高于工具行
+ * （31px）一档、与侧钮（36/37px）保持同档，不出现主控件行明显倒挂。
+ */
+private const val BOTTOM_VISUAL_DP = 24f * VISUAL_SCALE * 0.92f
+
 /** 无涟漪的图标按钮；视觉 40dp，命中区用布局扩到 ≥48（docs §5 触控规格）。 */
 @Composable
 fun IconAction(
@@ -203,13 +221,13 @@ fun PlayerTopBar(
             .padding(horizontal = PlayerDimens.Edge),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 顶栏簇光学归一（docs §6.6）：统一盒 36 + 统一视觉高度 18dp
-        // （屏高 4.06%，字形对字形对照参照 cast 4.13% / gear 4.58% 全达标），
+        // 顶栏簇光学归一（docs §6.6）：统一盒 36 + 统一视觉高度 18dp×VISUAL_SCALE
+        // （≈17.4dp，屏高 3.92%，字形对字形对照参照 cast 4.13% / gear 4.58% 全达标），
         // 线宽统一 2.4dp——关闭 / 投屏 / 画中画 / 齿轮「看着一样大」。
         IconAction(
             DvIcon.Close, 36, onBack,
             contentDescription = "关闭",
-            visualDp = 18f,
+            visualDp = 18f * VISUAL_SCALE,
             strokeDp = ICON_STROKE_DP,
         )
         // 片名在关闭钮与右侧入口之间的空间里居中（UI-DESIGN §6.6「顶栏片名
@@ -251,7 +269,7 @@ fun PlayerTopBar(
                     IconAction(
                         DvIcon.Cast, 36, cast,
                         contentDescription = "投屏", enabled = enabled,
-                        visualDp = 18f,
+                        visualDp = 18f * VISUAL_SCALE,
                         strokeDp = ICON_STROKE_DP,
                     )
                     Spacer(Modifier.width(4.dp))
@@ -259,7 +277,7 @@ fun PlayerTopBar(
                 IconAction(
                     DvIcon.Pip, 36, onPip,
                     contentDescription = "画中画", enabled = enabled,
-                    visualDp = 18f,
+                    visualDp = 18f * VISUAL_SCALE,
                     strokeDp = ICON_STROKE_DP,
                 )
                 Spacer(Modifier.width(4.dp))
@@ -269,10 +287,10 @@ fun PlayerTopBar(
                 }
                 IconAction(
                     DvIcon.Gear, 36, onSettings,
-                    // 齿轮字形近满幅（0.72u），归一化按视觉高度 18dp 缩放，
+                    // 齿轮字形近满幅（0.72u），归一化按视觉高度 18dp×VISUAL_SCALE 缩放，
                     // 盒与同簇统一 36（旧 28 特殊盒随归一化退役）。
                     contentDescription = "设置", enabled = enabled,
-                    visualDp = 18f,
+                    visualDp = 18f * VISUAL_SCALE,
                     strokeDp = ICON_STROKE_DP,
                 )
             }
@@ -352,13 +370,14 @@ fun PlayerBottomBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // 底栏簇光学归一（docs §6.6）：快退 / 主播放 / 快进整行统一盒 40 +
-        // 视觉高度 24dp（屏高 5.42%，对照参照主控件 5.69% 差 -4.7%）。
+        // 视觉高度 [BOTTOM_VISUAL_DP]（24dp×VISUAL_SCALE×0.92 ≈21.3dp，
+        // 屏高 4.81%，对照参照主控件 5.69%——底栏观感裁决覆盖）。
         // 参照的快进快退均匀行来自白圆形态（不搬），对应目标取控件视觉
         // 高度而非圆内字形——取舍记录见 impl6 CHECKLIST。命中区照旧 ≥48。
         IconAction(
             DvIcon.Rewind, 40, onRewind,
             contentDescription = "快退 10 秒", enabled = enabled,
-            visualDp = 24f,
+            visualDp = BOTTOM_VISUAL_DP,
         )
         Spacer(Modifier.width(8.dp))
         IconAction(
@@ -367,13 +386,13 @@ fun PlayerBottomBar(
             onToggle,
             contentDescription = if (paused) "播放" else "暂停",
             enabled = enabled,
-            visualDp = 24f,
+            visualDp = BOTTOM_VISUAL_DP,
         )
         Spacer(Modifier.width(8.dp))
         IconAction(
             DvIcon.Forward, 40, onForward,
             contentDescription = "快进 10 秒", enabled = enabled,
-            visualDp = 24f,
+            visualDp = BOTTOM_VISUAL_DP,
         )
 
         Spacer(Modifier.weight(1f))
@@ -405,13 +424,13 @@ private fun PlayerToolActions(
     onSubtitle: () -> Unit,
     enabled: Boolean = true,
 ) {
-    // 工具簇光学归一（docs §6.6）：统一盒 40 + 视觉高度 20dp（屏高 4.51%，
-    // 对照参照工具控件 4.7-4.8% 差 -6% 内），线宽统一 2.4dp。
+    // 工具簇光学归一（docs §6.6）：统一盒 40 + 视觉高度 20dp×VISUAL_SCALE
+    // （≈19.3dp，屏高 4.36%，对照参照工具控件 4.7-4.8%），线宽统一 2.4dp。
     if (hasEpisodes) {
         IconAction(
             DvIcon.Episodes, 40, onEpisodes,
             contentDescription = "选集", enabled = enabled,
-            visualDp = 20f,
+            visualDp = 20f * VISUAL_SCALE,
             strokeDp = ICON_STROKE_DP,
         )
     }
@@ -422,12 +441,12 @@ private fun PlayerToolActions(
     IconAction(
         DvIcon.Audio, 40, onAudio,
         contentDescription = "音轨", enabled = enabled,
-        visualDp = 20f,
+        visualDp = 20f * VISUAL_SCALE,
     )
     IconAction(
         DvIcon.Subtitle, 40, onSubtitle,
         contentDescription = "字幕", enabled = enabled,
-        visualDp = 20f,
+        visualDp = 20f * VISUAL_SCALE,
         strokeDp = ICON_STROKE_DP,
     )
 }
@@ -754,7 +773,7 @@ fun PlayerBottomChrome(
                 IconAction(
                     DvIcon.Rewind, 40, onRewind,
                     contentDescription = "快退 10 秒", enabled = enabled,
-                    visualDp = 24f,
+                    visualDp = BOTTOM_VISUAL_DP,
                 )
                 Spacer(Modifier.width(8.dp))
                 IconAction(
@@ -763,13 +782,13 @@ fun PlayerBottomChrome(
                     onToggle,
                     contentDescription = if (paused) "播放" else "暂停",
                     enabled = enabled,
-                    visualDp = 24f,
+                    visualDp = BOTTOM_VISUAL_DP,
                 )
                 Spacer(Modifier.width(8.dp))
                 IconAction(
                     DvIcon.Forward, 40, onForward,
                     contentDescription = "快进 10 秒", enabled = enabled,
-                    visualDp = 24f,
+                    visualDp = BOTTOM_VISUAL_DP,
                 )
                 Spacer(Modifier.weight(1f))
                 PlayerToolActions(
@@ -1256,10 +1275,10 @@ fun PlayerSideActions(
             DvIcon(
                 if (locked) DvIcon.Lock else DvIcon.Unlock,
                 tint = if (locked) DvTheme.palette.accentInk else DvOnImage.Icon,
-                // 侧钮簇光学归一（docs §6.6）：统一盒 32 + 视觉高度 23.5dp
-                // （屏高 5.31%，锁 +1.2% / 旋转 -7.0% 对参照达标），线宽统一。
+                // 侧钮簇光学归一（docs §6.6）：统一盒 32 + 视觉高度 23.5dp×VISUAL_SCALE
+                // （≈22.7dp，屏高 5.12%，锁 -0.1% / 旋转 -8.2% 对参照达标），线宽统一。
                 sizeDp = 32,
-                visualDp = 23.5f,
+                visualDp = 23.5f * VISUAL_SCALE,
                 strokeDp = ICON_STROKE_DP,
             )
         }
@@ -1280,9 +1299,9 @@ fun PlayerSideActions(
             DvIcon(
                 if (landscape) DvIcon.RotateToPortrait else DvIcon.RotateToLandscape,
                 tint = DvOnImage.Icon,
-                // 侧钮簇光学归一：盒与锁统一 32，视觉高度同 23.5dp。
+                // 侧钮簇光学归一：盒与锁统一 32，视觉高度同 23.5dp×VISUAL_SCALE。
                 sizeDp = 32,
-                visualDp = 23.5f,
+                visualDp = 23.5f * VISUAL_SCALE,
                 strokeDp = ICON_STROKE_DP,
             )
         }
