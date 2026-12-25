@@ -813,6 +813,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else {
                     NSLog("[PlayTest] danmakufile 读不到：\(path)")
                 }
+            case "danmakushots":
+                // 自检 / 调试：进程内连续截播放窗（目录:张数:间隔毫秒），验证弹幕
+                // 移动连续性。无头环境里外部 screencapture 没有屏幕录制权限，
+                // 进程内渲染不依赖它；每张的单调时间戳写 timestamps.txt。
+                let fields = (parts.count > 1 ? parts[1] : "").split(separator: ":")
+                    .map(String.init)
+                let dir = fields.first ?? ""
+                let count = Int(fields.count > 1 ? fields[1] : "") ?? 0
+                let intervalMs = Double(fields.count > 2 ? fields[2] : "") ?? 150
+                guard !dir.isEmpty, count > 0 else {
+                    NSLog("[PlayTest] danmakushots 参数不对")
+                    break
+                }
+                Task { @MainActor in
+                    try? FileManager.default.createDirectory(atPath: dir,
+                                                             withIntermediateDirectories: true)
+                    var stamps = ""
+                    for i in 0..<count {
+                        stamps += String(format: "%.3f %d\n",
+                                         ProcessInfo.processInfo.systemUptime, i)
+                        Self.capture(to: String(format: "%@/shot_%03d.png", dir, i),
+                                     window: PlayerLauncher.shared.window)
+                        try? await Task.sleep(nanoseconds: UInt64(intervalMs * 1_000_000))
+                    }
+                    try? stamps.write(toFile: dir + "/timestamps.txt",
+                                      atomically: true, encoding: .utf8)
+                    NSLog("[PlayTest] danmakushots done \(count) -> \(dir)")
+                }
             case "subsearch":
                 session.openSubtitleSearch()
                 NSLog("[PlayTest] subsearch panel=\(session.panel)")
@@ -1033,11 +1061,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let sample = [DanmakuComment(time: 1.5, mode: 1, size: 25, color: 16777215,
                                      text: "滚动弹幕")]
-        check("25% 区域字号仍是基准 \\fs50",
-              DanmakuAss.build(sample, settings: settings(area: 25)).contains("\\fs50"))
-        check("fontPercent=150 → \\fs75",
+        check("25% 区域字号仍是基准 \\fs26",
+              DanmakuAss.build(sample, settings: settings(area: 25)).contains("\\fs26"))
+        check("fontPercent=150 → \\fs39",
               DanmakuAss.build(sample, settings: settings(area: 25, font: 150))
-                  .contains("\\fs75"))
+                  .contains("\\fs39"))
 
         let slow = DanmakuAss.buildDetailed(sample, settings: settings(area: 100, speed: 50)).stats.events
         let fast = DanmakuAss.buildDetailed(sample, settings: settings(area: 100, speed: 200)).stats.events

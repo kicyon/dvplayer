@@ -644,6 +644,14 @@ enum DanmakuAss {
     /// 同一条轨道上前后两条滚动弹幕之间至少留的像素空隙。
     private static let gapWidth = 72.0
 
+    /// 默认字号基准：25 ≈ 屏高 2.3%（PlayResY=1080 口径）。自带字号的弹幕按
+    /// nominal × 25/48 归一。沿革：早期直接用 nominal 原值（默认 48），实测
+    /// 观感偏大；降到 30（2.8%）仍偏大。手机端是 24→29→38 的放大史（小屏
+    /// 近看口径，38≈3.5%），桌面观看距离更远不照搬，取接近手机放大前基准
+    /// 的小档 25，也是弹幕源文件最常见的标准档；对脚本下限 20 仍留余量。
+    /// 设置项 70–150% 可围绕基准微调。
+    private static let defaultFontSize = 25.0
+
     /// 排版：覆盖层与 ASS 调试输出共用的唯一来源。
     static func plan(_ comments: [DanmakuComment], settings: DanmakuSettings) -> DanmakuPlan {
         layout(comments, settings: settings.normalized()).plan
@@ -731,7 +739,8 @@ enum DanmakuAss {
             let text = sanitize(comment.text)
             guard !text.isEmpty else { continue }
             let nominal = comment.size > 0 ? min(64, max(28, comment.size * 2)) : 48
-            let size = min(100, max(20, Int((Double(nominal) * fontScale).rounded())))
+            let size = min(100, max(20,
+                Int((Double(nominal) * fontScale * defaultFontSize / 48.0).rounded())))
             let mode = s.effectiveMode(comment.mode)
             let start = max(0, comment.time + Double(s.delaySeconds))
             items.append((start, mode, size, text, comment.color))

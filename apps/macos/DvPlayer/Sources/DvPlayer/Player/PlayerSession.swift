@@ -1134,19 +1134,16 @@ final class PlayerSession: ObservableObject {
 
     // MARK: - mpv 回调
 
-    /// 重新采样弹幕锚点：暂停 / 恢复 / 倍速变化前，先把旧采样外推到当前的
-    /// 媒体时间折进新采样，覆盖层换状态时就不会前跳或顿一帧。
-    /// 旧采样处于暂停时不外推（暂停期间媒体时间没走）。
+    /// 重新采样弹幕锚点：暂停 / 恢复 / 倍速变化前，先把旧采样（含未吸收完的
+    /// 渐进修正）外推到当前的媒体时间折进新采样，覆盖层换状态时就不会前跳或顿
+    /// 一帧。旧采样处于暂停时不外推（暂停期间媒体时间没走）。
     private func restampDanmakuSample(paused newPaused: Bool? = nil,
                                       speed newSpeed: Double? = nil) {
         let old = danmakuSample
         let now = DanmakuClock.nowMs()
-        let carried = (!old.paused && old.stampedAtMs > 0)
-            ? DanmakuInterpolation.elapsedMs(anchorMs: old.stampedAtMs, frameMs: now,
-                                             speed: old.speed) / 1000.0
-            : 0.0
+        let current = old.displayPosition(nowMs: now)
         danmakuSample = DanmakuPositionSample(
-            position: old.position + carried, stampedAtMs: now,
+            position: current, stampedAtMs: now,
             paused: newPaused ?? old.paused, speed: newSpeed ?? old.speed)
     }
 
@@ -1167,9 +1164,9 @@ final class PlayerSession: ObservableObject {
         guard !isScrubbing else { return }
         self.position = position
         seekPosition = position
-        // 弹幕覆盖层锚点：位置上报和打点落在同一步，覆盖层按它外推。
-        danmakuSample = DanmakuPositionSample.now(position: position, paused: paused,
-                                                  speed: speed)
+        // 弹幕覆盖层锚点：小误差渐进吸收，seek / 回跳 / 倍速切换内部硬重锚。
+        danmakuSample = danmakuSample.follow(position: position, paused: paused,
+                                              speed: speed)
         maybePrefetchNext()
 
         // Trakt：真正出画一会儿才开始算「在看」。
