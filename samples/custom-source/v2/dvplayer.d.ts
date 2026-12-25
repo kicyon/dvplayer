@@ -52,6 +52,7 @@ interface DvItem {
   episodeNumber?: number;
   seasonNumber?: number;
   episodeCount?: number;
+  lines?: { id: string; name?: string }[];
   [key: string]: unknown;
 }
 
@@ -128,6 +129,7 @@ interface DvProgramme {
 interface DvImageResult {
   url: string;
   headers?: DvHeaders;
+  decode?: { algorithm: "aes-cbc"; key: string; iv: string; padding: "none" | "pkcs7" };
 }
 
 interface DvMediaPlaylist {

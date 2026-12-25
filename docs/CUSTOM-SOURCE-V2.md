@@ -75,7 +75,7 @@ dvplayer.registerSource({
 | `resolveMeta` | 稳定条目引用 | `Item` 或 `null`，供冷启动回查 |
 | `play` | 播放单元、可选线路/清晰度、用途 | `{ sources: PlaySource[] }`；不能为空 |
 | `programmes` | 频道、时间窗、分页 | `Programme[]` 或 `{ items: Programme[] }` |
-| `image` | 图片引用及变体 | `{ url, headers? }`；`url` 必须落在 `imageDomains`，公开直链可省略此方法 |
+| `image` | 图片引用及变体 | `{ url, headers?, decode? }`；`url` 必须落在 `imageDomains`，公开直链可省略此方法 |
 | `media.playlist` / `media.request` | 会话和资源目标 |清单或受限请求；必须成对提供 |
 
 `Page = { items, nextCursor?, total?, hasMore? }`。`nextCursor` 为空表示结束，总数未知时省略 `total`。游标是不透明字符串，必须绑定源实例、查询、筛选和排序；调用方原样回传，不得自行拼装。重复游标、无进展空页和重复 ID 应视为源错误。
@@ -87,6 +87,16 @@ dvplayer.registerSource({
 筛选选项使用稳定 `value`；联动依赖写作 `dependsOn: { key: "upstreamKey" }`。上游条件改变时，调用方清空下游值和游标，并拒绝循环依赖。`filters` 请求的 `scope` 是核心解码后的原始范围 ID；列表范围同时提供 `libraryId`，`filters` 携带当前已选条件。核心向客户端输出的栏目另带只读 `moreTarget`（`list` / `item`），由 `moreId` 的引用类型派生；旧核心缺少该字段时，客户端按旧规则回退。
 
 节目时间使用 Unix 毫秒，区间为左闭右开 `[startMs, endMs)`。只有已结束、`canCatchup === true` 且具有 `playItemId` 的节目才能提供回看；未来节目不得生成可播放入口。跨日显示由客户端按用户时区负责。
+
+图片处理仅用于已获授权的图片。`decode` 为 `{algorithm:"aes-cbc", key, iv, padding}`，`key` 和 `iv` 各为 32 个十六进制字符，`padding` 为 `none` 或 `pkcs7`。需声明 `http` 和 `crypto`。核心按图片域策略读取最多 2 MiB，解密后按源资产与图片键缓存落盘到 `<dataDir>/custom-sources/inline-images/` 并以 `file://` 交付（写盘失败才回退 `data:image/{jpeg,png,webp};base64,…`），三端均通过 `file://` 读取。请勿把处理参数写入条目、日志或存储。
+
+### 同一集的多条线路
+
+`detail` 可返回 `lines: [{ id, name }]`，第一条是默认线路。线路不是季或分集，不能用线路名做播放单元 ID。用户指定线路后，`play` 收到同一个播放单元和 `lineId`，返回的 `sources` 必须包含对应的 `id`。目标线路缺集时返回 `NOT_FOUND`，不得用另一集替代。若只能在解析后得到线路，`play` 可直接返回多条 `sources`。列表最多 16 条，ID 不得重复。
+
+### 分页重试
+
+`list` 和 `children` 的续页绑定当前源实例、版本、范围、页大小、排序和筛选条件。客户端沿用上一页返回的游标，不自行拼接。改变条件或收到分页过期错误时，从第一页重新加载。服务仅按页码返回数据时，作者可用 `hasMore` 标明是否还有下一页。
 
 ## 5. 离线作者测试
 
@@ -129,7 +139,7 @@ dvplayer.registerSource({
 | --- | --- |
 | 源脚本 | 5 MiB |
 | 内嵌图标 | 128 KiB，PNG |
-| JS 堆 | 32 MiB |
+| JS 堆 | 64 MiB |
 | 首页栏目 / 媒体库 / 筛选 | 各 64 |
 | 筛选选项 | 每条件 500 |
 | 播放候选线路 | 16 |
@@ -150,7 +160,7 @@ dvplayer.registerSource({
 
 ## 8. 当前实现边界
 
-本文与工作树同步，未验证的能力不标记为已支持。v2 的频道、节目与合集 `kind` 已在核心映射并进入条目 ID，同一原始 ID 的不同对象类型不再在收藏、历史与进度里互相覆盖；核心请求与回传引用都会保留类型，v2 能力声明在运行时校验并返回 `NOT_ALLOWED`。仍待补齐的是三端页面为频道、节目、合集提供的独立入口与播放消费、部分聚合搜索的游标透传，以及页面侧的完整游标和回看消费；独立随机包密钥的跨设备同步恢复也仍受限。作者仍应按本文实现这些标准字段；它们不会因某个旧页面暂时不消费而改名或改义。
+频道、节目和合集的 ID 包含类型。三端手机/桌面直播页面用 `playItemId` 发起回看，不把频道或节目 ID 当作回看地址；Android TV 端尚未接入直播回看入口。范围发现 `discover()` 在三端均透传 `cursor`，旧的跨源 `search()` 不带游标。独立包密钥的跨设备恢复仍受第 7 节限制。
 
 ## 9. 实例缓存（`dvplayer.store`）
 
