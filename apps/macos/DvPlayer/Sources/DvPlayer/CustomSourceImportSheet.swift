@@ -11,6 +11,8 @@ struct CustomSourceImportSheet: View {
     @EnvironmentObject private var state: AppState
     let onClose: () -> Void
 
+    private static let enableUrlImport = false
+
     private enum InputMode: String, CaseIterable, Identifiable {
         case file
         case url
@@ -104,7 +106,7 @@ struct CustomSourceImportSheet: View {
             // 令牌自绘分段：选中块 accentSoft 底 + accentInk 字（Theme
             // 约定「选中块一律用 accentSoft + accentInk」），轨道用
             // 中性 chip 叠层，深浅色外观都跟着主题走。
-            if false {
+            if Self.enableUrlImport {
                 HStack(spacing: 2) {
                     ForEach(InputMode.allCases) { mode in
                         Button {

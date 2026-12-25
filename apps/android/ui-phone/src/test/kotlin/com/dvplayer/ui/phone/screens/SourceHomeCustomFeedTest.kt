@@ -357,7 +357,7 @@ class SourceHomeCustomFeedTest {
     @Test
     fun customSectionMoreIdSeedsRealLibraryArtWithoutExtraRequests() = runBlocking {
         val feed = HomeFeed(sections = listOf(
-            section("sec-hot", "热播短剧", "lib-hot", "i1", "i2"),
+            section("sec-hot", "热播栏目", "lib-hot", "i1", "i2"),
         ))
         val repo = customRepo(feed)
         val state = SourceHomeState()

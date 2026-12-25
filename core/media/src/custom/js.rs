@@ -27,7 +27,7 @@ mod batch;
 
 /// 单个源脚本的堆上限。
 ///
-/// 117 KB 的红果脚本把整站索引拆页缓存进 store，detail 命中大条目时 32 MiB
+/// 大体积脚本把整站索引拆页缓存进 store，detail 命中大条目时 32 MiB
 /// 不够（实测 20 部里 5 部直接 OOM）。这是 QuickJS 的堆上限，不是预分配：
 /// 只有真正用到才占内存。
 pub const JS_MEMORY_LIMIT: usize = 64 * 1024 * 1024;

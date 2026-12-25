@@ -72,6 +72,8 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 
+private const val ENABLE_URL_IMPORT = false
+
 /** 手机端自定义源：导入（文件 / 订阅地址）与管理（设置 / 刷新 / 替换 / 删除）。 */
 
 internal fun customFormatLabel(format: String): String = when (format) {
@@ -721,7 +723,7 @@ fun CustomSourceImportSheet(
 
             val current = preview
             if (current == null) {
-                if (false) {
+                if (ENABLE_URL_IMPORT) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         DvPill("本地文件", selected = mode == "file", onClick = {
                             if (mode != "file") {
