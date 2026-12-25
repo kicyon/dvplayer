@@ -1243,7 +1243,7 @@ open class DvRepository(context: Context) {
             .readTimeout(12, TimeUnit.SECONDS)
             .callTimeout(25, TimeUnit.SECONDS)
             .addNetworkInterceptor { chain ->
-                // 跨站跳转不能把源的 Cookie、令牌或自定义鉴权头发给目标站。
+                // 跨站跳转只剥离敏感凭据头，保留 User-Agent / Referer 等非敏感头（与核心 net.rs 一致）。
                 val original = chain.call().request()
                 val request = chain.request()
                 val from = original.url
@@ -1252,12 +1252,36 @@ open class DvRepository(context: Context) {
                     chain.proceed(request)
                 } else {
                     val redirected = request.newBuilder()
-                    original.headers.names().forEach { redirected.removeHeader(it) }
+                    for (name in original.headers.names()) {
+                        if (isSensitiveImageHeader(name)) redirected.removeHeader(name)
+                    }
                     chain.proceed(redirected.build())
                 }
             }
             .build()
     }
+
+    private val proxiedImageClients = object : LinkedHashMap<String, OkHttpClient>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean = size > 8
+    }
+
+    private fun imageClientFor(proxyRaw: String): OkHttpClient {
+        val key = proxyRaw.trim()
+        val proxy = proxyFor(key) ?: return imageClient
+        synchronized(proxiedImageClients) {
+            return proxiedImageClients.getOrPut(key) {
+                imageClient.newBuilder().proxy(proxy).build()
+            }
+        }
+    }
+
+    private fun isSensitiveImageHeader(name: String): Boolean =
+        when (name.lowercase()) {
+            "authorization", "cookie", "proxy-authorization",
+            "x-api-key", "x-auth-token", "x-emby-token",
+            -> true
+            else -> false
+        }
 
     private suspend fun fetch(src: ImageSource): ByteArray? {
         val objectId = src.objectId
@@ -1268,8 +1292,8 @@ open class DvRepository(context: Context) {
         if (src.url.startsWith("file:")) {
             return runCatching { File(URI(src.url)).readBytes() }.getOrNull()
         }
-        val proxy = proxyFor(src.proxy)
-        val client = if (proxy == null) imageClient else imageClient.newBuilder().proxy(proxy).build()
+        val hasProxy = proxyFor(src.proxy) != null
+        val client = imageClientFor(src.proxy)
         val request = Request.Builder().url(src.url).apply {
             src.headers.forEach { addHeader(it.name, it.value) }
         }.build()
@@ -1279,7 +1303,7 @@ open class DvRepository(context: Context) {
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (!continuation.isActive) return
-                    Log.w("DvImage", "download failed type=${e.javaClass.simpleName} proxy=${proxy != null}")
+                    Log.w("DvImage", "download failed type=${e.javaClass.simpleName} proxy=$hasProxy")
                     continuation.resume(null)
                 }
 

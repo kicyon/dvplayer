@@ -27,7 +27,19 @@ impl Cache {
     fn connection(&mut self) -> rusqlite::Result<&mut Connection> {
         if self.db.is_none() {
             let db = match &self.path {
-                Some(path) => Connection::open(path)?,
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let db = Connection::open(path)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                    }
+                    let _ = db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+                    db
+                }
                 None => Connection::open_in_memory()?,
             };
             db.busy_timeout(Duration::from_millis(100))?;
