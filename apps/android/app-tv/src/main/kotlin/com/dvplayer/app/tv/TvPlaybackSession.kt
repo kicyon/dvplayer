@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import com.dvplayer.data.runCatchingNoCancellation
+import com.dvplayer.data.shouldReportPlayback
 
 /**
  * TV 播放页和内核之间的薄壳（手机侧 [com.dvplayer.app.PlaybackSession] 的 TV 精简版）。
@@ -740,9 +741,13 @@ class TvPlaybackSession(
                     if (duration > 0) {
                         memory.save(source.url, position, duration)
                         writeDiscProgress(position, duration)
-                        // 退出时的最后一次上报用独立 scope：reportStopped 是 suspend。
-                        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                            runCatchingNoCancellation { repo.reportStopped(source.itemId, position / 1000, duration / 1000) }
+                        // 只报真正播过的：没起播就退出（位置 0）不报停止，
+                        // 与手机 / 桌面同一口径，不记没有播放的「最后播放」。
+                        if (shouldReportPlayback(position, duration)) {
+                            // 退出时的最后一次上报用独立 scope：reportStopped 是 suspend。
+                            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                                runCatchingNoCancellation { repo.reportStopped(source.itemId, position / 1000, duration / 1000) }
+                            }
                         }
                     }
                 }

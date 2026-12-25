@@ -40,7 +40,9 @@ enum class LibrarySort(val id: String, val label: String) {
  * 单独一份 SharedPreferences（`dv_library`），不碰共享核心里那份源配置
  * （`SourceStore` 桌面端也在用，不该塞 UI 偏好）。
  *
- * 上次打开是给卡片上「2 天前」用的；[opened] 是 Compose 状态，写完卡片立刻重排。
+ * 上次打开只用于「最近打开」排序，不在卡片上展示——卡片上那行相对时间是
+ * 「最后播放」（[LastPlayedStore] / records），两个字段语义不要混；
+ * [opened] 是 Compose 状态，写完卡片立刻重排。
  */
 class LibraryPrefs(context: Context) {
 

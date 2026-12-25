@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import com.dvplayer.data.runCatchingNoCancellation
+import com.dvplayer.data.shouldReportPlayback
 
 /**
  * 播放页和内核之间的一层薄壳。
@@ -1000,7 +1001,9 @@ class PlaybackSession(
      * 只是回到列表，进程还在，异步发完即可（不像桌面退出 App 要同步等）。
      */
     private fun reportStopped(positionMs: Long, durationMs: Long) {
-        if (positionMs < 0 || durationMs <= 0) return
+        // 只报真正播过的：打开播放器没起播就退出（位置还是 0）不报停止，
+        // 否则服务端 / 本地会记下一条没有播放的「最后播放」。
+        if (!shouldReportPlayback(positionMs, durationMs)) return
         val itemId = source.itemId
         val position = positionMs / 1000
         val duration = durationMs / 1000

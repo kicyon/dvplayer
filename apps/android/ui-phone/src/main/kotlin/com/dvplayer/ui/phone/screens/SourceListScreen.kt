@@ -112,6 +112,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import com.dvplayer.design.SourceIcon
 import com.dvplayer.ui.phone.ui.SourceConfigIcon
 import com.dvplayer.ui.phone.ui.PrimaryButton
+import com.dvplayer.ui.phone.ui.rememberRelativeTimeNow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -133,8 +134,9 @@ import kotlinx.coroutines.withContext
  * 源卡片而不是源内容：一个 App 挂三四个源时，先让用户选「去哪」，比把所有源的
  * 内容混在一条流里清楚。统计数字按服务器原样显示（Emby 的库名叫什么就显示什么）。
  *
- * 两种版式（网格 / 列表）共用同一张卡的数据：品牌图标、名称、类型、上次打开、
+ * 两种版式（网格 / 列表）共用同一张卡的数据：品牌图标、名称、类型、最后播放、
  * 库名 + 条目数、状态点、⋯ 菜单。版式只决定排法，不换信息。
+ * 「上次打开」只参与排序，不上卡。
  */
 @Composable
 fun SourceListScreen(
@@ -1115,6 +1117,16 @@ private val GridMetaSlotHeight = 15.dp
 private val GridProfileSlotHeight = 34.dp
 
 /**
+ * 「最后播放 X 前」一行文案。时间源读在最小作用域：回前台校正只重组这一行
+ * 文本，不牵动整张卡与网格重组——老设备上过渡期重组会丢渲染层。
+ */
+@Composable
+private fun lastPlayedLabel(lastPlayed: Long): String {
+    val now = rememberRelativeTimeNow()
+    return "最后播放 ${relativeTime(lastPlayed, now)}"
+}
+
+/**
  * 宫格源卡（高度统一）：名称行 + 副标题行固定，最后播放 / 计数
  * 两行各占 [GridMetaSlotHeight] 固定槽——两行都是异步数据（records 快照、
  * 库统计），按用「有数据才画」会让卡高与行位置随数据到达跳动。
@@ -1316,7 +1328,7 @@ private fun SourceGridCard(
             } else {
                 Text(
                     profileLine ?: if (lastPlayed != null && lastPlayed > 0) {
-                        "最后播放 ${relativeTime(lastPlayed)}"
+                        lastPlayedLabel(lastPlayed)
                     } else {
                         ""
                     },
@@ -1493,7 +1505,7 @@ private fun SourceListRow(
                 }
             } else if (lastPlayed != null && lastPlayed > 0) {
                 Text(
-                    "最后播放 ${relativeTime(lastPlayed)}",
+                    lastPlayedLabel(lastPlayed),
                     fontSize = DvType.Micro.fontSize,
                     color = p.faint,
                     maxLines = 1,
