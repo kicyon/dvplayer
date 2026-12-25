@@ -16,6 +16,7 @@ import com.dvplayer.data.SearchPrefs
 import com.dvplayer.design.DvTheme
 import com.dvplayer.ui.phone.ui.LocalRepo
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.json.JsonElement
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -72,6 +73,10 @@ class SearchScopeSwitchUiTest {
             libraries: List<String>,
             offset: Int,
             limit: Int,
+            filters: Map<String, JsonElement>,
+            sort: String?,
+            descending: Boolean,
+            cursor: String?,
         ): DiscoveryResult {
             gate.record("q=$query|sources=$sources|libs=$libraries")
             hold?.await()
