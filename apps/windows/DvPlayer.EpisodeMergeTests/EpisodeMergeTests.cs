@@ -39,6 +39,16 @@ public class EpisodeMergeTests
         BackdropPath: null,
         SingleChildId: null);
 
+    [Theory]
+    [InlineData(true, 3, 3, null)]
+    [InlineData(false, 3, 6, null)]
+    [InlineData(false, 0, 0, null)]
+    [InlineData(false, 3, 3, "src:season%2F2%2F1")]
+    public void SeasonContinuationRequiresLastEpisode(bool more, int loaded, int total, string? expected)
+    {
+        Assert.Equal(expected, EpisodeContinuation.AfterSeason("src:season%2F2%2F1", more, loaded, total));
+    }
+
     [Fact]
     public void EntriesAlreadySeenAreDropped()
     {

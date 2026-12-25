@@ -31,6 +31,9 @@ public static class HomeLibraryConfig
 {
     public const int MaxAlias = 24;
 
+    internal static string CountLabel(int? itemCount) =>
+        itemCount is >= 0 ? itemCount.Value.ToString(CultureInfo.CurrentCulture) : "";
+
     public static List<HomeLibraryEntry> Normalize(
         IReadOnlyList<MediaLibraryDto> libraries,
         IEnumerable<HomeLibraryEntry>? entries)

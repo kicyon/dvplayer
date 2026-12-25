@@ -1236,7 +1236,8 @@ public sealed record MediaLibraryDto(
     string Title,
     string SourceId,
     string? PosterPath,
-    string Category);
+    string Category,
+    int? ItemCount = null);
 
 public sealed record HomeFeedDto(List<HomeSectionDto> Sections);
 
@@ -1246,7 +1247,8 @@ public sealed record HomeSectionDto(
     string Kind,
     string? MoreId,
     List<MediaItemDto> Items,
-    string? MoreTarget = null);
+    string? MoreTarget = null,
+    int? ItemCount = null);
 
 public sealed record FilterOptionDto(string Value, string Label);
 
@@ -1279,7 +1281,8 @@ public sealed record LiveProgrammeDto(
             : null;
 }
 
-public sealed record PagedDto<T>(List<T> Items, int Total, int Page, int PageSize, bool? HasMore = null, string? NextCursor = null)
+public sealed record PagedDto<T>(List<T> Items, int Total, int Page, int PageSize, bool? HasMore = null,
+    string? NextCursor = null, SearchMetaDto? Meta = null)
 {
     /// <summary>
     /// 是否还有下一页。新核心显式给 <see cref="HasMore"/>（自定义源拿不到总数，
@@ -1347,7 +1350,8 @@ public sealed record MediaItemDto(
     /// <summary>同一部片在各源的条目；聚合搜索填，其它地方是空数组。</summary>
     List<ItemSourceDto>? Sources = null,
     string? TmdbId = null,
-    string? ImdbId = null);
+    string? ImdbId = null,
+    string? GroupKey = null);
 
 /// <summary>同一部片在某个源里的条目（搜索结果的多来源）。</summary>
 public sealed record ItemSourceDto(
@@ -1359,7 +1363,11 @@ public sealed record ItemSourceDto(
     string? Label = null,
     bool Available = true);
 
-public sealed record DiscoveryDto(List<MediaItemDto> Items, int Total, List<string> Errors, bool More, string? NextCursor = null);
+public sealed record SearchMetaDto(int? IndexedCount = null, int? TotalCount = null,
+    bool? Indexing = null, bool? Degraded = null);
+
+public sealed record DiscoveryDto(List<MediaItemDto> Items, int Total, List<string> Errors, bool More,
+    string? NextCursor = null, SearchMetaDto? Meta = null);
 
 /// <summary>搜索时没有响应的源。</summary>
 public sealed record SourceFailureDto(
@@ -1402,7 +1410,8 @@ public sealed record MediaDetailDto(
     /// <summary>Per-item 风格标签：服务器给了就提取，源没有数据时为 null。</summary>
     string[]? Genres,
     /// <summary>上一级条目 id：季 → 剧集。播放记录只带季 id 时靠它上溯整部剧。</summary>
-    string? ParentId);
+    string? ParentId,
+    string? NextItemId = null);
 
 public sealed record PersonDto(
     string Id,

@@ -1004,6 +1004,7 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         {
             Id = section.Id,
             Title = MediaText.Clean(section.Title),
+            CountLabel = HomeLibraryConfig.CountLabel(section.ItemCount),
             MoreAction = ResolveSectionMore(section, sourceId),
             Items = new ObservableCollection<ItemCard>(
                 section.Items.Select(i => ToCard(i, showWatchedBadge: true))),
@@ -1242,13 +1243,18 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         return items.Select(item =>
         {
             var library = item.Library;
+            var label = duplicated.Contains(library.Id) ? SourceNameFor(library.SourceId) : "";
+            if (library.ItemCount is >= 0)
+            {
+                label = label.Length == 0 ? $"{library.ItemCount} 条" : $"{label} · {library.ItemCount} 条";
+            }
             var card = new LibraryCardItem
             {
                 Id = library.Id,
                 SourceId = library.SourceId,
                 Title = item.Title,
                 // 空串也占住这一行（xaml 里 MinHeight），同一行卡片底部才齐平。
-                SourceLabel = duplicated.Contains(library.Id) ? SourceNameFor(library.SourceId) : "",
+                SourceLabel = label,
                 Initial = Palette.InitialOf(item.Title),
                 PosterPath = library.PosterPath,
             };
@@ -1445,7 +1451,9 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
                 Title = titles.GetValueOrDefault(page.Library.Id)
                         ?? MediaText.Clean(page.Library.Title),
                 MoreAction = new SectionMoreAction(page.Library.Id, IsLibrary: true),
-                CountLabel = page.Total?.ToString() ?? "",
+                CountLabel = HomeLibraryConfig.CountLabel(page.Library.ItemCount ??
+                    (string.Equals(SourceKind(page.Library.SourceId), "custom", StringComparison.OrdinalIgnoreCase)
+                        ? null : page.Total)),
                 Items = new ObservableCollection<ItemCard>(
                     page.Items.Select(i => ToCard(i, showWatchedBadge: true))),
             });

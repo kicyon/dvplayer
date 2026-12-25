@@ -21,6 +21,16 @@ public class HomeLibraryConfigTests
         IEnumerable<HomeLibraryEntry>? entries) =>
         HomeLibraryConfig.Resolve(libs, entries);
 
+    [Theory]
+    [InlineData(null, "")]
+    [InlineData(-1, "")]
+    [InlineData(0, "0")]
+    [InlineData(125, "125")]
+    public void CountHidesUnknownButShowsEmptyLibraries(int? count, string expected)
+    {
+        Assert.Equal(expected, HomeLibraryConfig.CountLabel(count));
+    }
+
     [Fact]
     public void DefaultOrderAndVisible()
     {

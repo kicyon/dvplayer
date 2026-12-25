@@ -31,6 +31,7 @@ public partial class SearchPage : Page
     private int _version;
 
     private int _total;
+    private SearchMetaDto? _meta;
     private bool _more;
     private string? _nextCursor;
     private bool _loading;
@@ -599,6 +600,13 @@ public partial class SearchPage : Page
             ? $"{_cards.Count} / {_total}"
             : _cards.Count.ToString();
         var text = browsing ? $"浏览 · {count} 个结果" : $"{count} 个结果";
+        if (_meta?.IndexedCount is >= 0)
+        {
+            text += $" · 已索引 {_meta.IndexedCount}";
+            if (_meta.TotalCount is >= 0) text += $" / {_meta.TotalCount}";
+        }
+        if (_meta?.Indexing == true) text += " · 正在更新索引";
+        if (_meta?.Degraded == true) text += " · 搜索结果可能不完整";
         if (errors.Count > 0)
         {
             text += $" · {errors.Count} 个源没响应";
@@ -727,6 +735,7 @@ public partial class SearchPage : Page
             _loading = false;
             _cards.Clear();
             _total = 0;
+            _meta = null;
             _more = false;
             _nextCursor = null;
             _offset = 0;
@@ -808,6 +817,7 @@ public partial class SearchPage : Page
             }
 
             _total = data.Total;
+            _meta = data.Meta ?? _meta;
             _nextCursor = data.NextCursor;
             _more = data.More && mapped.Count > 0;
             // 游标分页时核心按游标续页，offset 归零；数字分页按 limit 推进，

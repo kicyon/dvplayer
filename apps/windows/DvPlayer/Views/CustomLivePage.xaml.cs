@@ -259,12 +259,19 @@ public partial class CustomLivePage : Page
     private static string BadgeLabel(string? title)
     {
         var value = (title ?? string.Empty).Trim();
-        if (value.StartsWith("CCTV", StringComparison.OrdinalIgnoreCase))
+        var prefix = value.TakeWhile(char.IsAsciiLetter).Count();
+        if (prefix > 0)
         {
-            var token = new string(value[4..].Trim().TakeWhile(ch => char.IsDigit(ch) || ch is '+' or 'K' or 'k').ToArray());
-            return token.Length > 0 ? ("C" + token).ToUpperInvariant() : "CCTV";
+            var suffix = value.AsSpan(prefix).TrimStart();
+            if (!suffix.IsEmpty && char.IsAsciiDigit(suffix[0]))
+            {
+                var length = 1;
+                while (length < Math.Min(3, suffix.Length) &&
+                       (char.IsAsciiLetterOrDigit(suffix[length]) || suffix[length] == '+')) length++;
+                return (value[..1] + suffix[..length].ToString()).ToUpperInvariant();
+            }
+            return value[..Math.Min(prefix, 4)].ToUpperInvariant();
         }
-        if (value.StartsWith("CGTN", StringComparison.OrdinalIgnoreCase)) return "CGTN";
         var cjk = new string(value.TakeWhile(ch => ch >= '\u3400' && ch <= '\u9fff').Take(2).ToArray());
         if (cjk.Length > 0) return cjk;
         return value.Length <= 2 ? value.ToUpperInvariant() : value[..2].ToUpperInvariant();

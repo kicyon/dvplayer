@@ -33,6 +33,14 @@ internal static class EpisodeMerge
     }
 }
 
+/// <summary>只把完整列表的末集接到下一单元，不能把分页边界当成季末。</summary>
+internal static class EpisodeContinuation
+{
+    internal static string? AfterSeason(string? nextItemId, bool hasMore, int loaded, int total) =>
+        hasMore || loaded == 0 || loaded < total || string.IsNullOrWhiteSpace(nextItemId)
+            ? null : nextItemId;
+}
+
 /// <summary>集分页游标及下一个数字页码；旧缓存没有页码时按已加载条数回退。</summary>
 internal readonly record struct EpisodePageCursor(string? NextCursor, int NextPage)
 {

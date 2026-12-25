@@ -2726,8 +2726,11 @@ public partial class SeriesPage : Page, ITopBarScrollAware
             return new List<PlayEpisode>();
         }
 
+        var next = EpisodeContinuation.AfterSeason(_detail?.NextItemId,
+            _episodesMore || (!_crossSeason && _seasonItems.Count > 1 && _currentSeasonId != _seasonItems[^1].Id),
+            tiles.Count, _episodeTotal);
         return tiles
-            .Select(t => new PlayEpisode(
+            .Select((t, index) => new PlayEpisode(
                 t.Id,
                 t.Badge,
                 string.Join(" · ", new[] { t.Resolution, t.Duration }
@@ -2737,7 +2740,7 @@ public partial class SeriesPage : Page, ITopBarScrollAware
                 t.SeasonNumber,
                 t.EpisodeNumber,
                 AbsoluteEpisode(t),
-                t.IsWatched))
+                t.IsWatched) { NextItemId = index == tiles.Count - 1 ? next : null })
             .ToList();
     }
 
