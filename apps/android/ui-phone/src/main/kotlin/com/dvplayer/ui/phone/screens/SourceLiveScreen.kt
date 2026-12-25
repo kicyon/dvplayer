@@ -24,6 +24,8 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -182,11 +184,13 @@ private fun LiveContent(
 
     val channel = guide.channel
     val liveNow = remember(guide.programmes, nowMs) { liveNowProgrammes(guide.programmes, nowMs) }
-    val compact = LocalConfiguration.current.screenHeightDp < 500
+    val config = LocalConfiguration.current
+    val portrait = config.screenHeightDp > config.screenWidthDp
+    val compact = config.screenHeightDp < 500
     val bottom = if (compact) 12.dp else 120.dp
     var showAll by remember(channel?.id, guide.refreshing) { mutableStateOf(false) }
-    val catchup = remember(guide.programmes, nowMs, channel?.id) {
-        guide.programmes.asReversed().filter { it.catchupTarget(nowMs, channel?.id) != null }
+    val catchup = remember(guide.programmes, nowMs, channel?.id, portrait) {
+        if (portrait) emptyList() else guide.programmes.asReversed().filter { it.catchupTarget(nowMs, channel?.id) != null }
     }
     var showCatchup by remember(channel?.id, guide.refreshing) { mutableStateOf(false) }
 
@@ -221,7 +225,7 @@ private fun LiveContent(
             if (!guide.loading && guide.error == null) Text("这个库还没有直播频道", style = DvType.Caption, color = p.muted)
             return@Column
         }
-        if (guide.groups.size > 1) {
+        if (!portrait && guide.groups.size > 1) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(guide.groups, key = { it.title }) { item ->
                     DvPill(
@@ -247,6 +251,115 @@ private fun LiveContent(
                 }
             },
         )
+        if (portrait) {
+            Row(
+                Modifier.fillMaxSize().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.fillMaxWidth(0.34f)) {
+                    var expanded by remember { mutableStateOf(false) }
+                    val canSwitch = guide.groups.size > 1
+                    Box {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .background(p.surface, RoundedCornerShape(DvRadius.Control))
+                                .then(if (canSwitch) Modifier.clickableNoRipple { expanded = true } else Modifier)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                group.title, modifier = Modifier.weight(1f), style = DvType.Caption,
+                                color = p.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            if (canSwitch) DvGlyph(DvGlyph.ChevronDown, tint = p.muted, sizeDp = 10)
+                        }
+                        DropdownMenu(expanded, onDismissRequest = { expanded = false }, containerColor = p.surface) {
+                            guide.groups.forEach { option ->
+                                DropdownMenuItem(
+                                    text = { Text(option.title, color = if (option == group) p.accentInk else p.text) },
+                                    onClick = {
+                                        expanded = false
+                                        playError = null
+                                        guide.filter(option, guide.query)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    key(group.title, guide.query) {
+                        LazyColumn {
+                            items(guide.channels, key = { it.id }) { item ->
+                                LiveChannelRow(
+                                    repo = repo, item = item, selected = item.id == channel?.id,
+                                    subtitle = guide.subtitleFor(item.id)?.let { liveDisplayTitle(it) },
+                                    vertical = true,
+                                    onClick = {
+                                        playError = null
+                                        guide.select(item)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (channel == null) {
+                    Text("没有匹配的频道", style = DvType.Caption, color = p.muted)
+                } else {
+                    key(channel.id) {
+                        LazyColumn(
+                            Modifier.weight(1f).clip(RoundedCornerShape(DvRadius.Poster)).background(p.surface),
+                            contentPadding = PaddingValues(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            item {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    val current = liveNow.current
+                                    Text(liveResolutionBadge(channel), style = DvType.Caption, color = p.success)
+                                    Text(
+                                        liveDisplayTitle(current?.title ?: channel.title),
+                                        style = DvType.CardTitle, color = p.text, maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (current != null) {
+                                        liveTimeRange(current, clock)?.let {
+                                            Text(it, style = DvType.Caption, color = p.muted)
+                                        }
+                                        if (current.endMs?.let { it > current.startMs } == true) {
+                                            ProgressLine(
+                                                liveProgress(current, nowMs), Modifier.fillMaxWidth(),
+                                                color = p.accent, track = p.divider, height = 3.dp,
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            guide.programmeError ?: if (guide.programmeLoading) "正在读取节目单…" else "当前暂无节目",
+                                            style = DvType.Caption, color = p.muted,
+                                        )
+                                    }
+                                    LiveWatchButton(
+                                        label = if (playingId == null) "立即观看" else "连接中…",
+                                        enabled = playingId == null,
+                                        onClick = { playChannel(channel) },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                    )
+                                    playError?.let { Text(it, style = DvType.Caption, color = p.danger) }
+                                }
+                            }
+                            if (liveNow.upcoming.isNotEmpty()) {
+                                item { Text("接下来", style = DvType.Caption, color = p.muted) }
+                                itemsIndexed(liveNow.upcoming, key = { _, entry -> entry.id }) { index, entry ->
+                                    LiveProgrammeRow(
+                                        entry, clock, showDivider = index < liveNow.upcoming.lastIndex,
+                                        onReplay = null, narrow = true,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return@Column
+        }
         if (channel == null) {
             Text(
                 if (guide.query.isBlank()) "这个分组还没有频道" else "没有匹配的频道",
@@ -457,10 +570,10 @@ private fun LiveHero(
 }
 
 @Composable
-private fun LiveWatchButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun LiveWatchButton(label: String, enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val p = DvTheme.palette
     Row(
-        Modifier.clip(RoundedCornerShape(DvRadius.Capsule))
+        modifier.clip(RoundedCornerShape(DvRadius.Capsule))
             .background(if (enabled) p.accent else p.accent.copy(alpha = 0.55f))
             .then(if (enabled) Modifier.clickableNoRipple(onClick) else Modifier)
             .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -481,11 +594,12 @@ private fun LiveChannelRow(
     item: MediaItem,
     selected: Boolean,
     subtitle: String?,
+    vertical: Boolean = false,
     onClick: () -> Unit,
 ) {
     val p = DvTheme.palette
     Row(
-        Modifier.width(168.dp)
+        (if (vertical) Modifier.fillMaxWidth().heightIn(min = 48.dp) else Modifier.width(168.dp))
             .selectable(selected, onClick = onClick)
             .background(if (selected) p.surfaceAlt else Color.Transparent, RoundedCornerShape(DvRadius.Control))
             .padding(horizontal = 8.dp, vertical = 8.dp),
@@ -498,15 +612,17 @@ private fun LiveChannelRow(
             )
             Spacer(Modifier.width(7.dp))
         }
-        LiveChannelAvatar(repo, item)
-        Spacer(Modifier.width(8.dp))
+        if (!vertical) {
+            LiveChannelAvatar(repo, item)
+            Spacer(Modifier.width(8.dp))
+        }
         Column(Modifier.weight(1f)) {
             Text(
                 liveDisplayTitle(item.title),
                 style = DvType.Caption,
                 color = if (selected) p.text else p.subtle,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                maxLines = if (vertical) 2 else 1, overflow = TextOverflow.Ellipsis,
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(
@@ -562,6 +678,7 @@ private fun LiveProgrammeRow(
     clock: SimpleDateFormat,
     showDivider: Boolean,
     onReplay: (() -> Unit)?,
+    narrow: Boolean = false,
 ) {
     val p = DvTheme.palette
     Column(Modifier.fillMaxWidth()) {
@@ -577,10 +694,10 @@ private fun LiveProgrammeRow(
             )
             Text(
                 liveDisplayTitle(entry.title), style = DvType.Caption, color = p.text,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                maxLines = if (narrow) 2 else 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f).padding(end = 8.dp),
             )
-            liveDurationMinutes(entry)?.let { minutes ->
+            if (!narrow) liveDurationMinutes(entry)?.let { minutes ->
                 Text("$minutes 分钟", style = DvType.Caption, color = p.muted)
             }
             if (onReplay != null) {
