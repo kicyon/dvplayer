@@ -505,20 +505,35 @@ fn validate_headers(value: Option<&Value>) -> Result<()> {
     Ok(())
 }
 
+fn validate_lines(lines: &[Value]) -> Result<()> {
+    if lines.len() > MAX_SOURCES {
+        return Err(invalid("播放线路过多"));
+    }
+    let mut seen = HashSet::with_capacity(lines.len());
+    for line in lines {
+        let line = object(line, "播放线路必须是对象")?;
+        let id = required_text(line, "id", MAX_ID_BYTES)?;
+        if !seen.insert(id) {
+            return Err(invalid("播放线路 ID 重复"));
+        }
+        text(line, "name", 240)?;
+    }
+    Ok(())
+}
+
 fn validate_play(value: &Value) -> Result<()> {
     let obj = object(value, "播放响应必须是对象")?;
     let sources = obj
         .get("sources")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("播放响应缺少 sources"))?;
-    if sources.is_empty() || sources.len() > MAX_SOURCES {
+    if sources.is_empty() {
         return Err(invalid("播放线路数量无效"));
     }
+    validate_lines(sources)?;
     for source in sources {
         let source = object(source, "播放线路必须是对象")?;
-        required_text(source, "id", MAX_ID_BYTES)?;
         required_text(source, "url", MAX_URL_BYTES)?;
-        text(source, "name", 240)?;
         validate_headers(source.get("headers"))?;
     }
     if let Some(options) = obj.get("options") {
@@ -595,6 +610,20 @@ fn validate_image(value: &Value) -> Result<()> {
     let obj = object(value, "图片响应必须是对象")?;
     required_text(obj, "url", MAX_URL_BYTES)?;
     validate_headers(obj.get("headers"))?;
+    if let Some(decode) = obj.get("decode").filter(|v| !v.is_null()) {
+        let spec = object(decode, "图片处理描述必须是对象")?;
+        if required_text(spec, "algorithm", 32)? != "aes-cbc"
+            || !matches!(required_text(spec, "padding", 8)?, "none" | "pkcs7")
+        {
+            return Err(invalid("不支持的图片处理方式"));
+        }
+        for field in ["key", "iv"] {
+            let hex = required_text(spec, field, 32)?;
+            if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid("图片处理参数格式错误"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -605,7 +634,13 @@ pub fn validate_response(method: Method, value: &Value) -> Result<()> {
         Method::Home => validate_home(value),
         Method::Filters => validate_filters(value),
         Method::List | Method::Search | Method::Children => validate_page(value, MAX_PAGE_SIZE),
-        Method::Detail => validate_item(value),
+        Method::Detail => {
+            validate_item(value)?;
+            if let Some(lines) = value.get("lines") {
+                validate_lines(lines.as_array().ok_or_else(|| invalid("lines 必须是数组"))?)?;
+            }
+            Ok(())
+        }
         Method::ResolveMeta if value.is_null() => Ok(()),
         Method::ResolveMeta => validate_item(value),
         Method::Play => validate_play(value),

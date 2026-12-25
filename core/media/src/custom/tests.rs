@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1314,6 +1314,72 @@ fn update_asset_settings_and_refresh_keep_old_state_and_rollback() {
     .unwrap();
     assert_eq!(updated["updated"], true);
     assert_eq!(store::read_manifest(&data_dir, &url_asset).unwrap().version, "1.0.2");
+}
+
+#[test]
+fn v2_image_fetch_retries_one_transient_rejection() {
+    let _guard = LoopbackGuard::enter();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let sealed = crypto::aes(false, "cbc", &[0; 16], &[0; 16], b"\xff\xd8\xff", "pkcs7").unwrap();
+    let server = TestServer::start(Arc::new(move |method: &str, target: &str, _headers| {
+        if target != "/pic.jpg" {
+            return (404, vec![], b"not found".to_vec());
+        }
+        let seen = counted.fetch_add(1, Ordering::SeqCst);
+        // 第一枪是站点偶发的 403（签名 / 限流），同一个地址第二次就能拿到图。
+        if seen == 0 && method == "GET" {
+            return (403, vec![], b"forbidden".to_vec());
+        }
+        (200, vec![("Content-Type".into(), "image/jpeg".into())], sealed.clone())
+    }));
+    let script = r#"
+dvplayer.registerSource({
+  schema: 2, id: "dvplayer.test.image", name: "图片重试", version: "1",
+  features: ["libraries", "image"],
+  permissions: { domains: ["127.0.0.1"], imageDomains: ["127.0.0.1"], mediaDomains: [],
+    capabilities: ["http", "crypto"] },
+  libraries: async () => [],
+  list: async () => ({ items: [] }),
+  detail: async () => ({}),
+  play: async () => ({ sources: [] }),
+  image: async (ctx, req) => ({ url: req.url, decode: {
+    algorithm: "aes-cbc", key: "00000000000000000000000000000000",
+    iv: "00000000000000000000000000000000", padding: "pkcs7" } })
+});
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().to_string_lossy().to_string();
+    let manifest = AssetManifest {
+        asset_id: "cs-image".into(),
+        format: "dvplayer".into(),
+        display_name: "图片重试".into(),
+        version: "1".into(),
+        definition_id: "dvplayer.test.image".into(),
+        permissions: crate::custom::store::Permissions {
+            domains: vec!["127.0.0.1".into()],
+            image_domains: vec!["127.0.0.1".into()],
+            capabilities: vec!["http".into(), "crypto".into()],
+            http: true,
+            ..Default::default()
+        },
+        ..AssetManifest::default()
+    };
+    let mut state = InstanceState::default();
+    state.allow_http_confirmed = true;
+    write_asset(&data_dir, "img1", &manifest, script.as_bytes(), &state);
+    let mut source = CustomSource::new(&asset_config(&data_dir, "img1", "cs-image"));
+    source.login().unwrap();
+    let image = source.image_source(&format!("{}/pic.jpg", server.base())).unwrap();
+    assert!(image.url.starts_with("file://"), "{}", image.url);
+    let local = url::Url::parse(&image.url).unwrap().to_file_path().unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    assert_eq!(&bytes[..3], &[0xff, 0xd8, 0xff]);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    // 第二次命中磁盘缓存：不再发 HTTP，也不再解密。
+    let again = source.image_source(&format!("{}/pic.jpg", server.base())).unwrap();
+    assert_eq!(again.url, image.url);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
 #[test]

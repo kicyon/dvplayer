@@ -1307,14 +1307,34 @@ fn diff_manifests(old: &AssetManifest, new: &AssetManifest) -> Vec<String> {
     if old.display_name != new.display_name || old.version != new.version {
         changes.push("名称或版本已变化".to_string());
     }
-    for domain in &new.permissions.domains {
-        if !old.permissions.domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
-            changes.push(format!("新增域名权限：{domain}"));
+    if old.format != new.format || old.definition_id != new.definition_id {
+        changes.push("来源标识或格式已变化，请确认是否要替换原源".into());
+    }
+    if old.author != new.author {
+        changes.push("来源声明的发布者已变化，无法据此验证作者身份".into());
+    }
+    if (old.schema, old.revision) != (new.schema, new.revision) {
+        changes.push(format!("协议版本已变化：{}.{} → {}.{}", old.schema, old.revision, new.schema, new.revision));
+    }
+    for (label, previous, current) in [
+        ("域名", &old.permissions.domains, &new.permissions.domains),
+        ("媒体域名", &old.permissions.media_domains, &new.permissions.media_domains),
+        ("图片域名", &old.permissions.image_domains, &new.permissions.image_domains),
+    ] {
+        for domain in current {
+            if !previous.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
+                changes.push(format!("新增{label}权限：{domain}"));
+            }
         }
     }
     for cap in &new.permissions.capabilities {
         if !old.permissions.capabilities.contains(cap) {
             changes.push(format!("新增能力声明：{cap}"));
+        }
+    }
+    for cap in &new.permissions.optional_capabilities {
+        if !old.permissions.optional_capabilities.contains(cap) {
+            changes.push(format!("新增可选能力：{cap}"));
         }
     }
     if !old.permissions.http && new.permissions.http {
@@ -1323,8 +1343,8 @@ fn diff_manifests(old: &AssetManifest, new: &AssetManifest) -> Vec<String> {
     if old.trust != new.trust || old.signature_present != new.signature_present {
         changes.push("签名/信任状态已变化".to_string());
     }
-    if old.encrypted != new.encrypted {
-        changes.push("加密状态已变化".to_string());
+    if old.encrypted != new.encrypted || old.container_version != new.container_version {
+        changes.push("加密状态或封装版本已变化".to_string());
     }
     if let (Some(old_tv), Some(new_tv)) = (&old.tvbox, &new.tvbox) {
         let old_keys: std::collections::BTreeSet<&str> = old_tv.sites.iter().map(|s| s.key.as_str()).collect();
@@ -1368,6 +1388,7 @@ fn update_asset(value: &Value, key: Option<&Zeroizing<String>>) -> Result<Value>
             "requiresConfirmation": true,
             "changes": changes,
             "newFingerprint": new_manifest.fingerprint,
+            "newPermissions": new_manifest.permissions,
         }));
     }
     new_manifest.previous_fingerprint = Some(old_manifest.fingerprint.clone());
@@ -1686,33 +1707,42 @@ fn apply_custom_sources(value: &Value, key: Option<&Zeroizing<String>>) -> Resul
         }
     };
     let mut active_ids = std::collections::BTreeSet::new();
+    let mut instance_paths = BTreeMap::new();
+    let mut assets = BTreeMap::new();
     let mut valid = Vec::new();
     let mut skipped = Vec::new();
+    let mut key_errors = 0;
     let items = match value.get("items") {
-        Some(Value::Array(items)) => items.clone(),
+        Some(Value::Array(items)) => items.as_slice(),
         _ if strict => return Err(sync_restore_rejected("自定义源同步数据缺少条目列表")),
-        _ => Vec::new(),
+        _ => &[],
     };
     for item in items {
-        if item.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
-            continue;
-        }
-        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim).map(str::to_owned)
+        let deleted = item.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim)
             .filter(|id| !id.is_empty() && id.len() <= 512) else {
+            if deleted {
+                continue;
+            }
             if strict {
                 return Err(sync_restore_rejected("自定义源同步条目标识无效"));
             }
             continue;
         };
-        active_ids.insert(id.clone());
+        if strict && instance_paths.insert(store::safe_name(id).to_ascii_lowercase(), id).is_some() {
+            return Err(sync_restore_rejected("同步数据中有重复或冲突的自定义源标识"));
+        }
+        if deleted {
+            continue;
+        }
+        active_ids.insert(id);
         let Some(data) = item.get("data").and_then(Value::as_object) else {
             skipped.push(json!({ "id": id, "reason": "自定义源同步数据缺少字段" }));
             continue;
         };
         let asset_id = data.get("assetId").and_then(Value::as_str).map(str::trim).unwrap_or("");
         let manifest: AssetManifest = match data.get("manifest")
-            .cloned()
-            .map(serde_json::from_value::<AssetManifest>)
+            .map(|value| serde_json::from_value::<AssetManifest>(value.clone()))
             .transpose()
         {
             Ok(Some(manifest)) if !asset_id.is_empty() && manifest.asset_id == asset_id && asset_id.len() <= 512 => manifest,
@@ -1722,6 +1752,16 @@ fn apply_custom_sources(value: &Value, key: Option<&Zeroizing<String>>) -> Resul
             }
         };
         let package_text = data.get("packageBase64").and_then(Value::as_str).unwrap_or("");
+        if strict {
+            let canonical_manifest = serde_json::to_value(&manifest)
+                .map_err(|_| sync_restore_rejected("自定义源清单序列化失败"))?;
+            let content = (canonical_manifest, package_text);
+            if let Some(previous) = assets.insert(store::safe_name(asset_id).to_ascii_lowercase(), content) {
+                if previous != (serde_json::to_value(&manifest).unwrap_or(Value::Null), package_text) {
+                    return Err(sync_restore_rejected("同一资产对应了不同的清单或内容包"));
+                }
+            }
+        }
         let package = base64::engine::general_purpose::STANDARD
             .decode(package_text)
             .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(package_text))
@@ -1738,12 +1778,15 @@ fn apply_custom_sources(value: &Value, key: Option<&Zeroizing<String>>) -> Resul
                     MediaError::Provider { code, .. } => code.to_string(),
                     _ => "INVALID_PACKAGE".to_string(),
                 };
-                skipped.push(json!({ "id": id, "reason": format!("自定义源同步内容包校验失败（{code}）") }));
+                if code == "KEY_REQUIRED" {
+                    key_errors += 1;
+                }
+                skipped.push(json!({ "id": id, "code": code, "reason": format!("自定义源同步内容包校验失败（{code}）") }));
                 continue;
             }
         };
         let state = match data.get("state") {
-            Some(value) if !value.is_null() => match serde_json::from_value::<InstanceState>(value.clone()) {
+            Some(value) if !value.is_null() => match <InstanceState as serde::Deserialize>::deserialize(value) {
                 Ok(state) => state,
                 Err(_) => {
                     skipped.push(json!({ "id": id, "reason": "自定义源同步实例状态无效" }));
@@ -1759,16 +1802,11 @@ fn apply_custom_sources(value: &Value, key: Option<&Zeroizing<String>>) -> Resul
         }
         let incoming_name = data.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
         let name = if incoming_name.is_empty() { manifest.display_name.clone() } else { incoming_name.to_owned() };
-        valid.push((id, name, asset_id.to_owned(), manifest, package, state));
+        valid.push(store::RestoreItem { id, name, manifest, package, state });
     }
 
     if strict && !skipped.is_empty() {
-        let all_key_required = skipped.iter().all(|row| {
-            row.get("reason")
-                .and_then(Value::as_str)
-                .is_some_and(|reason| reason.contains("（KEY_REQUIRED）"))
-        });
-        if all_key_required {
+        if key_errors == skipped.len() {
             return Err(MediaError::Custom {
                 code: "KEY_REQUIRED".into(),
                 message: "同步包含需要来源包密钥的加密源，无法在本机校验".into(),
@@ -1778,67 +1816,48 @@ fn apply_custom_sources(value: &Value, key: Option<&Zeroizing<String>>) -> Resul
         return Err(sync_restore_rejected("自定义源同步数据校验失败，已取消本次恢复"));
     }
 
-    let mut sources = Vec::new();
-    for (id, name, asset_id, manifest, package, state) in valid {
-        let write = (|| -> Result<()> {
-            let existing_package = store::read_package(&data_dir, &asset_id).ok();
-            let manifest_value = serde_json::to_value(&manifest)
-                .map_err(|_| MediaError::Other("自定义源清单序列化失败".into()))?;
-            let existing_manifest = store::read_manifest(&data_dir, &asset_id)
-                .ok()
-                .and_then(|existing| serde_json::to_value(existing).ok());
-            if existing_package.as_deref() != Some(package.as_slice())
-                || existing_manifest.as_ref() != Some(&manifest_value)
-            {
-                store::replace_asset(&data_dir, &asset_id, &manifest, &package)?;
+    let mut removed = Vec::new();
+    if let Some(local_ids) = value.get("localIds").and_then(Value::as_array) {
+        for local in local_ids {
+            let Some(id) = local.as_str().map(str::trim).filter(|id| !id.is_empty()) else { continue };
+            if active_ids.contains(id) {
+                continue;
             }
-            let state_value = serde_json::to_value(&state)
-                .map_err(|_| MediaError::Other("自定义源状态序列化失败".into()))?;
-            let existing_state = store::load_state(&data_dir, &id)
-                .ok()
-                .and_then(|existing| serde_json::to_value(existing).ok());
-            if existing_state.as_ref() != Some(&state_value) {
-                store::save_state(&data_dir, &id, &state)?;
-            }
-            if store::instance_asset_id(&data_dir, &id).as_deref() != Some(asset_id.as_str()) {
-                store::bind_instance_asset(&data_dir, &id, &asset_id)?;
-            }
-            Ok(())
-        })();
-        match write {
-            Ok(()) => {
-                if manifest.encrypted {
-                    if let Some(key_text) = key {
-                        crate::custom::source::register_unlocked_key(&asset_id, key_text.as_str());
-                    }
+            if strict {
+                let path = store::safe_name(id).to_ascii_lowercase();
+                if instance_paths.insert(path, id).is_some_and(|previous| previous != id) {
+                    return Err(sync_restore_rejected("本地与同步来源的存储路径冲突"));
                 }
-                sources.push(json!({
-                    "id": id,
-                    "name": name,
-                    "kind": "custom",
-                    "base": asset_id,
-                    "dataDir": data_dir,
-                }))
             }
-            Err(_) => skipped.push(json!({ "id": id, "reason": "自定义源同步写入失败" })),
+            if active_ids.insert(id) {
+                removed.push(id);
+            }
         }
     }
-
-    let local_ids = value.get("localIds").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut removed = Vec::new();
-    for local in local_ids {
-        let Some(id) = local.as_str().map(str::trim).filter(|id| !id.is_empty()) else { continue };
-        if active_ids.contains(id) {
+    // 只有整个批次提交后，才能发布实例引用和进程内解锁密钥。
+    if strict {
+        store::restore_batch(&data_dir, &valid, &removed)?;
+    }
+    let mut sources = Vec::with_capacity(valid.len());
+    for item in &valid {
+        if !strict && store::restore_batch(&data_dir, std::slice::from_ref(item), &[]).is_err() {
+            skipped.push(json!({ "id": item.id, "reason": "自定义源同步写入失败" }));
             continue;
         }
-        let asset_id = store::instance_asset_id(&data_dir, id);
-        store::delete_instance(&data_dir, id)?;
-        if let Some(asset_id) = asset_id {
-            if !store::asset_in_use(&data_dir, &asset_id) {
-                let _ = store::remove_asset(&data_dir, &asset_id);
+        let asset_id = &item.manifest.asset_id;
+        if item.manifest.encrypted {
+            if let Some(key_text) = key {
+                crate::custom::source::register_unlocked_key(asset_id, key_text.as_str());
             }
         }
-        removed.push(Value::String(id.to_owned()));
+        sources.push(json!({
+            "id": item.id, "name": item.name, "kind": "custom", "base": asset_id, "dataDir": data_dir,
+        }));
+    }
+    if !strict && !removed.is_empty() {
+        if let Err(err) = store::restore_batch(&data_dir, &[], &removed) {
+            skipped.push(json!({ "reason": format!("自定义源删除应用失败：{err}") }));
+        }
     }
     Ok(json!({ "sources": sources, "removed": removed, "skipped": skipped }))
 }

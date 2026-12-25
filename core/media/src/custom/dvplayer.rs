@@ -6,8 +6,10 @@
 //! 存储按实例隔离；`media.playlist/media.request` 仅在有动态清单/分片时使用。
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
 
@@ -492,14 +494,19 @@ pub struct PlayPlan {
     pub stream_headers: Vec<HttpHeader>,
 }
 
+mod pagination;
+
 pub struct DvPlayerAdapter {
     pub definition: DvPlayerDefinition,
     pub script: JsInstance,
     pub manifest: AssetManifest,
     pub state: Arc<Mutex<InstanceState>>,
     pub source_id: String,
+    pages: Mutex<pagination::Index>,
     pub proxy: String,
     data_dir: String,
+    // 仅缓存选择器所需的短标签和标识，不保留 URL、请求头或媒体会话。
+    lines: Mutex<BTreeMap<String, Vec<crate::models::ItemSource>>>,
     #[cfg(test)]
     test_loopback: bool,
 }
@@ -520,8 +527,10 @@ impl DvPlayerAdapter {
             manifest,
             state,
             source_id,
+            pages: Mutex::default(),
             proxy,
             data_dir,
+            lines: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             test_loopback: false,
         }
@@ -624,8 +633,14 @@ impl DvPlayerAdapter {
     fn protocol_policy(&self, method: Method) -> NetworkPolicy {
         match method {
             Method::Image => self.image_policy(),
-            // 脚本本身访问 API 域名；返回的媒体 URL 在 play_plan 中另行授权。
-            Method::MediaPlaylist | Method::MediaRequest => self.media_policy(),
+            // 媒体清单回调与播放解析都可能预读媒体初始化数据，按用途授权媒体域。
+            Method::Play | Method::MediaPlaylist | Method::MediaRequest => {
+                let mut hosts = crate::custom::store::manifest_hosts(&self.manifest);
+                if self.definition.schema == protocol::SCHEMA_V2 {
+                    hosts.extend(self.manifest.permissions.media_domains.iter().cloned());
+                }
+                self.policy_with(hosts, self.definition.schema != protocol::SCHEMA_V2)
+            }
             _ => self.policy(),
         }
     }
@@ -1020,36 +1035,16 @@ impl DvPlayerAdapter {
         let page = page.max(1);
         let page_size = page_size.clamp(1, MAX_ITEMS_PER_PAGE as i32);
         if !self.definition.has_list {
+            if self.definition.schema == protocol::SCHEMA_V2 && query.cursor.is_some() {
+                return Err(pagination::expired());
+            }
             return self.home_section_items(&parts, page, page_size);
         }
         let mut req = Map::new();
         if let Some(raw_id) = parts.first() {
             req.insert("libraryId".into(), json!(raw_id));
         }
-        req.insert("page".into(), json!(page));
-        req.insert("pageSize".into(), json!(page_size));
-        req.insert("refresh".into(), json!(false));
-        let filters = self.query_filters(query);
-        if !filters.is_empty() {
-            req.insert("filters".into(), Value::Object(filters));
-        }
-        if let Some(cursor) = query.cursor.as_deref().filter(|cursor| !cursor.is_empty()) {
-            req.insert("cursor".into(), json!(cursor));
-        }
-        if self.definition.schema == protocol::SCHEMA_V2 {
-            if let Some(sort) = query.sort.as_deref().filter(|sort| !sort.is_empty()) {
-                req.insert("sort".into(), json!(sort));
-            }
-            req.insert("descending".into(), json!(query.descending));
-        }
-        let value = self.call_auto(Method::List, Value::Object(req), NORMAL_TIMEOUT, self.policy())?;
-        self.parse_paged(
-            &value,
-            page,
-            page_size,
-            None,
-            query.cursor.as_deref().filter(|cursor| !cursor.is_empty()),
-        )
+        self.fetch_page(Method::List, req, page, page_size, query, None)
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<MediaItem>> {
@@ -1352,13 +1347,51 @@ impl DvPlayerAdapter {
         Some(url)
     }
 
+    fn remember_lines(&self, item_id: &str, lines: &[Value]) {
+        if self.definition.schema != protocol::SCHEMA_V2 {
+            return;
+        }
+        let mut cache = self.lines.lock().unwrap_or_else(|p| p.into_inner());
+        if lines.len() < 2 {
+            cache.remove(item_id);
+            return;
+        }
+        if cache.len() >= 64 && !cache.contains_key(item_id) {
+            cache.pop_first();
+        }
+        let rows = lines.iter().enumerate().map(|(index, line)| {
+            let id = line["id"].as_str().expect("validated line");
+            crate::models::ItemSource {
+                item_id: if index == 0 { item_id.to_owned() } else {
+                    format!("{item_id}!{}", codec::encode("r", &[id.to_owned()]))
+                },
+                label: Some(line["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id).to_owned()),
+                source_id: self.source_id.clone(),
+                source_name: self.definition.name.clone(),
+                resolution: None,
+                progress: 0.0,
+                available: true,
+            }
+        }).collect();
+        cache.insert(item_id.to_owned(), rows);
+    }
+
+    pub(super) fn versions(&self, item_id: &str) -> Vec<crate::models::ItemSource> {
+        self.lines.lock().unwrap_or_else(|p| p.into_inner())
+            .get(play_unit(item_id)).cloned().unwrap_or_default()
+    }
+
     pub fn detail(&self, item_id: &str) -> Result<MediaDetail> {
+        let item_id = play_unit(item_id);
         let (raw_id, kind) = decode_item_id(item_id, self.definition.schema, "条目标识无效，请重新打开")?;
         let raw_id = &raw_id;
         let reference = request_ref(raw_id, kind, self.definition.schema);
         let req = json!({ "id": reference.clone(), "itemId": reference, "refresh": false });
         let value = self.call_auto(Method::Detail, req, NORMAL_TIMEOUT, self.policy())?;
         let obj = value.as_object().ok_or_else(|| invalid_response("详情响应不是对象"))?;
+        if let Some(lines) = obj.get("lines").and_then(Value::as_array) {
+            self.remember_lines(item_id, lines);
+        }
         let title = obj
             .get("title")
             .and_then(codec::scalar_to_string)
@@ -1436,16 +1469,6 @@ impl DvPlayerAdapter {
             // v2 作者侧统一使用 id／引用；保留 parentId 供既有源平滑过渡。
             req.insert("id".into(), parent_reference);
         }
-        req.insert("page".into(), json!(page));
-        req.insert("pageSize".into(), json!(page_size));
-        req.insert("refresh".into(), json!(false));
-        let filters = self.query_filters(query);
-        if !filters.is_empty() {
-            req.insert("filters".into(), Value::Object(filters));
-        }
-        if let Some(cursor) = query.cursor.as_deref().filter(|cursor| !cursor.is_empty()) {
-            req.insert("cursor".into(), json!(cursor));
-        }
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if !state.meta.contains_key(parent_id) {
@@ -1479,20 +1502,8 @@ impl DvPlayerAdapter {
             if let Some(relation) = relation {
                 req.insert("relation".into(), json!(relation));
             }
-            if let Some(sort) = query.sort.as_deref().filter(|sort| !sort.is_empty()) {
-                req.insert("sort".into(), json!(sort));
-            }
-            req.insert("descending".into(), json!(query.descending));
         }
-        let req = Value::Object(req);
-        let value = self.call_auto(Method::Children, req, NORMAL_TIMEOUT, self.policy())?;
-        self.parse_paged(
-            &value,
-            page,
-            page_size,
-            Some(parent_id.to_string()),
-            query.cursor.as_deref().filter(|cursor| !cursor.is_empty()),
-        )
+        self.fetch_page(Method::Children, req, page, page_size, query, Some(parent_id))
     }
 
     /// 直播节目单：脚本 `programmes(env, req)` 返回的秒/毫秒时间统一成毫秒，
@@ -1646,12 +1657,25 @@ impl DvPlayerAdapter {
     }
 
     pub fn play_plan(&self, item_id: &str) -> Result<PlayPlan> {
+        let line = if let Some((_, suffix)) = item_id.split_once('!') {
+            let (tag, mut parts) = codec::decode(suffix)?;
+            if self.definition.schema != protocol::SCHEMA_V2 || tag != "r" || parts.len() != 1 || parts[0].is_empty() {
+                return Err(not_found("播放线路无效，请重新选择"));
+            }
+            parts.pop()
+        } else {
+            None
+        };
+        let item_id = play_unit(item_id);
         let (raw_id, kind) = decode_item_id(item_id, self.definition.schema, "条目标识无效，请重新打开")?;
         let raw_id = &raw_id;
         let reference = request_ref(raw_id, kind, self.definition.schema);
-        let req = json!({ "itemId": reference.clone(), "id": reference, "purpose": "play" });
-        // 播放解析阶段需要访问动态媒体 CDN；仍受媒体策略（HTTPS/私网/回环）约束。
-        let value = self.call_auto(Method::Play, req, PLAY_TIMEOUT, self.media_policy())?;
+        let mut req = json!({ "itemId": reference.clone(), "id": reference, "purpose": "play" });
+        if let Some(id) = &line {
+            req["lineId"] = json!(id);
+        }
+        // 播放解析阶段可能预读媒体初始化数据；与 protocol_policy(Method::Play) 保持一致。
+        let value = self.call_auto(Method::Play, req, PLAY_TIMEOUT, self.protocol_policy(Method::Play))?;
         let sources = value
             .get("sources")
             .and_then(Value::as_array)
@@ -1668,8 +1692,18 @@ impl DvPlayerAdapter {
         let progress = state.progress.get(item_id).cloned();
         let meta = state.meta.get(item_id).cloned();
         drop(state);
+        if line.is_none() && sources.len() > 1 {
+            self.remember_lines(item_id, sources);
+        }
         let mut last_error: Option<MediaError> = None;
         for source in sources {
+            if let Some(id) = &line {
+                if source.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+                    continue;
+                }
+            } else if self.definition.schema == protocol::SCHEMA_V2 && last_error.is_some() {
+                break;
+            }
             let Some(obj) = source.as_object() else { continue };
             let raw_url = obj.get("url").and_then(Value::as_str).unwrap_or("").trim();
             if raw_url.is_empty() {
@@ -1799,7 +1833,8 @@ impl DvPlayerAdapter {
 
     pub fn image_source(&self, path: &str) -> Result<ImageSource> {
         if self.definition.schema == protocol::SCHEMA_V2 && self.definition.has_image {
-            let path = net::authorize_url(&self.image_policy(), path.trim())?;
+            let cache_key = path.trim();
+            let path = net::authorize_url(&self.image_policy(), cache_key)?;
             let value = self.call_protocol("image", json!({ "url": path }))?;
             let obj = value.as_object().ok_or_else(|| invalid_response("图片响应不是对象"))?;
             let raw = obj
@@ -1810,6 +1845,49 @@ impl DvPlayerAdapter {
             let mut headers = parse_headers(obj.get("headers"))?;
             if !headers.iter().any(|header| header.name.eq_ignore_ascii_case("user-agent")) {
                 headers.extend(net::image_headers(&self.manifest.user_agent));
+            }
+            if let Some(decode) = obj.get("decode").filter(|v| !v.is_null()) {
+                if !self.has_capability("crypto") || !self.has_capability("http") {
+                    return Err(MediaError::Custom {
+                        code: "NOT_ALLOWED".into(),
+                        message: "图片处理需要 http 和 crypto 能力".into(),
+                        retryable: false,
+                    });
+                }
+                let scoped_key = format!("{}:{cache_key}", self.manifest.asset_id);
+                // 命中磁盘缓存就跳过抓图和解密：首页第二遍打开不再逐张重打 CDN。
+                if let Some(source) = inline_cached(&self.data_dir, &scoped_key) {
+                    return Ok(source);
+                }
+                let timeout = Duration::from_secs(12);
+                let policy = self.image_policy();
+                let ctx = net::RequestContext {
+                    policy: &policy,
+                    cancel: &CancelToken::new(),
+                    deadline: std::time::Instant::now() + timeout,
+                };
+                let spec = net::HttpRequestSpec {
+                    url,
+                    headers: headers.into_iter().map(|h| (h.name, h.value)).collect(),
+                    timeout,
+                    max_bytes: 2 * 1024 * 1024,
+                    ..Default::default()
+                };
+                // 图片域对封面会偶发 403（签名 / 限流），同一张图立刻重试一次通常就过了。
+                // 重试共用同一个 deadline，总耗时不会翻倍；只重试明确的瞬态状态。
+                let mut attempt = 0;
+                let response = loop {
+                    let response = net::send(&ctx, &spec)?;
+                    if response.status == 200 || attempt >= 1 || !retryable_image_status(response.status) {
+                        break response;
+                    }
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(250));
+                };
+                if response.status != 200 {
+                    return Err(invalid_response(&format!("图片请求失败（HTTP {}）", response.status)));
+                }
+                return inline_image(&self.data_dir, &scoped_key, decode, &response.body);
             }
             return Ok(ImageSource {
                 url,
@@ -1825,6 +1903,142 @@ impl DvPlayerAdapter {
             proxy: self.proxy.clone(),
             object_id: None,
         })
+    }
+}
+
+// 偶发的拒绝 / 限流值得重试一次；4xx 的其它状态（过期 / 越权）重试也只是白打一次。
+fn retryable_image_status(status: u16) -> bool {
+    matches!(status, 403 | 408 | 425 | 429) || (500..600).contains(&status)
+}
+
+/// 解密后的封面先落到 `<dataDir>/custom-sources/inline-images/`，返回 `file://`。
+/// 三端都读本地文件，省掉 base64 膨胀和三套 data URL 解码；命中缓存时完全跳过
+/// 网络与解密；写盘失败仍回退 data URL，功能不丢。
+fn inline_image(data_dir: &str, cache_key: &str, spec: &Value, body: &[u8]) -> Result<ImageSource> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let cache_path = inline_cache_path(data_dir, cache_key);
+    if let Some(source) = inline_cached(data_dir, cache_key) {
+        return Ok(source);
+    }
+    fn block(value: &Value) -> Result<zeroize::Zeroizing<[u8; 16]>> {
+        let mut out = zeroize::Zeroizing::new([0; 16]);
+        let text = value.as_str().ok_or_else(|| invalid_response("缺少图片处理参数"))?;
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = text.get(2 * i..2 * i + 2).and_then(|s| u8::from_str_radix(s, 16).ok())
+                .ok_or_else(|| invalid_response("图片处理参数无效"))?;
+        }
+        Ok(out)
+    }
+    let bytes = crate::custom::crypto::aes(true, "cbc", &*block(&spec["key"])?, &*block(&spec["iv"])?,
+        body, spec["padding"].as_str().unwrap_or_default())?;
+    let mime = match bytes.as_slice() {
+        [0xff, 0xd8, 0xff, ..] => "jpeg",
+        [137, 80, 78, 71, 13, 10, 26, 10, ..] => "png",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "webp",
+        _ => return Err(invalid_response("图片格式不受支持")),
+    };
+    if write_atomic(&cache_path, &bytes[..]).is_ok() {
+        let count = INLINE_WRITES.fetch_add(1, Ordering::Relaxed) + 1;
+        if count % 32 == 0 {
+            clean_inline_cache(&inline_cache_dir(data_dir));
+        }
+        if let Some(source) = image_from_file(&cache_path) {
+            return Ok(source);
+        }
+    }
+    let mut url = format!("data:image/{mime};base64,");
+    STANDARD.encode_string(bytes, &mut url);
+    Ok(ImageSource { url, headers: Vec::new(), proxy: String::new(), object_id: None })
+}
+
+const INLINE_CACHE_SUBDIR: &str = "inline-images";
+const INLINE_CACHE_BUDGET: u64 = 128 * 1024 * 1024;
+const INLINE_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+static INLINE_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+fn inline_cache_dir(data_dir: &str) -> PathBuf {
+    crate::custom::store::root(data_dir).join(INLINE_CACHE_SUBDIR)
+}
+
+fn inline_cache_path(data_dir: &str, key: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut name = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    inline_cache_dir(data_dir).join(name + ".img")
+}
+
+fn inline_cached(data_dir: &str, cache_key: &str) -> Option<ImageSource> {
+    let path = inline_cache_path(data_dir, cache_key);
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    image_from_file(&path)
+}
+
+fn image_from_file(path: &Path) -> Option<ImageSource> {
+    let url = url::Url::from_file_path(path).ok()?.to_string();
+    Some(ImageSource { url, headers: Vec::new(), proxy: String::new(), object_id: None })
+}
+
+/// 先写同目录临时文件再改名：中途失败不会留下半张坏图。
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("tmp-{}-{stamp}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 超龄或超出预算时按最后修改时间删最旧的；并发写只会互相跳过，不会删错目录。
+fn clean_inline_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // 只清理已落盘的 .img，跳过并发写入中的临时文件（.tmp-*）。
+        if path.extension().and_then(|e| e.to_str()) != Some("img") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        if now.duration_since(modified).unwrap_or_default() > INLINE_CACHE_MAX_AGE {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        files.push((modified, meta.len(), path));
+    }
+    if total <= INLINE_CACHE_BUDGET {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, len, path) in files {
+        if total <= INLINE_CACHE_BUDGET {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
     }
 }
 
@@ -1985,6 +2199,11 @@ fn request_ref(raw: &str, kind: MediaKind, schema: i64) -> Value {
         Some(wire) => json!({ "kind": wire, "id": raw }),
         None => json!(raw),
     }
+}
+
+// `!` 不属于 base64url。线路选择只影响解析，不产生新的收藏或进度键。
+pub(super) fn play_unit(id: &str) -> &str {
+    id.split_once('!').map_or(id, |(unit, _)| unit)
 }
 
 /// 解码条目 ID，返回原始 ID 与（v2 新 ID 才有的）对象类型。
@@ -2387,6 +2606,9 @@ dvplayer.registerSource({
   features: ["list", "play"],
   permissions: { domains: [], mediaDomains: ["cdn.example.com"], imageDomains: [], capabilities: ["http"] },
   async list(env, req) {
+    if (!req.cursor) {
+      return { items: [{ id: "first", title: "第一页", kind: "movie" }], nextCursor: req.filters.mode };
+    }
     if (req.cursor === "repeat") {
       return { items: [{ id: "x", title: "重复游标", kind: "movie" }], hasMore: true, nextCursor: "repeat" };
     }
@@ -2510,20 +2732,17 @@ dvplayer.registerSource({
         let library = codec::encode("l", &["featured".into()]);
         let query = ListQuery {
             filters: BTreeMap::from([("genre".to_string(), json!("drama"))]),
+            sort: Some("name".into()),
+            descending: true,
             ..ListQuery::default()
         };
         let paged = adapter.items(&library, 1, 30, &query).unwrap();
         assert_eq!(paged.items.len(), 1);
         assert_eq!(paged.items[0].title, "筛选结果");
         assert!(paged.has_more());
-        assert_eq!(paged.next_cursor.as_deref(), Some("next"));
-
         let cursor_query = ListQuery {
-            filters: query.filters.clone(),
-            cursor: Some("next".into()),
-            sort: Some("name".into()),
-            descending: true,
-            ..ListQuery::default()
+            cursor: Some(paged.next_cursor.unwrap()),
+            ..query
         };
         let second = adapter.items(&library, 2, 30, &cursor_query).unwrap();
         assert_eq!(second.items[0].title, "游标第二页");
@@ -2553,6 +2772,56 @@ dvplayer.registerSource({
             .play_plan(detail.play_item_id.as_deref().unwrap())
             .unwrap();
         assert_eq!(plan.source.url, "https://cdn.example.com/v.m3u8");
+    }
+
+    #[test]
+    fn v2_cursor_is_scoped_and_retry_returns_same_page() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(V2_SCRIPT);
+        let library = codec::encode("l", &["featured".into()]);
+        let mut query = ListQuery {
+            sort: Some("name".into()),
+            descending: true,
+            ..ListQuery::default()
+        };
+        query.cursor = adapter.items(&library, 1, 30, &query).unwrap().next_cursor;
+        let other = codec::encode("l", &["other".into()]);
+        adapter.items(&other, 1, 30, &ListQuery { cursor: None, ..query.clone() }).unwrap();
+        for (scope, size) in [(&other, 30), (&library, 20)] {
+            assert!(matches!(
+                adapter.items(scope, 2, size, &query),
+                Err(MediaError::Custom { code, .. }) if code == "INVALID_REQUEST"
+            ));
+        }
+        let page = adapter.items(&library, 2, 30, &query).unwrap();
+        let retry = adapter.items(&library, 2, 30, &query).unwrap();
+        assert_eq!(page.items[0].id, retry.items[0].id);
+        assert!(!retry.has_more());
+    }
+
+    #[test]
+    fn v2_line_selection_keeps_unit_and_never_falls_back() {
+        let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let adapter = v2_adapter(r#"
+            dvplayer.registerSource({
+              schema:2, revision:1, id:"test.lines", name:"Lines", version:"1",
+              features:["libraries","detail","play"],
+              permissions:{domains:[],mediaDomains:["cdn.example.com"],imageDomains:[],capabilities:[]},
+              libraries:async()=>[],
+              detail:async(_,q)=>({id:q.id,title:"Episode",kind:"episode",
+                lines:[{id:"a",name:"A"},{id:"b",name:"B"},{id:"gone",name:"Removed"}]}),
+              play:async(_,q)=>({sources:[{id:"a",url:"https://cdn.example.com/a"},
+                ...(q.lineId==="b" ? [{id:"b",url:"https://cdn.example.com/b"}] : [])]})
+            });
+        "#);
+        let unit = encode_item_id("ep", MediaKind::Episode, protocol::SCHEMA_V2);
+        adapter.detail(&unit).unwrap();
+        let routes = adapter.versions(&unit);
+        assert_eq!(routes.len(), 3);
+        let selected = adapter.play_plan(&routes[1].item_id).unwrap();
+        assert_eq!(selected.source.url, "https://cdn.example.com/b");
+        assert_eq!(selected.source.item_id, unit);
+        assert!(adapter.play_plan(&routes[2].item_id).is_err());
     }
 
     #[test]
@@ -2622,10 +2891,11 @@ dvplayer.registerSource({
         let adapter = v2_adapter(BAD_PAGINATION_SCRIPT);
         let library = codec::encode("l", &[]);
         for cursor in ["repeat", "duplicate", "empty", "stalled", "contradiction"] {
-            let options = ListQuery {
-                cursor: Some(cursor.into()),
+            let mut options = ListQuery {
+                filters: BTreeMap::from([("mode".into(), json!(cursor))]),
                 ..ListQuery::default()
             };
+            options.cursor = adapter.items(&library, 1, 30, &options).unwrap().next_cursor;
             let err = adapter.items(&library, 2, 30, &options).unwrap_err();
             assert!(
                 matches!(&err, MediaError::Custom { code, .. } if code == "INVALID_RESPONSE"),
@@ -2738,6 +3008,31 @@ dvplayer.registerSource({
         assert!(image.headers.iter().any(|h| h.name == "User-Agent"));
         assert!(adapter.image_source("http://img.example.com/a.jpg").is_err());
         assert!(adapter.clean_url("https://cdn.example.com/not-an-image.jpg").is_none());
+    }
+
+    #[test]
+    fn image_transform_only_returns_supported_image_data() {
+        let spec = json!({"algorithm":"aes-cbc", "padding":"pkcs7",
+            "key":"00000000000000000000000000000000", "iv":"00000000000000000000000000000000"});
+        let response = json!({"url":"https://img.example.com/image", "decode":spec});
+        protocol::validate_response(Method::Image, &response).unwrap();
+        for field in ["key", "iv", "padding", "algorithm"] {
+            let mut bad = response.clone();
+            bad["decode"][field] = json!("invalid");
+            assert!(protocol::validate_response(Method::Image, &bad).is_err());
+        }
+        let seal = |data: &[u8]| crate::custom::crypto::aes(false, "cbc", &[0; 16], &[0; 16], data, "pkcs7").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().to_string();
+        assert!(inline_image(&data_dir, "bad", &spec, &seal(b"<html>")).is_err());
+        let image = inline_image(&data_dir, "ok", &spec, &seal(b"\xff\xd8\xff")).unwrap();
+        assert!(image.url.starts_with("file://"), "{}", image.url);
+        assert!(image.headers.is_empty());
+        let local = url::Url::parse(&image.url).unwrap().to_file_path().unwrap();
+        assert_eq!(std::fs::read(local).unwrap(), &[0xff, 0xd8, 0xff]);
+        // 同一键第二次直接命中文件，不再解密。
+        let again = inline_image(&data_dir, "ok", &spec, &seal(b"<html>")).unwrap();
+        assert_eq!(again.url, image.url);
     }
 
     #[test]
@@ -2857,7 +3152,10 @@ dvplayer.registerSource({
     fn v2_script_calls_use_api_policy_and_media_urls_use_media_policy() {
         let _guard = RUNTIME_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let adapter = v2_adapter(V2_SCRIPT);
-        for method in [Method::Play, Method::Programmes, Method::ResolveMeta] {
+        let play = adapter.protocol_policy(Method::Play);
+        assert!(play.allows_host("api.example.com"));
+        assert!(play.allows_host("cdn.example.com"));
+        for method in [Method::Programmes, Method::ResolveMeta] {
             let policy = adapter.protocol_policy(method);
             assert!(policy.allows_host("api.example.com"), "{method:?}</method:>");
             assert!(!policy.allows_host("cdn.example.com"), "{method:?}");
@@ -2876,7 +3174,7 @@ dvplayer.registerSource({
         assert_eq!(first.total, -1);
         assert_eq!(first.items.len(), 2);
 
-        let query = ListQuery { cursor: Some("next".into()), ..ListQuery::default() };
+        let query = ListQuery { cursor: Some(first.next_cursor.unwrap()), ..ListQuery::default() };
         let second = adapter.items(&library, 2, 30, &query).unwrap();
         assert_eq!(second.total, -1);
         assert_eq!(second.items.len(), 1);

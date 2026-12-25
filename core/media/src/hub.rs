@@ -329,6 +329,16 @@ struct QualifiedLibrary {
     library: MediaLibrary,
 }
 
+impl QualifiedLibrary {
+    fn into_library(self) -> MediaLibrary {
+        let Self { entry_id, mut library } = self;
+        library.id = qualify(&entry_id, &library.id);
+        library.poster_path = qualify_opt(&entry_id, library.poster_path.take());
+        library.source_id = entry_id;
+        library
+    }
+}
+
 /// 测一次已登录源的网络延迟：先预热建立连接，再计时一次请求。
 ///
 /// 只测走 HTTP 的源（本地目录没有「延迟」）；3 秒超时、拿不到响应就返回 None。
@@ -588,7 +598,7 @@ impl MediaHub {
     /// 烙进生成的海报墙封面。是否标来源由 UI 按当前可见范围决定（重名时
     /// 卡片下方另起一行显示服务器名）。
     pub fn libraries(&self) -> Result<Vec<MediaLibrary>> {
-        let mut list = self.collect(
+        let list = self.collect(
             |entry| entry.source.libraries(),
             |entry, library| QualifiedLibrary {
                 entry_id: entry.id.clone(),
@@ -596,15 +606,14 @@ impl MediaHub {
             },
         )?;
 
-        Ok(list
-            .drain(..)
-            .map(|QualifiedLibrary { entry_id, mut library }| {
-                library.id = qualify(&entry_id, &library.id);
-                // 聚合层的「源」是入口 id，与设置页的 Connections 对齐。
-                library.source_id = entry_id;
-                library.poster_path = qualify_opt(&library.source_id, library.poster_path.take());
-                library
-            })
+        Ok(list.into_iter().map(QualifiedLibrary::into_library).collect())
+    }
+
+    /// 切换单个源时不等待其他媒体库，也不吞掉目标源的错误。
+    pub fn source_libraries(&self, source_id: &str) -> Result<Vec<MediaLibrary>> {
+        let entry = self.source_entry(source_id)?;
+        Ok(entry.source.libraries()?.into_iter()
+            .map(|library| QualifiedLibrary { entry_id: entry.id.clone(), library }.into_library())
             .collect())
     }
 
@@ -3349,6 +3358,17 @@ mod tests {
         assert_eq!(libs[0].source_id, "a");
         assert_eq!(libs[0].poster_path.as_deref(), Some("a:/p.webp"));
         assert_eq!(libs[1].id, "b:lib-b");
+    }
+
+    #[test]
+    fn scoped_libraries_only_include_selected_entry() {
+        let hub = two_sources();
+        let libs = hub.source_libraries("a").unwrap();
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].source_id, "a");
+        assert_eq!(libs[0].id, "a:lib-a");
+        assert_eq!(libs[0].poster_path.as_deref(), Some("a:/p.webp"));
+        assert!(hub.source_libraries("missing").is_err());
     }
 
     #[test]

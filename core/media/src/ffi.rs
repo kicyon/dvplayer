@@ -1081,6 +1081,20 @@ fn read_query_strict(ptr: *const c_char) -> std::result::Result<ListQuery, Media
 }
 
 #[no_mangle]
+pub extern "C" fn dv_hub_source_libraries(handle: *const HubHandle, source_id: *const c_char) -> *mut c_char {
+    guard("dv_hub_source_libraries", || {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return reply::<Vec<MediaLibrary>>(Err(MediaError::Other("null handle".into())));
+        };
+        let Some(id) = read_cstr(source_id) else {
+            return reply::<Vec<MediaLibrary>>(Err(MediaError::Other("null source id".into())));
+        };
+        let _gate = h.queries.enter();
+        reply(h.read().source_libraries(&id))
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn dv_hub_libraries(handle: *const HubHandle) -> *mut c_char {
     guard("dv_hub_libraries", || {
         let Some(h) = (unsafe { handle.as_ref() }) else {

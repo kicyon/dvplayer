@@ -425,6 +425,13 @@ impl MediaSource for CustomSource {
         Ok(result)
     }
 
+    fn versions(&self, item_id: &str) -> Result<Vec<crate::models::ItemSource>> {
+        match self.engine()? {
+            Engine::DvPlayer(adapter) => Ok(adapter.versions(item_id)),
+            Engine::TvBox(_) => Ok(Vec::new()),
+        }
+    }
+
     fn play_source(&self, item_id: &str) -> Result<PlaySource> {
         let engine = self.engine()?;
         match engine {
@@ -435,7 +442,7 @@ impl MediaSource for CustomSource {
                     if processor.playlist || processor.request {
                         let (source, proxy) = session::start_play_session(&self.id, plan, adapter)?;
                         let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-                        sessions.insert(item_id.to_string(), proxy);
+                        sessions.insert(source.item_id.clone(), proxy);
                         return Ok(source);
                     }
                 }
@@ -495,6 +502,7 @@ impl MediaSource for CustomSource {
     }
 
     fn report_progress(&self, item_id: &str, position: i64, duration: i64) -> Result<()> {
+        let item_id = dvplayer::play_unit(item_id);
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if !state.progress.contains_key(item_id)
             && state.meta.get(item_id).is_none_or(|meta| missing_title(&meta.title))
@@ -546,6 +554,7 @@ impl MediaSource for CustomSource {
     }
 
     fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<()> {
+        let item_id = dvplayer::play_unit(item_id);
         let has_meta = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.meta.contains_key(item_id)
@@ -593,6 +602,7 @@ impl MediaSource for CustomSource {
     }
 
     fn set_watched(&self, item_id: &str, watched: bool) -> Result<()> {
+        let item_id = dvplayer::play_unit(item_id);
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.watched.insert(item_id.to_string(), watched);
         state.dirty = true;
@@ -602,6 +612,7 @@ impl MediaSource for CustomSource {
     }
 
     fn remove_play_record(&self, item_id: &str) -> Result<()> {
+        let item_id = dvplayer::play_unit(item_id);
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.progress.remove(item_id);
         state.meta_requested_at.remove(item_id);

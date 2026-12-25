@@ -16,10 +16,10 @@
 //! 私有资产与实例状态通过 WebDAV v2 的端到端加密 `customSources` 分区同步，
 //! 不进入日志、明文备份或普通 `sources` 分区。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -447,9 +447,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             return Err(MediaError::Other(format!("写入失败：{err}")));
         }
     }
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(MediaError::Other(format!("原子替换失败：{err}")));
@@ -472,10 +469,31 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| MediaError::Other("私有存储内容损坏".into()))
 }
 
-static ASSET_TXN_LOCK: Mutex<()> = Mutex::new(());
+struct StoreLock {
+    root: PathBuf,
+    gate: Mutex<()>,
+}
 
-fn asset_txn_lock() -> MutexGuard<'static, ()> {
-    ASSET_TXN_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+// 注册表只负责查找同一数据目录的锁，持有注册表锁时不访问磁盘。
+fn store_lock(data_dir: &str) -> Arc<StoreLock> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Weak<StoreLock>>> = Mutex::new(BTreeMap::new());
+    let root = root(data_dir);
+    let mut locks = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(lock) = locks.get(&root).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(StoreLock { root: root.clone(), gate: Mutex::new(()) });
+    locks.insert(root, Arc::downgrade(&lock));
+    lock
+}
+
+impl StoreLock {
+    fn enter(&self) -> Result<MutexGuard<'_, ()>> {
+        let guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        recover_restore(&self.root)?;
+        Ok(guard)
+    }
 }
 
 fn asset_io_error(action: &str, err: std::io::Error) -> MediaError {
@@ -541,7 +559,7 @@ fn asset_cleanup_error(error: MediaError, path: &Path) -> MediaError {
     }
 }
 
-/// Recover one asset while the caller holds ASSET_TXN_LOCK.
+/// Recover one asset while the caller holds the store lock.
 fn recover_asset_paths(active: &Path, new: &Path, old: &Path) -> Result<()> {
     let active_exists = asset_directory_state(active)?;
     let new_exists = asset_directory_state(new)?;
@@ -578,7 +596,7 @@ fn recover_asset_inner(data_dir: &str, asset_id: &str) -> Result<()> {
     recover_asset_paths(&active, &new, &old)
 }
 
-/// Recover all assets while the caller holds ASSET_TXN_LOCK.
+/// Recover all assets while the caller holds the store lock.
 fn recover_assets_inner(data_dir: &str) -> Result<()> {
     let dir = assets_dir(data_dir);
     let entries = match fs::read_dir(&dir) {
@@ -618,9 +636,216 @@ fn recover_assets_inner(data_dir: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct RestoreItem<'a> {
+    pub id: &'a str,
+    pub name: String,
+    pub manifest: AssetManifest,
+    pub package: Vec<u8>,
+    pub state: InstanceState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RestoreSwap {
+    asset: bool,
+    name: String,
+    existed: bool,
+    delete: bool,
+}
+
+impl RestoreSwap {
+    fn paths(&self, root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = root.join(if self.asset { "assets" } else { "instances" });
+        let active = dir.join(&self.name);
+        (active.clone(), active.with_extension("new"), active.with_extension("old"))
+    }
+}
+
+// 所有目录完成切换后才把 pending 改名为 committed。中断后先按批次恢复，
+// 不能让单资产的恢复逻辑把部分切换误认成已提交。
+fn finish_restore(root: &Path, swaps: &[RestoreSwap], committed: bool) -> Result<()> {
+    for swap in swaps.iter().rev() {
+        if safe_name(&swap.name) != swap.name {
+            return Err(MediaError::Other("同步事务目录名无效".into()));
+        }
+        let (active, new, old) = swap.paths(root);
+        if committed {
+            remove_asset_directory(&old)?;
+        } else {
+            if asset_directory_state(&old)? {
+                remove_asset_directory(&active)?;
+                fs::rename(&old, &active).map_err(|err| asset_io_error("回滚同步目录失败", err))?;
+            } else if !swap.existed {
+                remove_asset_directory(&active)?;
+            }
+            remove_asset_directory(&new)?;
+        }
+    }
+    Ok(())
+}
+
+fn recover_restore(root: &Path) -> Result<()> {
+    for (file, committed) in [("restore.pending", false), ("restore.committed", true)] {
+        let path = root.join(file);
+        if path.try_exists().map_err(|err| asset_io_error("检查同步事务失败", err))? {
+            let swaps: Vec<RestoreSwap> = read_json(&path)?;
+            finish_restore(root, &swaps, committed)?;
+            fs::remove_file(path).map_err(|err| asset_io_error("清理同步事务失败", err))?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_restore(
+    root: &Path,
+    swaps: &mut Vec<RestoreSwap>,
+    asset: bool,
+    id: &str,
+    files: Option<[(&str, &[u8]); 2]>,
+) -> Result<()> {
+    let mut swap = RestoreSwap { asset, name: safe_name(id), existed: false, delete: files.is_none() };
+    let (active, new, old) = swap.paths(root);
+    recover_asset_paths(&active, &new, &old)?;
+    swap.existed = asset_directory_state(&active)?;
+    let Some(files) = files else {
+        if swap.existed {
+            swaps.push(swap);
+        }
+        return Ok(());
+    };
+    if swap.existed && files.iter().all(|(name, bytes)| fs::read(active.join(name)).is_ok_and(|data| data == *bytes)) {
+        return Ok(());
+    }
+    let existed = swap.existed;
+    swaps.push(swap);
+    ensure_private_dir(&new)?;
+    if existed {
+        if asset {
+            copy_asset_files(&active, &new)?;
+            let previous = active.join("package.bin");
+            if previous.try_exists().map_err(|err| asset_io_error("检查旧内容包失败", err))? {
+                fs::copy(previous, new.join("package.prev")).map_err(|err| asset_io_error("备份旧内容包失败", err))?;
+            }
+        } else {
+            for entry in fs::read_dir(&active).map_err(|err| asset_io_error("读取实例目录失败", err))? {
+                let entry = entry.map_err(|err| asset_io_error("读取实例文件失败", err))?;
+                if !matches!(entry.file_name().to_str(), Some("asset.txt" | "state.json")) {
+                    fs::copy(entry.path(), new.join(entry.file_name())).map_err(|err| asset_io_error("复制实例文件失败", err))?;
+                }
+            }
+        }
+    }
+    for (name, bytes) in files {
+        write_atomic(&new.join(name), bytes)?;
+    }
+    Ok(())
+}
+
+fn read_binding(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path.join("asset.txt")) {
+        Ok(text) => Ok(Some(text.trim().to_owned()).filter(|id| !id.is_empty())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(asset_io_error("读取实例绑定失败", err)),
+    }
+}
+
+fn stage_removals(
+    root: &Path,
+    swaps: &mut Vec<RestoreSwap>,
+    removed: &[&str],
+    retained: &BTreeSet<&str>,
+) -> Result<()> {
+    let instances = root.join("instances");
+    let mut candidates = BTreeSet::new();
+    let mut deleted = BTreeSet::new();
+    for id in removed {
+        stage_restore(root, swaps, false, id, None)?;
+        let name = safe_name(id);
+        if let Some(asset_id) = read_binding(&instances.join(&name))? {
+            if !retained.contains(asset_id.as_str()) {
+                candidates.insert(asset_id);
+            }
+        }
+        deleted.insert(name);
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(instances).map_err(|err| asset_io_error("读取实例目录失败", err))? {
+        let entry = entry.map_err(|err| asset_io_error("读取实例目录项失败", err))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if deleted.contains(name) || name.ends_with(".new") || name.ends_with(".old") {
+            continue;
+        }
+        if let Some(asset_id) = read_binding(&entry.path())? {
+            candidates.remove(&asset_id);
+        }
+    }
+    for id in candidates {
+        stage_restore(root, swaps, true, &id, None)?;
+    }
+    Ok(())
+}
+
+pub(super) fn restore_batch(data_dir: &str, items: &[RestoreItem<'_>], removed: &[&str]) -> Result<()> {
+    if items.is_empty() && removed.is_empty() {
+        return Ok(());
+    }
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
+    let root = &lock.root;
+    let pending = root.join("restore.pending");
+    let committed = root.join("restore.committed");
+    let mut swaps = Vec::new();
+    let result = (|| -> Result<()> {
+        let mut assets = BTreeSet::new();
+        for item in items {
+            let asset_id = item.manifest.asset_id.as_str();
+            if assets.insert(asset_id) {
+                let manifest = serde_json::to_vec(&item.manifest).map_err(|_| MediaError::Other("自定义源清单序列化失败".into()))?;
+                stage_restore(root, &mut swaps, true, asset_id, Some([
+                    ("manifest.json", &manifest), ("package.bin", &item.package),
+                ]))?;
+            }
+            let state = serde_json::to_vec(&item.state).map_err(|_| MediaError::Other("自定义源状态序列化失败".into()))?;
+            stage_restore(root, &mut swaps, false, item.id, Some([
+                ("state.json", &state), ("asset.txt", asset_id.as_bytes()),
+            ]))?;
+        }
+        stage_removals(root, &mut swaps, removed, &assets)?;
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        write_json(&pending, &swaps)?;
+        for swap in &swaps {
+            let (active, new, old) = swap.paths(root);
+            if swap.existed {
+                fs::rename(&active, &old).map_err(|err| asset_io_error("备份原同步目录失败", err))?;
+            }
+            if !swap.delete {
+                fs::rename(&new, &active).map_err(|err| asset_io_error("切换同步目录失败", err))?;
+            }
+        }
+        fs::rename(&pending, &committed).map_err(|err| asset_io_error("提交同步事务失败", err))
+    })();
+    if let Err(error) = result {
+        finish_restore(root, &swaps, false).map_err(|rollback| MediaError::Other(format!("{error}；{rollback}")))?;
+        if pending.try_exists().map_err(|err| asset_io_error("检查同步事务失败", err))? {
+            fs::remove_file(pending).map_err(|err| asset_io_error("清理同步事务失败", err))?;
+        }
+        return Err(error);
+    }
+    // 提交后的备份清理失败由下次进入该目录时重试，不能把已提交的批次报告为失败。
+    if !swaps.is_empty() && finish_restore(root, &swaps, true).is_ok() {
+        let _ = fs::remove_file(committed);
+    }
+    Ok(())
+}
+
 /// Restore or clean up any interrupted asset directory transaction.
 pub fn recover_assets(data_dir: &str) -> Result<()> {
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     recover_assets_inner(data_dir)
 }
 
@@ -630,7 +855,8 @@ pub fn replace_asset(data_dir: &str, asset_id: &str, manifest: &AssetManifest, p
     if manifest.asset_id != asset_id {
         return Err(store_error("资产 ID 与清单不匹配"));
     }
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     let (active, new, old) = asset_transaction_paths(data_dir, asset_id);
     recover_asset_paths(&active, &new, &old)?;
     ensure_private_dir(&assets_dir(data_dir))?;
@@ -680,18 +906,21 @@ pub fn replace_asset(data_dir: &str, asset_id: &str, manifest: &AssetManifest, p
 }
 
 pub fn read_manifest(data_dir: &str, asset_id: &str) -> Result<AssetManifest> {
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     recover_asset_inner(data_dir, asset_id)?;
     read_json(&manifest_path(data_dir, asset_id))
 }
 
 pub fn write_manifest(data_dir: &str, manifest: &AssetManifest) -> Result<()> {
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     write_json(&manifest_path(data_dir, &manifest.asset_id), manifest)
 }
 
 pub fn read_package(data_dir: &str, asset_id: &str) -> Result<Vec<u8>> {
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     recover_asset_inner(data_dir, asset_id)?;
     let path = package_path(data_dir, asset_id);
     let metadata = fs::metadata(&path).map_err(|_| MediaError::Custom {
@@ -710,7 +939,8 @@ pub fn read_package(data_dir: &str, asset_id: &str) -> Result<Vec<u8>> {
 }
 
 pub fn write_package(data_dir: &str, asset_id: &str, bytes: &[u8]) -> Result<()> {
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     let path = package_path(data_dir, asset_id);
     // 保留旧版本用于回滚；备份失败时不能替换当前包。
     let prev = asset_dir(data_dir, asset_id).join("package.prev");
@@ -721,7 +951,8 @@ pub fn write_package(data_dir: &str, asset_id: &str, bytes: &[u8]) -> Result<()>
 }
 
 pub fn has_asset(data_dir: &str, asset_id: &str) -> bool {
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let Ok(_guard) = lock.enter() else { return false };
     if recover_asset_inner(data_dir, asset_id).is_err() {
         return false;
     }
@@ -729,7 +960,8 @@ pub fn has_asset(data_dir: &str, asset_id: &str) -> bool {
 }
 
 pub fn list_assets(data_dir: &str) -> Result<Vec<AssetManifest>> {
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     recover_assets_inner(data_dir)?;
     let mut out = Vec::new();
     let dir = assets_dir(data_dir);
@@ -758,7 +990,8 @@ pub fn list_assets(data_dir: &str) -> Result<Vec<AssetManifest>> {
 }
 
 pub fn remove_asset(data_dir: &str, asset_id: &str) -> Result<()> {
-    let _guard = asset_txn_lock();
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     let (active, new, old) = asset_transaction_paths(data_dir, asset_id);
     // Remove transaction paths first so a cleanup error leaves the active
     // asset available for a later retry.
@@ -769,6 +1002,8 @@ pub fn remove_asset(data_dir: &str, asset_id: &str) -> Result<()> {
 }
 
 pub fn asset_in_use(data_dir: &str, asset_id: &str) -> bool {
+    let lock = store_lock(data_dir);
+    let Ok(_guard) = lock.enter() else { return true };
     // 由调用方传入实例 id 列表检查更准确；这里只做磁盘状态文件扫描。
     let dir = instances_dir(data_dir);
     let Ok(entries) = fs::read_dir(dir) else { return false };
@@ -784,12 +1019,16 @@ pub fn asset_in_use(data_dir: &str, asset_id: &str) -> bool {
 }
 
 pub fn bind_instance_asset(data_dir: &str, instance_id: &str, asset_id: &str) -> Result<()> {
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     let dir = instance_dir(data_dir, instance_id);
     ensure_private_dir(&dir)?;
     write_atomic(&dir.join("asset.txt"), asset_id.as_bytes())
 }
 
 pub fn instance_asset_id(data_dir: &str, instance_id: &str) -> Option<String> {
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter().ok()?;
     fs::read_to_string(instance_dir(data_dir, instance_id).join("asset.txt"))
         .ok()
         .map(|text| text.trim().to_string())
@@ -797,6 +1036,8 @@ pub fn instance_asset_id(data_dir: &str, instance_id: &str) -> Option<String> {
 }
 
 pub fn delete_instance(data_dir: &str, instance_id: &str) -> Result<()> {
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     let dir = instance_dir(data_dir, instance_id);
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|err| MediaError::Other(format!("删除实例失败：{err}")))?;
@@ -805,6 +1046,8 @@ pub fn delete_instance(data_dir: &str, instance_id: &str) -> Result<()> {
 }
 
 pub fn load_state(data_dir: &str, instance_id: &str) -> Result<InstanceState> {
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     let path = state_path(data_dir, instance_id);
     if !path.exists() {
         return Ok(InstanceState::default());
@@ -813,6 +1056,8 @@ pub fn load_state(data_dir: &str, instance_id: &str) -> Result<InstanceState> {
 }
 
 pub fn save_state(data_dir: &str, instance_id: &str, state: &InstanceState) -> Result<()> {
+    let lock = store_lock(data_dir);
+    let _guard = lock.enter()?;
     let dir = instance_dir(data_dir, instance_id);
     ensure_private_dir(&dir)?;
     write_json(&path_in_dir(&dir, "state.json"), state)
@@ -972,6 +1217,33 @@ mod tests {
         assert_eq!(read_manifest(&data_dir, asset_id).unwrap().version, "2");
         assert_eq!(fs::read(active.join("package.prev")).unwrap(), b"one");
         assert_eq!(fs::read(active.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn interrupted_restore_recovers_all_assets_as_one_batch() {
+        for committed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().to_str().unwrap();
+            let root = assets_dir(dir).parent().unwrap().to_owned();
+            let mut swaps = Vec::new();
+            for id in ["first", "second"] {
+                replace_asset(dir, id, &test_manifest(id, "1"), b"v1").unwrap();
+                let swap = RestoreSwap { asset: true, name: id.to_string(), existed: true, delete: false };
+                swaps.push(swap);
+            }
+            for swap in &swaps {
+                let (active, new, old) = swap.paths(&root);
+                stage_package(dir, &swap.name, &test_manifest(&swap.name, "2"), b"v2");
+                fs::rename(active.clone(), old).unwrap();
+                fs::rename(new, active).unwrap();
+            }
+            let journal = if committed { "restore.committed" } else { "restore.pending" };
+            write_json(&root.join(journal), &swaps).unwrap();
+            let expected = if committed { b"v2" } else { b"v1" };
+            assert_eq!(read_package(dir, "second").unwrap(), expected);
+            assert_eq!(read_package(dir, "first").unwrap(), expected);
+            assert!(!root.join(journal).exists());
+        }
     }
 
     #[test]
