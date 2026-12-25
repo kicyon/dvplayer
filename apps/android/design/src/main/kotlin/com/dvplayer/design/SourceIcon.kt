@@ -16,7 +16,8 @@ import androidx.compose.ui.unit.dp
  * 源种类图标。
  *
  * 和桌面端打包的是同一份图（仓库 `assets/sources/<kind>.png`，`scripts/make-source-icons.py`
- * 生成）：飞牛牛头 / Emby 绿三角 / Jellyfin 紫三角 / 本地文件夹 / SMB / NFS / WebDAV。
+ * 生成）：飞牛牛头 / Emby / Jellyfin / Plex / 115 / 夸克用官方标志，本地 /
+ * SMB / NFS / WebDAV / STRM / 自定义 / IPTV 各有一个通用标记。
  * 图本身是 128×128 的圆角方块，直接缩放，不再裁圆角、不叠底色、不改色。
  *
  * 种类别名和桌面 `SourceIcon.name` 一致：`feiniu → fnos`、`cifs → smb`，不认识的回退本地。
@@ -61,5 +62,8 @@ private fun sourceIconRes(kind: String): Int = when (kind.lowercase()) {
     "smb", "cifs" -> R.drawable.source_smb
     "nfs" -> R.drawable.source_nfs
     "webdav" -> R.drawable.source_webdav
+    "strm" -> R.drawable.source_strm
+    "custom" -> R.drawable.source_custom
+    "iptv" -> R.drawable.source_iptv
     else -> R.drawable.source_local
 }

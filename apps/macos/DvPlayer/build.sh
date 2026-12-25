@@ -125,7 +125,7 @@ cp "$ROOT/assets/fonts/SmileySans-OFL.txt" "$APP/Contents/Resources/SmileySans-O
 # 随分发包携带，和两份 OFL 许可证同处 Resources，拷仓库根同一份文件。
 cp "$ROOT/THIRD-PARTY-NOTICES.txt" "$APP/Contents/Resources/"
 
-# 服务器图标（飞牛 / Emby / Jellyfin / 本地 / SMB / NFS / WebDAV）：
+# 服务器图标（assets/sources/ 下各类型，含官方标志与通用标记）：
 # 和 Windows 工程里同一份图，scripts/make-source-icons.py 生成。
 mkdir -p "$APP/Contents/Resources/sources"
 cp "$ROOT/assets/sources/"*.png "$APP/Contents/Resources/sources/"

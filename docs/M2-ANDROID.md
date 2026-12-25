@@ -1174,7 +1174,7 @@ SEI，`RoutingPolicy` 直接给 mpv；DV / 原盘 / 网络流的既有优先级�
   `SurfaceConnection.latencyMs` / `ms` 从来没回填，写 0 是假数据。库拿不到计数
   时显示 `—`，不隐藏整个库。
 - **真实品牌图标**：直接复用桌面端那套 `assets/sources/<kind>.png`（128×128，
-  `scripts/make-source-icons.py` 生成），拷进 `ui-phone/src/main/res/drawable-xxhdpi/`
+  `scripts/make-source-icons.py` 生成），拷进 `design/src/main/res/drawable-xxhdpi/`
   的 `source_*.png`。`SourceIcon` 按种类取图，别名与桌面 `SourceIcon.name` 一致
   （`feiniu → fnos`、`cifs → smb`，不认识的回退本地）。彩色图不做 tint、不套
   底色，状态点做在图标右下角。

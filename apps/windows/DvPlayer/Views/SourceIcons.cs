@@ -6,9 +6,10 @@ namespace DvPlayer.Views;
 
 /// <summary>
 /// 服务器图标：按源的种类取仓库里生成的 PNG（`scripts/make-source-icons.py`）。
-/// 飞牛是官方牛头剪影，Emby / Jellyfin 是播放三角，本地 / SMB / NFS / WebDAV
-/// 各有一个通用标记。WPF 的 `Image Source` 只认工程内资源，图标由脚本同时
-/// 写进 `Assets/sources/`，csproj 里作为 Resource 编进程序集。
+/// 飞牛 / Emby / Jellyfin / Plex / 115 / 夸克用官方标志，本地 / SMB / NFS /
+/// WebDAV / STRM / 自定义 / IPTV 各有一个通用标记。WPF 的 `Image Source`
+/// 只认工程内资源，图标由脚本同时写进 `Assets/sources/`，csproj 里作为
+/// Resource 编进程序集。
 /// </summary>
 internal static class SourceIcons
 {
@@ -18,7 +19,7 @@ internal static class SourceIcons
         "feiniu" => "fnos",
         "cifs" => "smb",
         "fnos" or "emby" or "jellyfin" or "plex" or "custom" or "local" or "smb" or "nfs"
-            or "webdav" or "p115" or "quark" => kind,
+            or "webdav" or "p115" or "quark" or "strm" or "iptv" => kind,
         _ => "local",
     };
 

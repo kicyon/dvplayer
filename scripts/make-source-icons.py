@@ -9,10 +9,18 @@
 | emby                | Emby 官方 app 图标（绿菱形 + 白三角），直接用官方位图 |
 | jellyfin            | Jellyfin 官方标志（紫 → 青三角），从官方 SVG 渲染 |
 | plex                | Plex 官方双尖角（金色，从官方 SVG 按颜色抠出，去掉「PLEX」字样） |
+| p115                | 115 官方 navy 圆角底 + 白色「5」形标志（从官方 app 图标抠出，配色同官方 favicon） |
+| quark               | 夸克品牌蓝圆角底 + 白色云环标志（夸克网盘官方 app 图标的形状） |
 | local               | 石板灰 | 文件夹 |
 | smb / cifs          | 深蓝 | 共享（三点连线） |
 | nfs                 | 琥珀橙 | 硬盘 |
 | webdav              | 青 | 云 |
+| strm                | 洋红 | 文件页 + 播放三角（.strm 是文本文件指向流地址） |
+| custom              | 靛紫 | 代码尖括号 `</>`（与 Windows 工程里原有 custom.png 同一设计） |
+| iptv                | 红 | 电视 + 天线（LIVE 红） |
+
+strm / custom / iptv 没有官方公开标识，按 smb / nfs / webdav 的先例用
+协调一致的通用标记，不硬凑品牌标。
 
 同一天空下的 GUI 都按同一个尺寸画，所以图标在服务器卡片（42 px）和
 侧栏（16 px）里都直接缩放，不用出两套。
@@ -31,15 +39,24 @@ Emby / Jellyfin 不用自己画的三角，直接取官方图：
 - Jellyfin：<https://jellyfin.org/images/logo.svg> 左边的标志，
   用 `rsvg-convert` 渲染后裁出来（没装就退回自己画的三角）
 
+115 / 夸克网盘的品牌标志从官方 app 图标里抠（App Store 官方 artwork）：
+
+- 115（id 1469012999）：白底蓝色「5」形 swoosh，取最大连通域涂白，
+  底用官方 favicon 的 navy（#224888）；
+- 夸克网盘（id 6755949705）：云 + 环标志按彩色像素抠出涂白，
+  底用夸克官方蓝（#185AFB，取自官方站点 favicon）。
+
 官方素材会缓存成 `assets/sources/.<kind>-official.*`，不入库。
 """
 
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 import sys
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 try:
@@ -55,6 +72,12 @@ EMBY_URL = "https://emby.media/android-chrome-192x192.png"
 JELLYFIN_URL = "https://jellyfin.org/images/logo.svg"
 # 官方横版 wordmark：「PLEX」字样 + 中间的金色双尖角。只抠金色那块当图标。
 PLEX_URL = "https://www.plex.tv/wp-content/themes/plex/assets/img/plex-logo.svg"
+# App Store 官方 artwork 查询接口（115 网盘 / 夸克网盘）。
+P115_LOOKUP = "https://itunes.apple.com/lookup?id=1469012999&country=cn"
+QUARK_LOOKUP = "https://itunes.apple.com/lookup?id=6755949705&country=cn"
+# 品牌底色取自官方站点 favicon：115 是 navy 圆底白标，夸克是品牌蓝。
+P115_PLATE = "#224888"
+QUARK_PLATE = "#185AFB"
 
 SIZE = 128
 SS = 4  # 超采样倍数：先按 512 画，最后 LANCZOS 缩到 128，边缘才干净。
@@ -195,6 +218,52 @@ def cloud_mark(big: int) -> Image.Image:
     return mark
 
 
+def strm_mark(big: int) -> Image.Image:
+    """STRM：一页文件，中间镂空一个播放三角（文本文件指向流地址）。"""
+    mark = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    d = ImageDraw.Draw(mark)
+    u = big / 128
+    d.rounded_rectangle([36 * u, 22 * u, 92 * u, 106 * u], radius=10 * u,
+                        fill="#FFFFFF")
+    # 播放三角镂空，露出底色；缩到 16 px 也还是个「文件里能播」。
+    tri = Image.new("L", (big, big), 0)
+    td = ImageDraw.Draw(tri)
+    points = [(54 * u, 48 * u), (80 * u, 64 * u), (54 * u, 80 * u)]
+    td.polygon(points, fill=255)
+    td.line(points + [points[0]], fill=255, width=int(8 * u), joint="curve")
+    transparent = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    return Image.composite(transparent, mark, tri)
+
+
+def code_mark(big: int) -> Image.Image:
+    """自定义源：白色 `</>` 尖括号。"""
+    mark = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    d = ImageDraw.Draw(mark)
+    u = big / 128
+    width = int(10 * u)
+    d.line([(46 * u, 42 * u), (30 * u, 64 * u), (46 * u, 86 * u)],
+           fill="#FFFFFF", width=width, joint="curve")
+    d.line([(82 * u, 42 * u), (98 * u, 64 * u), (82 * u, 86 * u)],
+           fill="#FFFFFF", width=width, joint="curve")
+    d.line([(72 * u, 34 * u), (56 * u, 94 * u)], fill="#FFFFFF", width=width)
+    return mark
+
+
+def tv_mark(big: int) -> Image.Image:
+    """IPTV：电视轮廓 + 天线。"""
+    mark = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    d = ImageDraw.Draw(mark)
+    u = big / 128
+    stroke = int(10 * u)
+    d.rounded_rectangle([26 * u, 44 * u, 102 * u, 92 * u], radius=10 * u,
+                        outline="#FFFFFF", width=stroke)
+    d.line([(50 * u, 22 * u), (64 * u, 46 * u)], fill="#FFFFFF",
+           width=int(9 * u))
+    d.line([(78 * u, 22 * u), (64 * u, 46 * u)], fill="#FFFFFF",
+           width=int(9 * u))
+    return mark
+
+
 def fetch(url: str, cache_name: str) -> bytes | None:
     """下载一次就缓存到 `assets/sources/.<name>`，断网时也用上次的。"""
     cached = SHARED / cache_name
@@ -281,6 +350,111 @@ def plex_mark() -> Image.Image | None:
     return gold
 
 
+def fetch_json(url: str) -> dict | None:
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        return json.load(urllib.request.urlopen(request, timeout=30))
+    except (OSError, ValueError) as error:
+        print(f"请求失败（{error}）：{url}", file=sys.stderr)
+        return None
+
+
+def official_artwork(cache_name: str, lookup_url: str) -> Image.Image | None:
+    """官方 app artwork（512）；本地缓存优先，否则按 lookup 接口解析当前地址。"""
+    cached = SHARED / cache_name
+    if cached.exists():
+        data = cached.read_bytes()
+    else:
+        payload = fetch_json(lookup_url)
+        results = (payload or {}).get("results") or [{}]
+        url = results[0].get("artworkUrl512")
+        if not url:
+            return None
+        try:
+            data = urllib.request.urlopen(url, timeout=30).read()
+        except OSError as error:
+            print(f"下载失败（{error}）：{url}", file=sys.stderr)
+            return None
+        cached.write_bytes(data)
+    return Image.open(io.BytesIO(data)).convert("RGBA")
+
+
+def largest_component(mask: Image.Image) -> Image.Image | None:
+    """掩码里最大的四连通域；用来排除「115.COM」这类小字色块。"""
+    w, h = mask.size
+    pixels = mask.load()
+    seen = bytearray(w * h)
+    best: list[tuple[int, int]] = []
+    for y in range(h):
+        for x in range(w):
+            i = y * w + x
+            if seen[i] or pixels[x, y] <= 128:
+                continue
+            queue = deque([(x, y)])
+            seen[i] = 1
+            component: list[tuple[int, int]] = []
+            while queue:
+                cx, cy = queue.popleft()
+                component.append((cx, cy))
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nx, ny = cx + dx, cy + dy
+                    if 0 <= nx < w and 0 <= ny < h:
+                        j = ny * w + nx
+                        if not seen[j] and pixels[nx, ny] > 128:
+                            seen[j] = 1
+                            queue.append((nx, ny))
+            if len(component) > len(best):
+                best = component
+    if not best:
+        return None
+    out = Image.new("L", mask.size, 0)
+    out_pixels = out.load()
+    for cx, cy in best:
+        out_pixels[cx, cy] = 255
+    return out
+
+
+def cloud_drive_icon(kind: str) -> Image.Image | None:
+    """网盘品牌图标：官方 app 图标里抠白色标志，贴品牌色圆角底。
+
+    115 取蓝色「5」形 swoosh（最大连通域）；夸克网盘按彩色像素取云 + 环标志
+    （灰白底和残影不带饱和度，不会进掩码）。抠不出来返回 None，调用方兜底。
+    """
+    art = official_artwork(f".{kind}-official.jpg",
+                           P115_LOOKUP if kind == "p115" else QUARK_LOOKUP)
+    if art is None:
+        return None
+    big = SIZE * SS
+    w, h = art.size
+    pixels = art.load()
+    mask = Image.new("L", (w, h), 0)
+    mask_pixels = mask.load()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, _ = pixels[x, y]
+            hit = (b > r + 40 and b > 120) if kind == "p115" \
+                else max(r, g, b) - min(r, g, b) > 25
+            if hit:
+                mask_pixels[x, y] = 255
+    if kind == "p115":
+        component = largest_component(mask)
+        if component is None:
+            return None
+        mask = component
+    box = mask.getbbox()
+    if box is None:
+        return None
+    crop = mask.crop(box)
+    scale = min(big * 0.72 / crop.width, big * 0.72 / crop.height)
+    crop = crop.resize((max(1, int(crop.width * scale)),
+                        max(1, int(crop.height * scale))), Image.LANCZOS)
+    white = Image.new("RGBA", crop.size, "#FFFFFF")
+    white.putalpha(crop)
+    plate = rounded_plate(P115_PLATE if kind == "p115" else QUARK_PLATE)
+    plate.paste(white, ((big - crop.width) // 2, (big - crop.height) // 2), white)
+    return plate.resize((SIZE, SIZE), Image.LANCZOS)
+
+
 def fit_centered(image: Image.Image, size: int, ratio: float = 0.86) -> Image.Image:
     """等比缩到 `size * ratio`，居中贴在 `size` 的透明画布上。"""
     target = max(1, int(size * ratio))
@@ -314,9 +488,13 @@ def build() -> list[Path]:
         ("smb", "#2B6CB0", None, "share"),
         ("nfs", "#C05621", None, "disk"),
         ("webdav", "#0E7490", None, "cloud"),
-        # 网盘：同一朵云，两种品牌蓝；115 偏深，夸克偏亮紫蓝。
-        ("p115", "#1F5FBF", None, "cloud"),
-        ("quark", "#4F46E5", None, "cloud"),
+        # 没有官方标识的三种：协调一致的通用标记（见文件头表格）。
+        ("strm", "#DB2777", None, "strm"),
+        ("custom", "#5857E4", None, "code"),
+        ("iptv", "#DC2626", None, "tv"),
+        # 网盘：官方标志抠白色剪影贴品牌底；这里的颜色只是抠图失败时的兜底。
+        ("p115", P115_PLATE, None, "cloud"),
+        ("quark", QUARK_PLATE, None, "cloud"),
     ]
 
     for kind, color, second, mark_kind in specs:
@@ -329,6 +507,10 @@ def build() -> list[Path]:
             icon = (fit_centered(official, SIZE, ratio)
                     if official is not None
                     else finish(rounded_plate(color, second), _triangle_mark(big)))
+        elif kind in ("p115", "quark"):
+            # 官方标志抠白色剪影；下载 / 抠图失败时退回通用云。
+            icon = cloud_drive_icon(kind) or finish(
+                rounded_plate(color, second), _mark_for(kind, mark_kind, big))
         else:
             icon = finish(rounded_plate(color, second),
                           _mark_for(kind, mark_kind, big))
@@ -367,6 +549,12 @@ def _mark_for(kind: str, mark_kind: str | None, big: int) -> Image.Image | None:
         return disk_mark(big)
     if mark_kind == "cloud":
         return cloud_mark(big)
+    if mark_kind == "strm":
+        return strm_mark(big)
+    if mark_kind == "code":
+        return code_mark(big)
+    if mark_kind == "tv":
+        return tv_mark(big)
     return None
 
 

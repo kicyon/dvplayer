@@ -31,7 +31,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.dvplayer.design.DvGlyph
 import com.dvplayer.design.DvRadius
 import com.dvplayer.design.DvTheme
 import com.dvplayer.design.DvType
@@ -40,9 +39,6 @@ import com.dvplayer.ui.phone.data.SourceKindCatalog
 import com.dvplayer.ui.phone.data.SourceKindEntry
 import com.dvplayer.design.SourceIcon
 import com.dvplayer.ui.phone.data.SourceKindGroup
-
-/// 直播页固定琥珀；和 IPTV 表单同一套。
-private val LiveAccent = Color(0xFFFFB020)
 
 /**
  * 统一「添加」底部弹层：按「网盘与 NAS / 媒体服务器 / 直播」分组的图标网格。
@@ -177,19 +173,7 @@ private fun KindTile(entry: SourceKindEntry, width: Dp, onClick: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        if (entry.id == "iptv") {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(DvRadius.Control))
-                    .background(LiveAccent.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                DvGlyph(DvGlyph.Live, tint = LiveAccent, sizeDp = 22)
-            }
-        } else {
-            SourceIcon(entry.id, 34.dp)
-        }
+        SourceIcon(entry.id, 34.dp)
         Spacer(Modifier.height(8.dp))
         Text(
             entry.label,

@@ -59,8 +59,8 @@ final class CustomSourceIconStore: ObservableObject {
 /// 服务器图标：`Contents/Resources/sources/<kind>.png`，和 Windows 用同一份图
 /// （`scripts/make-source-icons.py` 同时写到仓库 `assets/sources/` 与 Windows 工程）。
 ///
-/// 飞牛是官方牛头剪影，Emby / Jellyfin 是播放三角，本地 / SMB / NFS / WebDAV
-/// 各有一个通用标记；不认识的种类退到本地文件夹。
+/// 飞牛 / Emby / Jellyfin / Plex / 115 / 夸克用官方标志，本地 / SMB / NFS /
+/// WebDAV / STRM / 自定义 / IPTV 各有一个通用标记；不认识的种类退到本地文件夹。
 struct SourceIcon: View {
     let kind: String
     var size: CGFloat = 40
@@ -72,9 +72,12 @@ struct SourceIcon: View {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
+            } else if let image = Self.image(kind) {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
             } else if kind.lowercased() == "custom" {
-                // 自定义源没有随包 PNG：直接用主题色 + 扩展符号，和 IPTV 的
-                // 固定色调入口同一套画法。
+                // 随包 PNG 缺失时（直接跑可执行文件）的兜底：主题色 + 扩展符号。
                 RoundedRectangle(cornerRadius: Theme.radiusControl)
                     .fill(Theme.accentSoft)
                     .overlay(
@@ -82,10 +85,6 @@ struct SourceIcon: View {
                             .font(.system(size: size * 0.42, weight: .semibold))
                             .foregroundStyle(Theme.accent)
                     )
-            } else if let image = Self.image(kind) {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
             } else {
                 // 直接跑 Swift 可执行文件（没有 .app 资源）时的兜底。
                 RoundedRectangle(cornerRadius: Theme.radiusControl)
@@ -106,7 +105,7 @@ struct SourceIcon: View {
         case "feiniu": return "fnos"
         case "cifs": return "smb"
         case "fnos", "emby", "jellyfin", "plex", "local", "strm", "smb", "nfs", "webdav",
-             "p115", "quark", "custom": return kind
+             "p115", "quark", "custom", "iptv": return kind
         default: return "local"
         }
     }
