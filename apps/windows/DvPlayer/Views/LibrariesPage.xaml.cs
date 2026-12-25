@@ -4520,9 +4520,9 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
             var label = new TextBlock
             {
                 Text = string.IsNullOrWhiteSpace(definition.Label) ? definition.Key : definition.Label,
-                FontSize = 13,
                 Margin = new Thickness(0, 0, 0, 4),
             };
+            label.SetResourceReference(TextBlock.FontSizeProperty, "TokenTypeCaption");
             label.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
             group.Children.Add(label);
 
