@@ -78,7 +78,11 @@ dvplayer.registerSource({
 | `image` | 图片引用及变体 | `{ url, headers?, decode? }`；`url` 必须落在 `imageDomains`，公开直链可省略此方法 |
 | `media.playlist` / `media.request` | 会话和资源目标 |清单或受限请求；必须成对提供 |
 
-`Page = { items, nextCursor?, total?, hasMore? }`。`nextCursor` 为空表示结束，总数未知时省略 `total`。游标是不透明字符串，必须绑定源实例、查询、筛选和排序；调用方原样回传，不得自行拼装。重复游标、无进展空页和重复 ID 应视为源错误。
+`Page = { items, nextCursor?, total?, hasMore?, meta? }`。总数未知时省略 `total`。游标是不透明字符串，必须绑定源实例、查询、筛选和排序；调用方原样回传，不得自行拼装。重复游标、无进展空页和重复 ID 应视为源错误。
+
+- 媒体库和首页栏目只在知道确切总数时返回 `itemCount`。首页预览条数不代表总数。
+- 搜索可返回 `meta: { indexedCount?, totalCount?, indexing?, degraded? }`，分别表示已索引数、可索引总数、是否仍在索引和结果是否降级。计数为非负 32 位整数，不代表查询命中数。需要翻页或显示覆盖范围时使用单库 `discover()`，旧跨源 `search()` 只返回首批条目。
+- 同一系列的条目填写相同的 `groupKey` 和各自的 `seasonNumber`。核心按组首次出现顺序排列，同组在页内按季号升序；跨页顺序由源保证。末集的 `detail` 可用 `nextItemId: {kind: "episode", id: "s2e1"}` 指向下一季首集，不要返回当前条目自身。
 
 条目引用可以是字符串，也可以是 `{ kind, id }`。常见 `kind` 为 `movie`、`series`、`season`、`episode`、`collection`、`channel`、`programme`、`video`。ID 是长度受限的不透明字符串，历史和收藏按实例及播放单元保存，不按排名、线路或临时 URL 保存。
 
@@ -162,28 +166,15 @@ dvplayer.registerSource({
 
 频道、节目和合集的 ID 包含类型。三端手机/桌面直播页面用 `playItemId` 发起回看，不把频道或节目 ID 当作回看地址；Android TV 端尚未接入直播回看入口。范围发现 `discover()` 在三端均透传 `cursor`，旧的跨源 `search()` 不带游标。独立包密钥的跨设备恢复仍受第 7 节限制。
 
-## 9. 实例缓存（`dvplayer.store`）
+## 9. 批量请求与本机缓存
 
-宿主为每个已确认实例提供一份持久键值存储。注册阶段不要调用；`home`、`list`、`search`、`detail` 等运行时方法里可用：
+`await env.http.batch(requests, {concurrency: 6})` 需要 `http`。每批最多 16 个 `DvHttpRequest`，并发数 1–6，默认 6。请求 JSON 最多 1 MiB，解压后的 8 MiB 预算按请求数均分。结果按输入顺序返回 `{ok:true, value}` 或 `{ok:false, error:{code,message,retryable}}`。收到 HTTP 响应仍需检查 `value.status`。取消或超时会终止整批。普通 `get`、`request` 不会因 `Promise.all` 自动并行。
 
-```js
-const TTL = 10 * 60 * 1000;
+`env.cache` 与 `env.store` 均需 `storage`，只在运行时使用。兼容旧宿主时先检查 `env.cache` 和 `env.http.batch` 是否存在。
 
-async function cached(key, ttl, load) {
-  const raw = await dvplayer.store.get(key);
-  if (raw) {
-    try {
-      const row = JSON.parse(raw);
-      if (row && typeof row.t === 'number' && Date.now() - row.t < ttl) return row.v;
-    } catch (_) { /* 旧格式直接重取 */ }
-  }
-  const value = await load();
-  await dvplayer.store.set(key, JSON.stringify({ t: Date.now(), v: value }));
-  return value;
-}
-```
-
-- `get(key)` 返回 `Promise<string | undefined>`；`set(key, value)` 的 `value` 必须是字符串；`remove(key)` 删除。
+- `await env.cache.set(key, value, ttlMs?)` 写入字符串，过期时间为正整数毫秒，省略时只按容量淘汰。键最多 1024 字节，值最多 1 MiB。每实例最多 8192 项、键值合计 32 MiB，优先淘汰最近最少访问的项。超限值报 `CACHE_LIMIT`，磁盘读写失败报 `CACHE_IO`。
+- `get(key)` 未命中或过期返回 `undefined`；`remove(key)` 删除单项。`stats(prefix?)` 返回 `{count, bytes}`，`clear(prefix?)` 返回删除数，省略前缀表示全部。缓存只保存在本机，不进入同步；预览使用临时内存。
+- `env.store` 与 `dvplayer.store` 指向同一份持久状态。`get(key)` 返回 `Promise<string | undefined>`；`set(key, value)` 的 `value` 必须是字符串；`remove(key)` 删除。
 - 键不超过 1024 字节；键与值的总量不超过 5 MiB，超出返回 `STORE_LIMIT`。
 - 存储属于实例状态：跨重启保留，删除实例时清除；开启自定义源同步时会随实例状态一并同步，因此不要把大体积列表或敏感数据当缓存长期囤积。
 - 缓存只削减重复请求，不改变服务端拒绝。`RATE_LIMITED`、`403`、站点返回的空响应等仍按错误处理，不能用过期缓存冒充新结果；只缓存成功响应，并让键包含方法与参数（如 `search:<query>:<page>`）。

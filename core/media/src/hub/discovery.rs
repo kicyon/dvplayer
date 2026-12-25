@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::SearchMeta;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -41,6 +42,16 @@ pub(crate) struct Discovery {
     errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<SearchMeta>,
+}
+
+#[derive(Default)]
+struct ScopedPage {
+    rows: Vec<MediaItem>,
+    more: bool,
+    next_cursor: Option<String>,
+    meta: Option<SearchMeta>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,24 +137,24 @@ impl Entry {
     }
 
     // 用户选的是来源与库的并集。空的交集绝不能作为“不限范围”传给驱动。
-    fn scoped(&self, hub: &MediaHub, scope: &Scope, page: usize, cursor: Option<&CursorState>) -> Result<(Vec<MediaItem>, bool, Option<String>)> {
+    fn scoped(&self, hub: &MediaHub, scope: &Scope, page: usize, cursor: Option<&CursorState>) -> Result<ScopedPage> {
         let all = (scope.sources.is_empty() && scope.libraries.is_empty()) || scope.sources.contains(&self.id);
         let query = scope.query.trim();
         if self.cloud() {
             let mut ids = Vec::new();
             if !all {
                 ids = scope.libraries.iter().filter_map(|s| s.strip_prefix("catalog:")?.parse::<i64>().ok()).filter(|n| *n > 0).collect();
-                if ids.is_empty() { return Ok((Vec::new(), false, None)); }
+                if ids.is_empty() { return Ok(ScopedPage::default()); }
             }
             let rows = self.source.indexed_items(query, &ids, page * scope.limit, scope.limit)?;
-            return Ok((rows, true, None));
+            return Ok(ScopedPage { more: rows.len() >= scope.limit, rows, ..Default::default() });
         }
         if all && !query.is_empty() {
             let mut hits = hub.search_entry(self,query)?;
             let start = page * scope.limit;
             let more = hits.len() > start + scope.limit;
             hits.truncate(start + scope.limit);
-            return Ok((hits.into_iter().skip(start).collect(), more, None));
+            return Ok(ScopedPage { rows: hits.into_iter().skip(start).collect(), more, ..Default::default() });
         }
         let libraries = if all {
             self.source.libraries()?.into_iter().map(|l| l.id).collect::<Vec<_>>()
@@ -151,9 +162,7 @@ impl Entry {
             scope.libraries.iter().filter_map(|id| split(id).ok()).filter(|(src, _)| *src == self.id).map(|(_, id)| id.to_owned()).collect()
         };
         let single_library = libraries.len() == 1;
-        let mut rows = Vec::new();
-        let mut more = false;
-        let mut next_cursor = None;
+        let mut result = ScopedPage::default();
         let mut options = ListQuery {
             filters: scope.filters.clone(),
             sort: scope.sort.clone(),
@@ -169,11 +178,16 @@ impl Entry {
             } else {
                 self.source.search_library(&lib, query, number, count, &options)?
             };
-            more |= batch.has_more() || batch.next_cursor.is_some();
-            if single_library { next_cursor = batch.next_cursor; }
-            rows.extend(batch.items);
+            result.more |= batch.has_more() || batch.next_cursor.is_some();
+            if single_library {
+                result.next_cursor = batch.next_cursor;
+                result.meta = batch.meta;
+                result.rows = batch.items;
+            } else {
+                result.rows.extend(batch.items);
+            }
         }
-        Ok((rows, more, next_cursor))
+        Ok(result)
     }
 }
 
@@ -224,6 +238,7 @@ impl MediaHub {
         let mut more = false;
         let mut seen = HashSet::new();
         let mut next_state = None;
+        let mut meta = None;
         for chunk in self.entries.chunks(COLLECT_CONCURRENCY) {
             let results = std::thread::scope(|threads| {
                 let handles: Vec<_> = chunk.iter().map(|entry| {
@@ -236,22 +251,22 @@ impl MediaHub {
                 handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
             });
             for (entry, result) in chunk.iter().zip(results) {
-                let Ok(Ok((mut rows, next, source_next))) = result else {
+                let Ok(Ok(ScopedPage { mut rows, more: has_next, next_cursor, meta: source_meta })) = result else {
                     errors.push(format!("{}：暂时无法读取，请重试", entry.source.name()));
                     continue;
                 };
-                let has_next = if entry.cloud() { rows.len() >= scope.limit } else { next || source_next.is_some() };
                 more |= has_next;
                 if entry.offline && !rows.is_empty() {
                     errors.push(format!("{}：正在显示本机索引，联网后可播放", entry.source.name()));
                 }
-                if let Some((source, key)) = &target {
-                    if source == &entry.id && has_next && !rows.is_empty() && page < MAX_CURSOR_PAGE {
+                if let Some((_, key)) = target.as_ref().filter(|(source, _)| source == &entry.id) {
+                    meta = source_meta;
+                    if has_next && !rows.is_empty() && page < MAX_CURSOR_PAGE {
                         next_state = Some(CursorState {
                             version: CURSOR_VERSION,
                             key: *key,
                             page: page + 1,
-                            cursor: source_next,
+                            cursor: next_cursor,
                         });
                     }
                 }
@@ -276,7 +291,7 @@ impl MediaHub {
         for g in &mut groups { g.sort(); }
         let items: Vec<_> = groups.into_iter().map(Group::finish).collect();
         let next_cursor = next_state.map(|state| encode_cursor(&state)).transpose()?;
-        Ok(Discovery { total: items.len(), items, more, errors, next_cursor })
+        Ok(Discovery { total: items.len(), items, more, errors, next_cursor, meta })
     }
 
     pub(crate) fn current_versions(&self, id: &str) -> Result<Vec<ItemSource>> {

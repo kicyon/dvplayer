@@ -308,6 +308,15 @@ fn item_ref<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str
     Ok(None)
 }
 
+fn validate_count(obj: &Map<String, Value>, key: &str) -> Result<()> {
+    if let Some(n) = obj.get(key) {
+        if n.as_u64().is_none_or(|n| n > i32::MAX as u64) {
+            return Err(invalid(format!("{key} 必须是非负的 32 位整数")));
+        }
+    }
+    Ok(())
+}
+
 fn validate_item(value: &Value) -> Result<()> {
     let obj = object(value, "条目必须是对象")?;
     if obj.get("id").is_none() && obj.get("ref").is_none() {
@@ -317,7 +326,8 @@ fn validate_item(value: &Value) -> Result<()> {
     item_ref(obj, "ref")?;
     required_text(obj, "title", 512)?;
     text(obj, "kind", 32)?;
-    for key in ["parentId", "seriesId", "playItemId", "singleChildId"] {
+    text(obj, "groupKey", MAX_ID_BYTES)?;
+    for key in ["parentId", "seriesId", "playItemId", "singleChildId", "nextItemId"] {
         item_ref(obj, key)?;
     }
     for key in ["posterPath", "backdropPath", "logoPath"] {
@@ -352,6 +362,17 @@ fn validate_page(value: &Value, max_items: usize) -> Result<()> {
         }
     }
     text(obj, "nextCursor", MAX_CURSOR_BYTES)?;
+    if let Some(meta) = obj.get("meta") {
+        let meta = object(meta, "meta 必须是对象")?;
+        for key in ["indexedCount", "totalCount"] {
+            validate_count(meta, key)?;
+        }
+        for key in ["indexing", "degraded"] {
+            if meta.get(key).is_some_and(|v| !v.is_boolean()) {
+                return Err(invalid(format!("{key} 必须是布尔值")));
+            }
+        }
+    }
     if let Some(total) = obj.get("total") {
         if total.as_i64().is_none_or(|total| total < 0) {
             return Err(invalid("total 无效"));
@@ -373,6 +394,7 @@ fn validate_libraries(value: &Value) -> Result<()> {
     let mut seen = HashSet::with_capacity(libraries.len());
     for library in libraries {
         let obj = object(library, "媒体库必须是对象")?;
+        validate_count(obj, "itemCount")?;
         let id = required_text(obj, "id", MAX_ID_BYTES)?;
         if !seen.insert(id.to_string()) {
             return Err(invalid("媒体库 ID 重复"));
@@ -397,6 +419,7 @@ fn validate_home(value: &Value) -> Result<()> {
     let mut seen_sections = HashSet::with_capacity(sections.len());
     for section in sections {
         let obj = object(section, "栏目必须是对象")?;
+        validate_count(obj, "itemCount")?;
         let id = required_text(obj, "id", MAX_ID_BYTES)?;
         if !seen_sections.insert(id.to_string()) {
             return Err(invalid("首页栏目 ID 重复"));
@@ -655,6 +678,53 @@ pub fn validate_response(method: Method, value: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typescript_contract_matches_v2_responses() {
+        let declarations = include_str!("../../../../samples/custom-source/v2/dvplayer.d.ts");
+        let interface = |name: &str| {
+            declarations.split_once(&format!("interface {name} {{")).unwrap().1.split_once("\n}").unwrap().0
+        };
+        for (name, fields) in [
+            ("DvLibrary", &["id: string;", "title: string;", "itemCount?: number;"][..]),
+            ("DvHomeSection", &["id: string;", "title: string;", "itemCount?: number;", "items?: DvItem[];"]),
+            ("DvPage<T>", &["items: T[];", "meta?: DvSearchMeta;", "nextCursor?: string | null;"]),
+            ("DvSearchMeta", &["indexedCount?: number;", "totalCount?: number;", "indexing?: boolean;", "degraded?: boolean;"]),
+            ("DvItem", &["title: string;", "groupKey?: string;", "seasonNumber?: number;", "nextItemId?: DvRef;"]),
+        ] {
+            for field in fields {
+                assert!(interface(name).lines().any(|s| s.trim() == *field), "{name}: {field}");
+            }
+        }
+        for (key, limit) in [
+            ("pageSize", MAX_PAGE_SIZE), ("sections", MAX_SECTIONS), ("libraries", MAX_LIBRARIES),
+            ("filters", MAX_FILTERS), ("filterOptions", MAX_FILTER_OPTIONS), ("sources", MAX_SOURCES),
+            ("programmes", MAX_PROGRAMMES), ("cursorBytes", MAX_CURSOR_BYTES), ("idBytes", MAX_ID_BYTES),
+            ("urlBytes", MAX_URL_BYTES),
+        ] {
+            assert!(interface("DvLimits").lines().any(|s| s.trim() == format!("{key}: {limit};")));
+        }
+        let definition = interface("DvSourceDefinition");
+        assert!(definition.contains(&format!("schema: {SCHEMA_V2};")));
+        assert!(definition.contains(&format!("revision: {REVISION_V2};")));
+        for method in [Method::Libraries, Method::Home, Method::List, Method::Filters, Method::Search,
+            Method::Detail, Method::Children, Method::Play, Method::Image, Method::Programmes, Method::ResolveMeta] {
+            assert!(definition.contains(&format!("{}?: (env: DvEnv,", method.as_str())));
+        }
+        let image = interface("DvImageResult");
+        assert!(image.contains("algorithm: \"aes-cbc\"") && image.contains("padding: \"none\" | \"pkcs7\""));
+        for padding in ["none", "pkcs7", "other"] {
+            let value = json!({"url":"https://example.com/image","decode":{"algorithm":"aes-cbc",
+                "padding":padding,"key":"0".repeat(32),"iv":"0".repeat(32)}});
+            assert_eq!(validate_response(Method::Image, &value).is_ok(), padding != "other");
+        }
+        for meta in [json!({"indexedCount":-1}), json!({"totalCount":1.5}), json!({"indexing":1}), json!({"degraded":"no"})] {
+            assert!(validate_response(Method::Search, &json!({"items":[], "meta":meta})).is_err());
+        }
+        assert!(validate_response(Method::Libraries, &json!([{"id":"a","title":"A","itemCount":-1}])).is_err());
+        assert!(validate_response(Method::Home, &json!([{"id":"a","title":"A","itemCount":0}])).is_ok());
+        assert!(validate_response(Method::Detail, &json!({"id":"a","title":"A","nextItemId":{}})).is_err());
+    }
 
     #[test]
     fn method_names_are_explicit() {

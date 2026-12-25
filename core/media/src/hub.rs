@@ -895,6 +895,7 @@ impl MediaHub {
         detail.backdrop_path = qualify_opt(&entry.id, detail.backdrop_path);
         detail.logo_path = qualify_opt(&entry.id, detail.logo_path);
         detail.play_item_id = qualify_opt(&entry.id, detail.play_item_id);
+        detail.next_item_id = qualify_opt(&entry.id, detail.next_item_id);
         detail.parent_id = qualify_opt(&entry.id, detail.parent_id);
         detail.single_child_id = qualify_opt(&entry.id, detail.single_child_id);
 
@@ -1070,7 +1071,7 @@ impl MediaHub {
             total,
             page,
             page_size,
-            has_more: None, next_cursor: None,
+            has_more: None, next_cursor: None, meta: None,
         })
     }
 
@@ -1164,6 +1165,7 @@ impl MediaHub {
                     detail.backdrop_path = qualify_opt(&entry.id, detail.backdrop_path);
                     detail.logo_path = qualify_opt(&entry.id, detail.logo_path);
                     detail.play_item_id = qualify_opt(&entry.id, detail.play_item_id);
+                    detail.next_item_id = qualify_opt(&entry.id, detail.next_item_id);
                     detail.parent_id = qualify_opt(&entry.id, detail.parent_id);
                     detail.single_child_id = qualify_opt(&entry.id, detail.single_child_id);
                     detail
@@ -1762,7 +1764,7 @@ mod tests {
                     hit("s", &n.to_string(), "T", kind, None, 0.0)
                 })
                 .collect();
-            Paged { items, total: self.total, page, page_size, has_more: None, next_cursor: None }
+            Paged { items, total: self.total, page, page_size, has_more: None, next_cursor: None, meta: None }
         }
     }
 
@@ -1782,6 +1784,7 @@ mod tests {
                 title: "影视".into(),
                 source_id: "s".into(),
                 poster_path: None,
+                item_count: None,
                 category: "Movie".into(),
             }])
         }
@@ -1949,7 +1952,7 @@ mod tests {
             self.peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(100));
             self.inflight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Paged { items: self.items.clone(), total: self.total, page, page_size, has_more: None, next_cursor: None })
+            Ok(Paged { items: self.items.clone(), total: self.total, page, page_size, has_more: None, next_cursor: None, meta: None })
         }
     }
 
@@ -2168,10 +2171,12 @@ mod tests {
                         kind: String::new(),
                         more_id: Some("more".into()),
                         more_target: Some("list".into()),
+                        item_count: Some(10),
                         items: vec![MediaItem {
                             id: "m1".into(),
                             title: "影片".into(),
                             parent_id: Some("p1".into()),
+                            group_key: Some("series".into()),
                             ..MediaItem::default()
                         }],
                     }],
@@ -2227,8 +2232,10 @@ mod tests {
         assert_eq!(section.id, qualify("custom-1", "row"));
         assert_eq!(section.more_id.as_deref(), Some(qualify("custom-1", "more").as_str()));
         assert_eq!(section.more_target.as_deref(), Some("list"));
+        assert_eq!(section.item_count, Some(10));
         let item = &section.items[0];
         assert_eq!(item.id, qualify("custom-1", "m1"));
+        assert_eq!(item.group_key.as_deref(), Some("series"));
         assert_eq!(item.source_id, "custom-1");
         assert_eq!(item.parent_id.as_deref(), Some(qualify("custom-1", "p1").as_str()));
 
@@ -2296,6 +2303,7 @@ mod tests {
                         resolution: None,
                         audio_type: None,
                         color_range: None,
+                        next_item_id: None,
                         play_item_id: Some(item_id.to_owned()),
                         single_child_id: None,
                         parent_id: None,
@@ -2466,6 +2474,7 @@ mod tests {
                 title: "影视".to_string(),
                 source_id: self.tag.to_string(),
                 poster_path: Some("/p.webp".into()),
+                item_count: None,
                 category: "Movie".into(),
             }])
         }
@@ -2482,7 +2491,7 @@ mod tests {
                 total: 1,
                 page,
                 page_size,
-                has_more: None, next_cursor: None,
+                has_more: None, next_cursor: None, meta: None,
             })
         }
 
@@ -2498,7 +2507,7 @@ mod tests {
                 total: 1,
                 page,
                 page_size,
-                has_more: None, next_cursor: None,
+                has_more: None, next_cursor: None, meta: None,
             })
         }
 
@@ -2542,6 +2551,7 @@ mod tests {
                 status: None,
                 audio_type: None,
                 color_range: None,
+                next_item_id: Some("4".into()),
                 play_item_id: Some("3".into()),
                 single_child_id: None,
                 parent_id: None,
@@ -2667,6 +2677,7 @@ mod tests {
                 release_date: None,
                 status: None,
                 backdrop_path: None,
+                group_key: None,
                 single_child_id: None,
                 sources: Vec::new(),
             }
@@ -2708,6 +2719,7 @@ mod tests {
             release_date: None,
             status: None,
             backdrop_path: None,
+            group_key: None,
             single_child_id: None,
             sources: Vec::new(),
         }
@@ -2967,6 +2979,12 @@ mod tests {
                 page_size,
                 has_more: Some(more),
                 next_cursor: more.then(|| format!("source-{}", page + 1)),
+                meta: Some(crate::models::SearchMeta {
+                    indexed_count: Some(i64::from(page)),
+                    total_count: Some(3),
+                    indexing: Some(more),
+                    degraded: None,
+                }),
             }
         }
 
@@ -2981,6 +2999,7 @@ mod tests {
                     title: "影视".into(),
                     source_id: "cursor".into(),
                     poster_path: None,
+                    item_count: None,
                     category: "Movie".into(),
                 }])
             }
@@ -3017,11 +3036,15 @@ mod tests {
         };
 
         let first = discover(request(None, "drama"));
+        assert_eq!(first["meta"], serde_json::json!({"indexedCount": 1, "totalCount": 3, "indexing": true}));
         assert!(first["items"][0]["title"].as_str().unwrap().contains("A|1|drama|-"));
         let cursor = first["nextCursor"].as_str().expect("第一页应返回聚合游标").to_owned();
         let second = discover(request(Some(cursor.clone()), "drama"));
         assert!(second["items"][0]["title"].as_str().unwrap().contains("A|2|drama|source-2"));
         assert!(second["nextCursor"].as_str().is_some());
+        let last = discover(request(Some(second["nextCursor"].as_str().unwrap().to_owned()), "drama"));
+        assert_eq!(last["meta"], serde_json::json!({"indexedCount": 3, "totalCount": 3, "indexing": false}));
+        assert!(last.get("nextCursor").is_none());
         assert_eq!(discover(request(Some(cursor.clone()), "drama")), second);
 
         assert!(hub.discover(&request(Some(cursor.clone()), "comedy").to_string()).is_err());
@@ -3404,6 +3427,7 @@ mod tests {
         assert_eq!(detail.id, "a:1");
         assert_eq!(detail.poster_path.as_deref(), Some("a:/p.webp"));
         assert_eq!(detail.play_item_id.as_deref(), Some("a:3"));
+        assert_eq!(detail.next_item_id.as_deref(), Some("a:4"));
 
         let play = hub.play_source("b:2").unwrap();
         assert_eq!(play.item_id, "b:2");
@@ -3575,6 +3599,7 @@ mod tests {
                         title: format!("{}-库", self.tag),
                         source_id: self.tag.to_string(),
                         poster_path: None,
+                        item_count: None,
                         category: "Movie".into(),
                     })
                     .collect()),

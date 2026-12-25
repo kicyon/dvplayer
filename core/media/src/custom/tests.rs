@@ -1624,6 +1624,59 @@ dvplayer.registerSource({
 }
 
 #[test]
+fn cache_is_local_and_season_search_keeps_exact_counts_and_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_str().unwrap();
+    let script = br#"
+dvplayer.registerSource({
+  schema:2, revision:1, id:"test.seasons", name:"Seasons", version:"1",
+  features:["libraries","search"], permissions:{domains:[],mediaDomains:[],imageDomains:[],capabilities:["storage"]},
+  async libraries(env) {
+    if (!await env.cache.get("index:0")) {
+      const chunk = "local-only-marker" + "x".repeat(1048576-17);
+      for (let i=0;i<10;i++) await env.cache.set("index:"+i,chunk,60000);
+    }
+    const stats = await env.cache.stats("index:");
+    if (stats.bytes < 10485760) throw Error("short cache");
+    return [{id:"all",title:"All",itemCount:stats.count},{id:"other",title:"Other"}];
+  },
+  list:async()=>({items:[]}),
+  search:async()=>({items:Array.from({length:10},(_,i)=>({
+    id:"s"+(10-i),title:"Season",kind:"series",groupKey:"a",seasonNumber:10-i
+  })),meta:{indexedCount:10,totalCount:12,indexing:true,degraded:false}}),
+  detail:async()=>({id:"s1",title:"First",nextItemId:{kind:"episode",id:"s2e1"}}),
+  play:async()=>({sources:[]})
+});
+"#;
+    let manifest = AssetManifest {
+        asset_id: "cs-seasons".into(), schema: 2, revision: 1,
+        definition_id: "test.seasons".into(),
+        permissions: store::Permissions { capabilities: vec!["storage".into()], ..Default::default() },
+        ..Default::default()
+    };
+    write_asset(data, "seasons", &manifest, script, &InstanceState::default());
+    let mut source = CustomSource::new(&asset_config(data, "seasons", "cs-seasons"));
+    source.login().unwrap();
+    let path = store::state_path(data, "seasons");
+    let before = std::fs::read(&path).unwrap();
+    let libs = source.libraries().unwrap();
+    assert_eq!(libs[0].item_count, Some(10));
+    assert_eq!(libs[1].item_count, None);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    let export = api::call("exportCustomSources", &json!({
+        "dataDir":data,"sources":[{"id":"seasons","name":"Seasons","base":"cs-seasons"}]
+    }).to_string(), None).unwrap();
+    let state = &export["items"][0]["data"]["state"];
+    assert!(state.is_object() && state.get("cache").is_none());
+    assert!(!export.to_string().contains("local-only-marker"));
+    let result = source.search_library(&libs[0].id, "Season", 1, 20, &ListQuery::default()).unwrap();
+    assert_eq!(result.items.iter().map(|i| i.season_number.unwrap()).collect::<Vec<_>>(), (1..=10).collect::<Vec<_>>());
+    assert_eq!(result.meta.unwrap().indexed_count, Some(10));
+    let next = source.detail(&result.items[0].id).unwrap().next_item_id.unwrap();
+    assert!(codec::decode(&next).unwrap().1.iter().any(|id| id == "s2e1"));
+}
+
+#[test]
 fn custom_sync_export_apply_roundtrip_and_deletes() {
     let from = tempfile::tempdir().unwrap();
     let from_dir = from.path().to_string_lossy().to_string();

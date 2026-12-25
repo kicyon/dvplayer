@@ -144,22 +144,7 @@ impl CustomSource {
     }
 
     fn flush_state(&self) -> Result<()> {
-        if self.data_dir.trim().is_empty() {
-            return Err(MediaError::Other("自定义源缺少数据目录".into()));
-        }
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.dirty {
-            return Ok(());
-        }
-        store::save_state(&self.data_dir, &self.id, &state)?;
-        state.dirty = false;
-        Ok(())
-    }
-
-    fn save_state(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.dirty = false;
-        store::save_state(&self.data_dir, &self.id, &state)
+        store::flush_state(&self.data_dir, &self.id, &self.state)
     }
 
     fn update_meta(&self, meta: ItemMeta) {
@@ -267,7 +252,8 @@ impl MediaSource for CustomSource {
                 let registered = js::inspect_registration(&source_bytes, js::REGISTER_TIMEOUT)?;
                 let definition = dvplayer::parse_definition(&registered.definition)?;
                 definition.ensure_supported()?;
-                let script = JsInstance::new(js::ScriptKind::DvPlayer, source_bytes, self.state.clone());
+                let script = JsInstance::new(js::ScriptKind::DvPlayer, source_bytes, self.state.clone())
+                    .with_cache(store::instance_dir(&self.data_dir, &self.id).join("cache.sqlite"));
                 script.ensure_started()?;
                 let adapter = DvPlayerAdapter::new(
                     definition,
@@ -548,9 +534,8 @@ impl MediaSource for CustomSource {
             }
         }
         state.dirty = true;
-        store::save_state(&self.data_dir, &self.id, &state)?;
-        state.dirty = false;
-        Ok(())
+        drop(state);
+        self.flush_state()
     }
 
     fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<()> {
@@ -575,9 +560,8 @@ impl MediaSource for CustomSource {
             state.favorites.retain(|fav| fav != item_id);
         }
         state.dirty = true;
-        store::save_state(&self.data_dir, &self.id, &state)?;
-        state.dirty = false;
-        Ok(())
+        drop(state);
+        self.flush_state()
     }
 
     fn favorites(&self, page: i32, page_size: i32) -> Result<Paged<MediaItem>> {
@@ -598,7 +582,7 @@ impl MediaSource for CustomSource {
         let offset = ((page - 1) as usize).saturating_mul(page_size as usize);
         let slice: Vec<MediaItem> = items.into_iter().skip(offset).take(page_size as usize).collect();
         let has_more = Some(offset + slice.len() < total as usize);
-        Ok(Paged { items: slice, total, page, page_size, has_more, next_cursor: None })
+        Ok(Paged { items: slice, total, page, page_size, has_more, next_cursor: None, meta: None })
     }
 
     fn set_watched(&self, item_id: &str, watched: bool) -> Result<()> {
@@ -606,9 +590,8 @@ impl MediaSource for CustomSource {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.watched.insert(item_id.to_string(), watched);
         state.dirty = true;
-        store::save_state(&self.data_dir, &self.id, &state)?;
-        state.dirty = false;
-        Ok(())
+        drop(state);
+        self.flush_state()
     }
 
     fn remove_play_record(&self, item_id: &str) -> Result<()> {
@@ -618,9 +601,8 @@ impl MediaSource for CustomSource {
         state.meta_requested_at.remove(item_id);
         state.records.retain(|record| record.item_id != item_id);
         state.dirty = true;
-        store::save_state(&self.data_dir, &self.id, &state)?;
-        state.dirty = false;
-        Ok(())
+        drop(state);
+        self.flush_state()
     }
 }
 
@@ -683,5 +665,31 @@ impl Drop for CustomSource {
             sessions.clear();
         }
         let _ = self.flush_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_progress_save_is_retried_with_later_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = CustomSource::new(&SourceConfig {
+            id: "retry".into(),
+            data_dir: temp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let path = store::state_path(&source.data_dir, &source.id);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(source.report_progress("episode", 30, 120).is_err());
+        assert!(source.state.lock().unwrap().dirty);
+        std::fs::remove_dir(&path).unwrap();
+        source.state.lock().unwrap().store_set("key".into(), "value".into()).unwrap();
+        source.flush_state().unwrap();
+        let saved = store::load_state(&source.data_dir, &source.id).unwrap();
+        assert_eq!(saved.progress["episode"].position_seconds, 30);
+        assert_eq!(saved.store["key"], "value");
+        assert!(!source.state.lock().unwrap().dirty);
     }
 }

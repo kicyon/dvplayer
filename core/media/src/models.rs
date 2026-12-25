@@ -54,6 +54,8 @@ pub struct MediaLibrary {
     pub poster_path: Option<String>,
     #[serde(default)]
     pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<i64>,
 }
 
 /// 统一媒体条目。图片只存相对路径，由各源决定怎么拼。
@@ -98,6 +100,8 @@ pub struct MediaItem {
     pub last_played: Option<i64>,
 
     // —— 剧集相关（电影/单集留空）——
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_key: Option<String>,
     /// 季号，从 1 开始。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub season_number: Option<i32>,
@@ -138,6 +142,7 @@ impl Default for MediaItem {
     fn default() -> Self {
         Self {
             tmdb_id: None,
+            group_key: None,
             imdb_id: None,
             id: String::new(),
             title: String::new(),
@@ -443,6 +448,7 @@ impl Default for MediaDetail {
             resolution: None,
             audio_type: None,
             color_range: None,
+            next_item_id: None,
             play_item_id: None,
             single_child_id: None,
             parent_id: None,
@@ -504,6 +510,8 @@ pub struct MediaDetail {
     /// 「继续观看」该播哪个条目（剧集里是某一集）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_item_id: Option<String>,
     /// 只有一季时，直接给出季 id，少一次请求。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub single_child_id: Option<String>,
@@ -530,6 +538,19 @@ pub struct MediaDetail {
     pub genres: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SearchMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexed_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Paged<T> {
@@ -545,11 +566,13 @@ pub struct Paged<T> {
     /// 自定义源的不透明下一页游标；普通适配器不填。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SearchMeta>,
 }
 
 impl<T> Paged<T> {
     pub fn empty(page: i32, page_size: i32) -> Self {
-        Self { items: Vec::new(), total: 0, page, page_size, has_more: None, next_cursor: None }
+        Self { items: Vec::new(), total: 0, page, page_size, has_more: None, next_cursor: None, meta: None }
     }
 
     pub fn has_more(&self) -> bool {
@@ -572,6 +595,8 @@ pub struct HomeSection {
     /// 更多入口的目标类型：list 进网格，item 进详情；旧核心缺字段时客户端回退。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub more_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<i64>,
     pub items: Vec<MediaItem>,
 }
 

@@ -5,6 +5,20 @@ type DvJson = string | number | boolean | null | DvJson[] | { [key: string]: DvJ
 type DvRef = string | { kind?: string; id: string };
 type DvHeaders = { [key: string]: string };
 
+/** 协议上限（仅类型说明，不提供同名运行时对象）。 */
+interface DvLimits {
+  pageSize: 500;
+  sections: 64;
+  libraries: 64;
+  filters: 64;
+  filterOptions: 500;
+  sources: 16;
+  programmes: 1000;
+  cursorBytes: 2048;
+  idBytes: 1024;
+  urlBytes: 8192;
+}
+
 interface DvRequest {
   id?: DvRef;
   itemId?: DvRef;
@@ -51,18 +65,29 @@ interface DvItem {
   rating?: number;
   episodeNumber?: number;
   seasonNumber?: number;
+  groupKey?: string;
+  nextItemId?: DvRef;
   episodeCount?: number;
   lines?: { id: string; name?: string }[];
   [key: string]: unknown;
 }
 
 interface DvLibrary {
+  itemCount?: number;
   id: string;
   title: string;
   [key: string]: unknown;
 }
 
+interface DvSearchMeta {
+  indexedCount?: number;
+  totalCount?: number;
+  indexing?: boolean;
+  degraded?: boolean;
+}
+
 interface DvPage<T> {
+  meta?: DvSearchMeta;
   items: T[];
   nextCursor?: string | null;
   total?: number;
@@ -70,6 +95,7 @@ interface DvPage<T> {
 }
 
 interface DvHomeSection {
+  itemCount?: number;
   id: string;
   title: string;
   kind?: string;
@@ -251,6 +277,14 @@ interface DvHtmlRoot {
 }
 
 interface DvEnv {
+  store: DvHost["store"];
+  cache: {
+    get(key: string): Promise<string | undefined>;
+    set(key: string, value: string, ttlMs?: number): Promise<void>;
+    remove(key: string): Promise<void>;
+    clear(prefix?: string): Promise<number>;
+    stats(prefix?: string): Promise<{ count: number; bytes: number }>;
+  };
   settings: { [key: string]: DvJson };
   capabilities: { [key: string]: boolean };
   signal: {
@@ -263,6 +297,10 @@ interface DvEnv {
   };
   http: {
     get(url: string, options?: Omit<DvHttpRequest, "url" | "method">): Promise<DvHttpResponse>;
+    batch(requests: DvHttpRequest[], options?: { concurrency?: number }): Promise<Array<
+      | { ok: true; value: DvHttpResponse }
+      | { ok: false; error: { code: string; message: string; retryable: boolean } }
+    >>;
     request(req: DvHttpRequest): Promise<DvHttpResponse>;
   };
   html: {
