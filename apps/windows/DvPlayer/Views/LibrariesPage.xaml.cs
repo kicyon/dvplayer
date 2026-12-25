@@ -77,6 +77,8 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
     /// <summary>custom v2 栏目独立于普通库快照，成功空首页也保留这一状态。</summary>
     private readonly List<HomeSectionDto> _customHomeSections = new();
     private string? _customHomeSourceId;
+    /// <summary>自定义首页海报的并发上限：一次打完所有卡，站点限速时只会一起排队。</summary>
+    private static readonly SemaphoreSlim CustomPosterSlots = new(6, 6);
     private List<LibraryCardItem> _libraryCards = new();
     private List<LibraryCardItem> _serverLibraryCards = new();
     private List<LibraryCardItem> _cloudLibraryCards = new();
@@ -656,7 +658,8 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
             Trace("缓存首屏");
         }
 
-        var librariesResult = await Task.Run(core.Libraries).ConfigureAwait(true);
+        var librariesResult = await Task.Run(() => customSourceId is null
+            ? core.Libraries() : core.SourceLibraries(customSourceId)).ConfigureAwait(true);
         Trace($"libraries: {librariesResult.Data?.Count ?? 0} 个");
         if (version != _loadVersion || !IsVisible)
         {
@@ -677,6 +680,14 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
                 HeroOverview.Text = string.Empty;
             }
 
+            return;
+        }
+
+        if (customSourceId is not null && librariesResult.Data.Count > 0 &&
+            librariesResult.Data.Any(l => string.Equals(l.Category, "live", StringComparison.OrdinalIgnoreCase)) &&
+            Window.GetWindow(this) is MainWindow main)
+        {
+            main.OpenLiveSource(this, customSourceId);
             return;
         }
 
@@ -717,6 +728,12 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
                     !r.Hidden && r.Library.Category != "hidden"));
                 RebuildHomeLibraryCards();
                 var customSections = ApplyCustomHomeFeed(home.Data, customSourceId);
+                // 分类卡的拼贴封面用各栏目自己的条目：自定义源没有逐库预览页，
+                // 以前这里没有候选图，卡片就一直是渐变占位。
+                _artworkPages = BuildCustomHomeArtworkPages();
+                _ = ApplyLibraryArtworkAsync(_artworkPages);
+                // 海报逐行铺开，不等最后一张：首页先出来，图随后到。
+                _ = ApplyCustomHomePostersAsync(customSections, version);
                 var records = await recordsTask.ConfigureAwait(true);
                 if (version != _loadVersion || !IsVisible)
                 {
@@ -726,7 +743,6 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
                 {
                     ApplyRecords(records.Data, sourceId, sourceOk);
                 }
-                await ApplyCustomHomePostersAsync(customSections).ConfigureAwait(true);
                 return;
             }
 
@@ -1091,10 +1107,74 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         HeroBackdropChanged?.Invoke(null);
     }
 
-    private static async Task ApplyCustomHomePostersAsync(IReadOnlyList<LibrarySection> sections)
+    /// <summary>
+    /// 自定义首页海报：逐行、限并发地铺。以前是一次 <c>Task.WhenAll</c> 打完所有卡，
+    /// 站点限速时整页要等最慢的那张；现在首屏几行先到，后面的行依次补。
+    /// </summary>
+    private async Task ApplyCustomHomePostersAsync(IReadOnlyList<LibrarySection> sections, int version)
     {
-        var cards = sections.SelectMany(s => s.Items).ToList();
-        await Task.WhenAll(cards.Select(c => c.ApplyPosterAsync(c.PosterPath))).ConfigureAwait(true);
+        try
+        {
+            foreach (var section in sections)
+            {
+                if (version != _loadVersion || !IsVisible)
+                {
+                    return;
+                }
+
+                await Task.WhenAll(section.Items.Select(card => LoadCustomPosterAsync(card, version))).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            // 海报失败只留渐变占位，不影响首页其余部分。
+            Services.Trace.Write("custom home posters " + ex.GetType().Name);
+        }
+    }
+
+    private async Task LoadCustomPosterAsync(ItemCard card, int version)
+    {
+        await CustomPosterSlots.WaitAsync().ConfigureAwait(true);
+        try
+        {
+            if (version != _loadVersion || !IsVisible)
+            {
+                return;
+            }
+
+            await card.ApplyPosterAsync(card.PosterPath).ConfigureAwait(true);
+        }
+        finally
+        {
+            CustomPosterSlots.Release();
+        }
+    }
+
+    /// <summary>
+    /// 自定义源的库卡封面候选：栏目和库一一对应时，用这一栏的条目拼贴。
+    /// 自定义源没有逐库预览页，这里不给候选，分类卡就只有渐变占位。
+    /// </summary>
+    private List<LibrarySnapshot> BuildCustomHomeArtworkPages()
+    {
+        var pages = new List<LibrarySnapshot>();
+        foreach (var section in _customHomeSections)
+        {
+            if (!string.Equals(section.MoreTarget, "list", StringComparison.Ordinal) ||
+                string.IsNullOrEmpty(section.MoreId) || section.Items.Count == 0)
+            {
+                continue;
+            }
+
+            var library = _libraries.FirstOrDefault(l => l.Id == section.MoreId);
+            if (library is null || pages.Any(page => page.Library.Id == library.Id))
+            {
+                continue;
+            }
+
+            pages.Add(new LibrarySnapshot { Library = library, Items = section.Items.ToList() });
+        }
+
+        return pages;
     }
 
     private async Task RefreshCustomHomeAsync(MediaCore core, string sourceId, int version)
@@ -1124,7 +1204,9 @@ public partial class LibrariesPage : Page, ITopBarScrollAware
         }
 
         var sections = RefreshCustomHomeFeed(home.Data, sourceId);
-        await ApplyCustomHomePostersAsync(sections).ConfigureAwait(true);
+        _artworkPages = BuildCustomHomeArtworkPages();
+        _ = ApplyLibraryArtworkAsync(_artworkPages);
+        await ApplyCustomHomePostersAsync(sections, version).ConfigureAwait(true);
     }
 
     private string SourceNameFor(string sourceId) =>

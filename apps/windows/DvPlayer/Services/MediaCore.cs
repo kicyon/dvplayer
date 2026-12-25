@@ -406,6 +406,12 @@ public sealed partial class MediaCore : IDisposable
         return Read(ptr, root => root.Deserialize<List<SourceInfoDto>>(Json) ?? new());
     }
 
+    public ApiResult<List<MediaLibraryDto>> SourceLibraries(string sourceId)
+    {
+        var ptr = dv_hub_source_libraries(_handle, sourceId);
+        return Read(ptr, root => root.Deserialize<List<MediaLibraryDto>>(Json) ?? new());
+    }
+
     public ApiResult<List<MediaLibraryDto>> Libraries()
     {
         var ptr = dv_hub_libraries(_handle);
@@ -793,6 +799,11 @@ public sealed partial class MediaCore : IDisposable
 
     [DllImport(Lib, EntryPoint = "dv_string_free", CallingConvention = CallingConvention.Cdecl)]
     private static extern void dv_string_free(IntPtr text);
+
+    [DllImport(Lib, EntryPoint = "dv_hub_source_libraries", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dv_hub_source_libraries(
+        HubHandle handle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string sourceId);
 
     [DllImport(Lib, EntryPoint = "dv_hub_libraries", CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dv_hub_libraries(HubHandle handle);
@@ -1255,7 +1266,18 @@ public sealed record LiveProgrammeDto(
     long? EndMs,
     bool CanCatchup,
     bool IsLive,
-    string? PlayItemId);
+    string? PlayItemId)
+{
+    internal static LiveProgrammeDto? Current(IReadOnlyList<LiveProgrammeDto> programmes, long nowMs) =>
+        programmes.LastOrDefault(p => p.StartMs <= nowMs && p.EndMs > nowMs)
+        ?? programmes.FirstOrDefault(p => p.IsLive && p.StartMs <= nowMs && p.EndMs is null);
+
+    internal string? CatchupItemId(string channelId, long nowMs) =>
+        CanCatchup && !IsLive && EndMs is { } end && StartMs < end && end <= nowMs &&
+        !string.IsNullOrWhiteSpace(PlayItemId) && PlayItemId != channelId
+            ? PlayItemId
+            : null;
+}
 
 public sealed record PagedDto<T>(List<T> Items, int Total, int Page, int PageSize, bool? HasMore = null, string? NextCursor = null)
 {

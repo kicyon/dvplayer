@@ -2495,10 +2495,12 @@ public partial class PlayWindow : Window
         }
 
         // 首帧一直不来（慢网络 / 解码卡住）就放开播放，宁可声画不同步也别卡住。
+        // 12 秒而不是 4 秒：一个 1.6 MB 的 HLS 分片在慢 CDN 上能下 6 秒，4 秒就把
+        // 还在正常下载的起播判死，用户看到的是「点开就退」。
         _openingGate?.Stop();
         if (_openingPaused)
         {
-            _openingGate = new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+            _openingGate = new DispatcherTimer { Interval = TimeSpan.FromSeconds(12) };
             _openingGate.Tick += (_, _) =>
             {
                 _openingGate?.Stop();
@@ -9315,9 +9317,13 @@ public partial class PlayWindow : Window
             Overlay.Visibility = Visibility.Visible;
             ShowOpeningCover();
 
-            if (!string.IsNullOrEmpty(_current.Url))
+            // 本地文件 / 原盘已拿到地址时直接重起 mpv；远程 / 自定义源的地址可能带
+            // 短令牌，重试先重新 resolve，拿不到再退回手头的旧地址。
+            var canRefresh = !_isLocalDisc &&
+                !string.IsNullOrEmpty(_itemId) &&
+                !_current.Url.StartsWith("file:", StringComparison.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(_current.Url) && !canRefresh)
             {
-                // 地址已经在手上：mpv 没起来 / 起播失败，直接再来一次。
                 _ipc = null;
                 _started = false;
                 BeginPlayback(_current, _startSeconds);
@@ -9334,6 +9340,15 @@ public partial class PlayWindow : Window
 
             if (source is null)
             {
+                if (!string.IsNullOrEmpty(_current.Url))
+                {
+                    Trace.Write($"play retry refresh failed, falling back to cached url: {error}");
+                    _ipc = null;
+                    _started = false;
+                    BeginPlayback(_current, _startSeconds);
+                    return;
+                }
+
                 ShowError(error ?? "取播放地址失败");
                 return;
             }

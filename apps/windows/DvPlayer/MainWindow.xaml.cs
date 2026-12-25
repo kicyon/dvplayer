@@ -4575,18 +4575,6 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        var selectedSource = settings.Sources.FirstOrDefault(source => source.Id == id);
-        if (selectedSource?.Kind == "custom")
-        {
-            settings.LastSourceId = id;
-            settings.Save();
-            Trace.Write("open custom live id=" + id);
-            SelectHomeNav();
-            ContentFrame.Navigate(new Views.CustomLivePage(id));
-            RefreshSourceNav(id);
-            return;
-        }
-
         // 已经在看这个源了：也许停在「收藏」或库内网格，回到媒体首页就行。
         if (settings.LastSourceId == id && ContentFrame.Content is LibrariesPage page)
         {
@@ -4610,14 +4598,17 @@ public partial class MainWindow : FluentWindow
         RefreshSourceNav(id);
     }
 
-    /// <summary>自定义源没有直播频道时，回到该源的普通媒体首页。</summary>
-    public void OpenLibrariesSource(string id)
+    internal void OpenLiveSource(LibrariesPage origin, string id)
     {
-        var settings = AppServices.Instance.Settings;
-        settings.LastSourceId = id;
-        settings.Save();
-        SelectHomeNav();
-        ContentFrame.Navigate(CreateLibrariesPage());
+        if (ContentFrame.Content != origin || AppServices.Instance.Settings.LastSourceId != id) return;
+        var live = new CustomLivePage(id);
+        void SkipRedirect(object sender, NavigationEventArgs args)
+        {
+            ContentFrame.Navigated -= SkipRedirect;
+            if (args.Content == live && ContentFrame.CanGoBack) ContentFrame.RemoveBackEntry();
+        }
+        ContentFrame.Navigated += SkipRedirect;
+        if (!ContentFrame.Navigate(live)) ContentFrame.Navigated -= SkipRedirect;
         RefreshSourceNav(id);
     }
 
