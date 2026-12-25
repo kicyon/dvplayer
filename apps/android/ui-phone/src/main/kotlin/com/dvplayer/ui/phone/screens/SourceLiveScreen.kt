@@ -185,6 +185,10 @@ private fun LiveContent(
     val compact = LocalConfiguration.current.screenHeightDp < 500
     val bottom = if (compact) 12.dp else 120.dp
     var showAll by remember(channel?.id, guide.refreshing) { mutableStateOf(false) }
+    val catchup = remember(guide.programmes, nowMs, channel?.id) {
+        guide.programmes.asReversed().filter { it.catchupTarget(nowMs, channel?.id) != null }
+    }
+    var showCatchup by remember(channel?.id, guide.refreshing) { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = DvPageInset).padding(top = 8.dp, bottom = bottom)) {
         Row(
@@ -296,17 +300,29 @@ private fun LiveContent(
                 )
             }
             val upcoming = liveNow.upcoming
-            if (guide.programmeError == null && upcoming.isNotEmpty()) {
-                val displayed = if (showAll) upcoming else upcoming.take(6)
+            if (guide.programmeError == null && (upcoming.isNotEmpty() || catchup.isNotEmpty())) {
+                val replay = catchup.isNotEmpty() && (showCatchup || upcoming.isEmpty())
+                val displayed = when {
+                    replay -> catchup
+                    showAll -> upcoming
+                    else -> upcoming.take(6)
+                }
                 Row(
                     Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        "接下来", style = DvType.Caption, color = p.muted, fontWeight = FontWeight.SemiBold,
-                    )
+                    if (upcoming.isNotEmpty() && catchup.isNotEmpty()) {
+                        DvPill(text = "接下来", selected = !replay, onClick = { showCatchup = false })
+                        Spacer(Modifier.width(6.dp))
+                        DvPill(text = "回看", selected = replay, onClick = { showCatchup = true })
+                    } else {
+                        Text(
+                            if (replay) "回看" else "接下来",
+                            style = DvType.Caption, color = p.muted, fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     Spacer(Modifier.weight(1f))
-                    if (upcoming.size > 6) {
+                    if (!replay && upcoming.size > 6) {
                         Text(
                             if (showAll) "收起节目单" else "完整节目单 >",
                             style = DvType.Caption,
@@ -321,7 +337,11 @@ private fun LiveContent(
                     contentPadding = PaddingValues(horizontal = 14.dp),
                 ) {
                     itemsIndexed(displayed, key = { _, entry -> entry.id }) { index, entry ->
-                        LiveUpcomingRow(entry, clock, showDivider = index < displayed.lastIndex)
+                        val target = if (replay) entry.catchupTarget(nowMs, channel.id) else null
+                        LiveProgrammeRow(
+                            entry, clock, showDivider = index < displayed.lastIndex,
+                            onReplay = target?.let { id -> { onPlayItem(id, entry.title) } },
+                        )
                     }
                     item { Spacer(Modifier.height(8.dp)) }
                 }
@@ -530,16 +550,25 @@ private fun LiveChannelAvatar(repo: DvRepository, item: MediaItem) {
     }
 }
 
+internal fun LiveProgramme.catchupTarget(nowMs: Long, channelId: String?): String? {
+    val end = endMs ?: return null
+    if (!canCatchup || isLive || end <= startMs || end > nowMs) return null
+    return playItemId?.takeIf { it.isNotBlank() && it != channelId }
+}
+
 @Composable
-private fun LiveUpcomingRow(
+private fun LiveProgrammeRow(
     entry: LiveProgramme,
     clock: SimpleDateFormat,
     showDivider: Boolean,
+    onReplay: (() -> Unit)?,
 ) {
     val p = DvTheme.palette
     Column(Modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().padding(vertical = 9.dp),
+            Modifier.fillMaxWidth()
+                .then(if (onReplay != null) Modifier.clickableNoRipple(onReplay) else Modifier)
+                .padding(vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -553,6 +582,10 @@ private fun LiveUpcomingRow(
             )
             liveDurationMinutes(entry)?.let { minutes ->
                 Text("$minutes 分钟", style = DvType.Caption, color = p.muted)
+            }
+            if (onReplay != null) {
+                Spacer(Modifier.width(8.dp))
+                DvGlyph(DvGlyph.Play, tint = p.accentInk, sizeDp = 12)
             }
         }
         if (showDivider) {
