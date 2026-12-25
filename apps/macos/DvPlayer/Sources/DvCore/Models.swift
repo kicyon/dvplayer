@@ -240,14 +240,16 @@ public struct MediaLibrary: Codable, Identifiable, Hashable, Sendable {
     public let sourceId: String
     public let posterPath: String?
     public let category: String
+    public let itemCount: Int?
 
     public init(id: String, title: String, sourceId: String,
-                posterPath: String? = nil, category: String = "") {
+                posterPath: String? = nil, category: String = "", itemCount: Int? = nil) {
         self.id = id
         self.title = title
         self.sourceId = sourceId
         self.posterPath = posterPath
         self.category = category
+        self.itemCount = itemCount
     }
 }
 
@@ -263,6 +265,7 @@ public struct HomeSection: Codable, Identifiable, Sendable {
     public let moreId: String?
     /// 「更多」目标类型："list" 进网格、"item" 进详情；旧核心没这个字段，解码为 nil 走 legacy 分派。
     public let moreTarget: String?
+    public let itemCount: Int?
     public let items: [MediaItem]
 }
 
@@ -281,6 +284,7 @@ public struct FilterDefinition: Codable, Sendable {
 }
 
 public struct MediaItem: Codable, Identifiable, Hashable, Sendable {
+    public var groupKey: String?
     /// 作品级外部 ID（TMDB / IMDb）。缺失时 nil；旧核心不会发这两个键。
     public var tmdbId: String?
     public var imdbId: String?
@@ -368,17 +372,26 @@ public struct SourceFailure: Codable, Hashable, Sendable {
     public let error: String
 }
 
+public struct SearchMeta: Codable, Sendable {
+    public let indexedCount: Int?
+    public let totalCount: Int?
+    public let indexing: Bool?
+    public let degraded: Bool?
+}
+
 /// `dv_hub_discover` 的返回：跨源聚合后的条目 + 分页状态 + 失败来源提示。
 public struct Discovery: Codable, Sendable {
     public var items: [MediaItem]
     public var total: Int
     public var more: Bool
     public var errors: [String]
+    public var meta: SearchMeta?
     /// 单个非网盘媒体库的聚合游标；旧核心不返回时为 nil。
     public var nextCursor: String?
 
     public init(items: [MediaItem] = [], total: Int = 0, more: Bool = false,
-                errors: [String] = [], nextCursor: String? = nil) {
+                errors: [String] = [], nextCursor: String? = nil, meta: SearchMeta? = nil) {
+        self.meta = meta
         self.items = items
         self.total = total
         self.more = more
@@ -409,8 +422,11 @@ public struct Paged<T: Codable & Sendable>: Codable, Sendable {
     /// 自定义源的不透明下一页游标；普通源为 nil。
     public let nextCursor: String?
 
+    public let meta: SearchMeta?
+
     public init(items: [T], total: Int, page: Int, pageSize: Int,
-                hasMore: Bool? = nil, nextCursor: String? = nil) {
+                hasMore: Bool? = nil, nextCursor: String? = nil, meta: SearchMeta? = nil) {
+        self.meta = meta
         self.items = items
         self.total = total
         self.page = page
@@ -427,10 +443,11 @@ public struct Paged<T: Codable & Sendable>: Codable, Sendable {
         pageSize = try c.decode(Int.self, forKey: .pageSize)
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        meta = try c.decodeIfPresent(SearchMeta.self, forKey: .meta)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case items, total, page, pageSize, hasMore, nextCursor
+        case items, total, page, pageSize, hasMore, nextCursor, meta
     }
 
     /// 还能不能继续翻页。优先用核心明确给的 `hasMore`，缺省回退旧的 total 推断。
@@ -542,6 +559,7 @@ public struct Person: Codable, Identifiable, Hashable, Sendable {
 }
 
 public struct MediaDetail: Codable, Identifiable, Sendable {
+    public let nextItemId: String?
     public let id: String
     public let title: String
     public let kind: String

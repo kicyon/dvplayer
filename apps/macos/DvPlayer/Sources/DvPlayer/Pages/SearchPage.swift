@@ -2,6 +2,20 @@ import SwiftUI
 import AppKit
 import DvCore
 
+extension SearchMeta {
+    var coverageText: String? {
+        var labels: [String] = []
+        if let indexedCount, indexedCount >= 0 {
+            var count = "已索引 \(indexedCount)"
+            if let totalCount, totalCount >= indexedCount { count += " / \(totalCount)" }
+            labels.append(count)
+        }
+        if indexing == true { labels.append("正在建立索引") }
+        if degraded == true { labels.append("搜索结果可能不完整") }
+        return labels.isEmpty ? nil : labels.joined(separator: " · ")
+    }
+}
+
 /// 「搜索」页：范围条（全部 / 单源 / 单库 / 自定义聚合）+ 聚合结果网格。
 /// 搜索走共享核心 `discover`（按源与库的并集范围，失败源单独提示）。
 struct SearchPage: View {
@@ -23,7 +37,7 @@ struct SearchPage: View {
     @State private var searched = false
     @State private var more = false
     @State private var nextCursor: String?
-    @State private var total = 0
+    @State private var coverageText: String?
     /// 输入防抖：每次敲字取消上一条待执行的搜索。
     @State private var searchTask: Task<Void, Never>?
     /// 搜索世代号：已经发出去的旧搜索晚到，不能覆盖新词的结果。
@@ -89,6 +103,9 @@ struct SearchPage: View {
                         }
                     }
 
+                    if let coverageText {
+                        Caption(text: coverageText)
+                    }
                     if !results.isEmpty {
                         LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
                             ForEach(results) { item in
@@ -355,6 +372,10 @@ struct SearchPage: View {
         state.settings.save()
         searchTask?.cancel()
         if updated.kind == SearchScopeKinds.all && keyword.trimmingCharacters(in: .whitespaces).isEmpty {
+            searchVersion &+= 1
+            searching = false
+            loadingMore = false
+            coverageText = nil
             results = []
             discoveryErrors = []
             errorText = nil
@@ -491,6 +512,7 @@ struct SearchPage: View {
 
         if !append {
             nextCursor = nil
+            coverageText = nil
             if currentPlan.empty {
                 results = []
                 discoveryErrors = []
@@ -535,7 +557,7 @@ struct SearchPage: View {
                 if !text.isEmpty { remember(text) }
             }
             discoveryErrors = data.errors
-            total = data.total
+            if let meta = data.meta { coverageText = meta.coverageText }
             nextCursor = data.nextCursor
             more = data.more && !data.items.isEmpty
             errorText = nil

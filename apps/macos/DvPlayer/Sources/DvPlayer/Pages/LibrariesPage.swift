@@ -2,6 +2,11 @@ import Foundation
 import SwiftUI
 import DvCore
 
+func homeCountText(_ count: Int?, hasMoreAction: Bool) -> String? {
+    if let count, count >= 0 { return String(count) }
+    return hasMoreAction ? "查看全部" : nil
+}
+
 /// 一个媒体库的首页数据：库本身 + 第一页条目（用来铺横向行）。
 struct LibrarySection: Identifiable, Equatable {
     let library: MediaLibrary
@@ -28,6 +33,7 @@ struct CustomHomeSection: Identifiable, Equatable, Sendable {
     /// "item" 进详情；旧核心没有这个字段（nil）时按 legacy 行为分派。
     let moreTarget: String?
     var items: [MediaItem]
+    var itemCount: Int?
 }
 
 /// 页面内要打开的网格：库用 items，季 / 剧 / 目录用 children。
@@ -1474,9 +1480,10 @@ struct LibrariesPage: View {
     private func sectionBlock(_ section: LibrarySection) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             // 右侧显示库里总数，点它进库内网格（和 Windows 的「57 ›」一样）。
-            // 自定义源可能没有真实总数（total <= 0）：显示「查看全部」而不是假数量。
+            let custom = state.settings.sources.contains { $0.id == section.library.sourceId && $0.kind == "custom" }
+            let count = section.library.itemCount ?? (custom || section.total <= 0 ? nil : section.total)
             SectionTitle(text: section.title,
-                         trailing: section.total > 0 ? "\(section.total)" : "查看全部") {
+                         trailing: homeCountText(count, hasMoreAction: true)) {
                 openBrowse(BrowseTarget(id: section.library.id,
                                         title: section.title,
                                         isLibrary: true))
@@ -1593,7 +1600,7 @@ struct LibrariesPage: View {
     private func customSectionBlock(_ row: CustomSectionRow) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             SectionTitle(text: row.title,
-                         trailing: row.more == nil ? nil : "查看全部",
+                         trailing: homeCountText(row.section.itemCount, hasMoreAction: row.more != nil),
                          onTrailingTap: row.more)
             // 跨源首页里不同源可能有同名栏目，悬停标一下来源。
             .help(isAll ? "\(row.title) · 来源：\(sourceName(for: row.section.sourceId))" : row.title)
@@ -1695,7 +1702,7 @@ struct LibrariesPage: View {
                             CustomHomeSection(id: section.id, sourceId: sourceId,
                                               title: section.title, moreId: section.moreId,
                                               moreTarget: section.moreTarget,
-                                              items: section.items)
+                                              items: section.items, itemCount: section.itemCount)
                         }
                         return (sourceId, CustomHomeResult.success(sections))
                     } catch {

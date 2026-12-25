@@ -27,6 +27,47 @@ final class CustomHomeDispatchTests: XCTestCase {
         ResolvedHomeLibrary(library: library(id, title: title), title: title, hidden: hidden)
     }
 
+    func testHomeCountHidesUnknownButKeepsZeroAndMoreAction() throws {
+        let feed = try JSONDecoder().decode(HomeFeed.self, from: Data("""
+        {"sections":[{"id":"a","title":"A","kind":"list","items":[],"itemCount":0},
+                     {"id":"b","title":"B","kind":"list","items":[],"itemCount":-1}]}
+        """.utf8))
+        XCTAssertEqual(homeCountText(feed.sections[0].itemCount, hasMoreAction: true), "0")
+        XCTAssertNil(homeCountText(feed.sections[1].itemCount, hasMoreAction: false))
+        XCTAssertEqual(homeCountText(library("legacy").itemCount, hasMoreAction: true), "查看全部")
+        XCTAssertEqual(homeCountText(100, hasMoreAction: false), "100")
+    }
+
+    func testSearchCoverageWithNoHitsAndUnknownTotals() throws {
+        let discovery = try JSONDecoder().decode(Discovery.self, from: Data("""
+        {"items":[],"errors":[],"total":0,"more":false,
+         "meta":{"indexedCount":4,"totalCount":20,"indexing":true}}
+        """.utf8))
+        XCTAssertEqual(discovery.meta?.coverageText, "已索引 4 / 20 · 正在建立索引")
+        let page = try JSONDecoder().decode(Paged<MediaItem>.self, from: Data("""
+        {"items":[],"total":-1,"page":1,"pageSize":20,
+         "meta":{"indexedCount":4,"totalCount":-1,"degraded":true}}
+        """.utf8))
+        XCTAssertEqual(page.meta?.coverageText, "已索引 4 · 搜索结果可能不完整")
+    }
+
+    func testContinuationPrefersCurrentSeasonThenUsesEncodedNextItem() throws {
+        let detail = try JSONDecoder().decode(MediaDetail.self, from: Data("""
+        {"id":"show","kind":"series","title":"A","nextItemId":"src:i:encoded"}
+        """.utf8))
+        let first = PlayerEpisode(id: "a", badge: "1", meta: "", posterPath: nil, title: "A")
+        var last = PlayerEpisode(id: "b", badge: "2", meta: "", posterPath: nil, title: "B")
+        last.nextItemId = detail.nextItemId
+        let list = [first, last]
+        XCTAssertEqual(PlayerEpisode.continuation(after: "a", in: list, detailNext: detail.nextItemId),
+                       .episode("b"))
+        XCTAssertEqual(PlayerEpisode.continuation(after: "b", in: list), .followingItem("src:i:encoded"))
+        XCTAssertEqual(PlayerEpisode.continuation(after: "b", in: [], detailNext: detail.nextItemId),
+                       .followingItem("src:i:encoded"))
+        XCTAssertNil(PlayerEpisode.continuation(after: "a", in: [first]))
+        XCTAssertNil(PlayerEpisode.continuation(after: "a", in: [first], detailNext: "a"))
+    }
+
     func testExplicitListOpensGridForVirtualList() {
         // 没有枚举成 MediaLibrary 的虚拟列表：按不透明 ID 开网格，携带源 id。
         let action = LibrariesPage.customMoreAction(

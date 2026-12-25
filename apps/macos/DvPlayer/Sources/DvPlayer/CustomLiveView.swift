@@ -100,8 +100,6 @@ struct CustomLiveView: View {
 
 /// 直播页文案与频道徽标：和 Windows 版同一套标题规范化 / 技术码隐藏规则。
 private enum LiveText {
-    private static let placeholderChannelLogo = "7kv0qw0c3af3x"
-
     private static let badgeColors: [Color] = [
         Color(hex: 0x2D7BE4), Color(hex: 0xF26B38), Color(hex: 0xD43C4C), Color(hex: 0xA653D6),
         Color(hex: 0x1FA096), Color(hex: 0xCC8223), Color(hex: 0x5174E8), Color(hex: 0x1297A5),
@@ -116,19 +114,18 @@ private enum LiveText {
     }
 
     static func isUsefulChannelLogo(_ path: String?) -> Bool {
-        guard let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        return !path.localizedCaseInsensitiveContains(placeholderChannelLogo)
+        path?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     static func badgeLabel(_ title: String?) -> String {
         let value = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let upper = value.uppercased()
-        if upper.hasPrefix("CCTV") {
-            let rest = String(value.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-            let token = String(rest.prefix { $0.isNumber || $0 == "+" || $0 == "K" || $0 == "k" })
-            return token.isEmpty ? "CCTV" : ("C" + token).uppercased()
+        let prefix = value.prefix { $0.isASCII && $0.isLetter }
+        if !prefix.isEmpty {
+            let number = value.dropFirst(prefix.count).drop(while: { $0.isWhitespace || $0 == "-" })
+                .prefix { $0.isNumber || $0 == "+" }
+            if !number.isEmpty { return (String(prefix.prefix(1)) + number.prefix(3)).uppercased() }
+            return prefix.prefix(4).uppercased()
         }
-        if upper.hasPrefix("CGTN") { return "CGTN" }
         let cjk = String(value.prefix { ch in
             guard let scalar = ch.unicodeScalars.first else { return false }
             return scalar.value >= 0x3400 && scalar.value <= 0x9FFF

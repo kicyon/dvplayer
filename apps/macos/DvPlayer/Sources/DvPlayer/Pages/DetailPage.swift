@@ -1620,9 +1620,16 @@ struct DetailPage: View {
 
     /// 播放窗的选集列表：和 Windows 的 `BuildPlaylist()` 同一口径。
     private var playerPlaylist: [PlayerEpisode] {
-        episodes.map { row in
+        var list = episodes.map { row in
             PlayerEpisode(item: row.item, number: row.number, season: currentSeasonNumber)
         }
+        if !list.isEmpty, !episodesHaveMore, list.count >= episodeTotal {
+            list[list.count - 1].isContainerEnd = true
+            if seasons.isEmpty || seasonId == seasons.last?.id {
+                list[list.count - 1].nextItemId = detail?.nextItemId
+            }
+        }
+        return list
     }
 
     /// 补页收尾后给播放窗补全量选集（与 Windows 同缺口）：
