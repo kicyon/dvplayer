@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.dvplayer.core.MediaItem
+import com.dvplayer.core.SearchMeta
 import com.dvplayer.data.DvRepository
 import com.dvplayer.data.SearchAggregate
 import com.dvplayer.data.SearchPrefs
@@ -99,6 +100,7 @@ fun SearchScreen(
     var searched by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var failures by remember { mutableStateOf<List<String>>(emptyList()) }
+    var coverage by remember { mutableStateOf<String?>(null) }
     var hasMore by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
     var searchOffset by remember { mutableStateOf(0) }
@@ -163,6 +165,18 @@ fun SearchScreen(
         if (scopeDialog) runCatching { loadLibrariesIfNeeded() }
     }
 
+    fun SearchMeta.coverageLabel(): String? {
+        val indexed = indexedCount?.takeIf { it >= 0 }
+        val total = totalCount?.takeIf { it >= 0 }
+        return buildList {
+            if (indexed != null) {
+                add(if (total != null) "已索引 $indexed / $total" else "已索引 $indexed 条")
+            }
+            if (indexing == true) add("正在更新索引")
+            if (degraded == true) add("搜索结果可能不完整")
+        }.joinToString(" · ").ifEmpty { null }
+    }
+
     suspend fun runSearch(reset: Boolean) {
         val q = query.trim()
         if (!reset && (searching || loadingMore || !hasMore)) return
@@ -172,7 +186,10 @@ fun SearchScreen(
         } else {
             searchGeneration
         }
-        if (reset) nextCursor = null
+        if (reset) {
+            nextCursor = null
+            coverage = null
+        }
         val requestCursor = if (reset) null else nextCursor
         val requestOffset = if (reset || requestCursor != null) 0 else searchOffset
         if (q.isEmpty() && browsingAll) {
@@ -228,6 +245,7 @@ fun SearchScreen(
             searchOffset = requestOffset + SEARCH_LIMIT
             nextCursor = result.nextCursor
             failures = result.errors
+            if (result.meta != null) coverage = result.meta?.coverageLabel()
             error = null
             hasMore = result.more && result.items.isNotEmpty()
         }.onFailure { err ->
@@ -353,6 +371,12 @@ fun SearchScreen(
                         }
                     }
                 }
+            }
+        }
+
+        coverage?.let { label ->
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(label, style = DvType.Micro, color = p.faint)
             }
         }
 

@@ -213,6 +213,7 @@ data class MediaLibrary(
     val sourceId: String,
     val posterPath: String? = null,
     val category: String = "",
+    val itemCount: Int? = null,
 )
 
 /** 自定义源 v2 首页；栏目和条目 ID 都由核心编码。 */
@@ -233,6 +234,7 @@ data class HomeSection(
      * 缺省（旧核心）走按 moreId 解析库引用的旧分派。
      */
     val moreTarget: String? = null,
+    val itemCount: Int? = null,
 )
 
 @Serializable
@@ -294,6 +296,7 @@ data class MediaItem(
     val singleChildId: String? = null,
     /** 同一部片在各源的条目；只有聚合搜索会填。 */
     val sources: List<ItemSource> = emptyList(),
+    val groupKey: String? = null,
 ) {
     val isPlayable: Boolean
         get() = kind == "movie" || kind == "episode" || kind == "video" || kind == "channel"
@@ -312,6 +315,14 @@ data class ItemSource(
     val available: Boolean = true,
 )
 
+@Serializable
+data class SearchMeta(
+    val indexedCount: Int? = null,
+    val totalCount: Int? = null,
+    val indexing: Boolean? = null,
+    val degraded: Boolean? = null,
+)
+
 /** `hub_discover` 的范围搜索结果；`errors` 是部分源失败的提示，不阻断其它源。 */
 @Serializable
 data class DiscoveryResult(
@@ -321,6 +332,7 @@ data class DiscoveryResult(
     val more: Boolean = false,
     /** 聚合游标只在单个非网盘媒体库范围返回；旧核心缺省为 null。 */
     val nextCursor: String? = null,
+    val meta: SearchMeta? = null,
 )
 
 /** 聚合搜索：去重后的条目 + 没响应的源。 */
@@ -349,6 +361,7 @@ data class Page<T>(
     val hasMore: Boolean? = null,
     /** 自定义源的不透明下一页游标；普通源为 null。 */
     val nextCursor: String? = null,
+    val meta: SearchMeta? = null,
 ) {
     /** 有显式 hasMore 用它；否则按传统总分页口径计算。 */
     val more: Boolean
@@ -513,6 +526,7 @@ data class MediaDetail(
     val imdbId: String? = null,
     /** Per-item 风格标签：服务器给了就提取，源没有数据时为空。 */
     val genres: List<String> = emptyList(),
+    val nextItemId: String? = null,
 )
 
 @Serializable

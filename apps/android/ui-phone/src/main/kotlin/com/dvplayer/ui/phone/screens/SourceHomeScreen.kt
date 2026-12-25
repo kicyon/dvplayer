@@ -302,7 +302,6 @@ fun SourceHomeScreen(
                 // 刚刷新的 hero 覆盖回旧数据。放在确认有数据之后，失败时就不
                 // 会白白作废还没跑完的首屏补全（那一轮还能把 hero 补完）。
                 val generation = ++state.heroGeneration
-                runCatchingNoCancellation { repo.refreshCounts(sourceId) }
                 persistCachedHome(repo, state, sourceId)
                 state.heroUpgraded = false
                 upgradeHeroes(repo, state, libs, generation)
@@ -955,7 +954,8 @@ fun SourceHomeScreen(
                         item(key = "section-header-${section.id}") {
                             SectionHeader(
                                 section.title,
-                                trailing = if (more != null) "${row.size}" else null,
+                                trailing = section.itemCount?.takeIf { it >= 0 }?.toString()
+                                    ?: more?.let { "更多" },
                                 onTrailing = if (more != null) { { openSectionMore(more) } } else null,
                                 modifier = Modifier.padding(top = 16.dp, bottom = 8.dp),
                             )
@@ -982,13 +982,12 @@ fun SourceHomeScreen(
                     libs.forEach { lib ->
                         val row = libRows[lib.id].orEmpty()
                         if (row.isEmpty()) return@forEach
-                        val count = repo.counts[lib.id]?.takeIf { it > 0 } ?: row.size.toLong()
                         val title = titleOf(lib)
 
                         item(key = "lib-header-${lib.id}") {
                             SectionHeader(
                                 title,
-                                trailing = "$count",
+                                trailing = lib.itemCount?.takeIf { it >= 0 }?.toString() ?: "更多",
                                 onTrailing = { onOpenCategory(lib.id, title) },
                                 modifier = Modifier.padding(top = 16.dp, bottom = 8.dp),
                             )
@@ -1597,7 +1596,7 @@ internal suspend fun loadSourceHome(
                 ?: (if (preserveOnFailure) state.libRows[libId].orEmpty() else emptyList())
         }
         // 整轮都没拿到（断网 / 源离线）：保留旧的 rows / heroes / candidates，
-        // 别用旧行重建一份没补过详情的 hero，也别把 refreshCounts 再打一遍。
+        // 别用旧行重建一份没补过详情的 hero。
         if (preserveOnFailure && !anyPage) {
             // 整段都不动：包括「继续观看」——核心在断网时 records() 会返回空表
             // 而不是抛错，照常刷新会把这一整段清掉。

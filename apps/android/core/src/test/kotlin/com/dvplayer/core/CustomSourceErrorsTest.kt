@@ -98,6 +98,26 @@ class CustomSourceErrorsTest {
             """{"items":[],"total":10,"page":1,"pageSize":30}""",
         )
         assertEquals(null, legacy.nextCursor)
+        assertEquals(null, legacy.meta)
+    }
+
+    @Test
+    fun `index coverage remains separate from matches and home preview size`() {
+        val json = CoreJson.format
+        val feed = json.decodeFromString<HomeFeed>(
+            """{"sections":[{"id":"a","title":"合集","itemCount":42},{"id":"b","title":"推荐"}]}""",
+        )
+        assertEquals(listOf(42, null), feed.sections.map { it.itemCount })
+        val result = json.decodeFromString<DiscoveryResult>(
+            """{"total":1,"items":[{"id":"s:1","sourceId":"s","title":"第一季","kind":"series","groupKey":"g"}],"meta":{"indexedCount":12,"totalCount":42,"indexing":true}}""",
+        )
+        assertEquals(1, result.total)
+        assertEquals("g", result.items.single().groupKey)
+        assertEquals(SearchMeta(12, 42, indexing = true), result.meta)
+        val detail = json.decodeFromString<MediaDetail>(
+            """{"id":"s:end","title":"末集","kind":"episode","nextItemId":"s:next"}""",
+        )
+        assertEquals("s:next", detail.nextItemId)
     }
 
     @Test
