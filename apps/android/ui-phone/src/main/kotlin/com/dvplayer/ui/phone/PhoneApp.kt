@@ -112,7 +112,7 @@ sealed interface PhoneRoute {
 }
 
 /** 媒体栈内页面过渡的方向。 */
-private enum class RouteDirection {
+internal enum class RouteDirection {
     /** 压栈：新页从前进方向轻推入。 */
     Forward,
 
@@ -129,8 +129,10 @@ private enum class RouteDirection {
  * 栈本身仍是路由列表；包一层只为在压栈 / 退栈 / 替换栈顶前先把方向记下来，
  * 换页动画据此选推入还是反向淡出。方向在栈变化前同步写入，动画启动时读到的
  * 就是最近一次栈操作的方向。
+ *
+ * 开 `internal` 供单测直接构造。
  */
-private class MediaStack(initial: PhoneRoute) {
+internal class MediaStack(initial: PhoneRoute) {
     val routes = mutableStateListOf(initial)
 
     var direction by mutableStateOf(RouteDirection.Replace)
@@ -139,6 +141,11 @@ private class MediaStack(initial: PhoneRoute) {
     val size: Int get() = routes.size
 
     fun push(route: PhoneRoute) {
+        // 与栈顶相同的路由不再压入：列表项连击、或从观看 / 搜索标签再进已位于
+        // 栈顶的同一详情，都会把同一路由压两次。媒体栈只渲染栈顶，多出来的一层
+        // 是返回键第一下按不出反应的幻影层；同 id 的两层还会共享同一份寄存的
+        // 页面状态（滚动 / 选中集等），去重从源头避免这种共享。
+        if (routes.last() == route) return
         direction = RouteDirection.Forward
         routes.add(route)
     }
