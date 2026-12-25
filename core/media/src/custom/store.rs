@@ -260,6 +260,53 @@ pub struct ItemMeta {
     pub overview: Option<String>,
 }
 
+/// 磁盘和同步仍用普通 JSON 对象。只在加载时统计一次 UTF-8 字节数。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(from = "BTreeMap<String, String>")]
+pub struct ScriptStore {
+    entries: Arc<BTreeMap<String, String>>,
+    bytes: usize,
+}
+
+impl From<BTreeMap<String, String>> for ScriptStore {
+    fn from(entries: BTreeMap<String, String>) -> Self {
+        let bytes = entries.iter().map(|(k, v)| k.len() + v.len()).sum();
+        Self { entries: Arc::new(entries), bytes }
+    }
+}
+
+impl Serialize for ScriptStore {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.entries.as_ref().serialize(serializer)
+    }
+}
+
+impl std::ops::Deref for ScriptStore {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl ScriptStore {
+    pub fn insert(&mut self, key: String, value: String) -> Option<String> {
+        let key_len = key.len();
+        self.bytes += key_len + value.len();
+        let old = Arc::make_mut(&mut self.entries).insert(key, value);
+        if let Some(previous) = &old {
+            self.bytes -= key_len + previous.len();
+        }
+        old
+    }
+
+    fn remove(&mut self, key: &str) -> Option<String> {
+        let old = Arc::make_mut(&mut self.entries).remove(key)?;
+        self.bytes -= key.len() + old.len();
+        Some(old)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct InstanceState {
@@ -276,7 +323,10 @@ pub struct InstanceState {
     pub progress: BTreeMap<String, ProgressEntry>,
     pub records: Vec<PlayRecord>,
     /// DVPlayer `store.get/set/remove` 的持久化（上限 5 MiB）。
-    pub store: BTreeMap<String, String>,
+    pub store: ScriptStore,
+    /// 同一连接的适配器和播放记录共用写入顺序，不阻塞状态读写。
+    #[serde(skip)]
+    flush_gate: Arc<Mutex<()>>,
     pub meta: BTreeMap<String, ItemMeta>,
     /// 仅在本次连接内限流。旧版 metaAttempted 包含失败请求，不能当作已补齐。
     #[serde(skip)]
@@ -313,19 +363,22 @@ impl InstanceState {
         if key.len() > 1024 {
             return Err(store_error("存储键过长"));
         }
-        let mut next = self.store.clone();
-        next.insert(key.clone(), value);
-        let total: usize = next.iter().map(|(k, v)| k.len() + v.len()).sum();
-        if total > MAX_STORE_BYTES {
+        let previous = self.store.get(&key);
+        let replaced = previous.map_or(0, |old| key.len() + old.len());
+        if self.store.bytes - replaced + key.len() + value.len() > MAX_STORE_BYTES {
             return Err(store_error("脚本存储超过 5 MiB 上限"));
         }
-        self.store = next;
+        if previous == Some(&value) {
+            return Ok(());
+        }
+        self.store.insert(key, value);
         self.dirty = true;
         Ok(())
     }
 
     pub fn store_remove(&mut self, key: &str) {
-        if self.store.remove(key).is_some() {
+        if self.store.contains_key(key) {
+            self.store.remove(key);
             self.dirty = true;
         }
     }
@@ -1058,13 +1111,42 @@ pub fn load_state(data_dir: &str, instance_id: &str) -> Result<InstanceState> {
 pub fn save_state(data_dir: &str, instance_id: &str, state: &InstanceState) -> Result<()> {
     let lock = store_lock(data_dir);
     let _guard = lock.enter()?;
-    let dir = instance_dir(data_dir, instance_id);
-    ensure_private_dir(&dir)?;
-    write_json(&path_in_dir(&dir, "state.json"), state)
+    write_json(&state_path(data_dir, instance_id), state)
 }
 
-fn path_in_dir(dir: &Path, name: &str) -> PathBuf {
-    dir.join(name)
+pub(super) fn flush_state(data_dir: &str, instance_id: &str, state: &Mutex<InstanceState>) -> Result<()> {
+    if data_dir.trim().is_empty() {
+        return Err(MediaError::Other("自定义源缺少数据目录".into()));
+    }
+    flush_with(state, |snapshot| {
+        let bytes = serde_json::to_vec(&snapshot).map_err(|_| MediaError::Other("存储序列化失败".into()))?;
+        // 序列化后立即释放共享的 KV，避免磁盘写入期间修改 KV 触发写时复制。
+        drop(snapshot);
+        let lock = store_lock(data_dir);
+        let _guard = lock.enter()?;
+        write_atomic(&state_path(data_dir, instance_id), &bytes)
+    })
+}
+
+fn flush_with(state: &Mutex<InstanceState>, write: impl FnOnce(InstanceState) -> Result<()>) -> Result<()> {
+    let gate = state.lock().unwrap_or_else(|p| p.into_inner()).flush_gate.clone();
+    // 必须先排队再取快照，否则旧快照可能晚于新快照写回。
+    let _writer = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let snapshot = {
+        let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
+        if !current.dirty {
+            return Ok(());
+        }
+        let snapshot = current.clone();
+        current.dirty = false;
+        snapshot
+    };
+    // 写入期间发生的新修改会重新置脏；成功时不能清掉它们。
+    if let Err(err) = write(snapshot) {
+        state.lock().unwrap_or_else(|p| p.into_inner()).dirty = true;
+        return Err(err);
+    }
+    Ok(())
 }
 
 // —— 暂存 ——
@@ -1186,6 +1268,56 @@ pub fn public_manifest(manifest: &AssetManifest) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_counts_utf8_bytes_after_reload_replacement_and_removal() {
+        let mut state: InstanceState = serde_json::from_str(r#"{"store":{"键":"值"}}"#).unwrap();
+        let key = "é".repeat(512);
+        let available = MAX_STORE_BYTES - key.len() - "键值".len();
+        state.store_set(key.clone(), "x".repeat(available)).unwrap();
+        state.dirty = false;
+        assert!(matches!(
+            state.store_set("键".into(), "值!".into()),
+            Err(MediaError::Custom { code, .. }) if code == "STORE_LIMIT"
+        ));
+        assert_eq!(state.store["键"], "值");
+        assert!(state.store_set("a".into(), String::new()).is_err());
+        state.store_set("键".into(), "值".into()).unwrap();
+        state.store_remove("missing");
+        assert!(!state.dirty);
+
+        state.store_set("键".into(), String::new()).unwrap();
+        state.store_set("abc".into(), String::new()).unwrap();
+        state.store_remove(&key);
+        assert!(state.store_set(format!("{key}a"), String::new()).is_err());
+        state.store_set("z".into(), "x".repeat(MAX_STORE_BYTES - 7)).unwrap();
+        assert!(state.store_set("z".into(), "x".repeat(MAX_STORE_BYTES - 6)).is_err());
+    }
+
+    #[test]
+    fn concurrent_flush_preserves_new_changes_and_orders_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        let state = Mutex::new(InstanceState::default());
+        state.lock().unwrap().store_set("k".into(), "old".into()).unwrap();
+        std::thread::scope(|scope| {
+            flush_with(&state, |snapshot| {
+                let mut live = state.try_lock().expect("write must not hold the state lock");
+                live.store_set("k".into(), "new".into())?;
+                drop(live);
+                assert_eq!(snapshot.store["k"], "old");
+                assert!(snapshot.flush_gate.try_lock().is_err());
+                scope.spawn(|| flush_state(dir, "shared", &state).unwrap());
+                save_state(dir, "shared", &snapshot)
+            }).unwrap();
+        });
+        let saved = load_state(dir, "shared").unwrap();
+        assert_eq!(saved.store["k"], "new");
+        assert!(!state.lock().unwrap().dirty);
+        let json: Value = read_json(&state_path(dir, "shared")).unwrap();
+        assert_eq!(json["store"], serde_json::json!({"k": "new"}));
+        assert!(json.get("flushGate").is_none());
+    }
 
     fn test_manifest(asset_id: &str, version: &str) -> AssetManifest {
         AssetManifest {
