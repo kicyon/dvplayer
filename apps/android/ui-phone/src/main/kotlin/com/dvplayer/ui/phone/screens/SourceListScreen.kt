@@ -71,6 +71,7 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dvplayer.core.DvCore
@@ -1097,24 +1098,29 @@ internal fun busyOf(repo: DvRepository, id: String, conn: SourceConnection?): Bo
 // ------------------------------------------------------------------ 卡片
 
 /**
- * 源卡小字（线路行 / 延迟 / 错误 / 最后播放 / 计数）行高上限：
- * 真机中文字形（Android 9 CJK fallback 字体、含字体内边距）自然行高 ~2.5em，
- * 9.5sp 被撑到 ~24dp——宫格卡虚高，定高槽还会切掉半截字。
- * 显式把行盒压到 18dp：字形墨迹 ~10dp 完整落在行盒内不裁字，两侧 ~3dp 溢出
- * 恰落在 3–4dp 行距里不叠邻行；全卡同行盒、跨卡一致。
+ * 列表卡小字（计数行）行高上限：真机中文字形（Android 9 CJK fallback 字体、
+ * 含字体内边距）自然行高 ~2.5em，显式行盒避免文字把行撑高；列表卡保持 18sp。
  */
 private val MetaLineHeight = 18.sp
 
 /**
- * 宫格卡 meta 行（最后播放 / 计数）槽高下限：15dp 只是下限，
- * 行高取文本**自然行高**——真机实测中文字形走 CJK fallback 字体、行高比
- * 9.5sp 名义值大，定死高度会把字切掉半截；自然行高不切字。
- * 两槽同下限 + 均匀小间距：全卡同款式、自然行高一致，同名行跨卡同一 Y、
- * 卡高全状态恒定；空行用同款式空文本留槽占位不塌。错误信息不占槽——
+ * 宫格卡小字（线路行 / 延迟 / 错误 / 最后播放 / 计数）行盒：
+ * 11.5sp 字号配 16sp 行高（约 1.4 倍），字形墨迹完整落在行盒内不裁字；
+ * 三行 meta 共用同一行盒，跨卡、同卡各位置一致。
+ */
+private val GridMetaLineHeight = 16.sp
+
+/**
+ * 宫格卡 meta 行间距与槽高：
+ * 线路行 → 最后播放/资料 → 计数三行按同一节拍排布——行盒 16dp + 上下
+ * 行间距 2dp，资料槽高 26dp（单行文字在其中垂直居中，18dp 头像也容得下；
+ * 两行资料自然撑高槽，不裁字）。行距 = 16 + 2 + (26-16)/2 = 23dp；
+ * 空行按同款式空文本留槽占位不塌，卡高在全状态恒定；错误信息不占槽，
  * inline 在线路行后面（连上了同一位置是延迟）。
  */
-private val GridMetaSlotHeight = 15.dp
-private val GridProfileSlotHeight = 34.dp
+private val GridMetaRowGap = 2.dp
+private val GridMetaSlotHeight = 16.dp
+private val GridProfileSlotHeight = 26.dp
 
 /**
  * 「最后播放 X 前」一行文案。时间源读在最小作用域：回前台校正只重组这一行
@@ -1247,6 +1253,7 @@ private fun SourceGridCard(
                     count = config.allLines.size,
                     onClick = onOpenLines,
                     modifier = Modifier.weight(1f, fill = false),
+                    lineHeight = GridMetaLineHeight,
                 )
             } else {
                 Text(
@@ -1256,7 +1263,7 @@ private fun SourceGridCard(
                     color = p.faint,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    lineHeight = MetaLineHeight,
+                    lineHeight = GridMetaLineHeight,
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
@@ -1271,7 +1278,7 @@ private fun SourceGridCard(
                     fontSize = DvType.Micro.fontSize,
                     color = p.muted,
                     maxLines = 1,
-                    lineHeight = MetaLineHeight,
+                    lineHeight = GridMetaLineHeight,
                     modifier = Modifier.weight(1f, fill = false),
                 )
             } else if (conn?.offlineIndex == true) {
@@ -1282,7 +1289,7 @@ private fun SourceGridCard(
                     color = p.warning,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    lineHeight = MetaLineHeight,
+                    lineHeight = GridMetaLineHeight,
                     modifier = Modifier.weight(1f, fill = false),
                 )
             } else if (errorLine != null) {
@@ -1293,7 +1300,7 @@ private fun SourceGridCard(
                     color = p.danger,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    lineHeight = MetaLineHeight,
+                    lineHeight = GridMetaLineHeight,
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
@@ -1304,7 +1311,7 @@ private fun SourceGridCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 4.dp)
+                .padding(top = GridMetaRowGap)
                 .heightIn(min = GridProfileSlotHeight),
             contentAlignment = Alignment.CenterStart,
         ) {
@@ -1321,7 +1328,7 @@ private fun SourceGridCard(
                         color = if (profileError != null) p.warning else p.faint,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        lineHeight = MetaLineHeight,
+                        lineHeight = GridMetaLineHeight,
                         modifier = Modifier.weight(1f, fill = false),
                     )
                 }
@@ -1336,18 +1343,18 @@ private fun SourceGridCard(
                     color = if (profileError != null) p.warning else p.faint,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    lineHeight = MetaLineHeight,
+                    lineHeight = GridMetaLineHeight,
                 )
             }
         }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 3.dp)
+                .padding(top = GridMetaRowGap)
                 .heightIn(min = GridMetaSlotHeight),
         ) {
             // 库统计：没加载出来显示「—」（与「管理我的媒体」同口径）。
-            CountsLine(stats, placeholder = "—")
+            CountsLine(stats, placeholder = "—", lineHeight = GridMetaLineHeight)
         }
     }
 }
@@ -1561,6 +1568,7 @@ private fun CountsLine(
     alignEnd: Boolean = false,
     placeholder: String? = null,
     modifier: Modifier = Modifier,
+    lineHeight: TextUnit = MetaLineHeight,
 ) {
     val p = DvTheme.palette
     val text = stats?.displayText ?: placeholder ?: return
@@ -1570,7 +1578,7 @@ private fun CountsLine(
         color = p.muted,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        lineHeight = MetaLineHeight,
+        lineHeight = lineHeight,
         textAlign = if (alignEnd) androidx.compose.ui.text.style.TextAlign.End else null,
         modifier = modifier,
     )
@@ -1655,6 +1663,7 @@ private fun LineChip(
     count: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    lineHeight: TextUnit = DvType.Micro.lineHeight,
 ) {
     val p = DvTheme.palette
     Row(
@@ -1666,6 +1675,7 @@ private fun LineChip(
         Text(
             name,
             style = DvType.Micro,
+            lineHeight = lineHeight,
             color = p.muted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1674,6 +1684,7 @@ private fun LineChip(
         Text(
             " · $count 条",
             style = DvType.Micro,
+            lineHeight = lineHeight,
             color = p.faint,
         )
         Spacer(Modifier.width(2.dp))
