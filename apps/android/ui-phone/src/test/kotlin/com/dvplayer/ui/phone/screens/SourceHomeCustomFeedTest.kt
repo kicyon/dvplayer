@@ -355,6 +355,22 @@ class SourceHomeCustomFeedTest {
     }
 
     @Test
+    fun customSectionMoreIdSeedsRealLibraryArtWithoutExtraRequests() = runBlocking {
+        val feed = HomeFeed(sections = listOf(
+            section("sec-hot", "热播短剧", "lib-hot", "i1", "i2"),
+        ))
+        val repo = customRepo(feed)
+        val state = SourceHomeState()
+
+        assertTrue(loadSourceHome(repo, state, "src-1", listOf(lib("lib-hot"), lib("lib-other"))))
+
+        assertTrue(repo.itemRequests.isEmpty())
+        assertTrue(state.libArts["lib-hot"]?.isNotEmpty() == true)
+        assertFalse(state.libArts.containsKey("sec-hot"))
+        assertFalse(state.libArts.containsKey("lib-other"))
+    }
+
+    @Test
     fun duplicateSectionAndItemIdsAreDeduplicated() = runBlocking {
         // 旧核心 / 畸形 feed 可能给重复 id：不兜底会撞 Compose key 直接崩。
         val repo = customRepo(HomeFeed(sections = listOf(

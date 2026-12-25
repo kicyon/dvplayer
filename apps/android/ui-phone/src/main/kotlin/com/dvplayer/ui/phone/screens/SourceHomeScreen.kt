@@ -889,6 +889,14 @@ fun SourceHomeScreen(
                                         // 别名要传进封面生成链路：拼图卡上烙的库名
                                         // 和卡片下方的文字层必须是同一个名字。
                                         displayTitle = titleOf(lib),
+                                        onArtworkLoaded = { loadedPosters, loadedBackdrops ->
+                                            if (loadedPosters.isNotEmpty() && state.libArts[lib.id].isNullOrEmpty()) {
+                                                state.libArts = state.libArts + (lib.id to loadedPosters)
+                                            }
+                                            if (loadedBackdrops.isNotEmpty() && state.libBackdrops[lib.id].isNullOrEmpty()) {
+                                                state.libBackdrops = state.libBackdrops + (lib.id to loadedBackdrops)
+                                            }
+                                        },
                                         onClick = { onOpenCategory(lib.id, titleOf(lib)) },
                                     )
                                 }
@@ -929,6 +937,14 @@ fun SourceHomeScreen(
                                         posters = libArts[lib.id].orEmpty(),
                                         backdrops = libBackdrops[lib.id].orEmpty(),
                                         displayTitle = titleOf(lib),
+                                        onArtworkLoaded = { loadedPosters, loadedBackdrops ->
+                                            if (loadedPosters.isNotEmpty() && state.libArts[lib.id].isNullOrEmpty()) {
+                                                state.libArts = state.libArts + (lib.id to loadedPosters)
+                                            }
+                                            if (loadedBackdrops.isNotEmpty() && state.libBackdrops[lib.id].isNullOrEmpty()) {
+                                                state.libBackdrops = state.libBackdrops + (lib.id to loadedBackdrops)
+                                            }
+                                        },
                                         onClick = { onOpenCategory(lib.id, titleOf(lib)) },
                                     )
                                 }
@@ -1131,9 +1147,30 @@ private fun LibraryCard(
     backdrops: List<String>,
     /** 本机显示名（别名或清洗过的原名）；null = 用服务器原名。 */
     displayTitle: String? = null,
+    onArtworkLoaded: ((List<String>, List<String>) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val p = DvTheme.palette
+    // 自定义源结构化首页可能没有给每个真实媒体库配对应栏目；卡片本身可见且
+    // 缺封面时按需拉一页（最多 6 条），补齐拼贴图而不增加首屏全量请求。
+    LaunchedEffect(library.id, library.posterPath, posters.isEmpty(), backdrops.isEmpty()) {
+        if (onArtworkLoaded != null &&
+            library.posterPath.isNullOrBlank() &&
+            posters.isEmpty() &&
+            backdrops.isEmpty()
+        ) {
+            val page = runCatchingNoCancellation {
+                repo.items(library.id, page = 1, pageSize = 6)
+            }.getOrNull()
+            if (page != null && page.items.isNotEmpty()) {
+                val loadedPosters = posterArtsOf(page.items)
+                val loadedBackdrops = backdropArtsOf(page.items)
+                if (loadedPosters.isNotEmpty() || loadedBackdrops.isNotEmpty()) {
+                    onArtworkLoaded(loadedPosters, loadedBackdrops)
+                }
+            }
+        }
+    }
     // 别名必须进封面生成链路：LibraryCollage 会把标题烙进拼图图里，
     // 不传的话图片里是旧库名、文字层是新别名，自相矛盾。
     val request = repo.libraryCoverKey(
@@ -1531,9 +1568,28 @@ internal suspend fun loadSourceHome(
             section.id to section.items.distinctBy { it.id }.take(12)
         }
         state.libRows = rows
-        // 栏目素材不写 libArts / libBackdrops：那两个 map 按真实媒体库 id 读，
-        // 供「我的媒体」库卡 / 清单页用；栏目 id 写进去会覆盖同 id 真实库的
-        // 封面，而栏目行自己用 PosterCard 直接取条目图，不读这两个 map。
+        // 栏目 id 不写进 libArts / libBackdrops（避免撞上同 id 的真实媒体库）；
+        // 但若栏目的 moreId 明确指向某个真实媒体库（且不是 item 详情），用该栏目
+        // 的素材回填「我的媒体」库卡封面，既零额外请求也不污染未关联的真实库。
+        val realLibIds = libs.mapTo(HashSet()) { it.id }
+        var nextLibArts = state.libArts
+        var nextLibBackdrops = state.libBackdrops
+        sections.forEach { section ->
+            val targetLibId = section.moreId?.takeIf {
+                section.moreTarget != "item" && it in realLibIds
+            } ?: return@forEach
+            val items = rows[section.id].orEmpty()
+            val sectionPosters = posterArtsOf(items)
+            val sectionBackdrops = backdropArtsOf(items)
+            if (sectionPosters.isNotEmpty() && nextLibArts[targetLibId].isNullOrEmpty()) {
+                nextLibArts = nextLibArts + (targetLibId to sectionPosters)
+            }
+            if (sectionBackdrops.isNotEmpty() && nextLibBackdrops[targetLibId].isNullOrEmpty()) {
+                nextLibBackdrops = nextLibBackdrops + (targetLibId to sectionBackdrops)
+            }
+        }
+        state.libArts = nextLibArts
+        state.libBackdrops = nextLibBackdrops
 
         val allItems = rows.values.flatten()
             .filter { !it.backdropPath.isNullOrBlank() || !it.posterPath.isNullOrBlank() }
